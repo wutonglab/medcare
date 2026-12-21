@@ -52,8 +52,12 @@ allowed-tools:
 
 1. **防左右文字粘连**：所有 `display: flex; justify-content: space-between` 标题栏/页脚必须显式设 `gap: 16px–24px`，右侧副文本设 `flex-shrink: 0; white-space: nowrap; text-align: right`。
 2. **防徽章竖折与表头孤字**：徽章（`.badge / .tag / .src / .pill`）与表头 `<th>` 设 `white-space: nowrap; flex-shrink: 0`（移动端 `@media (max-width: 860px)` 自动恢复折行）。
-3. **防 SVG 报错与文字重叠**：严禁写非法属性 `<svg height="auto">`（统一用 `style="width:100%;height:auto;display:block;"`）；SVG 同列双行 `<text>` 基线间距必须 `>= 1.65 × font-size`。
-4. **交付前强制一键跑通四重门禁**：
+3. **图表拒绝“文字塞框”与未渲染字符画（Visual Illustrations over Text-Stuffed Boxes）**：
+   - 严禁在 Markdown 中使用未渲染的 `+-+` ASCII 字符框代替架构图，严禁在 SVG 矩形框内堆砌大段说明句子（变成“装满文字的方框”）；
+   - 遵循 `technical-illustrations` 视觉语法：系统架构图须使用可一眼辨识角色的图形符号（光盘、锁、公式模块、GPU 内存盘、单向管道），解剖关系须配空间解剖示意图（如冠状位胆胰管与邻近血管关系图），家属指南须配流程动线图与直观比色卡；
+   - GitHub 文档插图统一输出高分辨率 PNG 存入 `docs/assets/` 并经无头浏览器截图逐图人工核验；自包含 HTML 报告优先内嵌已渲染校验的离线 `data:image/png;base64,...` 科学图板，彻底消除跨操作系统字体漂移导致的标注压线。
+4. **防 SVG 报错与文字重叠**：严禁写非法属性 `<svg height="auto">`（统一用 `style="width:100%;height:auto;display:block;"`）；SVG 同列双行 `<text>` 基线间距必须 `>= 1.65 × font-size`。
+5. **交付前强制一键跑通四重门禁（无头模式 `--headless` 严禁弹桌面窗口）**：
    ```bash
    # 1) 零层平铺检查 + SVG 语法校验 + 真实全宽 NotoSansCJK 字体注入 DOM/SVG 零碰撞与零横向溢出审计：
    ~/medcare/bin/medcare check-layout <html_file_or_dir> --zero-layer --browser-cjk

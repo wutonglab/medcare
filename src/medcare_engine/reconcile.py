@@ -212,7 +212,7 @@ def check2_architecture() -> dict:
             if len(raw) >= 132 and raw[128:132] == b"DICM":
                 violations.append(f"raw DICOM binary found in engine repo: {p.relative_to(ENGINE_ROOT)}")
                 continue
-            if p.name in ("test_engine.py", "reconcile.py"):
+            if p.name in ("test_engine.py", "reconcile.py") or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
                 continue
             txt = raw.decode("utf-8", errors="replace")
             if pem_hdr in txt or rsa_hdr in txt:

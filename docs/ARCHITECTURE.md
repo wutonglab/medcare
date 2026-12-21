@@ -8,39 +8,9 @@
 
 MedCare 并非“用提示词让通用大模型直接读图算分”的轻量脚本，而是一套遵循**「确定性计算归本地引擎、重算力分割归无状态 GPU、临床推理与双受众表达归前沿大模型、会话编排与权限隔离归 Orca Bot」**原则构建的受控医疗证据系统。
 
-```text
-+---------------------------------------------------------------------------------------------------+
-|                                   交互与认知编排层 (Orca + Online LLM)                             |
-|                                                                                                   |
-|  [患者家属 / 临床医生] <---> [Orca Bot 守护与编排层] <---> [在线前沿大模型 (Frontier LLM)]         |
-|                               - 身份门禁与会话隔离           - 跨专科医学推理与鉴别假设             |
-|                               - SOUL.md 作业契约             - 医患双体裁结构化沟通转化             |
-|                               - Items 事项与附件交付         - 调用 MCP 工具取证，零口算猜测         |
-|                               - Skills (临床SOP / 排版质检)                                        |
-+-------------------------------------------------|-------------------------------------------------+
-                                                  | 受限只读 MCP 协议 (stdio / OpenSSH ForceCommand)
-                                                  v
-+---------------------------------------------------------------------------------------------------+
-|                        确定性医疗证据与物理计算层 — MedCare VM (CPU 主控虚机)                      |
-|                                                                                                   |
-|  +----------------------------------------------+   +------------------------------------------+  |
-|  | 1. 纯虚机核心引擎 (VM Core · 36 项 MCP 工具)  |   | 2. 可插拔 GPU 客户端桥接 (Plugin · 6 项) |  |
-|  |  - 纵向全量化验矩阵 + 12组生化恒等式守恒校验  |   |  - 动态发现与热插拔 (plugins/gpu/)       |  |
-|  |  - 确定性评分 (ALBI/MELD/eGFR/ARISCAT/NRS等) |   |  - DICOM 内存实时剥离全部 PHI 患者标签   |  |
-|  |  - 药检交叉安全 + Whipple 多管路引流重症监护  |   |  - 仅传输匿名三维体素流 (NIfTI 字节流)   |  |
-|  |  - 16-bit 原像素定量 + SimpleITK 三维弹性配准 |   +--------------------|---------------------+  |
-|  |  - 72扇区血管接触角 + 门脉流域 + MPR/CPR/WebGL|                        | 受限 SSH 单向管道      |
-|  |  - 多模型不确定性环 + DICOM-SEG 国际标准导出  |                        v                        |
-|  |  - 财务六原则对账 (check1..check6) + 排版门禁 |   +------------------------------------------+  |
-|  +=====================|=======================+   | 3. 无状态算力节点 (DGX Spark GB10 GPU)   |  |
-|                         |                           |  - 121.7 GiB 统一内存，全程 /dev/shm 内存盘|  |
-|        +----------------+----------------+          |  - TotalSegmentator / PANORAMA / PANTHER |  |
-|        v                                 v          |  - MONAI / Merlin 3D / Qwen2.5-VL + OCR  |  |
-|  [私有纯文本病历 Git 仓]          [Storage VM 专卷] |  - finally 块强制擦除：患者落盘 = 0 字节  |  |
-|  (仅白名单 CSV/MD 快照)           (NFSv4.1 ro 只读  +------------------------------------------+  |
-|                                    原始 DICOM 光盘)                                               |
-+---------------------------------------------------------------------------------------------------+
-```
+<p align="center">
+  <img src="assets/medcare-architecture-zh.png" alt="MedCare 四层协同拓扑与患者数据零外泄边界图" width="100%" />
+</p>
 
 ---
 
@@ -104,6 +74,10 @@ MedCare 遵循“不重复造轮子、精选国际顶刊开源冠军组件并用
 ### 3. GPU 独立显存（VRAM）与统一内存（UMA）需求精算：逐项目明细与整体容量规划
 
 启用可选 `plugins/gpu` 插件时，需严格区分**独立显卡架构（Discrete GPU，显存与系统主存分离）**与**统一内存架构（Unified Memory Architecture, UMA，如 `NVIDIA DGX Spark GB10` / Grace Hopper，CPU 内存、`/dev/shm` 内存盘与 GPU 张量共享同一物理内存池）**的资源占用规律：
+
+<p align="center">
+  <img src="assets/medcare-gpu-memory-zh.png" alt="八大开源 AI 模型峰值显存与统一内存实测对比图" width="100%" />
+</p>
 
 #### （1）八大开源 AI 项目逐项显存 / 统一内存需求明细表
 *(基准测试负载：单套 506 层 `512×512×506` 1.0mm 薄层全腹盆增强 CT、`320×270×80` 3.0T 动态增强 MR 或高清拍照化验单；均已计入 PyTorch CUDA Context 约 `0.8–1.1 GiB` 开销)*
@@ -190,31 +164,9 @@ MedCare 将一次复杂的医工交叉辅助任务拆解给**最擅长各自领�
 
 ### 2. 四条标准端到端业务流程
 
-```text
-流程 A｜新单据入库闭环：
-  手机拍新化验单/医嘱 ──> OpenCV拉平 + 本地[RapidOCR ‖ Qwen2.5-VL]双路独立提取
-  ──> 逐字比对（不一致标红人工确认） ──> medcare intake-commit 合并CSV
-  ──> check1 生化恒等式验账 ──> Git 签名提交 & refresh.sh 原子发布 records.json
-  ──> 自动重刷全部 HTML 报告 SHA-256 清单
-
-流程 B｜新影像光盘入库与跨模态分割闭环：
-  光盘拷入只读卷 ──> admin.sh audit 扫描单患者一致性并生成 64位匿名 token 索引
-  ──> admin.sh approve 人工确认生效 ──> 按需触发 GPU 插件（内存剥离全部PHI标签 ->
-      SSH 流式送入 GPU /dev/shm -> 跑 TotalSeg / PANORAMA / PANTHER / Merlin ->
-      返回匿名掩膜缓存至主控 VM -> GPU 内存即刻清零）
-  ──> SimpleITK 跨模态刚体/弹性配准 + 多模型共识核心与切缘不确定性环计算
-
-流程 C｜一次临床提问双重锚定取证闭环：
-  用户提问 ──> LLM 先调 patient_files(取 commit) & studies(取 token)
-  ──> 调 clinical_overview / labs_overview / 影像配准与定量工具取证
-  ──> 结束前重读 patient_files & studies 校验并发未变
-  ──> 按「院方原文 / 家属观察 / 算法测量与局限 / 待临床终审」四分法输出带行号/层号引用的回答
-
-流程 D｜医患双版报告生成与排版验签闭环：
-  激活 medical-report-typesetting Skill ──> 生成《医生版5页标准MDT简报》与《家属版3页大字手写单》
-  ──> medcare check-layout --browser-cjk（挂载真实全宽中文字体校验零重叠、零孤字、单页净高<=1054px）
-  ──> medcare render-reports 写入不可变快照签名 ──> medcare reconcile all 6/6 PASS ──> 挂载 Orca 事项交付
-```
+<p align="center">
+  <img src="assets/medcare-workflows-zh.png" alt="MedCare 四大标准业务数据流向图" width="100%" />
+</p>
 
 ---
 

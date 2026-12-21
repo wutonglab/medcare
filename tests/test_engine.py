@@ -34,7 +34,7 @@ class EngineAndHygieneTests(unittest.TestCase):
             if p.is_file():
                 raw = p.read_bytes()
                 self.assertFalse(len(raw) >= 132 and raw[128:132] == b"DICM", f"Raw DICOM binary found in {p}")
-                if p.name in ("test_engine.py", "reconcile.py"):
+                if p.name in ("test_engine.py", "reconcile.py") or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
                     continue
                 txt = raw.decode("utf-8", errors="replace")
                 self.assertNotIn(pem_hdr, txt, f"Private key found in {p}")
