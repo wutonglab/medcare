@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Zero-PHI & Secret Pre-Commit Guard for MedCare Repository
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+PY="${ROOT}/.venv/bin/python"
+[[ -x "$PY" ]] || PY="python3"
+PYTHONPATH="${ROOT}/src" "$PY" -m medcare_engine.cli reconcile check2 >/dev/null

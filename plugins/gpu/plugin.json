@@ -1,0 +1,16 @@
+{
+  "name": "gpu",
+  "version": "2.0.0",
+  "package": "medcare_gpu_plugin",
+  "entrypoint": "register_tools",
+  "requires_gpu": true,
+  "tools": [
+    "gpu_status",
+    "gpu_segment_organs",
+    "gpu_ocr_inbox_image",
+    "gpu_specialist_models",
+    "gpu_merlin_3d_findings",
+    "gpu_vlm_dual_intake"
+  ],
+  "description": "Optional GPU compute plugin: 3D TotalSegmentator multi-organ/Couinaud FLR%/vessel deep-learning segmentation and row-aligned medical document OCR via local CUDA or stateless DGX Spark SSH worker."
+}

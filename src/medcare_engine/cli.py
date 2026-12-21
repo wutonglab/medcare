@@ -1,0 +1,701 @@
+"""Unified CLI for MedCare: initialize a patient workspace, ingest/audit reports & DICOMs, wire up Orca/Devin/Codex/Claude."""
+import argparse, asyncio, json, os, shutil, sys
+from pathlib import Path
+from . import clinical, intake_local, plugin_loader, probe, site_config, sync, viewer
+from .viewer import ENGINE_ROOT
+
+
+def cmd_init(args):
+    target = Path(args.patient_dir).resolve()
+    if target.is_relative_to(ENGINE_ROOT):
+        raise ValueError("create patient workspace outside the medcare program repository")
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for sub in ("inbox", "raw", "state", "records/labs", "records/followup", "records/updates", "imaging"):
+        p = target / sub
+        p.mkdir(mode=0o700 if sub in ("inbox", "raw", "state") else 0o755, parents=True, exist_ok=True)
+    tpl_root = ENGINE_ROOT / "templates/patient"
+    created = []
+    for src in sorted(tpl_root.rglob("*")):
+        if src.is_file():
+            rel = src.relative_to(tpl_root)
+            dst = target / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists():
+                dst.write_bytes(src.read_bytes())
+                created.append(rel.as_posix())
+    gitignore = target / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text("inbox/\nraw/\nstate/\n*.dcm\nDICOMDIR\n*.sqlite\n*.audit\n.DS_Store\n", encoding="utf-8")
+        created.append(".gitignore")
+    bot_files = []
+    if args.orca_bot_dir:
+        bdir = Path(args.orca_bot_dir).resolve()
+        bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        soul_dst = bdir / "SOUL.md"
+        if not soul_dst.exists():
+            soul_text = (ENGINE_ROOT / "templates/orca-bot/SOUL.md").read_text(encoding="utf-8")
+            soul_text = soul_text.replace("{{PATIENT_DIR}}", str(target)).replace("{{ENGINE_DIR}}", str(ENGINE_ROOT)).replace("{{SERVER_NAME}}", args.server_name)
+            soul_dst.write_text(soul_text, encoding="utf-8")
+            bot_files.append(str(soul_dst))
+        tpl_skills = ENGINE_ROOT / "templates/skills"
+        for s_file in sorted(tpl_skills.glob("*/SKILL.md")):
+            sname = s_file.parent.name
+            for base_sub in ("skills", ".devin/skills"):
+                skill_dst = bdir / base_sub / sname / "SKILL.md"
+                skill_dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not skill_dst.exists():
+                    skill_dst.write_bytes(s_file.read_bytes())
+                    bot_files.append(str(skill_dst))
+        mcp_dst = bdir / ".devin/mcp_config.local.json"
+        cfg = site_config.local_client(target, python_executable=sys.executable, server_name=args.server_name)
+        mcp_dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        os.chmod(mcp_dst, 0o600)
+        bot_files.append(str(mcp_dst))
+    return {
+        "patient_dir": str(target),
+        "inbox_dir": str(target / "inbox"),
+        "raw_dicom_dir": str(target / "raw"),
+        "records_dir": str(target / "records"),
+        "created_files": created,
+        "orca_bot_files": bot_files,
+    }
+
+
+def cmd_prepare(args):
+    pdir = Path(args.patient_dir).resolve(strict=True)
+    state_dir = Path(args.state_dir).resolve() if args.state_dir else (pdir / "state")
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    os.environ["MEDCARE_HOME"] = str(state_dir)
+    os.environ.pop("MEDCARE_VM_CONFIG", None)
+    records_out = Path(args.records_out).resolve() if args.records_out else (state_dir / "records.json")
+    snap = sync.publish_snapshot(pdir, records_out, strict_git=args.strict_git, expected_repo=args.repo)
+    raw_dir = Path(args.dicom_dir).resolve(strict=True) if args.dicom_dir else (pdir / "raw")
+    imaging_res = {"indexed": False, "reason": "no_subdirectories_in_raw"}
+    if raw_dir.is_dir() and any(x.is_dir() and not x.name.startswith(".") for x in raw_dir.iterdir()):
+        aud = viewer.audit(raw_dir, allow_unindexed=args.allow_folder_dicom)
+        if aud["summary"]["errors"]:
+            raise ValueError(f"DICOM audit failed: {aud['summary']['errors']} (pass --allow-folder-dicom if exported folders have no DICOMDIR)")
+        built = viewer.build(aud["token"])
+        imaging_res = {"indexed": True, **built, "discs": aud["summary"]["discs"]}
+    return {"patient_dir": str(pdir), "records": snap, "imaging": imaging_res}
+
+
+def cmd_mcp_config(args):
+    if args.ssh_host:
+        if not args.ssh_key or not args.known_hosts:
+            raise ValueError("--ssh-key and --known-hosts required with --ssh-host")
+        cfg = site_config.ssh_client(args.ssh_host, args.ssh_key, args.known_hosts,
+                                     user=args.ssh_user, port=args.ssh_port, server_name=args.server_name)
+    else:
+        if not args.patient_dir:
+            raise ValueError("patient_dir required for local stdio config")
+        cfg = site_config.local_client(args.patient_dir, python_executable=sys.executable, server_name=args.server_name)
+    text = site_config.to_codex_toml(cfg, server_name=args.server_name) if args.format == "codex" else json.dumps(cfg, indent=2)
+    if args.write:
+        out = Path(args.write).resolve()
+        out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+        os.chmod(out, 0o600)
+        return {"written": str(out), "server_name": args.server_name}
+    print(text)
+    return None
+
+
+def cmd_probe(args):
+    pdir = Path(args.patient_dir).resolve(strict=True)
+    cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name)
+    return asyncio.run(asyncio.wait_for(probe.probe(cfg, expected=args.expected_commit, server_name=args.server_name), 120))
+
+
+def cmd_add_labs(args):
+    import csv, io, tempfile
+    pdir = Path(args.patient_dir).resolve(strict=True)
+    dest = pdir / "records/labs/results.csv"
+    src_csv = Path(args.from_csv).resolve(strict=True)
+    full_hdr = ["date", "sample_time", "specimen", "panel", "test", "unit", "result_as_recorded", "ref_range", "review", "source", "locator"]
+    existing_rows = []
+    if dest.exists():
+        with dest.open(encoding="utf-8") as fh:
+            for r in csv.DictReader(fh):
+                existing_rows.append([
+                    (r.get("date") or "").strip(),
+                    (r.get("sample_time") or "").strip(),
+                    (r.get("specimen") or "血液").strip() or "血液",
+                    (r.get("panel") or "").strip(),
+                    (r.get("test") or "").strip(),
+                    (r.get("unit") or "").strip(),
+                    (r.get("result_as_recorded") or "").strip(),
+                    (r.get("ref_range") or r.get("range") or "").strip(),
+                    (r.get("review") or "").strip(),
+                    (r.get("source") or "").strip(),
+                    (r.get("locator") or r.get("handoff_line") or "").strip(),
+                ])
+    seen_sigs = {(r[0], r[1], r[2], clinical.canonical_test(r[4]) or r[4], r[6]) for r in existing_rows}
+    added, skipped_dup = 0, 0
+    with src_csv.open(encoding="utf-8") as fh:
+        for r in csv.DictReader(fh):
+            row = [
+                (r.get("date") or "").strip(),
+                (r.get("sample_time") or "").strip(),
+                (r.get("specimen") or "血液").strip() or "血液",
+                (r.get("panel") or "常规检验").strip(),
+                (r.get("test") or "").strip(),
+                (r.get("unit") or "").strip(),
+                (r.get("result_as_recorded") or "").strip(),
+                (r.get("ref_range") or r.get("range") or "").strip(),
+                (r.get("review") or "原单核对").strip(),
+                (r.get("source") or src_csv.name).strip(),
+                (r.get("locator") or "").strip(),
+            ]
+            sig = (row[0], row[1], row[2], clinical.canonical_test(row[4]) or row[4], row[6])
+            if sig in seen_sigs:
+                skipped_dup += 1
+                continue
+            seen_sigs.add(sig)
+            existing_rows.append(row)
+            added += 1
+    buf = io.StringIO()
+    w = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+    w.writerow(full_hdr)
+    w.writerows(existing_rows)
+    raw_bytes = buf.getvalue().encode("utf-8")
+    sync.validate("records/labs/results.csv", raw_bytes)
+    parsed_all = clinical.load_all_labs({"records/labs/results.csv": buf.getvalue()})
+    integrity = clinical.check_lab_plausibility_and_duplicates(parsed_all)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, mode="wb", delete=False) as tf:
+        tf.write(raw_bytes)
+    os.chmod(tf.name, 0o644)
+    os.replace(tf.name, dest)
+    return {
+        "added": added,
+        "skipped_exact_duplicates": skipped_dup,
+        "total_rows": len(existing_rows),
+        "quality_checks": integrity,
+    }
+
+
+def cmd_up(args):
+    """One-command Golden Path: init -> offline inbox extract -> auto-detect DICOMDIR/folder raw -> wire Agent MCP -> probe."""
+    pdir = Path(args.patient_dir).resolve()
+    orca_dir = ""
+    if args.agent == "orca":
+        orca_dir = args.agent_dir or str(pdir / "orca-bot")
+    init_res = cmd_init(argparse.Namespace(patient_dir=str(pdir), orca_bot_dir=orca_dir, server_name=args.server_name))
+
+    # Auto-group loose top-level .dcm files dropped directly in raw/ into raw/imported_study/
+    raw_dir = pdir / "raw"
+    loose_dcms = [f for f in raw_dir.iterdir() if f.is_file() and f.suffix.lower() in (".dcm", ".dicom")] if raw_dir.is_dir() else []
+    if loose_dcms:
+        imp_sub = raw_dir / "imported_study"
+        imp_sub.mkdir(mode=0o700, exist_ok=True)
+        for lf in loose_dcms:
+            shutil.move(str(lf), str(imp_sub / lf.name))
+
+    inbox_dir = pdir / "inbox"
+    inbox_res = {"processed": 0, "items": []}
+    if inbox_dir.is_dir() and any(f.is_file() and not f.name.startswith(".") for f in inbox_dir.iterdir()):
+        inbox_res = intake_local.extract_inbox(pdir)
+
+    subdirs = [x for x in raw_dir.iterdir() if x.is_dir() and not x.name.startswith(".")] if raw_dir.is_dir() else []
+    need_folder_mode = any(not (sd / "DICOMDIR").is_file() for sd in subdirs)
+
+    prep_res = cmd_prepare(argparse.Namespace(
+        patient_dir=str(pdir), dicom_dir="", state_dir="", records_out="",
+        allow_folder_dicom=need_folder_mode, strict_git=False, repo="",
+    ))
+
+    agent_target = Path(args.agent_dir).resolve() if args.agent_dir else pdir
+    mcp_written = None
+    if args.agent == "orca":
+        mcp_written = str(Path(orca_dir).resolve() / ".devin/mcp_config.local.json")
+    elif args.agent in ("devin", "claude", "cursor", "codex"):
+        cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name)
+        if args.agent == "devin":
+            dst = agent_target / ".devin/mcp_config.local.json"
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        elif args.agent == "claude":
+            dst = agent_target / ".mcp.json"
+            dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        elif args.agent == "cursor":
+            dst = agent_target / ".cursor/mcp.json"
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        else:
+            dst = agent_target / "codex_mcp.toml"
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst.write_text(site_config.to_codex_toml(cfg, server_name=args.server_name) + "\n", encoding="utf-8")
+        os.chmod(dst, 0o600)
+        mcp_written = str(dst)
+
+    probe_res = cmd_probe(argparse.Namespace(
+        patient_dir=str(pdir), server_name=args.server_name, expected_commit=prep_res["records"]["commit"],
+    ))
+    return {
+        "status": "READY",
+        "patient_dir": str(pdir),
+        "drop_in_guide": str(pdir / "DROP_FILES_HERE.md"),
+        "inbox_extracted": inbox_res["processed"],
+        "imaging": prep_res["imaging"],
+        "records_commit": prep_res["records"]["commit"],
+        "agent": args.agent,
+        "mcp_config": mcp_written,
+        "probe": probe_res,
+        "initialized_files_count": len(init_res["created_files"]),
+    }
+
+
+def cmd_demo(args):
+    """Run a 100% synthetic zero-PHI showcase exercising all 36 VM-Core MCP tools out-of-the-box."""
+    import tempfile
+    from . import demo
+    ctx = tempfile.TemporaryDirectory() if not args.target_dir else None
+    try:
+        dpath = Path(ctx.name) if ctx else Path(args.target_dir).resolve()
+        dpath.mkdir(mode=0o700, parents=True, exist_ok=True)
+        demo.fixture(dpath)
+        cfg = {
+            "mcpServers": {
+                "medcare": {
+                    "command": sys.executable,
+                    "args": ["-B", "-m", "medcare_engine.server"],
+                    "env": {
+                        "PYTHONPATH": str(ENGINE_ROOT / "src"),
+                        "MEDCARE_RECORDS": str(dpath / "records.json"),
+                        "MEDCARE_HOME": str(dpath / "state"),
+                        "MEDCARE_SERVER_NAME": "medcare",
+                    },
+                }
+            }
+        }
+        prb = asyncio.run(asyncio.wait_for(probe.probe(cfg, expected="synthetic", server_name="medcare"), 120))
+        return {
+            "status": "PASS",
+            "mode": "ephemeral_synthetic" if ctx else "persistent_synthetic",
+            "demo_dir": None if ctx else str(dpath),
+            "verified": prb,
+        }
+    finally:
+        if ctx is not None:
+            ctx.cleanup()
+
+
+def main(argv=None):
+    os.umask(0o077)
+    p = argparse.ArgumentParser(prog="medcare", description="MedCare: reusable clinical record & quantitative DICOM MCP toolkit")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_demo = sub.add_parser("demo", help="Run a 5-second zero-PHI synthetic 3D DICOM & clinical showcase across all 36 core MCP tools")
+    s_demo.add_argument("target_dir", nargs="?", default="", help="Optional directory to persist synthetic demo workspace")
+
+    s_up = sub.add_parser("up", help="One-command Golden Path: init workspace, extract inbox, index raw DICOMs, wire Agent MCP & probe")
+    s_up.add_argument("patient_dir")
+    s_up.add_argument("--agent", choices=["orca", "devin", "claude", "cursor", "codex", "none"], default="devin")
+    s_up.add_argument("--agent-dir", default="", help="Optional Agent workspace directory to write MCP config into")
+    s_up.add_argument("--server-name", default="medcare")
+
+    s_init = sub.add_parser("init", help="Scaffold a new patient directory (and optional Orca/Devin bot config)")
+    s_init.add_argument("patient_dir")
+    s_init.add_argument("--orca-bot-dir", default="", help="Optional Orca bot or Devin workspace folder to auto-configure SOUL.md, Skill & MCP")
+    s_init.add_argument("--server-name", default="medcare")
+
+    s_inb = sub.add_parser("extract-inbox", help="Offline extract PDF/image/text files in <patient_dir>/inbox into state/drafts")
+    s_inb.add_argument("patient_dir")
+
+    s_prep = sub.add_parser("prepare", help="Validate & publish records.json and audit/index raw DICOM studies")
+    s_prep.add_argument("patient_dir")
+    s_prep.add_argument("--dicom-dir", default="", help="Override raw DICOM root (default: <patient_dir>/raw)")
+    s_prep.add_argument("--state-dir", default="", help="Override private state dir (default: <patient_dir>/state)")
+    s_prep.add_argument("--records-out", default="", help="Override records.json output path")
+    s_prep.add_argument("--allow-folder-dicom", action="store_true", help="Allow hospital exported DICOM folders that lack a DICOMDIR file")
+    s_prep.add_argument("--strict-git", action="store_true", help="Require clean Git main matching private origin")
+    s_prep.add_argument("--repo", default=os.environ.get("MEDCARE_EXPECTED_REMOTE", ""))
+
+    s_cfg = sub.add_parser("mcp-config", help="Generate MCP config (JSON for Orca/Devin/Claude/Gemini or TOML for Codex)")
+    s_cfg.add_argument("patient_dir", nargs="?", default="")
+    s_cfg.add_argument("--server-name", default="medcare")
+    s_cfg.add_argument("--format", choices=["json", "codex"], default="json")
+    s_cfg.add_argument("--write", default="", help="Write config directly to file (0600)")
+    s_cfg.add_argument("--ssh-host", default="")
+    s_cfg.add_argument("--ssh-key", default="")
+    s_cfg.add_argument("--known-hosts", default="")
+    s_cfg.add_argument("--ssh-user", default="mcview")
+    s_cfg.add_argument("--ssh-port", type=int, default=22)
+
+    s_prb = sub.add_parser("probe", help="Verify all 36 VM-Core MCP tools (plus 6 optional GPU plugin tools = 42) against a workspace")
+    s_prb.add_argument("patient_dir")
+    s_prb.add_argument("--server-name", default="medcare")
+    s_prb.add_argument("--expected-commit", default=None)
+
+    s_plg = sub.add_parser("plugin", help="Manage optional plugins (e.g. 'gpu' accelerator plugin; VM Core requires zero plugins)")
+    plg_sub = s_plg.add_subparsers(dest="plugin_action", required=True)
+    p_ls = plg_sub.add_parser("list", help="List available plugins and workspace activation state")
+    p_ls.add_argument("patient_dir", nargs="?", default="")
+    p_en = plg_sub.add_parser("enable", help="Enable an optional plugin (such as 'gpu') for a patient workspace")
+    p_en.add_argument("patient_dir")
+    p_en.add_argument("name")
+    p_en.add_argument("--gpu-ssh", default="", help="Optional remote GPU worker SSH target, e.g. medcare-gpu@<dgx-ip>")
+    p_en.add_argument("--gpu-key", default="", help="Optional dedicated SSH private key path for GPU worker")
+    p_en.add_argument("--gpu-known-hosts", default="", help="Optional known_hosts file path for GPU worker")
+    p_en.add_argument("--gpu-port", default="", help="Optional SSH port for GPU worker")
+    p_dis = plg_sub.add_parser("disable", help="Disable a plugin and return workspace to pure VM-Core mode")
+    p_dis.add_argument("patient_dir")
+    p_dis.add_argument("name")
+
+    s_add_l = sub.add_parser("add-labs", help="Validate, deduplicate and append batch lab CSV rows into records/labs/results.csv")
+    s_add_l.add_argument("patient_dir")
+    s_add_l.add_argument("--from-csv", required=True, help="Input CSV with lab rows to validate and merge")
+
+    s_aud_l = sub.add_parser("audit-labs", help="Audit full laboratory dataset, quality alerts & deterministic clinical scores")
+    s_aud_l.add_argument("patient_dir")
+    s_aud_l.add_argument("--age", type=float, default=None)
+    s_aud_l.add_argument("--sex", default="")
+    s_aud_l.add_argument("--weight-kg", type=float, default=None)
+    s_aud_l.add_argument("--height-cm", type=float, default=None)
+
+    s_plt = sub.add_parser("plot-labs", help="Plot longitudinal lab curves from records/labs/results.csv")
+    s_plt.add_argument("patient_dir")
+    s_plt.add_argument("--tests", required=True, help="Comma-separated test names, e.g. 总胆红素,直接胆红素")
+    s_plt.add_argument("--out", default="", help="Output PNG path (default: <patient_dir>/state/lab-trends.png)")
+    s_plt.add_argument("--title", default="纵向检验指标趋势图（去标识复核）")
+
+    s_syn = sub.add_parser("sync", help="Reviewed whitelist Git sync for a private patient repository")
+    s_syn.add_argument("patient_dir")
+    s_syn.add_argument("action", choices=["pull", "review", "push"])
+    s_syn.add_argument("--repo", default=os.environ.get("MEDCARE_EXPECTED_REMOTE", ""))
+    s_syn.add_argument("rest", nargs="*")
+
+    s_fhir = sub.add_parser("import-fhir", help="Import an HL7 FHIR R4 Bundle JSON into a single-patient workspace")
+    s_fhir.add_argument("patient_dir")
+    s_fhir.add_argument("bundle_path")
+    s_fhir.add_argument("--source-label", default="fhir-r4")
+
+    s_dweb = sub.add_parser("import-dicomweb", help="Unpack a DICOMweb WADO-RS multipart/related binary stream into <patient_dir>/raw/<study>")
+    s_dweb.add_argument("patient_dir")
+    s_dweb.add_argument("payload_path")
+    s_dweb.add_argument("--content-type", required=True)
+    s_dweb.add_argument("--study-name", default="WADO_Study")
+
+    s_nii = sub.add_parser("import-nifti", help="Convert an external 3D .nii/.nii.gz scientific volume into Part-10 DICOM slices")
+    s_nii.add_argument("patient_dir")
+    s_nii.add_argument("nifti_path")
+    s_nii.add_argument("--study-name", default="imported_nifti")
+    s_nii.add_argument("--modality", default="CT")
+
+    s_seg = sub.add_parser("export-dicom-seg", help="Export cached 3D masks as a standard multi-frame binary DICOM-SEG (.dcm) file")
+    s_seg.add_argument("--state-dir", required=True)
+    s_seg.add_argument("--token", required=True)
+    s_seg.add_argument("--series", required=True)
+    s_seg.add_argument("--structures", required=True, help="Comma-separated mask names")
+    s_seg.add_argument("--out", required=True)
+
+    s_fam = sub.add_parser("family-pack", help="Generate Family Plain-Language Card, Mobile Drain Tracker HTML & .ics Calendar")
+    s_fam.add_argument("patient_dir")
+    s_fam.add_argument("--out-dir", required=True)
+    s_fam.add_argument("--records-json", default="")
+    s_fam.add_argument("--imaging-token", default="not_applicable")
+    s_fam.add_argument("--clinic-date", default="")
+    s_fam.add_argument("--age", type=float, default=None)
+    s_fam.add_argument("--sex", default="")
+
+    s_mdt = sub.add_parser("mdt-deck", help="Generate a standardized 16:9 Hospital MDT Conference Slide Deck HTML")
+    s_mdt.add_argument("patient_dir")
+    s_mdt.add_argument("--out", required=True)
+    s_mdt.add_argument("--title", default="肝胆胰疑难病例多学科联合讨论（MDT）结构化简报")
+    s_mdt.add_argument("--age", type=float, default=None)
+    s_mdt.add_argument("--sex", default="")
+    s_mdt.add_argument("--weight-kg", type=float, default=None)
+    s_mdt.add_argument("--height-cm", type=float, default=None)
+
+    s_ward = sub.add_parser("ward", help="Department-grade multi-bed case sandbox router, isolation guard & morning ward-round board")
+    w_sub = s_ward.add_subparsers(dest="ward_action", required=True)
+    w_init = w_sub.add_parser("init", help="Initialize a department ward root directory (0700)")
+    w_init.add_argument("ward_dir")
+    w_init.add_argument("--department", default="肝胆胰外科中心")
+    w_add = w_sub.add_parser("add-case", help="Create an isolated 0700 bed/case workspace under ward")
+    w_add.add_argument("ward_dir")
+    w_add.add_argument("case_id")
+    w_add.add_argument("--bed", default="")
+    w_chk = w_sub.add_parser("check-isolation", help="Verify 0700 sandboxes, tamper-evident hash chain & zero cross-bed DICOM identity collision")
+    w_chk.add_argument("ward_dir")
+    w_brd = w_sub.add_parser("round-board", help="Generate risk-ranked hospital morning ward-round dashboard HTML")
+    w_brd.add_argument("ward_dir")
+    w_brd.add_argument("--out", required=True)
+
+    s_rec = sub.add_parser("reconcile", help="Run Six-Principles Reconciliation Gate (check1..check6 or all; non-zero exit on FAIL)")
+    s_rec.add_argument("target", choices=["check1", "check2", "check3", "check4", "check5", "check6", "all"])
+    s_rec.add_argument("patient_dir", nargs="?", default="")
+    s_rec.add_argument("--records-json", default="")
+    s_rec.add_argument("--state-dir", default="")
+    s_rec.add_argument("--imaging-token", default="")
+    s_rec.add_argument("--install-dest", default="")
+    s_rec.add_argument("--vm-config", default="")
+    s_rec.add_argument("--bot-soul", default="")
+    s_rec.add_argument("--reports-dir", default="")
+    s_rec.add_argument("--plugins", default="")
+    s_rec.add_argument("--age", type=float, default=None)
+    s_rec.add_argument("--sex", default="")
+
+    s_rnd = sub.add_parser("render-reports", help="Deterministically rebuild/stamp HTML reports with immutable commit & SHA-256 manifest (check6)")
+    s_rnd.add_argument("patient_dir")
+    s_rnd.add_argument("--reports-dir", required=True)
+    s_rnd.add_argument("--records-json", default="")
+    s_rnd.add_argument("--imaging-token", default="not_applicable")
+    s_rnd.add_argument("--rebuild-mdt-file", default="")
+    s_rnd.add_argument("--age", type=float, default=None)
+    s_rnd.add_argument("--sex", default="")
+
+    s_chk = sub.add_parser("check-layout", help="Audit HTML reports for Zero-Layer Paper rules, SVG/CSS defects & real-CJK layout compliance")
+    s_chk.add_argument("target_path", help="Single .html file or directory of .html deliverables")
+    s_chk.add_argument("--browser-cjk", action="store_true", help="Run real-CJK headless browser DOM/SVG getBBox/overflow audit")
+    s_chk.add_argument("--zero-layer", action="store_true", help="Enforce Zero-Layer Flat Paper rule (forbid modals, tabs, onclick, collapsibles & hidden elements)")
+    s_chk.add_argument("--max-printable-px", type=int, default=1054)
+
+    s_inc = sub.add_parser("intake-commit", help="Closed-loop intake: merge labs/vitals/events/meds -> check1 conservation -> publish/sync -> stamp reports")
+    s_inc.add_argument("patient_dir")
+    s_inc.add_argument("--from-labs-csv", default="")
+    s_inc.add_argument("--vital", action="append", default=[], help="CSV row: date,time,category,item,value,unit,mode,source,review")
+    s_inc.add_argument("--event", action="append", default=[], help="CSV row: date,time,event_type,title,details,source,review")
+    s_inc.add_argument("--med", action="append", default=[], help="CSV row: drug_name,ingredients,dose,freq,route,start,end,status,note,source,review")
+    s_inc.add_argument("--repo", default="")
+    s_inc.add_argument("--install-dest", default="")
+    s_inc.add_argument("--reports-dir", default="")
+    s_inc.add_argument("--imaging-token", default="not_applicable")
+
+    args = p.parse_args(argv)
+    if args.cmd == "demo":
+        res = cmd_demo(args)
+    elif args.cmd == "up":
+        res = cmd_up(args)
+    elif args.cmd == "init":
+        res = cmd_init(args)
+    elif args.cmd == "extract-inbox":
+        res = intake_local.extract_inbox(Path(args.patient_dir))
+    elif args.cmd == "prepare":
+        res = cmd_prepare(args)
+    elif args.cmd == "mcp-config":
+        res = cmd_mcp_config(args)
+    elif args.cmd == "probe":
+        res = cmd_probe(args)
+    elif args.cmd == "plugin":
+        avail = plugin_loader.discover_plugins()
+        if args.plugin_action == "list":
+            active = []
+            if args.patient_dir:
+                pf = Path(args.patient_dir).resolve() / "state/plugins.json"
+                if pf.is_file():
+                    active = json.loads(pf.read_text(encoding="utf-8")).get("enabled", [])
+            res = {
+                "core_mode": "Pure VM Core (36 CPU tools, zero GPU required)",
+                "available_plugins": [
+                    {**v, "enabled": k in active} for k, v in sorted(avail.items())
+                ],
+            }
+        elif args.plugin_action == "enable":
+            pdir = Path(args.patient_dir).resolve(strict=True)
+            pcfg = {}
+            if args.name == "gpu":
+                pcfg = {"ssh": args.gpu_ssh, "ssh_key": args.gpu_key, "known_hosts": args.gpu_known_hosts, "ssh_port": args.gpu_port}
+            st = plugin_loader.set_workspace_plugin(pdir / "state", args.name, True, pcfg)
+            res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"], "plugin_tools_added": avail[args.name].get("tools", [])}
+        else:
+            pdir = Path(args.patient_dir).resolve(strict=True)
+            st = plugin_loader.set_workspace_plugin(pdir / "state", args.name, False)
+            res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"]}
+    elif args.cmd == "add-labs":
+        res = cmd_add_labs(args)
+    elif args.cmd == "audit-labs":
+        pdir = Path(args.patient_dir).resolve(strict=True)
+        paths = sync.docs_on_disk(pdir)
+        files = {p: (pdir / p).read_text(encoding="utf-8") for p in paths}
+        res = clinical.clinical_overview(
+            files, "working-tree", age=args.age, sex=args.sex,
+            weight_kg=args.weight_kg, height_cm=args.height_cm,
+        )
+    elif args.cmd == "plot-labs":
+        from . import plotter
+        pdir = Path(args.patient_dir).resolve(strict=True)
+        out = Path(args.out) if args.out else (pdir / "state" / "lab-trends.png")
+        names = [x.strip() for x in args.tests.split(",") if x.strip()]
+        saved = plotter.plot_labs(pdir, names, out, title=args.title)
+        res = {"saved": str(saved), "tests": names}
+    elif args.cmd == "sync":
+        if args.action == "pull":
+            res = {"commit": sync.pull(args.patient_dir, expected_repo=args.repo)}
+        elif args.action == "review":
+            res = {"approval": sync.review(args.patient_dir, args.rest, expected_repo=args.repo)}
+        else:
+            if not args.rest:
+                raise ValueError("approval digest required for sync push")
+            res = {"commit": sync.push(args.patient_dir, args.rest[0], expected_repo=args.repo)}
+    elif args.cmd == "import-fhir":
+        from . import interop
+        res = interop.import_fhir_bundle(args.patient_dir, args.bundle_path, source_label=args.source_label)
+    elif args.cmd == "import-dicomweb":
+        from . import interop
+        pdir = Path(args.patient_dir).resolve(strict=True)
+        raw_b = Path(args.payload_path).read_bytes()
+        res = interop.unpack_dicomweb_multipart(raw_b, args.content_type, pdir / "raw" / args.study_name)
+    elif args.cmd == "import-nifti":
+        from . import interop
+        res = interop.import_nifti_volume(args.patient_dir, args.nifti_path, study_name=args.study_name, modality=args.modality)
+    elif args.cmd == "export-dicom-seg":
+        from . import dicom_seg
+        old_h = os.environ.get("MEDCARE_HOME")
+        os.environ["MEDCARE_HOME"] = str(Path(args.state_dir).resolve())
+        try:
+            structs = [x.strip() for x in args.structures.split(",") if x.strip()]
+            res = dicom_seg.export_dicom_seg(args.token, args.series, structs, out_dcm_path=args.out)
+        finally:
+            if old_h is None:
+                os.environ.pop("MEDCARE_HOME", None)
+            else:
+                os.environ["MEDCARE_HOME"] = old_h
+    elif args.cmd == "family-pack":
+        from . import family, ward
+        commit, files = ward._load_case_files(Path(args.patient_dir).resolve(strict=True), records_json=args.records_json)
+        res = family.build_family_care_pack(
+            files, commit, args.out_dir, age=args.age, sex=args.sex,
+            imaging_token=args.imaging_token, clinic_date=args.clinic_date,
+        )
+    elif args.cmd == "mdt-deck":
+        from . import ward
+        res = ward.build_mdt_deck_html(
+            args.patient_dir, args.out, case_title=args.title,
+            age=args.age, sex=args.sex, weight_kg=args.weight_kg, height_cm=args.height_cm,
+        )
+    elif args.cmd == "ward":
+        from . import ward
+        if args.ward_action == "init":
+            res = ward.init_ward(args.ward_dir, department_name=args.department)
+        elif args.ward_action == "add-case":
+            res = ward.add_case(args.ward_dir, args.case_id, bed_label=args.bed)
+        elif args.ward_action == "check-isolation":
+            res = ward.verify_ward_isolation(args.ward_dir)
+        else:
+            res = ward.build_ward_round_board_html(args.ward_dir, args.out)
+    elif args.cmd == "reconcile":
+        from . import reconcile, ward
+        commit, files = ("none", {})
+        if args.records_json:
+            d = json.loads(reconcile._read_bytes_cli(Path(args.records_json)).decode("utf-8"))
+            commit, files = d["commit"], d["files"]
+        elif args.patient_dir:
+            commit, files = ward._load_case_files(Path(args.patient_dir).resolve(strict=True))
+        en_plugins = [x.strip() for x in args.plugins.split(",") if x.strip()] if args.plugins else None
+        st_dir = args.state_dir or (str(Path(args.patient_dir).resolve() / "state") if args.patient_dir else "")
+        if args.target == "check1":
+            res = reconcile.check1_conservation(files, state_dir=st_dir or None)
+        elif args.target == "check2":
+            res = reconcile.check2_architecture()
+        elif args.target == "check3":
+            res = reconcile.check3_code_coverage(state_dir=st_dir or None, enabled_plugins=en_plugins)
+        elif args.target == "check4":
+            res = reconcile.check4_deployment_parity(patient_dir=args.patient_dir or None, install_dest=args.install_dest or None, vm_config=args.vm_config or None, bot_soul=args.bot_soul or None)
+        elif args.target == "check5":
+            res = reconcile.check5_empirical_ground_truth(files, commit, state_dir=st_dir or None, token=args.imaging_token, age=args.age, sex=args.sex)
+        elif args.target == "check6":
+            res = reconcile.check6_report_manifests(args.reports_dir, expected_commit=commit, expected_token=args.imaging_token, expected_engine_head=reconcile.engine_git_head())
+        else:
+            res = reconcile.run_all_six_checks(
+                files, commit, state_dir=st_dir or None, token=args.imaging_token,
+                patient_dir=args.patient_dir or None, install_dest=args.install_dest or None,
+                vm_config=args.vm_config or None, bot_soul=args.bot_soul or None,
+                reports_dir=args.reports_dir or None, enabled_plugins=en_plugins,
+                age=args.age, sex=args.sex,
+            )
+        verdict = res.get("overall_verdict") or res.get("verdict")
+        if verdict != "PASS":
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            sys.exit(1)
+    elif args.cmd == "render-reports":
+        from . import reconcile, ward
+        pdir = Path(args.patient_dir).resolve(strict=True)
+        if args.records_json:
+            d = json.loads(reconcile._read_bytes_cli(Path(args.records_json)).decode("utf-8"))
+            commit = d["commit"]
+        else:
+            commit, _ = ward._load_case_files(pdir)
+        if not commit or commit == "working-tree":
+            raise ValueError("render-reports requires an immutable commit (run prepare or git commit/refresh first)")
+        rdir = Path(args.reports_dir).resolve(strict=True)
+        if args.rebuild_mdt_file:
+            ward.build_mdt_deck_html(
+                pdir, rdir / args.rebuild_mdt_file,
+                age=args.age, sex=args.sex,
+                records_json=args.records_json, imaging_token=args.imaging_token,
+            )
+        e_head = reconcile.engine_git_head()
+        stamped = []
+        for hp in sorted(rdir.glob("*.html")):
+            mf = reconcile.stamp_html_report_manifest(
+                hp, report_id=hp.stem, records_commit=commit,
+                imaging_token=args.imaging_token, engine_head=e_head,
+            )
+            stamped.append({"file": hp.name, "manifest_sha256": mf["manifest_sha256"][:16]})
+        c6 = reconcile.check6_report_manifests(rdir, expected_commit=commit, expected_token="" if args.imaging_token == "not_applicable" else args.imaging_token, expected_engine_head=e_head)
+        if c6["verdict"] != "PASS":
+            raise RuntimeError(f"check6 verification failed after stamping: {c6['violations']}")
+        res = {"records_commit": commit, "engine_head": e_head, "stamped_reports": stamped, "check6_verdict": c6["verdict"]}
+    elif args.cmd == "check-layout":
+        from . import reconcile
+        res = reconcile.audit_html_layout(
+            args.target_path,
+            browser_cjk=args.browser_cjk,
+            max_printable_px=args.max_printable_px,
+            zero_layer=args.zero_layer,
+        )
+        if res["verdict"] != "PASS":
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            sys.exit(1)
+    elif args.cmd == "intake-commit":
+        import csv, io, subprocess
+        from . import interop, reconcile, ward
+        pdir = Path(args.patient_dir).resolve(strict=True)
+        touched = []
+        if args.from_labs_csv:
+            cmd_add_labs(argparse.Namespace(patient_dir=str(pdir), from_csv=args.from_labs_csv))
+            touched.append("records/labs/results.csv")
+        for flag_rows, rel, hdr in [
+            (args.vital, "records/vitals_io.csv", sync.VITALS_HEADER),
+            (args.event, "records/events.csv", sync.EVENTS_HEADER),
+            (args.med, "records/medications.csv", sync.MED_HEADER),
+        ]:
+            if flag_rows:
+                existing = interop._read_or_init_csv(pdir / rel, hdr)
+                for raw_line in flag_rows:
+                    parsed_r = next(csv.reader(io.StringIO(raw_line)))
+                    existing.append([x.strip() for x in parsed_r])
+                interop._write_validated_csv(pdir, rel, hdr, existing)
+                if rel not in touched:
+                    touched.append(rel)
+        paths = sync.docs_on_disk(pdir)
+        files = {p: (pdir / p).read_text(encoding="utf-8") for p in paths}
+        c1 = reconcile.check1_conservation(files)
+        if c1["verdict"] != "PASS":
+            print(json.dumps(c1, ensure_ascii=False, indent=2))
+            sys.exit(1)
+        if args.repo and touched:
+            appr = sync.review(pdir, touched, expected_repo=args.repo)
+            commit = sync.push(pdir, appr, expected_repo=args.repo)
+            if args.install_dest:
+                env_sub = dict(os.environ, MEDCARE_PATIENT_DIR=str(pdir), MEDCARE_EXPECTED_REMOTE=args.repo, MEDCARE_INSTALL_DEST=args.install_dest)
+                subprocess.run(["bash", str(ENGINE_ROOT / "scripts/refresh.sh")], env=env_sub, check=True)
+        else:
+            snap = sync.publish_snapshot(pdir, pdir / "state/records.json")
+            commit = snap["commit"]
+        if args.reports_dir:
+            rdir = Path(args.reports_dir).resolve(strict=True)
+            e_head = reconcile.engine_git_head()
+            for hp in sorted(rdir.glob("*.html")):
+                reconcile.stamp_html_report_manifest(hp, report_id=hp.stem, records_commit=commit, imaging_token=args.imaging_token, engine_head=e_head)
+        res = {"commit": commit, "touched_files": touched, "check1_verdict": c1["verdict"]}
+    if res is not None:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

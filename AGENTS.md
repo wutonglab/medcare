@@ -1,0 +1,53 @@
+# MedCare — Agent Playbook & Repository Rules
+
+This file guides AI Coding & Clinical Agents (Devin, Claude Code, Orca Bot, Cursor, Codex) for **both** (A) deploying MedCare & onboarding a user's patient files out-of-the-box, and (B) maintaining the `medcare` open-source engine.
+
+---
+
+## Part A: User & Agent Out-of-the-Box Deployment Guide (Golden Path)
+
+If the user asks you to **"set up MedCare"**, **"deploy this repo"**, or **"analyze patient labs / PDFs / DICOMs"**, follow these 4 deterministic steps:
+
+### 1. Bootstrap & Self-Test (`< 30s`, Zero Patient Data Needed)
+```bash
+bash scripts/setup.sh          # Creates .venv, installs CPU dependencies, runs 21 unit tests
+./bin/medcare demo             # Runs a 100% synthetic 3D CT + lab showcase across all 36 core MCP tools
+```
+- **Host / VM Minimums (Pure VM Core)**: Linux or macOS, Python `3.11+`, `2–4 vCPU`, `8–16 GiB RAM`, `30 GB` disk, **`0 GPU` required**.
+
+### 2. Initialize a Patient Workspace & Drop Files In (`medcare up`)
+**CRITICAL**: Always create patient workspaces **outside** this Git repository (e.g., `~/medcare-cases/case-01`).
+```bash
+./bin/medcare up ~/medcare-cases/case-01 --agent claude   # Options: orca | devin | claude | cursor | codex | none
+```
+Place (or ask the user to place) raw materials into the generated folders inside `~/medcare-cases/case-01/`:
+- **`inbox/`** → Drop hospital PDF reports, lab slip photos/screenshots, or plain-text notes (extracted 100% offline into `state/drafts/`).
+- **`raw/<StudyFolder>/`** → Drop hospital DICOM CDs (`raw/CD01/DICOMDIR`...) or exported cloud-film `.dcm` folders (`raw/CT_2026/*.dcm`).
+- **`records/` & `imaging/`** → Populate reviewed Markdown (`records/timeline.md`, `imaging/reports.md`) and CSVs (`records/labs/results.csv`, `records/medications.csv`, `records/vitals_io.csv`, `records/events.csv`, `records/exams.csv`), then re-run:
+```bash
+./bin/medcare up ~/medcare-cases/case-01 --agent claude
+```
+`medcare up` automatically extracts `inbox/` drafts, detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, writes the MCP config, and runs `probe` end-to-end health verification.
+
+### 3. Optional Production Hardening & Optional Stateless GPU Plugin
+- **High-Isolation Dual-VM Deployment** (`MedCare VM` + read-only NFSv4.1 `Storage VM` + `OpenSSH ForceCommand`): follow [`docs/DEPLOY-VM.md`](docs/DEPLOY-VM.md).
+- **Optional Stateless GPU Plugin (`plugins/gpu` · unlocks 6 deep-learning tools -> 42 MCP tools total)**:
+  - **Minimum GPU Memory**: `16 GiB` discrete VRAM (`24 GiB` recommended, + `32 GiB` host RAM with `/dev/shm >= 8 GiB`) OR `32 GiB` Unified Memory (`64–128 GB` recommended, e.g., NVIDIA DGX Spark GB10).
+  - Setup & hot-plug instructions: [`plugins/gpu/README.md`](plugins/gpu/README.md).
+
+### 4. Clinical Review & Zero-Layer Report Typesetting Skills
+- Invoke [`clinical-review`](templates/skills/clinical-review/SKILL.md) for the 6-step multi-disciplinary clinical & quantitative DICOM review SOP (strict 4-way separation of hospital text, family notes, non-diagnostic DICOM measurements, and physician questions).
+- Invoke [`medical-report-typesetting`](templates/skills/medical-report-typesetting/SKILL.md) and run `./bin/medcare check-layout <html_or_dir> --zero-layer` whenever generating HTML reports.
+
+---
+
+## Part B: Engine Repository Contribution & Zero-PHI Rules
+
+- **Strict Zero-PHI Redline**: This repository is a public, reusable open-source engine. **NEVER** commit real patient text, labs, DICOM slices, screenshots, RFC1918 private LAN IPs, SSH/API keys, or case-specific identifiers here. All unit tests must synthesize fixtures dynamically in `tempfile`.
+- **Pure VM-Core Decoupling**: `src/medcare_engine/` must remain 100% free of `torch`, `CUDA`, or GPU-only packages (enforced by `./bin/medcare reconcile check2`). All GPU code belongs strictly under `plugins/gpu/`.
+- **Mandatory Pre-Push Verification**: After modifying `src/`, `plugins/`, `bin/`, or `scripts/`, always run:
+  ```bash
+  PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+  PYTHONPATH=src .venv/bin/python tests/loopback.py
+  ./bin/medcare reconcile check2
+  ```

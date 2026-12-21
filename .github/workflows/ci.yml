@@ -1,0 +1,50 @@
+name: MedCare CI (Zero-PHI & Full Regression)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install OpenSSH for restricted-transport loopback verification
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends openssh-client openssh-server
+          sudo mkdir -p /run/sshd
+
+      - name: Install pure VM Core dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run Zero-PHI guard, VM-Core / GPU-Plugin unit tests, and workflow suite
+        run: |
+          PYTHONPATH=src python -m unittest discover -s tests -v
+
+      - name: Run restricted OpenSSH stdio loopback & unauthorized command rejection (exit 126)
+        run: |
+          chmod go-w "$HOME" .
+          PYTHONPATH=src python tests/loopback.py
+
+      - name: Run Six-Principles Executable Architecture & Coverage Gates (check2 / check3 / check4) & Golden-Path Demo
+        run: |
+          PYTHONPATH=src python -m medcare_engine.cli demo
+          PYTHONPATH=src python -m medcare_engine.cli reconcile check2
+          PYTHONPATH=src python -m medcare_engine.cli reconcile check3
+          PYTHONPATH=src python -m medcare_engine.cli reconcile check4

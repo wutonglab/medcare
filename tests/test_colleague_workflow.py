@@ -1,0 +1,182 @@
+import io, json, tempfile, unittest
+from pathlib import Path
+from PIL import Image
+from pydicom import Dataset, FileMetaDataset
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+from medcare_engine import cli, site_config
+
+
+class ColleagueWorkflowTests(unittest.TestCase):
+    def test_end_to_end_new_patient_drop_in_workflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pdir = base / "patient-alpha"
+            botdir = base / "orca-bot-alpha"
+
+            # 1. Colleague runs `medcare init` with `--orca-bot-dir`
+            init_res = cli.cmd_init(cli.argparse.Namespace(
+                patient_dir=str(pdir), orca_bot_dir=str(botdir), server_name="medcare"
+            ))
+            self.assertTrue((pdir / "records/timeline.md").is_file())
+            self.assertTrue((pdir / "DROP_FILES_HERE.md").is_file())
+            self.assertTrue((botdir / "SOUL.md").is_file())
+            self.assertTrue((botdir / "skills/clinical-review/SKILL.md").is_file())
+            self.assertTrue((botdir / "skills/medical-report-typesetting/SKILL.md").is_file())
+            self.assertTrue((botdir / "skills/medcare-onboarding/SKILL.md").is_file())
+            self.assertTrue((botdir / ".devin/skills/clinical-review/SKILL.md").is_file())
+            self.assertTrue((botdir / ".devin/skills/medical-report-typesetting/SKILL.md").is_file())
+            self.assertTrue((botdir / ".devin/skills/medcare-onboarding/SKILL.md").is_file())
+            self.assertTrue((botdir / ".devin/mcp_config.local.json").is_file())
+            self.assertEqual(len(init_res["orca_bot_files"]), 8)
+
+            # 1a. Verify zero-PHI synthetic `medcare demo` and single-command `medcare up` Golden Path
+            demo_res = cli.cmd_demo(cli.argparse.Namespace(target_dir=""))
+            self.assertEqual(demo_res["status"], "PASS")
+            self.assertEqual(demo_res["verified"]["core_tools"], 36)
+
+            up_dir = base / "patient-up-golden"
+            up_init = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(up_dir), agent="claude", agent_dir="", server_name="medcare"))
+            self.assertEqual(up_init["status"], "READY")
+            self.assertTrue((up_dir / ".mcp.json").is_file())
+
+            # 1b. Verify HTML layout & typesetting static audit gate catches SVG defects and passes clean A4 sheets
+            bad_html = base / "bad.html"
+            bad_html.write_text(
+                '<!DOCTYPE html><html><body><div class="sheet">'
+                '<svg viewBox="0 0 100 50" height="auto"><text x="10" y="12" font-size="12">A</text>'
+                '<text x="10" y="18" font-size="12">B</text></svg></div></body></html>',
+                encoding="utf-8",
+            )
+            from medcare_engine import reconcile
+            bad_audit = reconcile.audit_html_layout(bad_html)
+            self.assertEqual(bad_audit["verdict"], "FAIL")
+            self.assertGreaterEqual(len(bad_audit["violations"]), 3)
+
+            good_html = base / "good.html"
+            good_html.write_text(
+                '<!DOCTYPE html><html><head><style>body{print-color-adjust:exact;}</style></head>'
+                '<body><div class="sheet"><svg viewBox="0 0 100 50" style="width:100%;height:auto;">'
+                '<text x="10" y="14" font-size="10">Line1</text><text x="10" y="32" font-size="10">Line2</text>'
+                '</svg></div></body></html>',
+                encoding="utf-8",
+            )
+            good_audit = reconcile.audit_html_layout(good_html, zero_layer=True)
+            self.assertEqual(good_audit["verdict"], "PASS")
+
+            layered_html = base / "layered.html"
+            layered_html.write_text(
+                '<!DOCTYPE html><html><head><style>body{print-color-adjust:exact;}</style></head>'
+                '<body><div class="paper"><button onclick="alert(1)">Click</button>'
+                '<details><summary>More</summary>Hidden</details></div></body></html>',
+                encoding="utf-8",
+            )
+            layered_audit = reconcile.audit_html_layout(layered_html, zero_layer=True)
+            self.assertEqual(layered_audit["verdict"], "FAIL")
+            self.assertGreaterEqual(len(layered_audit["violations"]), 2)
+
+            # 2. Colleague drops a raw report note into inbox/ and extracts drafts offline
+            (pdir / "inbox/clinic-note.txt").write_text(
+                "Outpatient note: jaundice for 5 days.\n"
+                "总胆红素    142.5↑    μmol/L 3.4-20.5\n",
+                encoding="utf-8",
+            )
+            inb_res = cli.intake_local.extract_inbox(pdir)
+            self.assertEqual(inb_res["processed"], 1)
+            draft_payload = json.loads(Path(inb_res["items"][0]["draft"]).read_text(encoding="utf-8"))
+            self.assertEqual(draft_payload["candidate_lab_rows_count"], 1)
+
+            # 3. Colleague populates lab CSV & drops raw DICOM slices WITHOUT DICOMDIR into raw/Study01/
+            (pdir / "records/labs/results.csv").write_text(
+                "date,panel,test,unit,result_as_recorded,review,source,locator\n"
+                "2026-05-01,生化,总胆红素,μmol/L,18.2,原单核对,slip1,1\n"
+                "2026-05-10,生化,总胆红素,μmol/L,142.5↑,原单核对,slip2,1\n"
+                "2026-05-15,生化,总胆红素,μmol/L,68.0↑,原单核对,slip3,1\n",
+                encoding="utf-8",
+            )
+            study_dir = pdir / "raw/Study01"
+            study_dir.mkdir(parents=True)
+            st_uid, se_uid, ref_uid = generate_uid(), generate_uid(), generate_uid()
+            for idx in range(4):
+                d = Dataset()
+                d.file_meta = FileMetaDataset()
+                d.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                d.SOPClassUID = d.file_meta.MediaStorageSOPClassUID = CTImageStorage
+                d.SOPInstanceUID = d.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+                d.PatientID, d.PatientName = "CASE01", "Test^Colleague"
+                d.StudyInstanceUID, d.SeriesInstanceUID, d.FrameOfReferenceUID = st_uid, se_uid, ref_uid
+                d.StudyDate, d.StudyTime, d.StudyID = "20260510", "090000", "1"
+                d.Modality, d.SeriesNumber, d.InstanceNumber = "CT", 2, idx + 1
+                d.Rows = d.Columns = 16
+                d.PixelSpacing = [0.8, 0.8]
+                d.SamplesPerPixel, d.PhotometricInterpretation = 1, "MONOCHROME2"
+                d.BitsAllocated = d.BitsStored = 16
+                d.HighBit, d.PixelRepresentation = 15, 0
+                d.RescaleSlope, d.RescaleIntercept, d.RescaleType = 1.0, -1000.0, "HU"
+                d.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+                d.ImagePositionPatient = [0, 0, float(idx * 2)]
+                d.PixelData = bytes([100, 4] * (16 * 16))
+                d.save_as(study_dir / f"im_{idx + 1:02d}.dcm", enforce_file_format=True)
+
+            # 4. Colleague runs `medcare prepare --allow-folder-dicom`
+            prep_res = cli.cmd_prepare(cli.argparse.Namespace(
+                patient_dir=str(pdir), dicom_dir="", state_dir="", records_out="",
+                allow_folder_dicom=True, strict_git=False, repo=""
+            ))
+            self.assertTrue(prep_res["imaging"]["indexed"])
+            self.assertEqual(prep_res["imaging"]["frames"], 4)
+            self.assertTrue(prep_res["records"]["commit"].startswith("local-"))
+
+            # 5. Colleague runs `medcare probe` in Pure VM Mode (36 core tools, 0 plugins)
+            probe_res = cli.cmd_probe(cli.argparse.Namespace(
+                patient_dir=str(pdir), server_name="medcare", expected_commit=prep_res["records"]["commit"]
+            ))
+            self.assertEqual(probe_res["core_tools"], 36)
+            self.assertEqual(probe_res["tools"], 36)
+            self.assertEqual(probe_res["plugins_active"], [])
+            self.assertIsNone(probe_res["gpu_plugin"])
+            self.assertEqual(probe_res["labs"], 3)
+            self.assertEqual(probe_res["tracks"], 1)
+            self.assertEqual(probe_res["series"], 1)
+            self.assertTrue(probe_res["png"])
+
+            # 5a. Hot-plug optional GPU Plugin -> probe automatically validates 42 tools (36 Core + 6 GPU), then hot-unplug back to 36 VM tools
+            cli.plugin_loader.set_workspace_plugin(pdir / "state", "gpu", True)
+            probe_gpu = cli.cmd_probe(cli.argparse.Namespace(
+                patient_dir=str(pdir), server_name="medcare", expected_commit=prep_res["records"]["commit"]
+            ))
+            self.assertEqual(probe_gpu["tools"], 42)
+            self.assertEqual(len(probe_gpu["plugins_active"]), 6)
+            self.assertTrue(probe_gpu["gpu_plugin"]["ok"])
+            cli.plugin_loader.set_workspace_plugin(pdir / "state", "gpu", False)
+            probe_vm_again = cli.cmd_probe(cli.argparse.Namespace(
+                patient_dir=str(pdir), server_name="medcare", expected_commit=prep_res["records"]["commit"]
+            ))
+            self.assertEqual(probe_vm_again["tools"], 36)
+            self.assertEqual(probe_vm_again["plugins_active"], [])
+
+            # 5b. Colleague appends a batch CSV via `medcare add-labs` (deduplicates existing + adds new)
+            batch = base / "batch.csv"
+            batch.write_text(
+                "date,panel,test,unit,result_as_recorded,ref_range,review,source\n"
+                "2026-05-15,生化,总胆红素,μmol/L,68.0↑,,原单核对,slip3\n"
+                "2026-05-18,生化,总胆红素,μmol/L,35.0↑,3.4-20.5,原单核对,slip4\n",
+                encoding="utf-8",
+            )
+            merge_res = cli.cmd_add_labs(cli.argparse.Namespace(patient_dir=str(pdir), from_csv=str(batch)))
+            self.assertEqual(merge_res["added"], 1)
+            self.assertEqual(merge_res["skipped_exact_duplicates"], 1)
+            self.assertEqual(merge_res["total_rows"], 4)
+
+            # 6. Verify Codex TOML config generation
+            toml_str = site_config.to_codex_toml(site_config.local_client(pdir))
+            self.assertIn("[mcp_servers.medcare]", toml_str)
+
+            # 7. Verify longitudinal trend plotting if matplotlib is available
+            try:
+                import matplotlib  # noqa: F401
+            except ImportError:
+                return
+            from medcare_engine import plotter
+            chart = plotter.plot_labs(pdir, ["总胆红素"], pdir / "state/trends.png")
+            with Image.open(io.BytesIO(chart.read_bytes())) as im:
+                self.assertEqual(im.format, "PNG")

@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+title: "MedCare: Zero-PHI Clinical Record Governance & Quantitative 3D DICOM Surgical Review MCP Engine"
+message: "If you use MedCare in research or clinical informatics workflows, please cite both MedCare and the upstream foundational open-source models listed in THIRD_PARTY_NOTICES.md."
+type: software
+authors:
+  - name: "WuTongLab & MedCare Contributors"
+license: Apache-2.0
+version: "0.9.0"
+date-released: "2026-12-22"
+repository-code: "https://github.com/wutonglab/medcare"
+keywords:
+  - medical-imaging
+  - dicom
+  - model-context-protocol
+  - surgical-planning
+  - zero-phi
+  - clinical-decision-support

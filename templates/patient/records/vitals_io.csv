@@ -1,0 +1,2 @@
+date,time,category,item,value_as_recorded,unit,recording_mode,source,review
+2026-01-01,08:00,体征,体重,60,kg,单次测量,example-note,待核

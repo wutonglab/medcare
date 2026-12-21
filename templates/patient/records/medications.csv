@@ -1,0 +1,2 @@
+drug_name,active_ingredients,dose,frequency,route,start_date,end_date,status,perioperative_note,source,review
+示例药物,示例有效成分,10mg,每日1次,口服,2026-01-01,,在服,,example-note,待核

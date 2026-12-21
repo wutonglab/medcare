@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PY="${MEDCARE_PYTHON:-}"
+if [[ -z "$PY" ]]; then
+  if [[ -x "$ROOT/.venv/bin/python" ]]; then
+    PY="$ROOT/.venv/bin/python"
+  elif [[ -x "${MEDCARE_ENV_HOME:-$HOME/.local/share/medcare-env}/venv/bin/python" ]]; then
+    PY="${MEDCARE_ENV_HOME:-$HOME/.local/share/medcare-env}/venv/bin/python"
+  else
+    PY="python3"
+  fi
+fi
+export PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -B -m medcare_engine.cli "$@"

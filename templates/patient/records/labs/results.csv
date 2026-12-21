@@ -1,0 +1,2 @@
+date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator
+2026-01-01,08:00,血液,示例生化,ALT,U/L,20,0-40,待核,example-slip-01,row1

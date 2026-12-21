@@ -1,0 +1,13 @@
+# Dependencies installed on the GPU Worker host (e.g. NVIDIA DGX Spark), NOT required on the CPU VM Core.
+SimpleITK==2.5.8
+TotalSegmentator==2.18.0
+rapidocr-onnxruntime==1.4.4
+monai==1.5.2
+torchxrayvision==1.3.5
+opencv-python-headless==4.13.0.92
+scikit-image==0.25.2
+merlin-vlm==0.0.7
+transformers==4.51.3
+accelerate==1.6.0
+qwen-vl-utils==0.0.10
+highdicom==0.28.2

@@ -1,0 +1,433 @@
+"""Offline local inbox extractor (PDF via pdftotext, images via RapidOCR ONNX row-layout or tesseract fallback)
+with heuristic lab-row candidate pre-parsing and 1:1 original-slip row-strip visual verification HTML."""
+import base64, hashlib, html as html_lib, io, json, os, re, shutil, statistics, subprocess
+from pathlib import Path
+import numpy as np
+from PIL import Image
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
+TEXT_EXTS = {".txt", ".md", ".csv"}
+_LAB_LINE_RE = re.compile(
+    r"^\s*(?:\d{1,3}[\s.、]+)?(?P<test>[A-Za-z\u4e00-\u9fffα-ωΑ-Ω][A-Za-z0-9\u4e00-\u9fffα-ωΑ-Ω()（）/_+\-· ]{0,26}?)"
+    r"(?:\t+|\s{2,})(?P<val>(?:≈|~|>=|<=|≥|≤|>|＞|<|＜)?[-+]?\d+(?:\.\d+)?(?:\s*[↑↓HL])?)"
+    r"(?:\t+|\s+)(?:(?P<arrow>[↑↓HL])\s+)?(?P<rest>[^\r\n]{1,48})$"
+)
+_REF_TOKEN_RE = re.compile(r"((?:<=|≤|<|＜|>=|≥|>|＞)\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:–|—|-|~|～)\s*\d+(?:\.\d+)?)")
+
+
+def extract_candidate_lab_rows(text: str) -> list[dict]:
+    candidates = []
+    for raw_line in (text or "").splitlines():
+        m = _LAB_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        test = m.group("test").strip()
+        if any(skip in test for skip in ("日期", "时间", "姓名", "年龄", "床号", "标本", "审核", "检验者", "电话")):
+            continue
+        val = m.group("val").strip()
+        arrow = (m.group("arrow") or "").strip()
+        if arrow and arrow not in val:
+            val = val + arrow
+        rest = m.group("rest").strip()
+        ref_m = _REF_TOKEN_RE.search(rest)
+        ref_range = ref_m.group(1).replace(" ", "") if ref_m else ""
+        unit = (rest[:ref_m.start()] + " " + rest[ref_m.end():]).strip() if ref_m else rest
+        unit = re.sub(r"\s+", " ", unit).strip(" |,;，；")
+        if unit and len(unit) <= 24:
+            candidates.append(dict(test=test, result_as_recorded=val, unit=unit, ref_range=ref_range))
+    return candidates[:200]
+
+
+def _load_rapidocr():
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        return RapidOCR()
+    except Exception:
+        return None
+
+
+def preprocess_document_image(img_bytes: bytes) -> tuple[bytes, dict]:
+    """OpenCV document scanner pipeline: 4-corner paper perspective dewarping + uneven shadow normalization."""
+    info = {"dewarped": False, "shadow_normalized": False}
+    try:
+        import cv2
+    except Exception:
+        return img_bytes, info
+    arr_u8 = np.frombuffer(img_bytes, dtype=np.uint8)
+    bgr = cv2.imdecode(arr_u8, cv2.IMREAD_COLOR)
+    if bgr is None or min(bgr.shape[:2]) < 80:
+        return img_bytes, info
+    H, W = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 50, 150)
+    edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+    cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    cnts = sorted(cnts, key=cv2.contourArea, reverse=True)[:5]
+
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if not (0.28 * W * H <= area <= 0.93 * W * H):
+            continue
+        peri = cv2.arcLength(c, True)
+        approx = cv2.approxPolyDP(c, 0.025 * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            pts = approx.reshape(4, 2).astype(np.float32)
+            s = pts.sum(axis=1)
+            diff = np.diff(pts, axis=1).reshape(-1)
+            tl, br = pts[np.argmin(s)], pts[np.argmax(s)]
+            tr, bl = pts[np.argmin(diff)], pts[np.argmax(diff)]
+            top_ang = abs(np.degrees(np.arctan2(tr[1] - tl[1], max(tr[0] - tl[0], 1.0))))
+            if top_ang >= 1.2:
+                w_out = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl), 64))
+                h_out = int(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl), 64))
+                dst = np.array([[0, 0], [w_out - 1, 0], [w_out - 1, h_out - 1], [0, h_out - 1]], dtype=np.float32)
+                M = cv2.getPerspectiveTransform(np.array([tl, tr, br, bl], dtype=np.float32), dst)
+                bgr = cv2.warpPerspective(bgr, M, (w_out, h_out), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                info["dewarped"] = True
+                info["skew_corrected_deg"] = round(float(top_ang), 2)
+            break
+
+    bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (31, 31)))
+    if float(bg.std()) > 22.0:
+        norm_g = cv2.divide(gray, bg, scale=255)
+        bgr = cv2.cvtColor(norm_g, cv2.COLOR_GRAY2BGR)
+        info["shadow_normalized"] = True
+
+    if info["dewarped"] or info["shadow_normalized"]:
+        ok, enc = cv2.imencode(".png", bgr)
+        if ok:
+            return enc.tobytes(), info
+    return img_bytes, info
+
+
+def cluster_ocr_boxes_column_aware(items: list[tuple], img_width: float) -> tuple[list[str], list[dict], dict]:
+    """Split 2-column hospital lab slips before y-row clustering to prevent cross-column merging, and deduplicate stitched rows."""
+    if not items:
+        return [], [], {"columns_detected": 1, "deduplicated_rows": 0}
+    heights = [max(it[3][3] - it[3][1], 6.0) for it in items]
+    tol = max(statistics.median(heights) * 0.55, 6.0)
+
+    def _cluster_single_col(col_items: list[tuple]) -> list[list[tuple]]:
+        col_items = sorted(col_items, key=lambda t: t[0])
+        rows: list[list[tuple]] = []
+        for it in col_items:
+            if not rows or abs(it[0] - statistics.mean(x[0] for x in rows[-1])) > tol:
+                rows.append([it])
+            else:
+                rows[-1].append(it)
+        return rows
+
+    col_groups = [items]
+    detected_cols = 1
+    if img_width > 240 and len(items) >= 4:
+        best_gutter = None
+        for frac in (0.46, 0.48, 0.50, 0.52, 0.54):
+            gx = frac * img_width
+            # Ignore full-width header/footer rows within top/bottom 12%
+            body = [it for it in items if (it[3][2] - it[3][0]) < 0.72 * img_width]
+            if len(body) < 4:
+                break
+            left = [it for it in body if it[3][2] <= gx + 4.0]
+            right = [it for it in body if it[3][0] >= gx - 4.0]
+            cross = len(body) - len(left) - len(right)
+            if len(left) >= 2 and len(right) >= 2 and cross <= max(0, int(0.04 * len(body))):
+                best_gutter = gx
+                break
+        if best_gutter is not None:
+            hdrs = [it for it in items if it[3][0] < best_gutter < it[3][2]]
+            left_col = [it for it in items if it not in hdrs and 0.5 * (it[3][0] + it[3][2]) < best_gutter]
+            right_col = [it for it in items if it not in hdrs and 0.5 * (it[3][0] + it[3][2]) >= best_gutter]
+            col_groups = [hdrs, left_col, right_col]
+            detected_cols = 2
+
+    out_lines = []
+    row_boxes = []
+    seen_recent = set()
+    dedup_n = 0
+    for grp in col_groups:
+        if not grp:
+            continue
+        for row in _cluster_single_col(grp):
+            row.sort(key=lambda t: t[1])
+            line_txt = "\t".join(t[2] for t in row if t[2])
+            if not line_txt:
+                continue
+            norm_sig = re.sub(r"\s+", " ", line_txt).strip()
+            if len(norm_sig) >= 8 and norm_sig in seen_recent:
+                dedup_n += 1
+                continue
+            seen_recent.add(norm_sig)
+            out_lines.append(line_txt)
+            row_boxes.append(dict(
+                text=line_txt,
+                bbox=[round(min(t[3][0] for t in row), 1), round(min(t[3][1] for t in row), 1),
+                      round(max(t[3][2] for t in row), 1), round(max(t[3][3] for t in row), 1)],
+                min_confidence=round(min(t[4] for t in row), 3),
+            ))
+    return out_lines, row_boxes, {"columns_detected": detected_cols, "deduplicated_rows": dedup_n}
+
+
+def classify_and_extract_clinical_doc(text: str) -> dict:
+    """Classify medical text into 7 clinical document categories and extract structured fields for pathology/exams/vitals/events."""
+    txt = text or ""
+    low = txt.lower()
+    if any(k in txt for k in ("病理诊断", "切缘", "免疫组化", "腺癌", "淋巴结")) and any(k in txt for k in ("病理", "石蜡", "冰冻", "pT", "切缘")):
+        doc_type = "pathology_report"
+    elif any(k in txt for k in ("手术记录", "手术名称", "麻醉方式", "术中见", "置管术", "造影术")):
+        doc_type = "operative_or_intervention_note"
+    elif any(k in txt for k in ("射血分数", "LVEF", "超声描述", "超声提示", "门静脉主干", "彩色多普勒")):
+        doc_type = "ultrasound_or_echo"
+    elif any(k in txt for k in ("肺功能", "FEV1", "MVV", "窦性心律", "心电图", "QTc")):
+        doc_type = "pulmonary_or_ecg"
+    elif any(k in txt for k in ("引流液", "胰肠管", "胆肠管", "体温", "护理记录")):
+        doc_type = "nursing_drain_vitals"
+    elif any(k in txt for k in ("出院带药", "用法用量", "口服", "每日一次", "停药")):
+        doc_type = "medication_discharge_order"
+    else:
+        doc_type = "lab_slip"
+
+    extracted = {}
+    dt_m = re.search(r"(20\d{2})[-年/.](\d{1,2})[-月/.](\d{1,2})", txt)
+    if dt_m:
+        extracted["detected_date"] = f"{dt_m.group(1)}-{int(dt_m.group(2)):02d}-{int(dt_m.group(3)):02d}"
+
+    if doc_type == "pathology_report":
+        sz_m = re.search(r"(\d+(?:\.\d+)?)\s*[×xX*]\s*(\d+(?:\.\d+)?)\s*(?:cm|mm)", txt)
+        if sz_m:
+            unit_mul = 10.0 if "cm" in sz_m.group(0).lower() else 1.0
+            extracted["tumor_max_size_mm"] = round(max(float(sz_m.group(1)), float(sz_m.group(2))) * unit_mul, 1)
+        ln_m = re.search(r"淋巴结[^0-9\n]{0,12}(\d+)\s*/\s*(\d+)", txt)
+        if ln_m:
+            extracted["ln_positive"] = int(ln_m.group(1))
+            extracted["ln_examined"] = int(ln_m.group(2))
+        if "切缘阴性" in txt or "未见癌" in txt:
+            extracted["margin_hint"] = "R0_candidate"
+    elif doc_type in ("ultrasound_or_echo", "pulmonary_or_ecg"):
+        for label, pat in [
+            ("LVEF_pct", r"(?:LVEF|射血分数)[^0-9\n]{0,8}(\d{2}(?:\.\d+)?)\s*%"),
+            ("FEV1_L", r"FEV1[^0-9/\n]{0,8}(\d+(?:\.\d+)?)\s*L"),
+            ("MVV_pct", r"MVV[^0-9\n]{0,12}(\d{2,3}(?:\.\d+)?)\s*%"),
+            ("HR_bpm", r"(?:心率|HR)[^0-9\n]{0,6}(\d{2,3})\s*(?:次/分|bpm)?"),
+            ("QTc_ms", r"QTc[^0-9\n]{0,6}(\d{3,4})\s*ms"),
+        ]:
+            m = re.search(pat, txt, re.IGNORECASE)
+            if m:
+                extracted[label] = float(m.group(1))
+    elif doc_type == "nursing_drain_vitals":
+        bp_m = re.search(r"(\d{2,3}/\d{2,3})\s*mmHg", txt, re.IGNORECASE)
+        if bp_m:
+            extracted["blood_pressure_mmHg"] = bp_m.group(1)
+        dr_m = re.findall(r"([A-Za-z\u4e00-\u9fff]{1,8}(?:引流管|管))[^0-9\n]{0,10}(\d+(?:\.\d+)?)\s*m[lL]", txt)
+        if dr_m:
+            extracted["drain_volumes_ml"] = [{"tube": k, "volume_ml": float(v)} for k, v in dr_m]
+
+    return {"document_type": doc_type, "structured_fields": extracted}
+
+
+def _rapidocr_table_lines_with_boxes(engine, img_path: Path) -> tuple[str | None, list[dict], dict]:
+    raw_bytes = img_path.read_bytes()
+    clean_bytes, prep_info = preprocess_document_image(raw_bytes)
+    im = Image.open(io.BytesIO(clean_bytes)).convert("RGB")
+    res, _ = engine(np.array(im))
+    if not res:
+        return "", [], prep_info
+    items = []
+    for box, txt, score in res:
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        x0 = min(xs)
+        yc = (min(ys) + max(ys)) / 2.0
+        items.append((yc, x0, txt.strip(), [min(xs), min(ys), max(xs), max(ys)], float(score)))
+    out_lines, row_boxes, col_info = cluster_ocr_boxes_column_aware(items, float(im.size[0]))
+    return "\n".join(out_lines), row_boxes, {**prep_info, **col_info, "clean_bytes": clean_bytes}
+
+
+def build_visual_verification_html(
+    img_bytes: bytes,
+    row_boxes: list[dict],
+    out_html_path: Path,
+    source_relpath: str = "slip.png",
+) -> dict:
+    """Generate a self-contained side-by-side 1:1 original-image row-strip verification HTML with 1-click 11-column CSV export."""
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    W, H = im.size
+    rows_html = []
+    flagged_count = 0
+    cand_count = 0
+    for idx, rb in enumerate(row_boxes, 1):
+        txt = rb.get("text", "")
+        cands = extract_candidate_lab_rows(txt)
+        cand = cands[0] if cands else None
+        if cand:
+            cand_count += 1
+        x0, y0, x1, y1 = rb.get("bbox", [0, 0, W, min(H, 40)])
+        pad_x, pad_y = 10, 6
+        crop_box = (max(0, int(x0) - pad_x), max(0, int(y0) - pad_y), min(W, int(x1) + pad_x), min(H, int(y1) + pad_y))
+        strip = im.crop(crop_box)
+        buf = io.BytesIO()
+        strip.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        conf = float(rb.get("min_confidence", 1.0))
+        val_txt = cand["result_as_recorded"] if cand else ""
+        suspicious = conf < 0.88 or bool(re.search(r"(^|\s)\.\d+", txt)) or ("?" in txt)
+        if suspicious:
+            flagged_count += 1
+        row_cls = "flag-row" if suspicious else ""
+        badge = f'<span class="badge-warn">需重点肉眼核对 (置信度 {conf:.2f})</span>' if suspicious else f'<span class="badge-ok">置信度 {conf:.2f}</span>'
+        rows_html.append(f"""
+        <tr class="{row_cls}" data-cand="{'1' if cand else '0'}">
+          <td>{idx}<br>{badge}</td>
+          <td class="strip-cell"><img src="data:image/png;base64,{b64}" alt="row-{idx}"><div class="raw-ocr">{html_lib.escape(txt)}</div></td>
+          <td><input type="checkbox" class="inc" {'checked' if cand else ''}></td>
+          <td><input type="text" class="f-test" value="{html_lib.escape(cand['test'] if cand else '')}"></td>
+          <td><input type="text" class="f-val" value="{html_lib.escape(val_txt)}"></td>
+          <td><input type="text" class="f-unit" value="{html_lib.escape(cand['unit'] if cand else '')}"></td>
+          <td><input type="text" class="f-ref" value="{html_lib.escape(cand['ref_range'] if cand else '')}"></td>
+        </tr>""")
+
+    page = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>化验单原图切片逐行同屏核验台 - {html_lib.escape(source_relpath)}</title>
+<style>
+  body {{ font-family: "Noto Sans CJK SC", "PingFang SC", sans-serif; background:#f1f5f9; color:#0f172a; margin:0; padding:18px; font-size:13px; }}
+  .bar {{ background:#0f172a; color:#fff; padding:12px 16px; border-radius:8px; display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; margin-bottom:14px; }}
+  .bar input {{ padding:5px 8px; border-radius:4px; border:1px solid #475569; font-size:12.5px; }}
+  .bar button {{ background:#2563eb; color:#fff; border:none; padding:7px 14px; border-radius:6px; font-weight:700; cursor:pointer; }}
+  table {{ width:100%; border-collapse:collapse; background:#fff; box-shadow:0 2px 10px rgba(0,0,0,0.06); }}
+  th, td {{ border:1px solid #cbd5e1; padding:6px 8px; vertical-align:middle; }}
+  th {{ background:#e2e8f0; text-align:left; }}
+  .flag-row {{ background:#fef2f2; }}
+  .strip-cell img {{ max-width:460px; max-height:54px; display:block; border:1px solid #94a3b8; border-radius:3px; background:#fff; }}
+  .raw-ocr {{ font-size:11px; color:#64748b; margin-top:3px; font-family:monospace; }}
+  input[type="text"] {{ width:100%; box-sizing:border-box; padding:4px 6px; border:1px solid #94a3b8; border-radius:4px; font-size:12.5px; }}
+  .badge-warn {{ display:inline-block; background:#fee2e2; color:#991b1b; font-size:10.5px; font-weight:700; padding:1px 5px; border-radius:3px; }}
+  .badge-ok {{ display:inline-block; background:#dcfce7; color:#166534; font-size:10.5px; padding:1px 5px; border-radius:3px; }}
+</style></head><body>
+<div class="bar">
+  <div><strong>原图微距切片同屏核验台</strong> · 源文件：{html_lib.escape(source_relpath)}（共 {len(row_boxes)} 行，自动预填 {cand_count} 项，低置信/疑似残缺 {flagged_count} 项）</div>
+  <div>
+    采样日期 <input id="g_date" type="text" placeholder="YYYY-MM-DD" value="2026-12-23" style="width:105px">
+    时间 <input id="g_time" type="text" placeholder="08:00" style="width:68px">
+    标本 <input id="g_spec" type="text" value="血液" style="width:68px">
+    面板 <input id="g_panel" type="text" value="门诊复查" style="width:85px">
+    <button onclick="exportCsv()">一键导出已核准 11 列 CSV</button>
+  </div>
+</div>
+<table>
+  <thead><tr><th style="width:95px">行号 / 置信度</th><th>原单 1:1 局部微距截图（防 .42 漏字盲区）</th><th style="width:42px">入库</th><th style="width:150px">检验项目 (test)</th><th style="width:120px">结果 (保留↑↓)</th><th style="width:95px">单位 (unit)</th><th style="width:120px">参考范围</th></tr></thead>
+  <tbody>{''.join(rows_html)}</tbody>
+</table>
+<script>
+function csvEsc(s) {{
+  const v = String(s || '').trim();
+  return (v.includes(',') || v.includes('"') || v.includes('\\n')) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}}
+function exportCsv() {{
+  const dt = document.getElementById('g_date').value.trim();
+  const tm = document.getElementById('g_time').value.trim();
+  const sp = document.getElementById('g_spec').value.trim() || '血液';
+  const pn = document.getElementById('g_panel').value.trim() || '常规检验';
+  const src = {json.dumps(source_relpath)};
+  const lines = ['date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator'];
+  document.querySelectorAll('tbody tr').forEach((tr, idx) => {{
+    if (!tr.querySelector('.inc').checked) return;
+    const t = tr.querySelector('.f-test').value;
+    const v = tr.querySelector('.f-val').value;
+    const u = tr.querySelector('.f-unit').value;
+    const r = tr.querySelector('.f-ref').value;
+    if (!t.trim() || !v.trim()) return;
+    lines.push([dt, tm, sp, pn, t, u || '定性', v, r, '原图切片核对', src, 'row' + (idx+1)].map(csvEsc).join(','));
+  }});
+  const blob = new Blob([lines.join('\\n') + '\\n'], {{type: 'text/csv;charset=utf-8'}});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'verified-labs.csv';
+  a.click();
+}}
+</script></body></html>"""
+    out = Path(out_html_path).resolve()
+    out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out.write_text(page, encoding="utf-8")
+    os.chmod(out, 0o600)
+    return dict(verification_html=str(out), total_ocr_rows=len(row_boxes), prefilled_candidates=cand_count, flagged_for_attention=flagged_count)
+
+
+def extract_inbox(patient_dir: Path) -> dict:
+    pdir = Path(patient_dir).resolve(strict=True)
+    inbox = pdir / "inbox"
+    drafts = pdir / "state" / "drafts"
+    drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(drafts.parent, 0o700)
+    os.chmod(drafts, 0o700)
+    if not inbox.is_dir():
+        return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
+    has_pdf = bool(shutil.which("pdftotext"))
+    has_ocr = bool(shutil.which("tesseract"))
+    rapid_engine = _load_rapidocr()
+    processed, skipped, items = 0, 0, []
+    for src in sorted(inbox.rglob("*")):
+        if src.is_symlink() or not src.is_file() or src.name.startswith("."):
+            continue
+        ext = src.suffix.lower()
+        raw = src.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        rel = src.relative_to(inbox).as_posix()
+        text = None
+        method = None
+        row_boxes = []
+        if ext in TEXT_EXTS:
+            text = raw.decode("utf-8", errors="replace")
+            method = "utf8_text"
+        elif ext == ".pdf" and has_pdf:
+            out = subprocess.run(["pdftotext", "-layout", str(src), "-"], check=False, capture_output=True, timeout=60)
+            if out.returncode == 0:
+                text = out.stdout.decode("utf-8", errors="replace")
+                method = "pdftotext"
+        elif ext in IMAGE_EXTS:
+            layout_meta = {}
+            vis_bytes = raw
+            if rapid_engine is not None:
+                try:
+                    text, row_boxes, layout_meta = _rapidocr_table_lines_with_boxes(rapid_engine, src)
+                    vis_bytes = layout_meta.pop("clean_bytes", raw)
+                    method = "rapidocr_opencv_column_aware"
+                except Exception:
+                    text, row_boxes = None, []
+            if text is None and has_ocr:
+                clean_b, layout_meta = preprocess_document_image(raw)
+                out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"], input=clean_b, check=False, capture_output=True, timeout=90)
+                if out.returncode == 0:
+                    text = out.stdout.decode("utf-8", errors="replace")
+                    method = "tesseract_opencv_chi_sim_eng"
+        else:
+            layout_meta = {}
+            vis_bytes = raw
+        if text is None:
+            skipped += 1
+            items.append({"file": rel, "sha256": sha[:16], "status": "skipped_missing_tool_or_unsupported"})
+            continue
+        out_path = drafts / f"{sha[:16]}-{src.stem}.json"
+        cands = extract_candidate_lab_rows(text)
+        doc_cls = classify_and_extract_clinical_doc(text)
+        verify_info = None
+        if ext in IMAGE_EXTS and row_boxes:
+            verify_html = drafts / f"{sha[:16]}-{src.stem}-verify.html"
+            verify_info = build_visual_verification_html(vis_bytes, row_boxes, verify_html, source_relpath=rel)
+        payload = {
+            "source_relpath": rel,
+            "sha256": sha,
+            "method": method,
+            "document_classification": doc_cls,
+            "layout_preprocessing": layout_meta if ext in IMAGE_EXTS else None,
+            "candidate_lab_rows_count": len(cands),
+            "candidate_lab_rows": cands,
+            "visual_verification": verify_info,
+            "review_required": "Verify patient identity, sampling timestamps, specimen, units and reference ranges against original before writing to records/.",
+            "extracted_text": text,
+        }
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(out_path, 0o600)
+        processed += 1
+        items.append({"file": rel, "sha256": sha[:16], "method": method, "draft": str(out_path)})
+    return {"processed": processed, "skipped": skipped, "drafts_dir": str(drafts), "items": items}

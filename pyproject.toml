@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "medcare-engine"
+version = "0.9.0"
+description = "Zero-PHI single-patient & department-grade clinical record governance and quantitative 3D DICOM surgical review MCP engine (Pure VM Core + Optional Stateless GPU Plugin)."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.20.0",
+    "pydicom>=3.0.0",
+    "numpy>=2.0.0",
+    "Pillow>=10.0.0",
+    "pylibjpeg>=2.0.0",
+    "pylibjpeg-libjpeg>=2.1.0",
+    "pylibjpeg-openjpeg>=2.2.0",
+    "pyjpegls>=1.4.0",
+    "SimpleITK>=2.4.0",
+    "opencv-python-headless>=4.10.0",
+    "highdicom>=0.24.0",
+]
+keywords = ["dicom", "mcp", "medical-imaging", "clinical-decision-support", "radiomics", "surgical-planning", "zero-phi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Healthcare Industry",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+
+[project.scripts]
+medcare = "medcare_engine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["medcare_engine*"]
