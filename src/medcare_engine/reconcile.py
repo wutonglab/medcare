@@ -113,14 +113,34 @@ def build_ground_truth_ledger(
 
 _TAG_ATTR_RE = re.compile(r"<[a-zA-Z0-9]+\b[^>]*\bdata-mc-(?:claim|src|slice)\s*=\s*['\"][^>]*>", re.IGNORECASE)
 _KV_RE = re.compile(r"\b(data-mc-[a-z0-9_-]+)\s*=\s*['\"]([^'\"]*)['\"]", re.IGNORECASE)
+_STRICT_TBL_RE = re.compile(r"<table\b[^>]*\bdata-mc-lab-table\s*=\s*['\"]strict['\"][^>]*>([\s\S]*?)</table>", re.IGNORECASE)
+_TR_RE = re.compile(r"<tr\b[^>]*>([\s\S]*?)</tr>", re.IGNORECASE)
+_TD_RE = re.compile(r"<td\b([^>]*)>([\s\S]*?)</td>", re.IGNORECASE)
 
 
 def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list[dict], list[str]]:
-    """Verify every `data-mc-claim`, `data-mc-src`, and `data-mc-slice` anchor in HTML against ground truth."""
+    """Verify every `data-mc-claim`, `data-mc-src`, `data-mc-slice` anchor AND enforce zero untagged
+    numeric data cells inside any `<table data-mc-lab-table='strict'>`."""
     verified, violations = [], []
     metrics = ledger["metrics"]
     file_lines = ledger["file_lines"]
     dicom_series = ledger["dicom_series"]
+
+    for tbody in _STRICT_TBL_RE.findall(html_txt):
+        for tr_inner in _TR_RE.findall(tbody):
+            tds = _TD_RE.findall(tr_inner)
+            if len(tds) < 3:
+                continue
+            # Data value cells sit between label/unit column(s) and trailing note/write column
+            for td_attrs, td_inner in tds[1:-1]:
+                full_td = f"<td{td_attrs}>{td_inner}</td>"
+                if "col-write" in td_attrs or "write-cell" in td_attrs:
+                    continue
+                plain = re.sub(r"<[^>]+>", "", td_inner).strip()
+                if not plain or plain in ("—", "-", "未测", "未复测", "U/L", "μmol/L", "mmol/L", "g/L", "g/L / U/L", "g/L / 10⁹/L", "— / mg/L", "U/mL / %"):
+                    continue
+                if re.search(r"\d", plain) and "data-mc-claim=" not in full_td and "data-mc-src=" not in full_td:
+                    violations.append(f"unverified numeric cell in strict lab table (missing data-mc-claim): '{plain[:40]}'")
 
     for tag in _TAG_ATTR_RE.findall(html_txt):
         attrs = {k.lower(): v.strip() for k, v in _KV_RE.findall(tag)}

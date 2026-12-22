@@ -404,7 +404,7 @@ def build_zero_layer_papers(
   <div class="say-box"><strong>第 2 问（营养与护管）：</strong>“当前营养筛查 NRS-2002 为 <strong data-mc-claim="score:nrs2002" data-mc-val="{nrs_v}">{nrs_v}</strong> 分，在家能加哪种肠内营养粉？引流管护理注意什么？”</div>
   <div style="border:1px dashed #94a3b8;padding:10px 14px;border-radius:5px;">营养与护管医嘱：______________________________________________</div>
   <div class="sec-head"><h2>2. 关键化验对比与现场手填表</h2><span class="sec-sub">历史数值均已绑定受控台账行号核验</span></div>
-  <table><thead><tr><th>检查项目（单位）</th>{date_ths}<th>今日手填</th></tr></thead><tbody>{''.join(lab_trs_01)}</tbody></table>
+  <table data-mc-lab-table="strict"><thead><tr><th>检查项目（单位）</th>{date_ths}<th>今日手填</th></tr></thead><tbody>{''.join(lab_trs_01)}</tbody></table>
   <div class="sec-head"><h2>3. 居家引流液颜色直观比色卡与紧急就医红线</h2><span class="sec-sub">总胆红素当前相当于峰值 {cur_pct}% 水位</span></div>
   <div class="swatch-grid">
     <div class="swatch" style="background:#f0fdf4;border-color:#86efac;"><div style="height:18px;background:linear-gradient(90deg,#ca8a04,#3f6212);border-radius:4px;margin-bottom:6px;"></div><strong>正常：金黄/墨绿清亮</strong><br>记录每日24h总量即可</div>
@@ -443,7 +443,7 @@ def build_zero_layer_papers(
     <tr><td><strong>术后肺部并发症评分 (ARISCAT)</strong></td><td>≥ <strong data-mc-claim="score:ariscat" data-mc-val="{ari_v}">{ari_v}</strong> 分</td><td>门诊补齐静息 SpO₂，强化术前深吸气呼吸肌训练</td></tr>
   </tbody></table>
   <div class="sec-head"><h2>2. 纵向检验趋势矩阵（HIS 标准三线表）</h2><span class="sec-sub">每个单元格均嵌入 data-mc-claim 对账签名</span></div>
-  <table><thead><tr><th>检验项目</th><th>单位</th>{date_ths}</tr></thead><tbody>{''.join(lab_trs_02)}</tbody></table>
+  <table data-mc-lab-table="strict"><thead><tr><th>检验项目</th><th>单位</th>{date_ths}</tr></thead><tbody>{''.join(lab_trs_02)}</tbody></table>
   <div class="sec-head"><h2>3. 已审计原始 DICOM 序列清单与证据边界</h2><span class="sec-sub">影像帧数范围由 check6 自动核验防越界</span></div>
   {dicom_tbl}
   <div style="margin-top:16px;background:#f8fafc;border:1px solid #94a3b8;border-left:4px solid #0f3a61;padding:12px 16px;border-radius:5px;font-size:13px;" data-mc-src="records/timeline.md#L1">

@@ -186,7 +186,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertEqual(c6_ok["verdict"], "PASS")
             self.assertGreaterEqual(c6_ok["total_claims_verified"], 8)
 
-            # Tamper 1 digit in clinician paper -> check6 catches BOTH body_sha256 tamper & ledger claim mismatch!
+            # Tamper 1 digit OR insert an untagged wild number in strict lab table -> check6 MUST FAIL!
             p02_path = Path(bp["clinician_paper_html"])
             orig_p02 = p02_path.read_text(encoding="utf-8")
             p02_path.write_text(orig_p02.replace('data-mc-val="142.5"', 'data-mc-val="999.9"', 1), encoding="utf-8")
@@ -197,6 +197,16 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertEqual(c6_tamper["verdict"], "FAIL")
             self.assertTrue(any("body_sha256" in v for v in c6_tamper["violations"]))
             self.assertTrue(any("claim mismatch" in v for v in c6_tamper["violations"]))
+
+            # Strip data-mc-claim from a numeric cell -> strict lab table guard catches untagged number!
+            untagged = orig_p02.replace('data-mc-claim="lab:tbil:2026-05-01" data-mc-val="18.2" data-mc-src="records/labs/results.csv#row2"', "", 1)
+            p02_path.write_text(untagged, encoding="utf-8")
+            c6_untagged = reconcile.check6_report_manifests(
+                rdir, expected_commit=snap_commit, expected_engine_head=reconcile.engine_git_head(),
+                files=snap_files, age=70.0, sex="F", state_dir=pdir / "state",
+            )
+            self.assertEqual(c6_untagged["verdict"], "FAIL")
+            self.assertTrue(any("unverified numeric cell" in v for v in c6_untagged["violations"]))
             p02_path.write_text(orig_p02, encoding="utf-8")
 
             # 6. Verify Codex TOML config generation
