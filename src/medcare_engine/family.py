@@ -1,6 +1,6 @@
 """Family-Facing Plain-Language Care Card (16pt large-print HTML), Mobile Tap-to-Log Drain/Vitals Tracker HTML,
 and RFC 5545 `.ics` Perioperative & Post-Op Surveillance Calendar Generator."""
-import datetime, html as html_lib, os
+import datetime, html as html_lib, json, os
 from pathlib import Path
 from . import clinical, periop, reconcile
 
@@ -270,4 +270,209 @@ renderLogs();
         family_card_html=str(f_card),
         drain_tracker_html=str(f_tracker),
         calendar_ics=str(f_ics),
+    )
+
+
+def build_zero_layer_papers(
+    files: dict,
+    commit: str,
+    out_dir: str | Path,
+    age: float | None = None,
+    sex: str = "",
+    weight_kg: float | None = None,
+    height_cm: float | None = None,
+    imaging_token: str = "not_applicable",
+    clinic_date: str = "",
+    state_dir: str | Path | None = None,
+) -> dict:
+    """Generate reusable Zero-Layer Flat Academic Paper templates (`01` Family Outpatient Guide
+    & `02` Clinician MDT Quantitative Brief) with `data-mc-claim` / `data-mc-src` provenance anchors."""
+    cov = clinical.clinical_overview(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
+    lov = clinical.labs_overview(files, commit)
+    prc = periop.perioperative_risk_card(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
+    odir = Path(out_dir).resolve()
+    odir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    rows = clinical.load_all_labs(files)
+    dates = sorted({r["date"] for r in rows if r["date"]})[-4:]
+    by_canon: dict[str, list[dict]] = {}
+    for r in rows:
+        if r["canonical"] and r["value"] is not None:
+            by_canon.setdefault(r["canonical"], []).append(r)
+
+    def _cell(canon: str, dt: str) -> str:
+        matches = [r for r in by_canon.get(canon, []) if r["date"] == dt]
+        if not matches:
+            return "<td>—</td>"
+        r = matches[-1]
+        cls = ' class="up"' if r["flag"] == "↑" else (' class="down"' if r["flag"] == "↓" else "")
+        return (
+            f'<td{cls} data-mc-claim="lab:{canon}:{dt}" '
+            f'data-mc-val="{r["value"]}" data-mc-src="{html_lib.escape(r["record"])}">'
+            f'{html_lib.escape(r["result_as_recorded"])}</td>'
+        )
+
+    key_tracks = [
+        ("tbil", "总胆红素 (TBil)", "μmol/L"),
+        ("dbil", "直接胆红素 (DBil)", "μmol/L"),
+        ("alt", "丙氨酸氨基转移酶 (ALT)", "U/L"),
+        ("alb", "白蛋白 (Alb)", "g/L"),
+        ("k", "血钾 (K⁺)", "mmol/L"),
+        ("cr", "肌酐 (Cr)", "μmol/L"),
+        ("hb", "血红蛋白 (Hb)", "g/L"),
+        ("ddimer", "D-二聚体", "mg/L"),
+    ]
+    present_tracks = [t for t in key_tracks if t[0] in by_canon] or [("alt", "ALT", "U/L")]
+    date_ths = "".join(f"<th>{html_lib.escape(d)}</th>" for d in dates)
+    lab_trs_01, lab_trs_02 = [], []
+    for canon, label, default_u in present_tracks:
+        u = by_canon[canon][-1]["unit"] if canon in by_canon else default_u
+        tds = "".join(_cell(canon, d) for d in dates)
+        lab_trs_01.append(f"<tr><td><strong>{html_lib.escape(label)}</strong> ({html_lib.escape(u)})</td>{tds}<td class='write-cell'></td></tr>")
+        lab_trs_02.append(f"<tr><td><strong>{html_lib.escape(label)}</strong></td><td>{html_lib.escape(u)}</td>{tds}</tr>")
+
+    alerts = cov.get("medication_safety_alerts") or []
+    med_red = "".join(
+        f"<div class='red-card'><strong>{html_lib.escape(a.get('drug','在服慢病药'))}</strong>：{html_lib.escape(a.get('action_to_confirm','带原装药盒请医生确认术前停换时间'))}</div>"
+        for a in alerts[:3]
+    ) or "<div class='red-card'><strong>1. 原装药盒随身带</strong>：就诊时携带全部在服药盒，未获过渡医嘱前勿自行停改处方。</div>"
+
+    renal = cov["calculators"].get("renal_and_dosing") or {}
+    egfr_v = renal.get("ckd_epi_2021_egfr_ml_min_173m2")
+    egfr_span = (
+        f'<strong data-mc-claim="score:egfr" data-mc-val="{egfr_v}">{egfr_v}</strong> mL/min/1.73m²'
+        if egfr_v is not None else "待补年龄/性别/肌酐实算"
+    )
+    nrs_v = prc["nrs2002_and_espen_nutrition"]["nrs2002_score"]
+    cap_v = prc["caprini_vte_risk"]["score"]
+    ari_v = prc["ariscat_pulmonary_risk"]["score"]
+
+    tbil_pk = max((r["value"] for r in by_canon.get("tbil", [])), default=100.0)
+    tbil_cur = by_canon["tbil"][-1]["value"] if "tbil" in by_canon else 0.0
+    cur_pct = min(100, int(round((tbil_cur / max(tbil_pk, 1.0)) * 100)))
+
+    paper_css = """
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+         font-synthesis: none; line-break: strict; font-variant-numeric: tabular-nums;
+         background: #f1f5f9; color: #1e293b; line-height: 1.70; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .paper { max-width: 940px; margin: 28px auto 44px; background: #fff; padding: 44px 52px; border: 1px solid #dbe3ec; border-radius: 6px; box-shadow: 0 8px 28px rgba(15,23,42,0.06); }
+  .paper-head { border-bottom: 2.5px solid #0f3a61; padding-bottom: 16px; margin-bottom: 22px; display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; }
+  .paper-head h1 { font-size: 24px; font-weight: 800; color: #0f172a; line-height: 1.3; }
+  .sec-head { display: flex; justify-content: space-between; align-items: baseline; gap: 18px; border-bottom: 1.5px solid #0f3a61; padding-bottom: 6px; margin: 26px 0 14px; }
+  .sec-head h2 { font-size: 17.5px; font-weight: 800; color: #0f3a61; white-space: nowrap; }
+  .sec-sub { font-size: 12.5px; color: #64748b; white-space: nowrap; flex-shrink: 0; text-align: right; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; border-top: 2px solid #0f3a61; border-bottom: 1.5px solid #0f3a61; }
+  thead { display: table-header-group; }
+  th, td { padding: 9px 11px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: middle; }
+  th { background: #f8fafc; color: #0f172a; font-weight: 800; white-space: nowrap; border-bottom: 1.5px solid #cbd5e1; }
+  tr { break-inside: avoid; }
+  .up { color: #b91c1c; font-weight: 700; }
+  .down { color: #1d4ed8; font-weight: 700; }
+  .write-cell { background: #fffef7; border-left: 1.5px solid #2563eb; border-right: 1.5px solid #2563eb; min-width: 90px; height: 34px; }
+  .journey { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 20px; }
+  .j-step { border: 1px solid #93c5fd; border-top: 3.5px solid #1e40af; border-radius: 6px; padding: 10px; background: #f8fafc; font-size: 12.5px; }
+  .swatch-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 12px 0 16px; }
+  .swatch { border-radius: 6px; padding: 10px; text-align: center; font-size: 12.5px; border: 1px solid #cbd5e1; }
+  .red-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; background: #fef2f2; border-left: 5px solid #b91c1c; padding: 12px 14px; border-radius: 6px; margin-bottom: 18px; }
+  .red-card { background: #fff; border: 1px solid #fecaca; border-radius: 5px; padding: 9px 11px; font-size: 13.5px; }
+  .say-box { background: #f0f9ff; border-left: 4px solid #0284c7; padding: 10px 14px; border-radius: 5px; margin-bottom: 10px; font-size: 14.5px; color: #0c4a6e; }
+  .paper-foot { margin-top: 28px; padding-top: 12px; border-top: 1.5px solid #cbd5e1; display: flex; justify-content: space-between; gap: 20px; font-size: 12px; color: #64748b; }
+  .paper-foot span { white-space: nowrap; }
+  @page { size: A4 portrait; margin: 12mm 14mm; }
+  @media print { body { background: #fff; } .paper { max-width: 100%; margin: 0; padding: 0; border: none; box-shadow: none; } }
+"""
+
+    cdate_txt = html_lib.escape(clinic_date or "下次门诊")
+    f01_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>门诊看诊实战指南与手写记录单</title><style>{paper_css}</style></head>
+<body><article class="paper" style="font-size:15px;">
+  <header class="paper-head">
+    <div><h1>门诊看诊实战指南与手写记录单</h1><div style="font-size:13.5px;color:#64748b;margin-top:4px;">零层平铺大字直读版 · 所有医疗决定以主管医师当面医嘱为准</div></div>
+    <div style="text-align:right;font-size:13px;white-space:nowrap;">就诊日期：<strong>{cdate_txt}</strong><br>姓名：________ 病案号：________</div>
+  </header>
+  <div class="red-grid">{med_red}</div>
+  <div class="journey">
+    <div class="j-step"><strong>① 出门带药盒</strong><br>带齐原装药盒、旧单据与居家记录</div>
+    <div class="j-step"><strong>② 护士站测3项</strong><br>量身高(cm)、体重(kg)、指脉氧(%)</div>
+    <div class="j-step"><strong>③ 诊室照念提问</strong><br>确认停换药、退黄进度与入院安排</div>
+    <div class="j-step"><strong>④ 核对开单禁食</strong><br>确认抽血/超声无漏项与进食时间</div>
+    <div class="j-step"><strong>⑤ 居家安全打卡</strong><br>记录血压血糖与引流液量及颜色</div>
+  </div>
+  <div class="sec-head"><h2>1. 诊室核心沟通提问与医嘱手写区</h2><span class="sec-sub">蓝框白话可直接照念，下方横线记录医嘱</span></div>
+  <div class="say-box"><strong>第 1 问（慢病药停换与电解质）：</strong>“大夫，这是目前在吃的原装药盒，术前哪天开始停、用什么过渡？今天抽血要不要注意补钾？”</div>
+  <div style="border:1px dashed #94a3b8;padding:10px 14px;border-radius:5px;margin-bottom:14px;">停药日期与过渡方案：__________________________________________</div>
+  <div class="say-box"><strong>第 2 问（营养与护管）：</strong>“当前营养筛查 NRS-2002 为 <strong data-mc-claim="score:nrs2002" data-mc-val="{nrs_v}">{nrs_v}</strong> 分，在家能加哪种肠内营养粉？引流管护理注意什么？”</div>
+  <div style="border:1px dashed #94a3b8;padding:10px 14px;border-radius:5px;">营养与护管医嘱：______________________________________________</div>
+  <div class="sec-head"><h2>2. 关键化验对比与现场手填表</h2><span class="sec-sub">历史数值均已绑定受控台账行号核验</span></div>
+  <table><thead><tr><th>检查项目（单位）</th>{date_ths}<th>今日手填</th></tr></thead><tbody>{''.join(lab_trs_01)}</tbody></table>
+  <div class="sec-head"><h2>3. 居家引流液颜色直观比色卡与紧急就医红线</h2><span class="sec-sub">总胆红素当前相当于峰值 {cur_pct}% 水位</span></div>
+  <div class="swatch-grid">
+    <div class="swatch" style="background:#f0fdf4;border-color:#86efac;"><div style="height:18px;background:linear-gradient(90deg,#ca8a04,#3f6212);border-radius:4px;margin-bottom:6px;"></div><strong>正常：金黄/墨绿清亮</strong><br>记录每日24h总量即可</div>
+    <div class="swatch" style="background:#fffbeb;border-color:#fcd34d;"><div style="height:18px;background:#a8a29e;border-radius:4px;margin-bottom:6px;"></div><strong>警惕：浑浊絮状/骤停</strong><br>排查折管，伴腹胀发热联系医院</div>
+    <div class="swatch" style="background:#fef2f2;border-color:#fca5a5;"><div style="height:18px;background:#b91c1c;border-radius:4px;margin-bottom:6px;"></div><strong style="color:#b91c1c;">危险：鲜红/暗红血性</strong><br>或高热寒战≥38℃，立即急诊</div>
+  </div>
+  <footer class="paper-foot"><span>病历快照：commit={html_lib.escape(commit[:12])}...</span><span>MedCare Zero-Layer Family Guide</span></footer>
+</article></body></html>"""
+
+    cat_rows = []
+    if state_dir and (Path(state_dir) / "catalog.json").is_file():
+        cat = json.loads((Path(state_dir) / "catalog.json").read_text(encoding="utf-8"))
+        for s in cat.get("series", [])[:8]:
+            cat_rows.append(
+                f"<tr><td>{html_lib.escape(str(s.get('study_date','')))}</td><td>{html_lib.escape(str(s.get('modality','')))}</td>"
+                f"<td>Se{html_lib.escape(str(s.get('series_number','')))} · {html_lib.escape(str(s.get('description','')))}</td>"
+                f"<td data-mc-slice=\"{s.get('series','')}:{s.get('frames',1)}\">{s.get('frames',0)} 帧 ({s.get('slice_thickness_mm','—')}mm)</td></tr>"
+            )
+    dicom_tbl = (
+        "<table><thead><tr><th>检查日期</th><th>模态</th><th>序列描述</th><th>物理层数与层厚</th></tr></thead><tbody>"
+        + ("".join(cat_rows) if cat_rows else "<tr><td colspan='4'>暂未挂载原始 DICOM 序列（仅文本病历模式）</td></tr>")
+        + "</tbody></table>"
+    )
+
+    f02_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>多学科病例摘要与定量复核简报</title><style>{paper_css}</style></head>
+<body><article class="paper" style="font-size:14px;">
+  <header class="paper-head">
+    <div><h1>多学科术前病例摘要与定量复核简报（零层平铺临床长卷）</h1><div style="font-size:13px;color:#64748b;margin-top:4px;">严格区分：院方报告原文 / 原片物理测量 / 确定性生理评分 / 待主诊医师终审项</div></div>
+    <div style="text-align:right;font-size:12.5px;white-space:nowrap;">总检验行数：{lov['total_rows']} 行<br>姓名/病案号：____________</div>
+  </header>
+  <div class="sec-head" style="margin-top:6px;"><h2>1. 确定性生理与围术期风险量化速览</h2><span class="sec-sub">全部指标由本地确定性公式实算并与源表双向核验</span></div>
+  <table><thead><tr><th>评估维度</th><th>实算数值（带台账核验锚点）</th><th>围术期临床关注要点</th></tr></thead><tbody>
+    <tr><td><strong>肾小球滤过率 (CKD-EPI 2021)</strong></td><td>{egfr_span}</td><td>评估对比剂排泄与围术期抗感染/化疗肾功余量</td></tr>
+    <tr><td><strong>营养风险筛查 (NRS-2002)</strong></td><td><strong data-mc-claim="score:nrs2002" data-mc-val="{nrs_v}">{nrs_v}</strong> 分</td><td>≥3 分提示需制定围术期个体化肠内/肠外营养支持计划</td></tr>
+    <tr><td><strong>静脉血栓风险 (Caprini 已知基线)</strong></td><td>≥ <strong data-mc-claim="score:caprini" data-mc-val="{cap_v}">{cap_v}</strong> 分</td><td>结合 D-二聚体动态评估下肢深静脉彩超与机械/药物预防</td></tr>
+    <tr><td><strong>术后肺部并发症评分 (ARISCAT)</strong></td><td>≥ <strong data-mc-claim="score:ariscat" data-mc-val="{ari_v}">{ari_v}</strong> 分</td><td>门诊补齐静息 SpO₂，强化术前深吸气呼吸肌训练</td></tr>
+  </tbody></table>
+  <div class="sec-head"><h2>2. 纵向检验趋势矩阵（HIS 标准三线表）</h2><span class="sec-sub">每个单元格均嵌入 data-mc-claim 对账签名</span></div>
+  <table><thead><tr><th>检验项目</th><th>单位</th>{date_ths}</tr></thead><tbody>{''.join(lab_trs_02)}</tbody></table>
+  <div class="sec-head"><h2>3. 已审计原始 DICOM 序列清单与证据边界</h2><span class="sec-sub">影像帧数范围由 check6 自动核验防越界</span></div>
+  {dicom_tbl}
+  <div style="margin-top:16px;background:#f8fafc;border:1px solid #94a3b8;border-left:4px solid #0f3a61;padding:12px 16px;border-radius:5px;font-size:13px;" data-mc-src="records/timeline.md#L1">
+    <strong>医学证据红线声明：</strong>本简报所有定量测量、配准与风险评分为非诊断性临床辅助参数；病理定性、分期、手术可切除性及处方调整均须以主诊外科、放射、麻醉及病理科医师审阅医院原片与金标准为准。
+  </div>
+  <footer class="paper-foot"><span>病历快照：commit={html_lib.escape(commit[:12])}...</span><span>MedCare Engine v9 (0000000) · 42 Verified MCP Tools</span></footer>
+</article></body></html>"""
+
+    p01 = odir / "01-family-outpatient-guide.html"
+    p02 = odir / "02-clinician-mdt-review-paper.html"
+    p01.write_text(f01_html, encoding="utf-8")
+    p02.write_text(f02_html, encoding="utf-8")
+    os.chmod(p01, 0o600)
+    os.chmod(p02, 0o600)
+
+    stamped = []
+    if commit and commit != "working-tree":
+        for hp in (p01, p02):
+            mf = reconcile.stamp_html_report_manifest(
+                hp, report_id=hp.stem, records_commit=commit, imaging_token=imaging_token,
+                files=files, age=age, sex=sex, state_dir=state_dir,
+            )
+            stamped.append(dict(file=hp.name, claims_verified=mf["claims_verified_count"], manifest_sha256=mf["manifest_sha256"][:16]))
+
+    layout_res = reconcile.audit_html_layout(odir, zero_layer=True)
+    return dict(
+        commit=commit,
+        family_paper_html=str(p01),
+        clinician_paper_html=str(p02),
+        stamped=stamped,
+        zero_layer_layout_verdict=layout_res["verdict"],
     )

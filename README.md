@@ -45,6 +45,10 @@ bash scripts/setup.sh && ./bin/medcare demo
 #    • DICOM CDs or .dcm folders        -->  ~/medcare-cases/case-01/raw/<StudyName>/
 #    • Reviewed timeline & lab CSVs     -->  ~/medcare-cases/case-01/records/ & imaging/
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude
+
+# 4. (Optional) Auto-generate Zero-Layer Family & Clinician HTML Papers and run full Six-Principles + Claim Verification:
+./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
+./bin/medcare verify-all ~/medcare-cases/case-01 --reports-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ```
 
 `medcare up` automatically extracts offline `inbox/` drafts, detects standard `DICOMDIR` CDs vs. exported `.dcm` folders, builds de-identified 3D spatial indexes, installs 3 built-in Agent Skills (`medcare-onboarding`, `clinical-review`, `medical-report-typesetting`), and probes all 36 (or 42) MCP tools.

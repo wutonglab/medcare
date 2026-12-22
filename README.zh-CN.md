@@ -45,6 +45,10 @@ bash scripts/setup.sh && ./bin/medcare demo
 #    • 医院光盘或云胶片 .dcm 文件夹   -->  ~/medcare-cases/case-01/raw/<检查名称>/
 #    • 核对后的时间轴与结构化 CSV     -->  ~/medcare-cases/case-01/records/ 与 imaging/
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude
+
+# 4. （可选）一键生成零层平铺《家属门诊指南》与《外科MDT简报》，并执行六原则 + 表内数值溯源全栈对账：
+./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
+./bin/medcare verify-all ~/medcare-cases/case-01 --reports-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ```
 
 ---

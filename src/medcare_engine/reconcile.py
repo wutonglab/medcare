@@ -13,7 +13,7 @@ from .viewer import ENGINE_ROOT
 
 MANIFEST_SCHEMA = "medcare-reconcile-chain.v1"
 _MANIFEST_TAG_RE = re.compile(
-    r'<script\s+type="application/json"\s+id="medcare-reconcile-manifest">\s*([\s\S]*?)\s*</script>',
+    r'<script\s+type="application/json"\s+id="medcare-reconcile-manifest">\s*([\s\S]*?)\s*</script>\r?\n?',
     re.IGNORECASE,
 )
 _LAN_IP_RE = re.compile(r"(?<!\d)(?:172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?!\d)")
@@ -42,6 +42,139 @@ def compute_manifest_hash(payload: dict) -> str:
     return _sha256_bytes(canon)
 
 
+def _strip_manifest_block(txt: str) -> str:
+    return _MANIFEST_TAG_RE.sub("", txt)
+
+
+def build_ground_truth_ledger(
+    files: dict,
+    commit: str,
+    age: float | None = None,
+    sex: str = "",
+    state_dir: str | Path | None = None,
+) -> dict:
+    """Build an authoritative claim-verification ledger from published patient files & audited DICOM state."""
+    from . import periop
+
+    metrics: dict[str, dict] = {}
+    rows = clinical.load_all_labs(files)
+    for r in rows:
+        c = r["canonical"]
+        v = r["harmonized_value"] if r["harmonized_value"] is not None else r["value"]
+        if not c or v is None:
+            continue
+        rec = dict(value=float(v), raw_value=float(r["value"]), unit=r["unit"], source=r["record"], review=r["review"])
+        metrics[f"lab:{c}:{r['date']}"] = dict(value=float(r["value"]), harmonized=float(v), source=r["record"])
+        metrics[f"lab_latest:{c}"] = rec
+        pk = f"lab_peak:{c}"
+        if pk not in metrics or float(r["value"]) >= metrics[pk]["value"]:
+            metrics[pk] = dict(value=float(r["value"]), harmonized=float(v), source=r["record"])
+
+    cov = clinical.clinical_overview(files, commit, age=age, sex=sex)
+    prc = periop.perioperative_risk_card(files, commit, age=age, sex=sex)
+    renal = cov["calculators"].get("renal_and_dosing") or {}
+    if renal.get("ckd_epi_2021_egfr_ml_min_173m2") is not None:
+        metrics["score:egfr"] = dict(value=float(renal["ckd_epi_2021_egfr_ml_min_173m2"]), source="clinical_overview.ckd_epi_2021")
+    albi = (cov["calculators"].get("albi_liver_reserve") or {}).get("latest") or {}
+    if albi.get("albi_score") is not None:
+        metrics["score:albi"] = dict(value=float(albi["albi_score"]), source="clinical_overview.albi")
+    imm = (cov["calculators"].get("nutrition_and_inflammation") or {}).get("latest") or {}
+    if imm.get("pni") is not None:
+        metrics["score:pni"] = dict(value=float(imm["pni"]), source="clinical_overview.pni")
+    if prc.get("nrs2002_and_espen_nutrition", {}).get("nrs2002_score") is not None:
+        metrics["score:nrs2002"] = dict(value=float(prc["nrs2002_and_espen_nutrition"]["nrs2002_score"]), source="perioperative_risk_card.nrs2002")
+    if prc.get("caprini_vte_risk", {}).get("score") is not None:
+        metrics["score:caprini"] = dict(value=float(prc["caprini_vte_risk"]["score"]), source="perioperative_risk_card.caprini")
+    if prc.get("ariscat_pulmonary_risk", {}).get("score") is not None:
+        metrics["score:ariscat"] = dict(value=float(prc["ariscat_pulmonary_risk"]["score"]), source="perioperative_risk_card.ariscat")
+    if prc.get("rcri_cardiac_risk", {}).get("score") is not None:
+        metrics["score:rcri"] = dict(value=float(prc["rcri_cardiac_risk"]["score"]), source="perioperative_risk_card.rcri")
+
+    file_lines = {fp: len(content.splitlines()) for fp, content in files.items()}
+    dicom_series: dict[str, int] = {}
+    if state_dir:
+        cat_f = Path(state_dir) / "catalog.json"
+        try:
+            cat = json.loads(_read_bytes_cli(cat_f).decode("utf-8"))
+            for s in (cat.get("catalog") or cat.get("series") or []):
+                fc = int(s.get("frames", 0))
+                sid = str(s.get("series", ""))
+                if sid:
+                    dicom_series[sid] = max(dicom_series.get(sid, 0), fc)
+                k2 = f"{s.get('study_date','')}:{s.get('series_number','')}"
+                dicom_series[k2] = max(dicom_series.get(k2, 0), fc)
+        except Exception:
+            pass
+
+    return dict(metrics=metrics, file_lines=file_lines, dicom_series=dicom_series)
+
+
+_TAG_ATTR_RE = re.compile(r"<[a-zA-Z0-9]+\b[^>]*\bdata-mc-(?:claim|src|slice)\s*=\s*['\"][^>]*>", re.IGNORECASE)
+_KV_RE = re.compile(r"\b(data-mc-[a-z0-9_-]+)\s*=\s*['\"]([^'\"]*)['\"]", re.IGNORECASE)
+
+
+def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list[dict], list[str]]:
+    """Verify every `data-mc-claim`, `data-mc-src`, and `data-mc-slice` anchor in HTML against ground truth."""
+    verified, violations = [], []
+    metrics = ledger["metrics"]
+    file_lines = ledger["file_lines"]
+    dicom_series = ledger["dicom_series"]
+
+    for tag in _TAG_ATTR_RE.findall(html_txt):
+        attrs = {k.lower(): v.strip() for k, v in _KV_RE.findall(tag)}
+        src = attrs.get("data-mc-src", "")
+        if src:
+            fp, _, loc = src.partition("#")
+            if fp not in file_lines:
+                violations.append(f"broken source file reference '{src}' (not in snapshot)")
+            elif loc:
+                nums = [int(n) for n in re.findall(r"\d+", loc)]
+                max_ln = file_lines[fp]
+                if nums and (min(nums) < 1 or max(nums) > max_ln):
+                    violations.append(f"out-of-range source line '{src}' (valid 1..{max_ln})")
+
+        slc = attrs.get("data-mc-slice", "")
+        if slc and dicom_series:
+            # Format: <study_date>:<series_num>:<frame> or <series_id>:<frame>
+            parts = slc.split(":")
+            if len(parts) == 3:
+                skey, fnum = f"{parts[0]}:{parts[1]}", int(parts[2])
+            elif len(parts) == 2:
+                skey, fnum = parts[0], int(parts[1])
+            else:
+                skey, fnum = "", 0
+            if skey not in dicom_series:
+                violations.append(f"unknown DICOM series reference '{slc}'")
+            elif not (1 <= fnum <= dicom_series[skey]):
+                violations.append(f"out-of-bounds DICOM slice '{slc}' (series has 1..{dicom_series[skey]} frames)")
+
+        ckey = attrs.get("data-mc-claim", "")
+        if ckey:
+            if ckey not in metrics:
+                violations.append(f"unbacked claim key '{ckey}' not found in ground-truth ledger")
+                continue
+            raw_v = attrs.get("data-mc-val", "")
+            try:
+                claimed_v = float(raw_v)
+            except ValueError:
+                violations.append(f"claim '{ckey}' has non-numeric data-mc-val='{raw_v}'")
+                continue
+            tol = float(attrs.get("data-mc-tol", "0.15"))
+            truth = metrics[ckey]
+            candidates = [truth["value"]]
+            if "harmonized" in truth:
+                candidates.append(truth["harmonized"])
+            diff = min(abs(claimed_v - tv) for tv in candidates)
+            if diff > tol:
+                violations.append(
+                    f"claim mismatch on '{ckey}': HTML shows {claimed_v} vs ledger {truth['value']} ({truth['source']}, diff={diff:.3f} > tol={tol})"
+                )
+            else:
+                verified.append(dict(claim=ckey, value=claimed_v, truth=truth["value"], source=src or truth["source"]))
+
+    return verified, violations
+
+
 def stamp_html_report_manifest(
     html_path: str | Path,
     report_id: str,
@@ -50,8 +183,12 @@ def stamp_html_report_manifest(
     engine_head: str = "",
     core_tools_count: int | None = None,
     total_tools_count: int | None = None,
+    files: dict | None = None,
+    age: float | None = None,
+    sex: str = "",
+    state_dir: str | Path | None = None,
 ) -> dict:
-    """Embed or refresh a cryptographic `medcare-reconcile-chain.v1` JSON manifest inside an HTML report."""
+    """Embed or refresh a cryptographic `medcare-reconcile-chain.v1` JSON manifest (with body_sha256 & claim verification)."""
     if not records_commit or records_commit == "working-tree":
         raise ValueError("check6 forbids stamping reports with uncommitted 'working-tree' records")
     p = Path(html_path).resolve(strict=True)
@@ -66,6 +203,17 @@ def stamp_html_report_manifest(
     txt = re.sub(r"MedCare Engine v\d+\s*\([0-9a-f]{7,12}\)\s*·\s*\d+\s*Verified MCP Tools",
                  f"MedCare Engine v9 ({e_head[:7]}) · {t_cnt} Verified MCP Tools", txt)
 
+    claims_cnt = 0
+    if files is not None:
+        ledger = build_ground_truth_ledger(files, records_commit, age=age, sex=sex, state_dir=state_dir)
+        ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger)
+        if claim_errs:
+            raise ValueError(f"{p.name} failed ground-truth claim reconciliation before stamping: {claim_errs}")
+        claims_cnt = len(ver_claims)
+
+    clean_body = _strip_manifest_block(txt)
+    body_sha = _sha256_bytes(clean_body.encode("utf-8"))
+
     manifest = dict(
         schema=MANIFEST_SCHEMA,
         report_id=report_id,
@@ -74,19 +222,19 @@ def stamp_html_report_manifest(
         engine_head=e_head,
         core_tools_count=c_cnt,
         total_tools_count=t_cnt,
+        body_sha256=body_sha,
+        claims_verified_count=claims_cnt,
         stamped_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     manifest["manifest_sha256"] = compute_manifest_hash(manifest)
     block = f'<script type="application/json" id="medcare-reconcile-manifest">\n{json.dumps(manifest, ensure_ascii=False, indent=2)}\n</script>'
 
-    if _MANIFEST_TAG_RE.search(txt):
-        txt = _MANIFEST_TAG_RE.sub(lambda _m: block, txt, count=1)
-    elif "</body>" in txt:
-        txt = txt.replace("</body>", f"{block}\n</body>", 1)
+    if "</body>" in clean_body:
+        out_txt = clean_body.replace("</body>", f"{block}\n</body>", 1)
     else:
-        txt = txt + "\n" + block + "\n"
+        out_txt = clean_body + "\n" + block + "\n"
 
-    p.write_text(txt, encoding="utf-8")
+    p.write_text(out_txt, encoding="utf-8")
     return manifest
 
 
@@ -653,6 +801,10 @@ def check6_report_manifests(
     expected_commit: str,
     expected_token: str = "",
     expected_engine_head: str = "",
+    files: dict | None = None,
+    age: float | None = None,
+    sex: str = "",
+    state_dir: str | Path | None = None,
 ) -> dict:
     violations = []
     rdir = Path(reports_dir).resolve()
@@ -662,7 +814,10 @@ def check6_report_manifests(
     if not html_files:
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=[f"no .html deliverables in {rdir}"])
 
+    ledger = build_ground_truth_ledger(files, expected_commit, age=age, sex=sex, state_dir=state_dir) if files is not None else None
+
     verified = []
+    total_claims_verified = 0
     for hp in html_files:
         txt = hp.read_text(encoding="utf-8")
         m = _MANIFEST_TAG_RE.search(txt)
@@ -679,6 +834,10 @@ def check6_report_manifests(
         expect_sig = compute_manifest_hash(mf)
         if mf.get("manifest_sha256") != expect_sig:
             violations.append(f"{hp.name}: manifest_sha256 cryptographic signature mismatch!")
+        if mf.get("body_sha256"):
+            actual_body_sha = _sha256_bytes(_strip_manifest_block(txt).encode("utf-8"))
+            if actual_body_sha != mf["body_sha256"]:
+                violations.append(f"{hp.name}: HTML body tampered after stamping (body_sha256 mismatch)!")
         rc = mf.get("records_commit", "")
         if not rc or rc == "working-tree":
             violations.append(f"{hp.name}: forbidden uncommitted 'working-tree' anchor")
@@ -688,12 +847,28 @@ def check6_report_manifests(
             violations.append(f"{hp.name}: stale imaging_token ({mf.get('imaging_token')[:12]} != {expected_token[:12]})")
         if expected_engine_head and mf.get("engine_head") != expected_engine_head:
             violations.append(f"{hp.name}: stale engine_head ({mf.get('engine_head')[:8]} != {expected_engine_head[:8]})")
-        verified.append(dict(file=hp.name, report_id=mf.get("report_id"), records_commit=rc[:12], manifest_sha256=mf.get("manifest_sha256", "")[:16]))
+
+        claims_cnt = mf.get("claims_verified_count", 0)
+        if ledger is not None:
+            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger)
+            for ce in claim_errs:
+                violations.append(f"{hp.name}: {ce}")
+            claims_cnt = len(ver_claims)
+            total_claims_verified += claims_cnt
+
+        verified.append(dict(
+            file=hp.name,
+            report_id=mf.get("report_id"),
+            records_commit=rc[:12],
+            claims_verified=claims_cnt,
+            manifest_sha256=mf.get("manifest_sha256", "")[:16],
+        ))
 
     return dict(
         principle="check6_report_manifests (账表相符)",
         verdict="PASS" if not violations else "FAIL",
         reports_checked=len(html_files),
+        total_claims_verified=total_claims_verified,
         verified_reports=verified,
         violations=violations,
     )
@@ -720,7 +895,10 @@ def run_all_six_checks(
     c5 = check5_empirical_ground_truth(files, commit, state_dir=state_dir, token=token, age=age, sex=sex)
     checks = [c1, c2, c3, c4, c5]
     if reports_dir:
-        c6 = check6_report_manifests(reports_dir, expected_commit=commit, expected_token=token, expected_engine_head=engine_git_head())
+        c6 = check6_report_manifests(
+            reports_dir, expected_commit=commit, expected_token=token,
+            expected_engine_head=engine_git_head(), files=files, age=age, sex=sex, state_dir=state_dir,
+        )
         checks.append(c6)
     overall_pass = all(c["verdict"] == "PASS" for c in checks)
     summary_payload = dict(

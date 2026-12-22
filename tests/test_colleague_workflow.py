@@ -167,6 +167,38 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertEqual(merge_res["skipped_exact_duplicates"], 1)
             self.assertEqual(merge_res["total_rows"], 4)
 
+            # 5c. Build Zero-Layer Paper templates (`build-papers`) & test `check6` body tamper + claim mismatch interception
+            cli.cmd_prepare(cli.argparse.Namespace(
+                patient_dir=str(pdir), dicom_dir="", state_dir="", records_out="",
+                allow_folder_dicom=True, strict_git=False, repo=""
+            ))
+            from medcare_engine import family, ward
+            snap_commit, snap_files = ward._load_case_files(pdir)
+            rdir = base / "paper-reports"
+            bp = family.build_zero_layer_papers(
+                snap_files, snap_commit, rdir, age=70.0, sex="F", state_dir=pdir / "state"
+            )
+            self.assertEqual(bp["zero_layer_layout_verdict"], "PASS")
+            c6_ok = reconcile.check6_report_manifests(
+                rdir, expected_commit=snap_commit, expected_engine_head=reconcile.engine_git_head(),
+                files=snap_files, age=70.0, sex="F", state_dir=pdir / "state",
+            )
+            self.assertEqual(c6_ok["verdict"], "PASS")
+            self.assertGreaterEqual(c6_ok["total_claims_verified"], 8)
+
+            # Tamper 1 digit in clinician paper -> check6 catches BOTH body_sha256 tamper & ledger claim mismatch!
+            p02_path = Path(bp["clinician_paper_html"])
+            orig_p02 = p02_path.read_text(encoding="utf-8")
+            p02_path.write_text(orig_p02.replace('data-mc-val="142.5"', 'data-mc-val="999.9"', 1), encoding="utf-8")
+            c6_tamper = reconcile.check6_report_manifests(
+                rdir, expected_commit=snap_commit, expected_engine_head=reconcile.engine_git_head(),
+                files=snap_files, age=70.0, sex="F", state_dir=pdir / "state",
+            )
+            self.assertEqual(c6_tamper["verdict"], "FAIL")
+            self.assertTrue(any("body_sha256" in v for v in c6_tamper["violations"]))
+            self.assertTrue(any("claim mismatch" in v for v in c6_tamper["violations"]))
+            p02_path.write_text(orig_p02, encoding="utf-8")
+
             # 6. Verify Codex TOML config generation
             toml_str = site_config.to_codex_toml(site_config.local_client(pdir))
             self.assertIn("[mcp_servers.medcare]", toml_str)

@@ -439,14 +439,39 @@ def main(argv=None):
     s_rec.add_argument("--age", type=float, default=None)
     s_rec.add_argument("--sex", default="")
 
-    s_rnd = sub.add_parser("render-reports", help="Deterministically rebuild/stamp HTML reports with immutable commit & SHA-256 manifest (check6)")
+    s_rnd = sub.add_parser("render-reports", help="Deterministically rebuild/stamp HTML reports with immutable commit, body_sha256 & claim reconciliation (check6)")
     s_rnd.add_argument("patient_dir")
     s_rnd.add_argument("--reports-dir", required=True)
     s_rnd.add_argument("--records-json", default="")
+    s_rnd.add_argument("--state-dir", default="")
     s_rnd.add_argument("--imaging-token", default="not_applicable")
     s_rnd.add_argument("--rebuild-mdt-file", default="")
     s_rnd.add_argument("--age", type=float, default=None)
     s_rnd.add_argument("--sex", default="")
+
+    s_bpr = sub.add_parser("build-papers", help="Generate Zero-Layer Flat Academic Paper reports (01 Family Guide + 02 Clinician MDT Brief) with provenance bindings")
+    s_bpr.add_argument("patient_dir")
+    s_bpr.add_argument("--out-dir", required=True)
+    s_bpr.add_argument("--records-json", default="")
+    s_bpr.add_argument("--state-dir", default="")
+    s_bpr.add_argument("--imaging-token", default="not_applicable")
+    s_bpr.add_argument("--clinic-date", default="")
+    s_bpr.add_argument("--age", type=float, default=None)
+    s_bpr.add_argument("--sex", default="")
+
+    s_val = sub.add_parser("verify-all", help="Programmatic full-stack gate: Six-Principles (check1..check6 claim/body audit) + Zero-Layer HTML layout audit")
+    s_val.add_argument("patient_dir")
+    s_val.add_argument("--reports-dir", required=True)
+    s_val.add_argument("--records-json", default="")
+    s_val.add_argument("--state-dir", default="")
+    s_val.add_argument("--imaging-token", default="")
+    s_val.add_argument("--install-dest", default="")
+    s_val.add_argument("--vm-config", default="")
+    s_val.add_argument("--bot-soul", default="")
+    s_val.add_argument("--plugins", default="")
+    s_val.add_argument("--browser-cjk", action="store_true")
+    s_val.add_argument("--age", type=float, default=None)
+    s_val.add_argument("--sex", default="")
 
     s_chk = sub.add_parser("check-layout", help="Audit HTML reports for Zero-Layer Paper rules, SVG/CSS defects & real-CJK layout compliance")
     s_chk.add_argument("target_path", help="Single .html file or directory of .html deliverables")
@@ -598,7 +623,11 @@ def main(argv=None):
         elif args.target == "check5":
             res = reconcile.check5_empirical_ground_truth(files, commit, state_dir=st_dir or None, token=args.imaging_token, age=args.age, sex=args.sex)
         elif args.target == "check6":
-            res = reconcile.check6_report_manifests(args.reports_dir, expected_commit=commit, expected_token=args.imaging_token, expected_engine_head=reconcile.engine_git_head())
+            res = reconcile.check6_report_manifests(
+                args.reports_dir, expected_commit=commit, expected_token=args.imaging_token,
+                expected_engine_head=reconcile.engine_git_head(), files=files or None,
+                age=args.age, sex=args.sex, state_dir=st_dir or None,
+            )
         else:
             res = reconcile.run_all_six_checks(
                 files, commit, state_dir=st_dir or None, token=args.imaging_token,
@@ -616,11 +645,12 @@ def main(argv=None):
         pdir = Path(args.patient_dir).resolve(strict=True)
         if args.records_json:
             d = json.loads(reconcile._read_bytes_cli(Path(args.records_json)).decode("utf-8"))
-            commit = d["commit"]
+            commit, files = d["commit"], d["files"]
         else:
-            commit, _ = ward._load_case_files(pdir)
+            commit, files = ward._load_case_files(pdir)
         if not commit or commit == "working-tree":
             raise ValueError("render-reports requires an immutable commit (run prepare or git commit/refresh first)")
+        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else "")
         rdir = Path(args.reports_dir).resolve(strict=True)
         if args.rebuild_mdt_file:
             ward.build_mdt_deck_html(
@@ -634,12 +664,56 @@ def main(argv=None):
             mf = reconcile.stamp_html_report_manifest(
                 hp, report_id=hp.stem, records_commit=commit,
                 imaging_token=args.imaging_token, engine_head=e_head,
+                files=files, age=args.age, sex=args.sex, state_dir=st_dir or None,
             )
-            stamped.append({"file": hp.name, "manifest_sha256": mf["manifest_sha256"][:16]})
-        c6 = reconcile.check6_report_manifests(rdir, expected_commit=commit, expected_token="" if args.imaging_token == "not_applicable" else args.imaging_token, expected_engine_head=e_head)
+            stamped.append({"file": hp.name, "claims_verified": mf["claims_verified_count"], "manifest_sha256": mf["manifest_sha256"][:16]})
+        c6 = reconcile.check6_report_manifests(
+            rdir, expected_commit=commit,
+            expected_token="" if args.imaging_token == "not_applicable" else args.imaging_token,
+            expected_engine_head=e_head, files=files, age=args.age, sex=args.sex, state_dir=st_dir or None,
+        )
         if c6["verdict"] != "PASS":
             raise RuntimeError(f"check6 verification failed after stamping: {c6['violations']}")
         res = {"records_commit": commit, "engine_head": e_head, "stamped_reports": stamped, "check6_verdict": c6["verdict"]}
+    elif args.cmd == "build-papers":
+        from . import family, ward
+        pdir = Path(args.patient_dir).resolve(strict=True)
+        commit, files = ward._load_case_files(pdir, records_json=args.records_json)
+        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else "")
+        res = family.build_zero_layer_papers(
+            files, commit, args.out_dir, age=args.age, sex=args.sex,
+            imaging_token=args.imaging_token, clinic_date=args.clinic_date, state_dir=st_dir or None,
+        )
+    elif args.cmd == "verify-all":
+        from . import reconcile, ward
+        pdir = Path(args.patient_dir).resolve(strict=True)
+        commit, files = ward._load_case_files(pdir, records_json=args.records_json)
+        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else "")
+        en_plugins = [x.strip() for x in args.plugins.split(",") if x.strip()] if args.plugins else None
+        rdir = Path(args.reports_dir).resolve(strict=True)
+        six = reconcile.run_all_six_checks(
+            files, commit, state_dir=st_dir or None, token=args.imaging_token,
+            patient_dir=str(pdir), install_dest=args.install_dest or None,
+            vm_config=args.vm_config or None, bot_soul=args.bot_soul or None,
+            reports_dir=str(rdir), enabled_plugins=en_plugins, age=args.age, sex=args.sex,
+        )
+        paper_files = [hp for hp in sorted(rdir.glob("*.html")) if 'class="paper"' in hp.read_text(encoding="utf-8")]
+        lay_violations = []
+        for pf in paper_files:
+            la = reconcile.audit_html_layout(pf, browser_cjk=args.browser_cjk, zero_layer=True)
+            lay_violations.extend(la["violations"])
+        all_lay = reconcile.audit_html_layout(rdir, browser_cjk=False, zero_layer=False)
+        lay_violations.extend(all_lay["violations"])
+        ok = (six["overall_verdict"] == "PASS") and (not lay_violations)
+        res = {
+            "overall_verdict": "PASS" if ok else "FAIL",
+            "reconcile_six": six,
+            "zero_layer_papers_checked": len(paper_files),
+            "layout_violations": lay_violations,
+        }
+        if not ok:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            sys.exit(1)
     elif args.cmd == "check-layout":
         from . import reconcile
         res = reconcile.audit_html_layout(

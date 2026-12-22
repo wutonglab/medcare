@@ -48,3 +48,8 @@ jobs:
           PYTHONPATH=src python -m medcare_engine.cli reconcile check2
           PYTHONPATH=src python -m medcare_engine.cli reconcile check3
           PYTHONPATH=src python -m medcare_engine.cli reconcile check4
+          TMP_CASE=$(mktemp -d)
+          PYTHONPATH=src python -m medcare_engine.cli up "$TMP_CASE/c1" --agent none
+          PYTHONPATH=src python -m medcare_engine.cli build-papers "$TMP_CASE/c1" --out-dir "$TMP_CASE/reports" --age 70 --sex F
+          PYTHONPATH=src python -m medcare_engine.cli verify-all "$TMP_CASE/c1" --reports-dir "$TMP_CASE/reports" --age 70 --sex F
+          rm -rf "$TMP_CASE"
