@@ -80,8 +80,9 @@ def build_ground_truth_ledger(
         metrics["score:albi"] = dict(value=float(albi["albi_score"]), source="clinical_overview.albi")
     ni = cov["calculators"].get("nutrition_and_inflammation") or {}
     imm = ni.get("latest") or ((ni.get("trajectory") or [{}])[-1])
-    if imm.get("pni") is not None:
-        metrics["score:pni"] = dict(value=float(imm["pni"]), source="clinical_overview.pni")
+    pni_val = imm.get("pni_onodera") if imm.get("pni_onodera") is not None else imm.get("pni")
+    if pni_val is not None:
+        metrics["score:pni"] = dict(value=float(pni_val), source="clinical_overview.pni_onodera")
     if prc.get("nrs2002_and_espen_nutrition", {}).get("nrs2002_score") is not None:
         metrics["score:nrs2002"] = dict(value=float(prc["nrs2002_and_espen_nutrition"]["nrs2002_score"]), source="perioperative_risk_card.nrs2002")
     if prc.get("caprini_vte_risk", {}).get("score") is not None:
