@@ -400,6 +400,16 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             reconcile.check4_deployment_parity(install_dest=dest_dir, vm_config=vm_cfg)["verdict"],
             "PASS",
         )
+        rec_beta = dest_dir / "profiles/case-beta/records.json"
+        saved_rec_beta = rec_beta.read_bytes()
+        rec_beta.unlink()
+        rec_beta.symlink_to(rec_beta)
+        try:
+            c4_loop = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir, vm_config=vm_cfg)
+            self.assertEqual(c4_loop["verdict"], "FAIL")
+        finally:
+            rec_beta.unlink()
+            rec_beta.write_bytes(saved_rec_beta)
         cfg_alpha_vm = self.base / "medcare_alpha_vm.json"
         cfg_alpha_vm.write_text(json.dumps({"source": "storage:/exp", "mount": str(mnt_dir), "profile": "case-alpha"}), encoding="utf-8")
         with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(cfg_alpha_vm)}, clear=False):

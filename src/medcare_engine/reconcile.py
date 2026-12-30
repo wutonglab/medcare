@@ -620,13 +620,14 @@ def check4_deployment_parity(
                 rel_root = "."
                 git_head = None
             if git_head is not None:
-                rec_path = ((dest / "profiles" / eff_prof / "records.json") if eff_prof else (dest / "records.json")).resolve(strict=False)
-                if served_prof != eff_prof or served_rec != rec_path:
-                    violations.append(
-                        f"launcher serve target ({served_prof!r} -> {served_rec}) disagrees with refreshed target ({eff_prof!r} -> {rec_path})"
-                    )
-                elif served_obj is not None:
-                    try:
+                raw_rec_path = (dest / "profiles" / eff_prof / "records.json") if eff_prof else (dest / "records.json")
+                try:
+                    rec_path = raw_rec_path.resolve(strict=False)
+                    if served_prof != eff_prof or served_rec != rec_path:
+                        violations.append(
+                            f"launcher serve target ({served_prof!r} -> {served_rec}) disagrees with refreshed target ({eff_prof!r} -> {rec_path})"
+                        )
+                    elif served_obj is not None:
                         prof_mod.verify_vm_snapshot_provenance(
                             served_obj,
                             dest,
@@ -639,8 +640,8 @@ def check4_deployment_parity(
                         )
                         if served_obj.get("commit") != git_head:
                             violations.append(f"published {rec_path} commit ({served_obj.get('commit')}) != patient Git HEAD ({git_head})")
-                    except Exception as exc:
-                        violations.append(f"unable to verify {rec_path} against patient Git HEAD: {exc}")
+                except (OSError, RuntimeError, Exception) as exc:
+                    violations.append(f"unable to verify {raw_rec_path} against patient Git HEAD: {exc}")
 
     # 3. Remote GPU Worker SHA-256 parity (when vm_config has gpu ssh enabled)
     if cfg_dict and "gpu" in (cfg_dict.get("plugins") or []):
