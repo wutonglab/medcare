@@ -53,12 +53,18 @@ def _split_iso_dt(iso_str: str) -> tuple[str, str]:
     return "", ""
 
 
-_STUDY_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-
-
 def _safe_study_name(name: str) -> str:
-    if not isinstance(name, str) or not _STUDY_NAME_RE.fullmatch(name) or ".." in name:
-        raise ValueError(f"invalid study_name {name!r}: must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$")
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or len(name) > 128
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        or Path(name).parts != (name,)
+    ):
+        raise ValueError(f"invalid study_name {name!r}: must be a single safe directory basename")
     return name
 
 

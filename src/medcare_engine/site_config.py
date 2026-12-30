@@ -4,6 +4,119 @@ from pathlib import Path
 from .viewer import ENGINE_ROOT
 
 
+_MCVIEW_READ_PY = (
+    "import os, stat, sys\n"
+    "p = sys.argv[1]\n"
+    "try:\n"
+    "    st = os.lstat(p)\n"
+    "except FileNotFoundError:\n"
+    "    sys.exit(40)\n"
+    "except PermissionError:\n"
+    "    sys.exit(43)\n"
+    "if stat.S_ISLNK(st.st_mode):\n"
+    "    sys.exit(41)\n"
+    "if not stat.S_ISREG(st.st_mode):\n"
+    "    sys.exit(42)\n"
+    "try:\n"
+    "    with open(p, 'rb') as f:\n"
+    "        sys.stdout.buffer.write(f.read())\n"
+    "except PermissionError:\n"
+    "    sys.exit(43)\n"
+)
+
+_MCVIEW_DIR_PY = (
+    "import os, stat, sys\n"
+    "p = sys.argv[1]\n"
+    "try:\n"
+    "    st = os.lstat(p)\n"
+    "except FileNotFoundError:\n"
+    "    sys.exit(40)\n"
+    "except PermissionError:\n"
+    "    sys.exit(43)\n"
+    "if stat.S_ISLNK(st.st_mode):\n"
+    "    sys.exit(41)\n"
+    "sys.exit(0 if stat.S_ISDIR(st.st_mode) else 42)\n"
+)
+
+
+def _system_python3() -> str:
+    return "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else "python3"
+
+
+def read_service_file(
+    path: str | Path,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> bytes | None:
+    p = Path(path)
+    need_sudo = False
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        if not allow_privilege_escalation:
+            raise
+        need_sudo = True
+    if not need_sudo:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink forbidden: {p}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"expected regular file: {p}")
+        try:
+            return p.read_bytes()
+        except PermissionError:
+            if not allow_privilege_escalation:
+                raise
+            need_sudo = True
+    cmd = [
+        "sudo", *([] if interactive_sudo else ["-n"]), "-u", "mcview", "--",
+        _system_python3(), "-I", "-c", _MCVIEW_READ_PY, str(p),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=15)
+    if proc.returncode == 0:
+        return proc.stdout
+    if proc.returncode == 40:
+        return None
+    if proc.returncode == 41:
+        raise ValueError(f"symlink forbidden: {p}")
+    if proc.returncode == 42:
+        raise ValueError(f"expected regular file: {p}")
+    raise PermissionError(f"unable to read protected file {p} via mcview service boundary: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+
+
+def service_dir_exists(
+    path: str | Path,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> bool:
+    p = Path(path)
+    try:
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink forbidden: {p}")
+        return stat.S_ISDIR(st.st_mode)
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        if not allow_privilege_escalation:
+            raise
+    cmd = [
+        "sudo", *([] if interactive_sudo else ["-n"]), "-u", "mcview", "--",
+        _system_python3(), "-I", "-c", _MCVIEW_DIR_PY, str(p),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=15)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode in (40, 42):
+        return False
+    if proc.returncode == 41:
+        raise ValueError(f"symlink forbidden: {p}")
+    raise PermissionError(f"unable to inspect protected directory {p} via mcview service boundary")
+
+
 def resolve_vm_config_path(
     install_dest: str | Path | None = None,
     vm_config: str | Path | None = None,
@@ -18,19 +131,22 @@ def resolve_vm_config_path(
     return Path(f"/etc/{inst_name}.json")
 
 
-def load_vm_config(vm_config: str | Path | None) -> dict | None:
+def load_vm_config(
+    vm_config: str | Path | None,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> dict | None:
     if vm_config is None or str(vm_config).strip() == "":
         return None
     p = Path(vm_config)
-    try:
-        st = p.lstat()
-    except FileNotFoundError:
+    raw = read_service_file(
+        p,
+        allow_privilege_escalation=allow_privilege_escalation,
+        interactive_sudo=interactive_sudo,
+    )
+    if raw is None:
         return None
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"symlink forbidden for VM config: {p}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"VM config must be a regular file: {p}")
-    raw = p.read_bytes()
     cfg = json.loads(raw.decode("utf-8"))
     if not isinstance(cfg, dict):
         raise ValueError(f"malformed VM config: {p}")

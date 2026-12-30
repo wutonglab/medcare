@@ -18,7 +18,7 @@ import sys
 from medcare_engine import profiles, site_config
 env_p = profiles.effective_selector(None, use_env=True)
 cfg_path = site_config.resolve_vm_config_path(sys.argv[1])
-cfg_p = profiles.read_vm_config_profile(cfg_path)
+cfg_p = profiles.read_vm_config_profile(cfg_path, allow_privilege_escalation=True, interactive_sudo=True)
 if env_p is not None and cfg_p is not None and env_p != cfg_p:
     sys.stderr.write(f"MEDCARE_PROFILE ({env_p}) disagrees with VM config profile ({cfg_p})\n")
     sys.exit(2)
@@ -44,7 +44,7 @@ dest_dir = Path(sys.argv[4])
 mf = profiles.load_manifest_from_git_tree(repo_root, pub["commit"], reject_untracked_disk_manifest=True)
 eff = pub.get("profile")
 prev_profs = {}
-old_rt = profiles._load_vm_routing_file(dest_dir)
+old_rt = profiles._load_vm_routing_file(dest_dir, allow_privilege_escalation=True, interactive_sudo=True)
 if old_rt and old_rt.get("mode") == "profile" and isinstance(old_rt.get("profiles"), dict):
     prev_profs = dict(old_rt["profiles"])
 if eff:
@@ -60,6 +60,8 @@ rt = {
 }
 if eff:
     rt["profiles"] = prev_profs
+else:
+    rt["commit"] = snap_data["commit"]
 Path(sys.argv[5]).write_text(json.dumps(rt) + "\n", encoding="utf-8")
 print(eff or "")
 ' "$PUB_JSON" "$PATIENT_DIR" "$tmp/records.json" "$DEST_DIR" "$tmp/active_profile.json")"

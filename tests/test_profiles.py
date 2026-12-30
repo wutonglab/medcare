@@ -94,6 +94,29 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertEqual(rnd["records_commit"], leg_sha)
         self.assertEqual(rnd["check6_verdict"], "PASS")
 
+        # Round-4 #3: Legacy import-dicomweb & import-nifti accept ordinary spaced basenames while blocking traversal
+        tmp_dcm = self.base / "tmp_study"
+        _write_ct_study(tmp_dcm)
+        dcm_bytes = next(tmp_dcm.glob("*.dcm")).read_bytes()
+        wado_leg = self.base / "wado_leg.bin"
+        wado_leg.write_bytes(b"--b1\r\nContent-Type: application/dicom\r\n\r\n" + dcm_bytes + b"\r\n--b1--\r\n")
+        nii_leg = self.base / "leg_vol.nii.gz"
+        sitk.WriteImage(sitk.GetImageFromArray(np.zeros((2, 8, 8), dtype=np.int16)), str(nii_leg))
+
+        dw_sp = self._run_cli([
+            "import-dicomweb", str(pdir), str(wado_leg),
+            "--content-type", 'multipart/related; type="application/dicom"; boundary=b1',
+            "--study-name", "CT 2026 Abdomen",
+        ])
+        self.assertEqual(dw_sp["instances_saved"], 1)
+        self.assertTrue((pdir / "raw/CT 2026 Abdomen/wado_00001.dcm").is_file())
+        ni_sp = self._run_cli(["import-nifti", str(pdir), str(nii_leg), "--study-name", "MR 2026 Liver"])
+        self.assertEqual(ni_sp["slices_written"], 2)
+        self.assertTrue((pdir / "raw/MR 2026 Liver/slice_0001.dcm").is_file())
+        for bad_study in ("", "   ", ".", "..", "../evil", "a/b", "a\\b", "bad\nname"):
+            with self.assertRaises(ValueError):
+                self._run_cli(["import-nifti", str(pdir), str(nii_leg), "--study-name", bad_study])
+
     def test_selector_precedence_foreign_snapshot_and_mdt_cross_patient_provenance(self):
         repo = self.base / "family_repo"
         cli.cmd_init(cli.argparse.Namespace(patient_dir=str(repo), orca_bot_dir="", server_name="medcare"))
@@ -338,15 +361,35 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertEqual(c4_fail["verdict"], "FAIL")
         (dest_dir / "active_profile.json").write_bytes(saved_rt)
 
-        # Round-3 #1a: check4 without --vm-config MUST honor MEDCARE_VM_CONFIG and fail closed on profile mismatch
         profiles.init_profile(repo, "case-alpha", name="CaseAlpha", root=".")
-        _git_init_and_commit(repo, "register alpha alongside beta")
+        sha_c2 = _git_init_and_commit(repo, "register alpha alongside beta")
         subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Round-4 #2: Interrupted refresh (records.json at sha_c2 while active_profile.json still at sha_beta) MUST fail BOTH MCP & check4
+        sync.publish_snapshot(repo, dest_dir / "profiles/case-beta/records.json", profile="case-beta")
+        srv_vm = server.build_mcp_server()
+        pf_vm = srv_vm._tool_manager._tools["patient_files"].fn
+        with patch.dict(os.environ, {
+            "MEDCARE_INSTALL_DEST": str(dest_dir),
+            "MEDCARE_VM_CONFIG": str(vm_cfg),
+            "MEDCARE_RECORDS": str(dest_dir / "profiles/case-beta/records.json"),
+        }, clear=False):
+            os.environ.pop("MEDCARE_PATIENT_DIR", None)
+            os.environ.pop("MEDCARE_PROFILE", None)
+            with self.assertRaises(ValueError):
+                pf_vm()
+        c4_interrupted = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir, vm_config=vm_cfg)
+        self.assertEqual(c4_interrupted["verdict"], "FAIL")
+
         ref_run2 = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
             env=env_ref, capture_output=True, text=True, check=True,
         )
         self.assertEqual(ref_run2.returncode, 0)
+        self.assertEqual(
+            reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir, vm_config=vm_cfg)["verdict"],
+            "PASS",
+        )
         cfg_alpha_vm = self.base / "medcare_alpha_vm.json"
         cfg_alpha_vm.write_text(json.dumps({"source": "storage:/exp", "mount": str(mnt_dir), "profile": "case-alpha"}), encoding="utf-8")
         with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(cfg_alpha_vm)}, clear=False):
@@ -354,30 +397,127 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             c4_env_mismatch = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir)
             self.assertEqual(c4_env_mismatch["verdict"], "FAIL")
 
-        # Round-3 #1b: Unreadable VM config MUST fail closed across load_vm_config, refresh.sh, serve.sh, and check4
+        # Round-4 #1 & Round-3 #1b: Non-root operator with mode-enforcing sudo shim (0640/0750 root:mcview unreadable directly to operator)
+        acl_file = self.base / "mcview_acl.json"
+        acl_map: dict[str, int] = {str(vm_cfg): 0o640}
+        for p in sorted(dest_dir.rglob("*")):
+            acl_map[str(p)] = 0o750 if (p.is_dir() or p.name == "serve") else 0o640
+        acl_map[str(dest_dir)] = 0o750
+        acl_file.write_text(json.dumps(acl_map), encoding="utf-8")
+
+        def _lock_for_operator():
+            cur_acl = json.loads(acl_file.read_text(encoding="utf-8"))
+            for kp in sorted(cur_acl, key=lambda s: (-s.count("/"), -len(s))):
+                if os.path.lexists(kp):
+                    os.chmod(kp, 0)
+
+        def _unlock_all():
+            if not acl_file.exists():
+                return
+            cur_acl = json.loads(acl_file.read_text(encoding="utf-8"))
+            for kp in sorted(cur_acl, key=lambda s: (s.count("/"), len(s))):
+                if os.path.lexists(kp):
+                    os.chmod(kp, 0o700 if (cur_acl[kp] & 0o100) else 0o600)
+
+        self.addCleanup(_unlock_all)
+        strict_sudo = bin_shim / "sudo"
+        strict_sudo.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, shutil, subprocess, sys\n"
+            f"ACL = {str(acl_file)!r}\n"
+            "acl = json.loads(open(ACL, encoding='utf-8').read())\n"
+            "def unlock():\n"
+            "    for k in sorted(acl, key=lambda s: (s.count('/'), len(s))):\n"
+            "        if os.path.lexists(k): os.chmod(k, acl[k])\n"
+            "def lock():\n"
+            "    for k in sorted(acl, key=lambda s: (-s.count('/'), -len(s))):\n"
+            "        if os.path.lexists(k): os.chmod(k, 0)\n"
+            "args = sys.argv[1:]\n"
+            "while args and args[0] == '-n': args = args[1:]\n"
+            "unlock()\n"
+            "rc = 0\n"
+            "try:\n"
+            "    if args[:2] == ['-u', 'mcview']:\n"
+            "        cmd = args[2:]\n"
+            "        if cmd and cmd[0] == '--': cmd = cmd[1:]\n"
+            "        rc = subprocess.call(cmd)\n"
+            "    elif args and args[0] == 'install':\n"
+            "        is_dir = '-d' in args\n"
+            "        mode = 0o750 if is_dir else 0o640\n"
+            "        pos = []\n"
+            "        i = 1\n"
+            "        while i < len(args):\n"
+            "            if args[i] == '-d': i += 1\n"
+            "            elif args[i] in ('-o', '-g', '-m'):\n"
+            "                if args[i] == '-m': mode = int(args[i + 1], 8)\n"
+            "                i += 2\n"
+            "            else: pos.append(args[i]); i += 1\n"
+            "        if is_dir:\n"
+            "            for d in pos:\n"
+            "                os.makedirs(d, exist_ok=True)\n"
+            "                acl[os.path.abspath(d)] = mode\n"
+            "        else:\n"
+            "            shutil.copyfile(pos[0], pos[1])\n"
+            "            acl[os.path.abspath(pos[1])] = mode\n"
+            "    elif args and args[0] == 'mv':\n"
+            "        pos = [x for x in args[1:] if not x.startswith('-')]\n"
+            "        src_a, dst_a = os.path.abspath(pos[0]), os.path.abspath(pos[1])\n"
+            "        os.replace(src_a, dst_a)\n"
+            "        acl[dst_a] = acl.pop(src_a, 0o640)\n"
+            "    open(ACL, 'w', encoding='utf-8').write(json.dumps(acl))\n"
+            "finally:\n"
+            "    lock()\n"
+            "sys.exit(rc)\n",
+            encoding="utf-8",
+        )
+        strict_sudo.chmod(0o755)
+        _lock_for_operator()
+        with self.assertRaises(PermissionError):
+            vm_cfg.read_bytes()
+        with self.assertRaises(PermissionError):
+            os.listdir(dest_dir)
+
+        # Operator runs refresh.sh TWICE & check4 while vm_cfg and dest_dir are 0000 to operator (readable only via sudo -u mcview)
+        for _ in range(2):
+            r_op = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_op.returncode, 0, r_op.stdout + r_op.stderr)
+        with patch.dict(os.environ, {"PATH": env_ref["PATH"], "MEDCARE_VM_CONFIG": str(vm_cfg)}, clear=False):
+            os.environ.pop("MEDCARE_PROFILE", None)
+            c4_op = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir)
+            self.assertEqual(c4_op["verdict"], "PASS", c4_op["violations"])
+
+        # Truly unreadable 0000 config (NOT readable even by mcview!) MUST still fail closed across load_vm_config, refresh.sh, serve.sh & check4
         unreadable_cfg = self.base / "medcare_unreadable.json"
         unreadable_cfg.write_text(json.dumps({"source": "storage:/exp", "mount": str(mnt_dir), "profile": "case-alpha"}), encoding="utf-8")
         unreadable_cfg.chmod(0o000)
         try:
-            with self.assertRaises(PermissionError):
-                site_config.load_vm_config(unreadable_cfg)
-            bad_ref = subprocess.run(
-                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                env={**env_ref, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(bad_ref.returncode, 0)
+            with patch.dict(os.environ, {"PATH": env_ref["PATH"]}, clear=False):
+                with self.assertRaises(PermissionError):
+                    site_config.load_vm_config(unreadable_cfg)
+                with self.assertRaises(PermissionError):
+                    site_config.load_vm_config(unreadable_cfg, allow_privilege_escalation=True)
+                bad_ref = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env={**env_ref, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(bad_ref.returncode, 0)
+                with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(unreadable_cfg)}, clear=False):
+                    c4_unread = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir)
+                    self.assertEqual(c4_unread["verdict"], "FAIL")
+            _unlock_all()
             bad_srv = subprocess.run(
                 [str(serve_bin)],
                 env={"MEDCARE_INSTALL_DEST": str(dest_dir), "MEDCARE_PYTHON": sys.executable, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
                 capture_output=True, text=True,
             )
             self.assertNotEqual(bad_srv.returncode, 0)
-            with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(unreadable_cfg)}, clear=False):
-                c4_unread = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir)
-                self.assertEqual(c4_unread["verdict"], "FAIL")
         finally:
             unreadable_cfg.chmod(0o600)
+            _unlock_all()
 
         # Round-2 #4 & Round-3 #4: VM imaging catalog isolation + zero fallback to unscoped legacy raw dir
         shared_st = self.base / "shared_img_state"

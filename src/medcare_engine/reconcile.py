@@ -24,14 +24,11 @@ def _sha256_bytes(b: bytes) -> str:
 
 
 def _read_bytes_cli(path: Path) -> bytes:
-    if os.access(path, os.R_OK):
-        return path.read_bytes()
-    anc = path.parent
-    while not os.path.lexists(anc) and anc != anc.parent:
-        anc = anc.parent
-    if os.access(anc, os.R_OK | os.X_OK) and not os.path.lexists(path):
+    from . import site_config
+    raw = site_config.read_service_file(path, allow_privilege_escalation=True, interactive_sudo=False)
+    if raw is None:
         raise FileNotFoundError(path)
-    return subprocess.check_output(["sudo", "-n", "cat", str(path)], timeout=10)
+    return raw
 
 
 def engine_git_head() -> str:
@@ -515,7 +512,9 @@ def check4_deployment_parity(
     eff_vm_cfg_path = site_config.resolve_vm_config_path(install_dest, vm_config) if (install_dest or has_explicit_cfg) else None
     if eff_vm_cfg_path is not None:
         try:
-            cfg_dict = site_config.load_vm_config(eff_vm_cfg_path)
+            cfg_dict = site_config.load_vm_config(
+                eff_vm_cfg_path, allow_privilege_escalation=True, interactive_sudo=False
+            )
             if cfg_dict is None and vm_config:
                 raise FileNotFoundError(f"VM config not found: {eff_vm_cfg_path}")
         except Exception as exc:
@@ -559,14 +558,16 @@ def check4_deployment_parity(
                     mismatched.append(f"plugins/gpu/{src_f.name}")
             except Exception as exc:
                 mismatched.append(f"plugins/gpu/{src_f.name} ({exc})")
-        if (dest / "serve").exists():
-            try:
-                b_srv = _read_bytes_cli(dest / "serve")
+        try:
+            b_srv = site_config.read_service_file(
+                dest / "serve", allow_privilege_escalation=True, interactive_sudo=False
+            )
+            if b_srv is not None:
                 compared += 1
                 if _sha256_bytes((ENGINE_ROOT / "scripts/serve.sh").read_bytes()) != _sha256_bytes(b_srv):
                     mismatched.append("serve")
-            except Exception as exc:
-                mismatched.append(f"serve ({exc})")
+        except Exception as exc:
+            mismatched.append(f"serve ({exc})")
         checks_done["installed_files_compared"] = compared
         if mismatched:
             violations.append(f"installed runtime SHA-256 drift at {dest}: {mismatched}")
@@ -595,6 +596,8 @@ def check4_deployment_parity(
                         dest,
                         vm_config_dict=(cfg_dict or {}),
                         explicit_profile=profile,
+                        allow_privilege_escalation=True,
+                        interactive_sudo=False,
                     )
                     checks_done["served_records_path"] = str(served_rec)
                     if served_prof != eff_prof or served_rec != rec_path.resolve(strict=False):
@@ -606,15 +609,16 @@ def check4_deployment_parity(
                 try:
                     rec_raw = _read_bytes_cli(rec_path)
                     rec_obj = json.loads(rec_raw.decode("utf-8"))
-                    prof_mod.verify_snapshot_profile(
+                    prof_mod.verify_vm_snapshot_provenance(
                         rec_obj,
+                        dest,
                         eff_prof,
                         str(rec_path),
                         expected_profile_root=rel_root,
                         expected_workspace_id=(prof_mod.workspace_id_for(repo_root) if eff_prof else None),
+                        allow_privilege_escalation=True,
+                        interactive_sudo=False,
                     )
-                    if eff_prof is not None and "workspace_id" not in rec_obj:
-                        raise ValueError(f"published {rec_path} missing workspace_id provenance")
                     pub_commit = rec_obj.get("commit")
                     checks_done["published_records_commit"] = pub_commit
                     if eff_prof is not None:

@@ -235,9 +235,18 @@ def verify_snapshot_profile(
     return data
 
 
-def read_vm_config_profile(vm_config: str | Path | None) -> str | None:
+def read_vm_config_profile(
+    vm_config: str | Path | None,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> str | None:
     from . import site_config
-    cfg = site_config.load_vm_config(vm_config)
+    cfg = site_config.load_vm_config(
+        vm_config,
+        allow_privilege_escalation=allow_privilege_escalation,
+        interactive_sudo=interactive_sudo,
+    )
     if not cfg:
         return None
     raw = cfg.get("profile")
@@ -246,17 +255,22 @@ def read_vm_config_profile(vm_config: str | Path | None) -> str | None:
     return validate_slug(str(raw))
 
 
-def _load_vm_routing_file(dest: Path) -> dict | None:
+def _load_vm_routing_file(
+    dest: Path,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> dict | None:
+    from . import site_config
     rt_file = dest / VM_ROUTING_FILENAME
-    try:
-        st = rt_file.lstat()
-    except FileNotFoundError:
+    raw = site_config.read_service_file(
+        rt_file,
+        allow_privilege_escalation=allow_privilege_escalation,
+        interactive_sudo=interactive_sudo,
+    )
+    if raw is None:
         return None
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"symlink forbidden: {rt_file}")
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"VM routing file must be a regular file: {rt_file}")
-    rt = json.loads(rt_file.read_bytes().decode("utf-8"))
+    rt = json.loads(raw.decode("utf-8"))
     if not isinstance(rt, dict) or rt.get("schema") != VM_ROUTING_SCHEMA or rt.get("mode") not in ("legacy", "profile"):
         raise ValueError(f"malformed {rt_file}")
     return rt
@@ -267,21 +281,47 @@ def verify_vm_snapshot_provenance(
     install_dest: str | Path | None,
     expected_profile: str | None,
     source_desc: str = "records.json",
+    *,
+    expected_profile_root: str | None = None,
+    expected_workspace_id: str | None = None,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
 ) -> dict:
-    exp_root = None
-    exp_ws = None
+    exp_root = expected_profile_root
+    exp_ws = expected_workspace_id
     exp_commit = None
     if install_dest:
         dp = Path(install_dest)
         if dp.is_symlink():
             raise ValueError(f"symlink forbidden for install_dest: {dp}")
-        rt = _load_vm_routing_file(dp.resolve(strict=False))
-        if rt is not None and expected_profile is not None:
-            pmeta = (rt.get("profiles") or {}).get(expected_profile)
-            if isinstance(pmeta, dict):
-                exp_root = pmeta.get("profile_root")
-                exp_ws = pmeta.get("workspace_id")
+        rt = _load_vm_routing_file(
+            dp.resolve(strict=False),
+            allow_privilege_escalation=allow_privilege_escalation,
+            interactive_sudo=interactive_sudo,
+        )
+        if rt is not None:
+            if expected_profile is None:
+                if rt.get("mode") != "legacy":
+                    raise ValueError(f"routing mode mismatch in {dp / VM_ROUTING_FILENAME}: expected legacy")
+                if rt.get("commit"):
+                    exp_commit = rt["commit"]
+            else:
+                if rt.get("mode") != "profile":
+                    raise ValueError(f"routing mode mismatch in {dp / VM_ROUTING_FILENAME}: expected profile")
+                pmeta = (rt.get("profiles") or {}).get(expected_profile)
+                if not isinstance(pmeta, dict):
+                    raise ValueError(f"profile {expected_profile!r} missing from {dp / VM_ROUTING_FILENAME}")
+                rt_root = pmeta.get("profile_root")
+                rt_ws = pmeta.get("workspace_id")
                 exp_commit = pmeta.get("commit")
+                if exp_root is not None and rt_root and rt_root != exp_root:
+                    raise ValueError(f"routing profile_root mismatch ({rt_root!r} != {exp_root!r})")
+                if exp_ws is not None and rt_ws and rt_ws != exp_ws:
+                    raise ValueError("routing workspace_id mismatch")
+                exp_root = exp_root or rt_root
+                exp_ws = exp_ws or rt_ws
+        elif expected_profile is not None:
+            raise ValueError(f"missing {dp / VM_ROUTING_FILENAME} for profiled snapshot {expected_profile!r}")
     verify_snapshot_profile(
         data,
         expected_profile,
@@ -292,7 +332,7 @@ def verify_vm_snapshot_provenance(
     if expected_profile is not None and ("workspace_id" not in data or "profile_root" not in data):
         raise ValueError(f"snapshot {source_desc} missing profile_root/workspace_id provenance")
     if exp_commit and data.get("commit") != exp_commit:
-        raise ValueError(f"snapshot {source_desc} commit mismatch against active_profile.json")
+        raise ValueError(f"snapshot {source_desc} commit ({data.get('commit')}) != {VM_ROUTING_FILENAME} commit ({exp_commit})")
     return data
 
 
@@ -304,6 +344,8 @@ def resolve_vm_runtime(
     explicit_profile: str | None = None,
     state_dir: str | Path | None = None,
     use_env: bool = True,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
 ) -> tuple[str | None, Path | None, Path]:
     from . import site_config
     env_prof = effective_selector(explicit_profile, use_env=use_env)
@@ -312,7 +354,11 @@ def resolve_vm_runtime(
         cfg_prof = validate_slug(str(raw_c)) if (raw_c is not None and raw_c != "") else None
     else:
         cfg_path = site_config.resolve_vm_config_path(install_dest, vm_config)
-        cfg_prof = read_vm_config_profile(cfg_path)
+        cfg_prof = read_vm_config_profile(
+            cfg_path,
+            allow_privilege_escalation=allow_privilege_escalation,
+            interactive_sudo=interactive_sudo,
+        )
     if env_prof is not None and cfg_prof is not None and env_prof != cfg_prof:
         raise ValueError(f"profile selector {env_prof!r} disagrees with VM config profile {cfg_prof!r}")
 
@@ -324,12 +370,20 @@ def resolve_vm_runtime(
         if dp.is_symlink():
             raise ValueError(f"symlink forbidden for install_dest: {dp}")
         dest = dp.resolve(strict=False)
-        rt = _load_vm_routing_file(dest)
+        rt = _load_vm_routing_file(
+            dest,
+            allow_privilege_escalation=allow_privilege_escalation,
+            interactive_sudo=interactive_sudo,
+        )
         if rt is not None:
             rt_mode = rt["mode"]
             if rt.get("default_profile") is not None and rt.get("default_profile") != "":
                 rt_default = validate_slug(str(rt["default_profile"]))
-        elif (dest / "profiles").exists():
+        elif site_config.service_dir_exists(
+            dest / "profiles",
+            allow_privilege_escalation=allow_privilege_escalation,
+            interactive_sudo=interactive_sudo,
+        ):
             if env_prof is None and cfg_prof is None:
                 raise ValueError(f"profiled installation at {dest} missing {VM_ROUTING_FILENAME} and explicit profile")
             rt_mode = "profile"
