@@ -2,14 +2,36 @@
 # Provision 1x NVIDIA DGX Spark (GB10 Grace Blackwell aarch64 / x86_64 CUDA) as a Stateless Zero-PHI MedCare GPU Plugin Worker
 # Usage on the GPU host:
 #   sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <CALLER_IPV4> <CALLER_ED25519_PUBKEY_FILE> [--prewarm-weights]
+#   bash plugins/gpu/scripts/dgx-spark-setup.sh --user-mode <CALLER_IPV4> <CALLER_ED25519_PUBKEY_FILE> [--prewarm-weights]
 set -euo pipefail
 
+usage() {
+  echo "Usage:"
+  echo "  sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <CALLER_IPV4> <CALLER_PUBKEY_FILE> [--prewarm-weights]"
+  echo "  bash plugins/gpu/scripts/dgx-spark-setup.sh --user-mode <CALLER_IPV4> <CALLER_PUBKEY_FILE> [--prewarm-weights]"
+  exit 2
+}
+
 resolve_gpu_setup_paths() {
-  local raw_dest="${MEDCARE_GPU_DEST:-/opt/medcare-gpu}"
+  local user_mode=0
+  if [[ "${1:-}" == "--user-mode" ]]; then
+    user_mode=1
+  fi
+  local default_dest="/opt/medcare-gpu"
+  if [[ $user_mode == 1 ]]; then
+    if [[ -z "${HOME:-}" || "${HOME:-}" == "/" ]]; then
+      echo "Invalid HOME for --user-mode" >&2
+      return 2
+    fi
+    default_dest="$HOME/medcare-gpu"
+  fi
+  local raw_dest="${MEDCARE_GPU_DEST:-$default_dest}"
   DEST_DIR="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_dest")"
   local raw_ts_home="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"
   TOTALSEG_HOME_TARGET="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_ts_home")"
   WEIGHTS_DIR="$DEST_DIR/weights"
+  local raw_model_root="${MEDCARE_MODEL_ROOT:-$WEIGHTS_DIR}"
+  MODEL_ROOT_TARGET="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_model_root")"
   TOTALSEG_WEIGHTS_TARGET="$WEIGHTS_DIR/.totalsegmentator/nnunet/results"
 }
 
@@ -18,50 +40,293 @@ run_as_gpu_user() {
 }
 
 create_gpu_runtime_dirs() {
-  install -d -o root -g medcare-gpu -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin" /var/lib/medcare-gpu-login /var/lib/medcare-gpu-login/.ssh
-  install -d -o medcare-gpu -g medcare-gpu -m 0700 "$WEIGHTS_DIR" "$TOTALSEG_HOME_TARGET"
+  if [[ "${1:-}" == "--user-mode" ]]; then
+    install -d -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin"
+    install -d -m 0700 "$WEIGHTS_DIR" "$TOTALSEG_HOME_TARGET"
+  else
+    install -d -o root -g medcare-gpu -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin" /var/lib/medcare-gpu-login /var/lib/medcare-gpu-login/.ssh
+    install -d -o medcare-gpu -g medcare-gpu -m 0700 "$WEIGHTS_DIR" "$TOTALSEG_HOME_TARGET"
+  fi
+}
+
+write_pip_constraints() {
+  local arch="$1"
+  local out_file="$DEST_DIR/pip-constraints.txt"
+  if [[ "$arch" == "aarch64" ]]; then
+    printf '%s\n' \
+      "torch==2.11.0+cu130" \
+      "torchvision==0.26.0+cu130" \
+      "torchaudio==2.11.0+cu130" > "$out_file"
+  else
+    "$DEST_DIR/venv/bin/python" -c '
+import importlib.metadata as m
+for pkg in ("torch", "torchvision", "torchaudio"):
+    print(f"{pkg}=={m.version(pkg)}")
+' > "$out_file"
+  fi
+  chmod 0644 "$out_file"
 }
 
 install_worker_and_entrypoint() {
   local plugin_root="$1"
   local py_bin="$2"
+  local user_mode=0
+  if [[ "${3:-}" == "--user-mode" ]]; then
+    user_mode=1
+  fi
   printf '"""Worker package."""\n' > "$DEST_DIR/medcare_gpu_plugin/__init__.py"
   chmod 0640 "$DEST_DIR/medcare_gpu_plugin/__init__.py"
-  chgrp medcare-gpu "$DEST_DIR/medcare_gpu_plugin/__init__.py"
-  install -m 0640 -g medcare-gpu "$plugin_root/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
-
-  run_as_gpu_user env PYTHONPATH="$DEST_DIR" "$py_bin" -c '
+  if [[ $user_mode == 1 ]]; then
+    install -m 0640 "$plugin_root/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
+    env PYTHONPATH="$DEST_DIR" "$py_bin" -c '
 import sys
 from medcare_gpu_plugin.worker import ensure_totalseg_runtime_config
 ensure_totalseg_runtime_config(sys.argv[1], sys.argv[2])
 ' "$TOTALSEG_HOME_TARGET" "$WEIGHTS_DIR"
+  else
+    chgrp medcare-gpu "$DEST_DIR/medcare_gpu_plugin/__init__.py"
+    install -m 0640 -g medcare-gpu "$plugin_root/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
+    run_as_gpu_user env PYTHONPATH="$DEST_DIR" "$py_bin" -c '
+import sys
+from medcare_gpu_plugin.worker import ensure_totalseg_runtime_config
+ensure_totalseg_runtime_config(sys.argv[1], sys.argv[2])
+' "$TOTALSEG_HOME_TARGET" "$WEIGHTS_DIR"
+  fi
 
   {
     printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' '[ -z "${SSH_ORIGINAL_COMMAND:-}" ] || exit 126' 'umask 077'
+    printf 'export PATH=%q\n' "$DEST_DIR/venv/bin:/usr/local/bin:/usr/bin:/bin"
     printf 'export HOME=%q\n' "$WEIGHTS_DIR"
     printf 'export TOTALSEG_HOME_DIR=%q\n' "$TOTALSEG_HOME_TARGET"
+    printf 'export MEDCARE_MODEL_ROOT=%q\n' "$MODEL_ROOT_TARGET"
+    printf '%s\n' 'export HF_HUB_OFFLINE=1' 'export TRANSFORMERS_OFFLINE=1'
     printf 'export PYTHONPATH=%q\n' "$DEST_DIR"
     printf 'exec %q -B -s -m medcare_gpu_plugin.worker\n' "$py_bin"
   } > "$DEST_DIR/run-worker"
 
-  chown root:medcare-gpu "$DEST_DIR/run-worker"
+  if [[ $user_mode == 0 ]]; then
+    chown root:medcare-gpu "$DEST_DIR/run-worker"
+  fi
   chmod 0750 "$DEST_DIR/run-worker"
+}
+
+install_authorized_key() {
+  local caller_ip="$1"
+  local pubkey_file="$2"
+  local user_mode=0
+  if [[ "${3:-}" == "--user-mode" ]]; then
+    user_mode=1
+  fi
+  local self_ips
+  self_ips="$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//' || true)"
+  if [[ $user_mode == 0 ]]; then
+    local pubkey_clean
+    pubkey_clean="$(awk '{print $1, $2}' "$pubkey_file")"
+    printf 'restrict,from="%s%s",command="%s/run-worker" %s\n' \
+      "$caller_ip" "${self_ips:+,$self_ips}" "$DEST_DIR" "$pubkey_clean" > /var/lib/medcare-gpu-login/.ssh/authorized_keys
+    chown root:medcare-gpu /var/lib/medcare-gpu-login/.ssh/authorized_keys
+    chmod 0640 /var/lib/medcare-gpu-login/.ssh/authorized_keys
+    return 0
+  fi
+
+  python3 -c '
+import errno, ipaddress, os, re, stat, sys
+
+caller_ip, pubkey_file, self_ips, dest_dir = sys.argv[1:5]
+from_ips = []
+for raw_tok in [x.strip() for x in caller_ip.split(",") if x.strip()]:
+    ipaddress.ip_network(raw_tok, strict=False)
+    if raw_tok not in from_ips:
+        from_ips.append(raw_tok)
+if not from_ips:
+    raise ValueError("caller IP required")
+for raw_tok in [x.strip() for x in self_ips.split(",") if x.strip()] + ["127.0.0.1"]:
+    try:
+        ipaddress.ip_network(raw_tok, strict=False)
+    except ValueError:
+        continue
+    if raw_tok not in from_ips:
+        from_ips.append(raw_tok)
+
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_dir = getattr(os, "O_DIRECTORY", 0)
+pfd = os.open(pubkey_file, os.O_RDONLY | o_nofollow)
+try:
+    pst = os.fstat(pfd)
+    if not stat.S_ISREG(pst.st_mode) or pst.st_size <= 0 or pst.st_size > 65536:
+        raise ValueError(f"invalid public key file: {pubkey_file}")
+    p_chunks = []
+    while True:
+        pbuf = os.read(pfd, 65536)
+        if not pbuf:
+            break
+        p_chunks.append(pbuf)
+    pub_raw = b"".join(p_chunks).decode("utf-8")
+finally:
+    os.close(pfd)
+
+pub_lines = [ln.strip() for ln in pub_raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+if len(pub_lines) != 1:
+    raise ValueError("public key file must contain exactly one key line")
+pub_parts = pub_lines[0].split()
+if len(pub_parts) < 2 or not re.fullmatch(r"(?:ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-z0-9@._-]+", pub_parts[0]) or not re.fullmatch(r"[A-Za-z0-9+/=]+", pub_parts[1]):
+    raise ValueError("malformed OpenSSH public key")
+key_type, key_b64 = pub_parts[0], pub_parts[1]
+
+cmd_escaped = (dest_dir + "/run-worker").replace("\\", "\\\\").replace("\"", "\\\"")
+entry = f"restrict,from=\"{chr(44).join(from_ips)}\",command=\"{cmd_escaped}\" {key_type} {key_b64} medcare-stateless-worker"
+
+home_raw = os.path.normpath(os.environ.get("HOME", "").strip())
+if not home_raw or home_raw == "/" or not os.path.isabs(home_raw):
+    raise ValueError("invalid HOME for --user-mode")
+home_st = os.lstat(home_raw)
+if stat.S_ISLNK(home_st.st_mode) or not stat.S_ISDIR(home_st.st_mode):
+    raise ValueError(f"HOME must be a non-symlink directory: {home_raw}")
+
+ssh_path = os.path.join(home_raw, ".ssh")
+try:
+    os.mkdir(ssh_path, 0o700)
+except FileExistsError:
+    pass
+try:
+    dir_fd = os.open(ssh_path, os.O_RDONLY | o_dir | o_nofollow)
+except OSError as exc:
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        raise ValueError(f"symlink or non-directory forbidden on {ssh_path}") from exc
+    raise
+
+def _write_full_fsync(fd: int, data: bytes) -> None:
+    mv = memoryview(data)
+    off = 0
+    while off < len(mv):
+        n = os.write(fd, mv[off:])
+        if n <= 0:
+            raise OSError(errno.EIO, "short write")
+        off += n
+    os.fsync(fd)
+
+try:
+    dir_st = os.fstat(dir_fd)
+    if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.getuid():
+        raise ValueError(f"unsafe ~/.ssh directory ownership: {ssh_path}")
+    if dir_st.st_mode & 0o077:
+        os.fchmod(dir_fd, 0o700)
+
+    existing_bytes = None
+    try:
+        ak_fd = os.open("authorized_keys", os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+    except FileNotFoundError:
+        ak_fd = None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("symlink forbidden on ~/.ssh/authorized_keys") from exc
+        raise
+
+    if ak_fd is not None:
+        try:
+            ak_st = os.fstat(ak_fd)
+            if not stat.S_ISREG(ak_st.st_mode) or ak_st.st_uid != os.getuid():
+                raise ValueError("unsafe ~/.ssh/authorized_keys ownership or file type")
+            chunks = []
+            while True:
+                buf = os.read(ak_fd, 65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            existing_bytes = b"".join(chunks)
+        finally:
+            os.close(ak_fd)
+
+    existing_lines = existing_bytes.decode("utf-8", errors="surrogateescape").splitlines() if existing_bytes is not None else []
+    kept_lines = []
+    for ln in existing_lines:
+        stripped = ln.strip()
+        if stripped and not stripped.startswith("#"):
+            toks = stripped.split()
+            if key_b64 in toks:
+                is_worker_tag = any(t == "medcare-stateless-worker" or t.startswith("medcare-stateless-worker@") for t in toks)
+                if stripped.startswith("restrict,") and "/run-worker\"" in stripped and is_worker_tag:
+                    continue
+                raise ValueError("refusing to reuse or overwrite an existing non-MedCare SSH key in ~/.ssh/authorized_keys")
+        kept_lines.append(ln)
+
+    if existing_bytes is not None:
+        try:
+            bak_st = os.stat("authorized_keys.bak", dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(bak_st.st_mode):
+                raise ValueError("symlink or non-regular file forbidden on ~/.ssh/authorized_keys.bak")
+        except FileNotFoundError:
+            pass
+        bak_tmp = f".authorized_keys.bak.tmp.{os.getpid()}"
+        bfd = os.open(bak_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=dir_fd)
+        try:
+            try:
+                _write_full_fsync(bfd, existing_bytes)
+            finally:
+                os.close(bfd)
+            os.replace(bak_tmp, "authorized_keys.bak", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except Exception:
+            try:
+                os.unlink(bak_tmp, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            raise
+
+    kept_lines.append(entry)
+    new_bytes = ("\n".join(kept_lines) + "\n").encode("utf-8", errors="surrogateescape")
+    tmp_name = f".authorized_keys.tmp.{os.getpid()}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=dir_fd)
+    try:
+        try:
+            _write_full_fsync(tfd, new_bytes)
+        finally:
+            os.close(tfd)
+        try:
+            cur_st = os.stat("authorized_keys", dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(cur_st.st_mode):
+                raise ValueError("symlink forbidden on ~/.ssh/authorized_keys")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, "authorized_keys", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        raise
+finally:
+    os.close(dir_fd)
+' "$caller_ip" "$pubkey_file" "$self_ips" "$DEST_DIR"
 }
 
 run_prewarm_weights() {
   local py_bin="$1"
+  local user_mode=0
+  if [[ "${2:-}" == "--user-mode" ]]; then
+    user_mode=1
+  fi
   echo "[5/5] Pre-downloading all open Apache-2.0 TotalSegmentator v2.18.0 task weights (fail-fast) and verifying SHA-256 manifest..."
   PYTHONPATH="$DEST_DIR" "$py_bin" -c '
 import sys
 from medcare_gpu_plugin.worker import verify_existing_models_manifest
 verify_existing_models_manifest(sys.argv[1])
 ' "$WEIGHTS_DIR"
-  run_as_gpu_user env PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$TOTALSEG_HOME_TARGET" TOTALSEG_WEIGHTS_PATH="$TOTALSEG_WEIGHTS_TARGET" "$py_bin" -c '
+  if [[ $user_mode == 1 ]]; then
+    env PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$TOTALSEG_HOME_TARGET" TOTALSEG_WEIGHTS_PATH="$TOTALSEG_WEIGHTS_TARGET" "$py_bin" -c '
 from totalsegmentator.libs import download_pretrained_weights
 from medcare_gpu_plugin.worker import OPEN_PREWARM_TASK_IDS
 for tid in OPEN_PREWARM_TASK_IDS:
     download_pretrained_weights(tid)
 '
+  else
+    run_as_gpu_user env PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$TOTALSEG_HOME_TARGET" TOTALSEG_WEIGHTS_PATH="$TOTALSEG_WEIGHTS_TARGET" "$py_bin" -c '
+from totalsegmentator.libs import download_pretrained_weights
+from medcare_gpu_plugin.worker import OPEN_PREWARM_TASK_IDS
+for tid in OPEN_PREWARM_TASK_IDS:
+    download_pretrained_weights(tid)
+'
+  fi
   PYTHONPATH="$DEST_DIR" "$py_bin" -c '
 import sys
 from medcare_gpu_plugin.worker import verify_open_totalseg_prewarm
@@ -70,23 +335,62 @@ print("Verified open TotalSegmentator tasks (" + str(res["manifest_files"]) + " 
 print("NOTE — NOT prewarmed (upstream TotalSegmentator license required):", ", ".join(res["not_prewarmed_licensed_tasks"]))
 print("NOTE — NOT prewarmed (provision separately via MEDCARE_MODEL_ROOT + medcare_models_manifest.json): nnunet_panorama, nnunet_panther_mr, monai_pancreas_tumor, merlin_3d, qwen25vl, torchxrayvision")
 ' "$WEIGHTS_DIR"
-  chown root:medcare-gpu "$WEIGHTS_DIR/medcare_models_manifest.json"
-  chmod 0640 "$WEIGHTS_DIR/medcare_models_manifest.json"
+  if [[ $user_mode == 1 ]]; then
+    chmod 0600 "$WEIGHTS_DIR/medcare_models_manifest.json"
+  else
+    chown root:medcare-gpu "$WEIGHTS_DIR/medcare_models_manifest.json"
+    chmod 0640 "$WEIGHTS_DIR/medcare_models_manifest.json"
+  fi
 }
 
 main() {
   umask 077
-  [[ $EUID == 0 && $# -ge 2 ]] || {
-    echo "Usage: sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <CALLER_IPV4> <CALLER_PUBKEY_FILE> [--prewarm-weights]"
-    exit 2
-  }
+  local user_mode=0
+  local prewarm=0
+  local pos=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --user-mode)
+        user_mode=1
+        shift
+        ;;
+      --prewarm-weights)
+        prewarm=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        ;;
+      -*)
+        echo "Unknown option: $1" >&2
+        usage
+        ;;
+      *)
+        pos+=("$1")
+        shift
+        ;;
+    esac
+  done
 
-  local caller_ip="$1"
-  local pubkey_file="$2"
-  local prewarm="${3:-}"
+  [[ ${#pos[@]} -eq 2 ]] || usage
+  if [[ $user_mode == 1 ]]; then
+    [[ $EUID != 0 ]] || {
+      echo "Error: --user-mode is for non-root accounts; omit --user-mode when running under sudo/root." >&2
+      exit 2
+    }
+  else
+    [[ $EUID == 0 ]] || usage
+  fi
+
+  local caller_ip="${pos[0]}"
+  local pubkey_file="${pos[1]}"
   local plugin_root
   plugin_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  resolve_gpu_setup_paths
+  if [[ $user_mode == 1 ]]; then
+    resolve_gpu_setup_paths --user-mode
+  else
+    resolve_gpu_setup_paths
+  fi
 
   [[ -f "$pubkey_file" ]] || { echo "Public key file not found: $pubkey_file"; exit 2; }
   ssh-keygen -lf "$pubkey_file" >/dev/null
@@ -97,46 +401,61 @@ main() {
   echo "  Architecture: $arch"
   nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
-  echo "[2/5] Creating unprivileged stateless worker account (medcare-gpu)..."
-  if ! id medcare-gpu >/dev/null 2>&1; then
-    useradd --system --user-group --no-create-home -d /var/lib/medcare-gpu-login -s /bin/sh medcare-gpu
+  if [[ $user_mode == 1 ]]; then
+    echo "[2/5] Preparing isolated user-mode stateless worker directories ($DEST_DIR)..."
+    create_gpu_runtime_dirs --user-mode
+  else
+    echo "[2/5] Creating unprivileged stateless worker account (medcare-gpu)..."
+    if ! id medcare-gpu >/dev/null 2>&1; then
+      useradd --system --user-group --no-create-home -d /var/lib/medcare-gpu-login -s /bin/sh medcare-gpu
+    fi
+    create_gpu_runtime_dirs
   fi
-  create_gpu_runtime_dirs
 
   echo "[3/5] Building isolated Python environment with CUDA PyTorch, SimpleITK 2.5.8, TotalSegmentator 2.18.0 & RapidOCR..."
   umask 022
   python3 -m venv "$DEST_DIR/venv"
   "$DEST_DIR/venv/bin/pip" install --no-cache-dir --upgrade pip
   if [[ "$arch" == "aarch64" ]]; then
-    "$DEST_DIR/venv/bin/pip" install --no-cache-dir "torch==2.13.0+cu130" torchvision --index-url https://download.pytorch.org/whl/cu130
+    "$DEST_DIR/venv/bin/pip" install --no-cache-dir \
+      "torch==2.11.0+cu130" "torchvision==0.26.0+cu130" "torchaudio==2.11.0+cu130" \
+      --index-url https://download.pytorch.org/whl/cu130
   else
-    "$DEST_DIR/venv/bin/pip" install --no-cache-dir torch torchvision
+    "$DEST_DIR/venv/bin/pip" install --no-cache-dir torch torchvision torchaudio
   fi
-  "$DEST_DIR/venv/bin/pip" install --no-cache-dir -r "$plugin_root/requirements-gpu-node.txt"
-  "$DEST_DIR/venv/bin/python" -c 'import torch; assert torch.cuda.is_available(); y = torch.nn.Conv3d(1, 2, 3).cuda()(torch.randn(1, 1, 8, 8, 8, device="cuda")); print("CUDA 3D Conv OK on:", torch.cuda.get_device_name(0), tuple(y.shape))'
+  write_pip_constraints "$arch"
+  "$DEST_DIR/venv/bin/pip" install --no-cache-dir -c "$DEST_DIR/pip-constraints.txt" -r "$plugin_root/requirements-gpu-node.txt"
+  "$DEST_DIR/venv/bin/python" -c 'import torch, torchvision, torchaudio; assert torch.cuda.is_available(); y = torch.nn.Conv3d(1, 2, 3).cuda()(torch.randn(1, 1, 8, 8, 8, device="cuda")); print("CUDA 3D Conv + torchaudio OK on:", torch.cuda.get_device_name(0), torch.__version__, torchaudio.__version__, tuple(y.shape))'
 
   echo "[4/5] Installing stateless Zero-PHI worker entrypoint & restricted OpenSSH key..."
-  install_worker_and_entrypoint "$plugin_root" "$DEST_DIR/venv/bin/python"
+  if [[ $user_mode == 1 ]]; then
+    install_worker_and_entrypoint "$plugin_root" "$DEST_DIR/venv/bin/python" --user-mode
+    install_authorized_key "$caller_ip" "$pubkey_file" --user-mode
+  else
+    install_worker_and_entrypoint "$plugin_root" "$DEST_DIR/venv/bin/python"
+    install_authorized_key "$caller_ip" "$pubkey_file"
+  fi
 
-  local pubkey_clean self_ips
-  pubkey_clean="$(awk '{print $1, $2}' "$pubkey_file")"
-  self_ips="$(hostname -I | tr ' ' ',' | sed 's/,$//')"
-  printf 'restrict,from="%s,%s",command="%s/run-worker" %s\n' "$caller_ip" "$self_ips" "$DEST_DIR" "$pubkey_clean" > /var/lib/medcare-gpu-login/.ssh/authorized_keys
-  chown root:medcare-gpu /var/lib/medcare-gpu-login/.ssh/authorized_keys
-  chmod 0640 /var/lib/medcare-gpu-login/.ssh/authorized_keys
-
-  if [[ "$prewarm" == "--prewarm-weights" ]]; then
-    run_prewarm_weights "$DEST_DIR/venv/bin/python"
+  if [[ $prewarm == 1 ]]; then
+    if [[ $user_mode == 1 ]]; then
+      run_prewarm_weights "$DEST_DIR/venv/bin/python" --user-mode
+    else
+      run_prewarm_weights "$DEST_DIR/venv/bin/python"
+    fi
   else
     echo "[5/5] Skipping weight prewarm (no weights or medcare_models_manifest.json installed yet; pass --prewarm-weights or mount verified MEDCARE_MODEL_ROOT before offline inference)."
   fi
 
+  local ssh_user="medcare-gpu"
+  if [[ $user_mode == 1 ]]; then
+    ssh_user="$(id -un)"
+  fi
   echo "================================================================="
   echo "MedCare GPU Plugin Worker Ready at $DEST_DIR!"
   echo "Enable on MedCare VM via CLI:"
-  echo "  ./bin/medcare plugin enable ~/cases/patient-01 gpu --gpu-ssh medcare-gpu@<THIS_GPU_IP> --gpu-key ~/.ssh/gpu_id --gpu-known-hosts ~/.ssh/gpu_known_hosts"
+  echo "  ./bin/medcare plugin enable ~/cases/patient-01 gpu --gpu-ssh ${ssh_user}@<THIS_GPU_IP> --gpu-key ~/.ssh/gpu_id --gpu-known-hosts ~/.ssh/gpu_known_hosts"
   echo "Or in /etc/medcare.json:"
-  echo "  \"plugins\": [\"gpu\"], \"plugin_configs\": {\"gpu\": {\"ssh\": \"medcare-gpu@<THIS_GPU_IP>\", \"ssh_key\": \"...\", \"known_hosts\": \"...\"}}"
+  echo "  \"plugins\": [\"gpu\"], \"plugin_configs\": {\"gpu\": {\"ssh\": \"${ssh_user}@<THIS_GPU_IP>\", \"ssh_key\": \"...\", \"known_hosts\": \"...\"}}"
   echo "================================================================="
 }
 
