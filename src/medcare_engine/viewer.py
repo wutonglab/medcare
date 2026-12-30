@@ -85,7 +85,7 @@ def safe_scale(d):
     return "; ".join(parts)
 
 
-def build(token):
+def build(token, profile: str | None = None):
     if len(token) != 64 or not all(c in "0123456789abcdef" for c in token):
         raise ValueError("invalid approval")
     data = (home() / (token + ".audit")).read_bytes()
@@ -147,8 +147,12 @@ def build(token):
         group["matrix"] = rows[0]["size"] if rows and all(x["size"] == rows[0]["size"] for x in rows) else []
     sr_docs.sort(key=lambda x: (x["study_date"], x["study"], x["series_number"], x["sha256"]))
     target = home() / "catalog.json"
+    cat_payload = dict(root=str(root), token=token, catalog=catalog, sr=sr_docs)
+    if profile is not None:
+        from . import profiles as prof_mod
+        cat_payload["profile"] = prof_mod.validate_slug(profile)
     with tempfile.NamedTemporaryFile(dir=home(), mode="w", delete=False) as f:
-        json.dump(dict(root=str(root), token=token, catalog=catalog, sr=sr_docs), f, allow_nan=False)
+        json.dump(cat_payload, f, allow_nan=False)
     os.replace(f.name, target)
     return dict(series=len(catalog), frames=sum(g["frames"] for g in catalog.values()), sr=len(sr_docs), token=token)
 
@@ -166,7 +170,19 @@ def load():
         from .gateway import verify
         verify(path)
     st = path.stat()
-    return _index(path, (st.st_ino, st.st_mtime_ns, st.st_size))
+    db = _index(path, (st.st_ino, st.st_mtime_ns, st.st_size))
+    env_prof = os.getenv("MEDCARE_PROFILE")
+    if env_prof is not None and env_prof != "":
+        from . import profiles as prof_mod
+        want = prof_mod.validate_slug(env_prof)
+        if db.get("profile") != want:
+            raise ValueError(f"imaging catalog profile mismatch: expected {want!r}, got {db.get('profile')!r}")
+    elif os.getenv("MEDCARE_PATIENT_DIR") and db.get("profile") is not None:
+        from . import profiles as prof_mod, sync
+        eff_p, _ = prof_mod.resolve_profile(sync.patient_root(os.getenv("MEDCARE_PATIENT_DIR")), None)
+        if db.get("profile") != eff_p:
+            raise ValueError(f"imaging catalog profile mismatch: expected {eff_p!r}, got {db.get('profile')!r}")
+    return db
 
 
 def catalog(offset=0):

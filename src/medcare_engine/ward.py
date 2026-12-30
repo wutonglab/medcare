@@ -107,16 +107,29 @@ def verify_ward_isolation(ward_dir: str | Path) -> dict:
     return {"isolated": True, "cases_checked": checked_cases, "audit": audit_res}
 
 
-def _load_case_files(cdir: Path, records_json: str = "", profile: str | None = None) -> tuple[str, dict]:
+def _compute_local_digest(pdir: Path, paths: list[str]) -> tuple[str, dict]:
     from . import profiles as prof_mod
-    if Path(cdir).is_symlink():
-        raise ValueError(f"symlink forbidden: {cdir}")
-    repo_root = Path(cdir).resolve(strict=True)
+    records = {}
+    h = hashlib.sha256()
+    for p in paths:
+        fp = prof_mod.assert_no_symlinks_in_relpath(pdir, p)
+        blob = fp.read_bytes()
+        if sync.allowed(p):
+            sync.validate(p, blob)
+        records[p] = blob.decode("utf-8")
+        h.update(p.encode() + b"\0" + blob + b"\0")
+    return "local-" + h.hexdigest()[:34], records
+
+
+def _load_case_context(cdir: Path, records_json: str = "", profile: str | None = None) -> tuple[str, dict, str | None, str, str, Path]:
+    from . import profiles as prof_mod
+    repo_root = sync.patient_root(cdir)
+    ws_id = prof_mod.workspace_id_for(repo_root)
     git_clean = False
     git_commit = ""
     if (repo_root / ".git").exists():
         try:
-            if not sync.git(repo_root, "status", "--porcelain"):
+            if not sync.git(repo_root, "status", "--porcelain", "-z"):
                 git_clean = True
                 git_commit = sync.head(repo_root)
         except Exception:
@@ -128,6 +141,7 @@ def _load_case_files(cdir: Path, records_json: str = "", profile: str | None = N
         pdir = prof_mod.resolve_rel_root(repo_root, rel_root)
     else:
         eff_profile, pdir = prof_mod.resolve_profile(repo_root, profile)
+        rel_root = "." if pdir == repo_root else pdir.relative_to(repo_root).as_posix()
 
     if records_json:
         from . import reconcile
@@ -135,26 +149,72 @@ def _load_case_files(cdir: Path, records_json: str = "", profile: str | None = N
         if rj.is_symlink():
             raise ValueError(f"symlink forbidden: {rj}")
         d = json.loads(reconcile._read_bytes_cli(rj).decode("utf-8"))
-        prof_mod.verify_snapshot_profile(d, eff_profile, str(rj))
-        return d["commit"], d["files"]
+        prof_mod.verify_snapshot_profile(
+            d, eff_profile, str(rj),
+            expected_profile_root=rel_root,
+            expected_workspace_id=ws_id,
+        )
+        if eff_profile is not None and "workspace_id" not in d:
+            raise ValueError(f"snapshot {rj} missing workspace_id provenance for profile {eff_profile!r}")
+        snap_commit = str(d["commit"])
+        if snap_commit.startswith("local-"):
+            exp_local, disk_files = _compute_local_digest(pdir, sync.docs_on_disk(pdir))
+            if snap_commit != exp_local or d["files"] != disk_files:
+                raise ValueError(f"snapshot {rj} content/digest does not match patient workspace {repo_root}")
+        else:
+            if not (repo_root / ".git").exists():
+                raise ValueError(f"snapshot {rj} references Git commit {snap_commit[:12]} not present in non-Git workspace")
+            try:
+                sync.git(repo_root, "cat-file", "-e", snap_commit + "^{commit}")
+            except Exception as exc:
+                raise ValueError(f"snapshot {rj} commit {snap_commit[:12]} does not belong to workspace {repo_root}") from exc
+            c_prof, c_rel_root = prof_mod.resolve_profile_in_git(repo_root, snap_commit, eff_profile)
+            c_prefix = "" if c_rel_root == "." else (c_rel_root + "/")
+            c_files = {
+                p: sync.git(repo_root, "show", snap_commit + ":" + c_prefix + p).decode("utf-8")
+                for p in sync.docs_in_git(repo_root, snap_commit, prefix=c_prefix)
+            }
+            if c_prof != eff_profile or c_rel_root != rel_root or d["files"] != c_files:
+                raise ValueError(f"snapshot {rj} files do not match commit {snap_commit[:12]} for patient {eff_profile or 'legacy'}")
+        return snap_commit, d["files"], eff_profile, rel_root, ws_id, pdir
 
-    snap = prof_mod.assert_no_symlinks_in_relpath(pdir, "state/records.json")
+    snap_state = prof_mod.default_state_dir(repo_root, eff_profile, pdir)
+    snap = prof_mod.assert_no_symlinks_in_relpath(snap_state, "records.json") if snap_state.exists() else (snap_state / "records.json")
+    if snap.is_symlink():
+        raise ValueError(f"symlink forbidden: {snap}")
     if snap.is_file():
         d = json.loads(snap.read_text(encoding="utf-8"))
-        prof_mod.verify_snapshot_profile(d, eff_profile, str(snap))
-        return d["commit"], d["files"]
+        prof_mod.verify_snapshot_profile(
+            d, eff_profile, str(snap),
+            expected_profile_root=rel_root,
+            expected_workspace_id=(ws_id if eff_profile is not None else None),
+        )
+        if eff_profile is not None and "workspace_id" not in d:
+            raise ValueError(f"snapshot {snap} missing workspace_id provenance for profile {eff_profile!r}")
+        return d["commit"], d["files"], eff_profile, rel_root, ws_id, pdir
 
     if git_clean:
-        rel_prefix = "" if pdir == repo_root else (pdir.relative_to(repo_root).as_posix() + "/")
+        rel_prefix = "" if rel_root == "." else (rel_root + "/")
         git_files = {
             p: sync.git(repo_root, "show", git_commit + ":" + rel_prefix + p).decode("utf-8")
             for p in sync.docs_in_git(repo_root, git_commit, prefix=rel_prefix)
         }
-        if sync.TRACKED.issubset(git_files):
-            return git_commit, git_files
+        return git_commit, git_files, eff_profile, rel_root, ws_id, pdir
 
     paths = sync.docs_on_disk(pdir)
-    return "working-tree", {p: prof_mod.assert_no_symlinks_in_relpath(pdir, p).read_text(encoding="utf-8") for p in paths}
+    return (
+        "working-tree",
+        {p: prof_mod.assert_no_symlinks_in_relpath(pdir, p).read_text(encoding="utf-8") for p in paths},
+        eff_profile,
+        rel_root,
+        ws_id,
+        pdir,
+    )
+
+
+def _load_case_files(cdir: Path, records_json: str = "", profile: str | None = None) -> tuple[str, dict]:
+    commit, files, _, _, _, _ = _load_case_context(cdir, records_json=records_json, profile=profile)
+    return commit, files
 
 
 def build_ward_round_board_html(ward_dir: str | Path, out_html: str | Path) -> dict:
@@ -263,8 +323,10 @@ def build_mdt_deck_html(
     profile: str | None = None,
 ) -> dict:
     """Generate a standardized 16:9 widescreen Hospital MDT Conference Slide Deck HTML from a verified patient workspace."""
-    pdir = Path(patient_dir).resolve(strict=True)
-    commit, files = _load_case_files(pdir, records_json=records_json, profile=profile)
+    pdir = sync.patient_root(patient_dir)
+    commit, files, eff_prof, rel_root, ws_id, prof_dir = _load_case_context(
+        pdir, records_json=records_json, profile=profile
+    )
     cov = clinical.clinical_overview(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
     onc = oncology_icu.oncology_icu_overview(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
 
@@ -401,6 +463,11 @@ window.addEventListener('keydown', e => {{
     out.write_text(html, encoding="utf-8")
     os.chmod(out, 0o600)
     if commit and commit != "working-tree":
-        from . import reconcile
-        reconcile.stamp_html_report_manifest(out, report_id="mdt_deck_16x9", records_commit=commit, imaging_token=imaging_token)
+        from . import profiles as prof_mod, reconcile
+        p_st = prof_mod.default_state_dir(pdir, eff_prof, prof_dir)
+        reconcile.stamp_html_report_manifest(
+            out, report_id="mdt_deck_16x9", records_commit=commit, imaging_token=imaging_token,
+            files=files, age=age, sex=sex, state_dir=str(p_st) if p_st.is_dir() else None,
+            profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
+        )
     return {"html_path": str(out), "slides": 4, "commit": commit}

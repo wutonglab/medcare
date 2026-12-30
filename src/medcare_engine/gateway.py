@@ -2,11 +2,16 @@
 import argparse, json, os, re, subprocess, tempfile
 from math import ceil
 from pathlib import Path
-from . import viewer, sync
+from . import profiles, sync, viewer
 
 MOUNT = Path(os.environ.get("MEDCARE_MOUNT", "/mnt/medcare"))
 RAW = MOUNT / "raw"
 CONFIG = Path(os.environ.get("MEDCARE_VM_CONFIG") or "/etc/medcare.json")
+
+
+def _config_path() -> Path:
+    env_cfg = os.environ.get("MEDCARE_VM_CONFIG")
+    return Path(env_cfg) if env_cfg else CONFIG
 
 
 def inspect_mount(source, entry, mount_target=None):
@@ -19,17 +24,33 @@ def inspect_mount(source, entry, mount_target=None):
         raise ValueError("unsafe mount flags")
 
 
+def _active_vm_profile(cfg: dict) -> str | None:
+    prof, _, _ = profiles.resolve_vm_runtime(
+        os.environ.get("MEDCARE_INSTALL_DEST") or None,
+        vm_config_dict=cfg,
+    )
+    return prof
+
+
 def storage():
-    cfg = json.loads(CONFIG.read_text())
-    mount = Path(cfg.get("mount", str(MOUNT)))
-    raw = mount / "raw"
+    cfg_p = _config_path()
+    if cfg_p.is_symlink():
+        raise ValueError("invalid VM config symlink")
+    cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    prof = _active_vm_profile(cfg)
+    mount = Path(cfg.get("mount", os.environ.get("MEDCARE_MOUNT", str(MOUNT))))
+    if prof is None:
+        raw = mount / "raw"
+    else:
+        prof_raw = mount / "profiles" / prof / "raw"
+        raw = (mount / "raw") if (cfg.get("profile") == prof and not prof_raw.exists()) else prof_raw
     data = subprocess.check_output(["findmnt", "--json", "--mountpoint", str(mount),
         "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"], timeout=10)
     rows = json.loads(data)["filesystems"]
     if len(rows) != 1:
         raise ValueError("ambiguous mount")
     inspect_mount(cfg["source"], rows[0], mount_target=mount)
-    if rows[0].get("children") or not raw.is_dir() or raw.resolve() != raw:
+    if rows[0].get("children") or raw.is_symlink() or not raw.is_dir() or raw.resolve() != raw:
         raise ValueError("invalid raw directory")
     marker = mount / "GENERATION"
     if marker.is_symlink() or marker.stat().st_size > 100:
@@ -37,7 +58,10 @@ def storage():
     generation = marker.read_text().strip()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", generation):
         raise ValueError("generation required")
-    return {"source": cfg["source"], "generation": generation, "raw": str(raw)}
+    res = {"source": cfg["source"], "generation": generation, "raw": str(raw)}
+    if prof is not None:
+        res["profile"] = prof
+    return res
 
 
 def write_private(path, data):
@@ -48,13 +72,19 @@ def write_private(path, data):
 
 
 def verify(path):
-    binding = json.loads((path.parent / "approved.json").read_text())
+    binding = json.loads((path.parent / "approved.json").read_text(encoding="utf-8"))
+    cat_meta = json.loads(path.read_text(encoding="utf-8"))
     st_info = storage()
+    prof = st_info.get("profile")
     expected = {"source": st_info["source"], "generation": st_info["generation"]}
-    if expected != binding["storage"]:
+    if expected != binding.get("storage"):
         raise ValueError("new or wrong dataset, re-audit")
+    if binding.get("profile") != prof or cat_meta.get("profile") != prof:
+        raise ValueError("catalog profile mismatch, re-audit")
+    if Path(cat_meta.get("root", "")) != Path(st_info["raw"]):
+        raise ValueError("catalog source path mismatch, re-audit")
     st = path.stat()
-    if binding["id"] != [st.st_ino, st.st_mtime_ns, st.st_size]:
+    if binding.get("id") != [st.st_ino, st.st_mtime_ns, st.st_size]:
         raise ValueError("catalog changed, approve again")
 
 
@@ -65,22 +95,30 @@ def audit(allow_unindexed=False):
     after = storage()
     if after != before:
         raise ValueError("storage changed during audit")
-    write_private(viewer.home() / "pending.json", dict(
+    pend = dict(
         token=result["token"],
         storage={"source": before["source"], "generation": before["generation"]},
-    ))
+    )
+    if before.get("profile") is not None:
+        pend["profile"] = before["profile"]
+    write_private(viewer.home() / "pending.json", pend)
     return result
 
 
 def approve(token):
-    pending = json.loads((viewer.home() / "pending.json").read_text())
+    pending = json.loads((viewer.home() / "pending.json").read_text(encoding="utf-8"))
     st_info = storage()
+    prof = st_info.get("profile")
     cur_storage = {"source": st_info["source"], "generation": st_info["generation"]}
-    if pending != {"token": token, "storage": cur_storage}:
+    expected_pending = {"token": token, "storage": cur_storage}
+    if prof is not None:
+        expected_pending["profile"] = prof
+    if pending != expected_pending:
         raise ValueError("audit mismatch")
-    result = viewer.build(token)
+    result = viewer.build(token, profile=prof)
     path = viewer.home() / "catalog.json"
-    if Path(json.loads(path.read_text())["root"]) != Path(st_info["raw"]) or pending["storage"] != storage_pair():
+    cat_meta = json.loads(path.read_text(encoding="utf-8"))
+    if Path(cat_meta["root"]) != Path(st_info["raw"]) or cat_meta.get("profile") != prof or pending["storage"] != storage_pair():
         raise ValueError("source mismatch")
     st = path.stat()
     write_private(path.parent / "approved.json", dict(**pending, id=[st.st_ino, st.st_mtime_ns, st.st_size]))
@@ -94,7 +132,7 @@ def storage_pair():
 
 
 def publish(dest, patient_dir=None, expected_repo=None, strict_git=True, profile=None):
-    eff_profile = (profile if profile is not None else os.environ.get("MEDCARE_PROFILE")) or None
+    eff_profile = profiles.effective_selector(profile)
     return sync.publish_snapshot(
         patient_dir, dest, strict_git=strict_git, expected_repo=expected_repo, profile=eff_profile
     )

@@ -67,7 +67,9 @@ def head(root):
 
 def docs_in_git(root, commit, prefix=""):
     out = []
-    for p in git(root, "ls-tree", "-r", "--name-only", commit).decode().splitlines():
+    for p in git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode("utf-8").split("\0"):
+        if not p:
+            continue
         if prefix:
             if not p.startswith(prefix):
                 continue
@@ -213,7 +215,7 @@ def fetch(root, expected_repo=None):
 
 def pull(root, expected_repo=None):
     root = patient_root(root)
-    if git(root, "status", "--porcelain"):
+    if git(root, "status", "--porcelain", "-z"):
         raise ValueError("dirty checkout: review or preserve edits first")
     remote = fetch(root, expected_repo)
     git(root, "merge", "--ff-only", remote)
@@ -246,7 +248,7 @@ def inspect(root, base, tree, show=False):
         kind, sub = _canonical_repo_subpath(path, registered_roots)
         if status not in ("A", "M") or kind is None:
             raise ValueError(f"unexpected path, deletion or rename: {path}")
-        if not git(root, "ls-tree", tree, "--", path).startswith(b"100644 blob "):
+        if not git(root, "ls-tree", "-z", tree, "--", path).startswith(b"100644 blob "):
             raise ValueError("regular non-executable text only")
         blob = git(root, "show", tree + ":" + path)
         if kind == "manifest":
@@ -266,7 +268,7 @@ def review(root, paths, expected_repo=None):
     root = patient_root(root)
     remote = fetch(root, expected_repo)
     if remote != head(root):
-        if git(root, "status", "--porcelain") or git(root, "rev-list", "--parents", "-1", "HEAD").decode().split()[1:] != [remote]:
+        if git(root, "status", "--porcelain", "-z") or git(root, "rev-list", "--parents", "-1", "HEAD").decode().split()[1:] != [remote]:
             raise ValueError("diverged or edited: preserve and reconcile locally, never force")
         return inspect(root, remote, git(root, "rev-parse", "HEAD^{tree}").decode().strip(), True)
     if not paths:
@@ -314,7 +316,7 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if strict_git:
         commit = head(repo_root)
-        if fetch(repo_root, expected_repo) != commit or git(repo_root, "status", "--porcelain"):
+        if fetch(repo_root, expected_repo) != commit or git(repo_root, "status", "--porcelain", "-z"):
             raise ValueError("require clean main equal to private origin")
         eff_profile, rel_root = prof_mod.resolve_profile_in_git(
             repo_root, commit, profile, reject_untracked_disk_manifest=True
@@ -326,7 +328,7 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
         records = {}
         for p in paths:
             git_p = rel_prefix + p
-            if not git(repo_root, "ls-tree", commit, "--", git_p).startswith(b"100644 blob "):
+            if not git(repo_root, "ls-tree", "-z", commit, "--", git_p).startswith(b"100644 blob "):
                 raise ValueError("not regular Git object")
             blob = git(repo_root, "show", commit + ":" + git_p)
             if allowed(p):
@@ -338,6 +340,7 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
             records[p] = blob.decode("utf-8")
     else:
         eff_profile, pdir = prof_mod.resolve_profile(repo_root, profile)
+        rel_root = "." if pdir == repo_root else pdir.relative_to(repo_root).as_posix()
         paths = docs_on_disk(pdir)
         if not TRACKED.issubset(paths):
             missing = sorted(TRACKED - set(paths))
@@ -358,14 +361,14 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
         commit = "local-" + h.hexdigest()[:34]
         if (repo_root / ".git").exists():
             try:
-                if not git(repo_root, "status", "--porcelain"):
+                if not git(repo_root, "status", "--porcelain", "-z"):
                     git_commit = head(repo_root)
                     g_prof, g_rel_root = prof_mod.resolve_profile_in_git(
                         repo_root, git_commit, profile, reject_untracked_disk_manifest=True
                     )
                     g_prefix = "" if g_rel_root == "." else (g_rel_root + "/")
                     g_paths = docs_in_git(repo_root, git_commit, prefix=g_prefix)
-                    if g_prof == eff_profile and g_paths == paths:
+                    if g_prof == eff_profile and g_rel_root == rel_root and g_paths == paths:
                         g_recs = {
                             p: git(repo_root, "show", git_commit + ":" + g_prefix + p).decode("utf-8")
                             for p in g_paths
@@ -377,6 +380,8 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
     payload = {"commit": commit, "files": records}
     if eff_profile is not None:
         payload["profile"] = eff_profile
+        payload["profile_root"] = rel_root
+        payload["workspace_id"] = prof_mod.workspace_id_for(repo_root)
     with tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", encoding="utf-8", delete=False) as f:
         json.dump(payload, f, ensure_ascii=False)
     os.chmod(f.name, 0o600)

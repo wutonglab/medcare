@@ -63,7 +63,7 @@ def cmd_init(args):
 
 def cmd_prepare(args):
     repo_dir = sync.patient_root(args.patient_dir)
-    prof = getattr(args, "profile", None) or None
+    prof = profiles.effective_selector(getattr(args, "profile", None))
     if args.strict_git:
         eff_prof, rel_root = profiles.resolve_profile_in_git(
             repo_dir, sync.head(repo_dir), prof, reject_untracked_disk_manifest=True
@@ -77,13 +77,13 @@ def cmd_prepare(args):
             raise ValueError(f"symlink forbidden: {st_in}")
         state_dir = st_in.resolve()
     else:
-        state_dir = profiles.assert_no_symlinks_in_relpath(pdir, "state")
+        state_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
     os.environ["MEDCARE_HOME"] = str(state_dir)
     os.environ.pop("MEDCARE_VM_CONFIG", None)
     records_out = Path(args.records_out).resolve() if args.records_out else (state_dir / "records.json")
-    snap = sync.publish_snapshot(repo_dir, records_out, strict_git=args.strict_git, expected_repo=args.repo, profile=prof)
+    snap = sync.publish_snapshot(repo_dir, records_out, strict_git=args.strict_git, expected_repo=args.repo, profile=eff_prof)
     if args.dicom_dir:
         dc_in = Path(args.dicom_dir)
         if dc_in.is_symlink():
@@ -96,7 +96,7 @@ def cmd_prepare(args):
         aud = viewer.audit(raw_dir, allow_unindexed=args.allow_folder_dicom)
         if aud["summary"]["errors"]:
             raise ValueError(f"DICOM audit failed: {aud['summary']['errors']} (pass --allow-folder-dicom if exported folders have no DICOMDIR)")
-        built = viewer.build(aud["token"])
+        built = viewer.build(aud["token"], profile=eff_prof)
         imaging_res = {"indexed": True, **built, "discs": aud["summary"]["discs"]}
     out = {"patient_dir": str(repo_dir), "records": snap, "imaging": imaging_res}
     if eff_prof is not None:
@@ -634,8 +634,9 @@ def main(argv=None):
     elif args.cmd == "plot-labs":
         from . import plotter
         repo_dir = sync.patient_root(args.patient_dir)
-        pdir = profiles.resolve_profile_dir(repo_dir, args.profile)
-        out = Path(args.out) if args.out else profiles.assert_no_symlinks_in_relpath(pdir, "state/lab-trends.png")
+        eff_prof, pdir = profiles.resolve_profile(repo_dir, args.profile)
+        st_d = profiles.default_state_dir(repo_dir, eff_prof, pdir)
+        out = Path(args.out) if args.out else (st_d / "lab-trends.png")
         names = [x.strip() for x in args.tests.split(",") if x.strip()]
         saved = plotter.plot_labs(pdir, names, out, title=args.title)
         res = {"saved": str(saved), "tests": names}
@@ -673,7 +674,7 @@ def main(argv=None):
                 os.environ["MEDCARE_HOME"] = old_h
     elif args.cmd == "family-pack":
         from . import family, ward
-        commit, files = ward._load_case_files(
+        commit, files, eff_prof, rel_root, ws_id, _ = ward._load_case_context(
             sync.patient_root(args.patient_dir),
             records_json=args.records_json,
             profile=getattr(args, "profile", None),
@@ -681,6 +682,7 @@ def main(argv=None):
         res = family.build_family_care_pack(
             files, commit, args.out_dir, age=args.age, sex=args.sex,
             imaging_token=args.imaging_token, clinic_date=args.clinic_date,
+            profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
         )
     elif args.cmd == "mdt-deck":
         from . import ward
@@ -701,14 +703,20 @@ def main(argv=None):
             res = ward.build_ward_round_board_html(args.ward_dir, args.out)
     elif args.cmd == "reconcile":
         from . import reconcile, ward
-        prof = getattr(args, "profile", None) or None
+        prof = profiles.effective_selector(getattr(args, "profile", None))
         commit, files = ("none", {})
+        eff_prof, rel_root, ws_id = (prof, None, None)
         if args.patient_dir:
             repo_dir = sync.patient_root(args.patient_dir)
-            _, pdir = profiles.resolve_profile(repo_dir, prof)
+            ws_id = profiles.workspace_id_for(repo_dir)
             if args.records_json or args.target in ("check1", "check5", "check6", "all"):
-                commit, files = ward._load_case_files(repo_dir, records_json=args.records_json, profile=prof)
-            p_st = profiles.assert_no_symlinks_in_relpath(pdir, "state")
+                commit, files, eff_prof, rel_root, ws_id, pdir = ward._load_case_context(
+                    repo_dir, records_json=args.records_json, profile=prof
+                )
+            else:
+                eff_prof, pdir = profiles.resolve_profile(repo_dir, prof)
+                rel_root = "." if pdir == repo_dir else pdir.relative_to(repo_dir).as_posix()
+            p_st = profiles.default_state_dir(repo_dir, eff_prof, pdir)
             st_dir = args.state_dir or (str(p_st) if p_st.is_dir() else "")
         else:
             st_dir = args.state_dir or ""
@@ -719,8 +727,6 @@ def main(argv=None):
                 d = json.loads(reconcile._read_bytes_cli(rj).decode("utf-8"))
                 profiles.verify_snapshot_profile(d, prof, str(rj))
                 commit, files = d["commit"], d["files"]
-            elif prof:
-                profiles.validate_slug(prof)
         en_plugins = [x.strip() for x in args.plugins.split(",") if x.strip()] if args.plugins else None
         if args.target == "check1":
             res = reconcile.check1_conservation(files, state_dir=st_dir or None)
@@ -737,6 +743,7 @@ def main(argv=None):
                 args.reports_dir, expected_commit=commit, expected_token=args.imaging_token,
                 expected_engine_head=reconcile.engine_git_head(), files=files or None,
                 age=args.age, sex=args.sex, state_dir=st_dir or None,
+                expected_profile=eff_prof, expected_profile_root=rel_root, expected_workspace_id=ws_id,
             )
         else:
             res = reconcile.run_all_six_checks(
@@ -753,12 +760,13 @@ def main(argv=None):
     elif args.cmd == "render-reports":
         from . import reconcile, ward
         repo_dir = sync.patient_root(args.patient_dir)
-        prof = getattr(args, "profile", None) or None
-        _, pdir = profiles.resolve_profile(repo_dir, prof)
-        commit, files = ward._load_case_files(repo_dir, records_json=args.records_json, profile=prof)
+        prof = profiles.effective_selector(getattr(args, "profile", None))
+        commit, files, eff_prof, rel_root, ws_id, pdir = ward._load_case_context(
+            repo_dir, records_json=args.records_json, profile=prof
+        )
         if not commit or commit == "working-tree":
             raise ValueError("render-reports requires an immutable commit (run prepare or git commit/refresh first)")
-        p_st = profiles.assert_no_symlinks_in_relpath(pdir, "state")
+        p_st = profiles.default_state_dir(repo_dir, eff_prof, pdir)
         st_dir = args.state_dir or (str(p_st) if p_st.is_dir() else "")
         rdir = Path(args.reports_dir).resolve(strict=True)
         if args.rebuild_mdt_file:
@@ -766,7 +774,7 @@ def main(argv=None):
                 repo_dir, rdir / args.rebuild_mdt_file,
                 age=args.age, sex=args.sex,
                 records_json=args.records_json, imaging_token=args.imaging_token,
-                profile=prof,
+                profile=eff_prof,
             )
         e_head = reconcile.engine_git_head()
         stamped = []
@@ -775,12 +783,14 @@ def main(argv=None):
                 hp, report_id=hp.stem, records_commit=commit,
                 imaging_token=args.imaging_token, engine_head=e_head,
                 files=files, age=args.age, sex=args.sex, state_dir=st_dir or None,
+                profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
             )
             stamped.append({"file": hp.name, "claims_verified": mf["claims_verified_count"], "manifest_sha256": mf["manifest_sha256"][:16]})
         c6 = reconcile.check6_report_manifests(
             rdir, expected_commit=commit,
             expected_token="" if args.imaging_token == "not_applicable" else args.imaging_token,
             expected_engine_head=e_head, files=files, age=args.age, sex=args.sex, state_dir=st_dir or None,
+            expected_profile=eff_prof, expected_profile_root=rel_root, expected_workspace_id=ws_id,
         )
         if c6["verdict"] != "PASS":
             raise RuntimeError(f"check6 verification failed after stamping: {c6['violations']}")
@@ -788,22 +798,25 @@ def main(argv=None):
     elif args.cmd == "build-papers":
         from . import family, ward
         repo_dir = sync.patient_root(args.patient_dir)
-        prof = getattr(args, "profile", None) or None
-        _, pdir = profiles.resolve_profile(repo_dir, prof)
-        commit, files = ward._load_case_files(repo_dir, records_json=args.records_json, profile=prof)
-        p_st = profiles.assert_no_symlinks_in_relpath(pdir, "state")
+        prof = profiles.effective_selector(getattr(args, "profile", None))
+        commit, files, eff_prof, rel_root, ws_id, pdir = ward._load_case_context(
+            repo_dir, records_json=args.records_json, profile=prof
+        )
+        p_st = profiles.default_state_dir(repo_dir, eff_prof, pdir)
         st_dir = args.state_dir or (str(p_st) if p_st.is_dir() else "")
         res = family.build_zero_layer_papers(
             files, commit, args.out_dir, age=args.age, sex=args.sex,
             imaging_token=args.imaging_token, clinic_date=args.clinic_date, state_dir=st_dir or None,
+            profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
         )
     elif args.cmd == "verify-all":
         from . import reconcile, ward
         repo_dir = sync.patient_root(args.patient_dir)
-        prof = getattr(args, "profile", None) or None
-        _, pdir = profiles.resolve_profile(repo_dir, prof)
-        commit, files = ward._load_case_files(repo_dir, records_json=args.records_json, profile=prof)
-        p_st = profiles.assert_no_symlinks_in_relpath(pdir, "state")
+        prof = profiles.effective_selector(getattr(args, "profile", None))
+        commit, files, eff_prof, _, _, pdir = ward._load_case_context(
+            repo_dir, records_json=args.records_json, profile=prof
+        )
+        p_st = profiles.default_state_dir(repo_dir, eff_prof, pdir)
         st_dir = args.state_dir or (str(p_st) if p_st.is_dir() else "")
         en_plugins = [x.strip() for x in args.plugins.split(",") if x.strip()] if args.plugins else None
         rdir = Path(args.reports_dir).resolve(strict=True)
@@ -812,7 +825,7 @@ def main(argv=None):
             patient_dir=str(repo_dir), install_dest=args.install_dest or None,
             vm_config=args.vm_config or None, bot_soul=args.bot_soul or None,
             reports_dir=str(rdir), enabled_plugins=en_plugins, age=args.age, sex=args.sex,
-            profile=prof,
+            profile=eff_prof,
         )
         paper_files = [hp for hp in sorted(rdir.glob("*.html")) if 'class="paper"' in hp.read_text(encoding="utf-8")]
         lay_violations = []
@@ -846,9 +859,11 @@ def main(argv=None):
         import csv, io, subprocess
         from . import interop, reconcile
         repo_dir = sync.patient_root(args.patient_dir)
-        prof = getattr(args, "profile", None) or None
+        prof = profiles.effective_selector(getattr(args, "profile", None))
         eff_prof, pdir = profiles.resolve_profile(repo_dir, prof)
-        rel_prefix = "" if pdir == repo_dir else (pdir.relative_to(repo_dir).as_posix() + "/")
+        rel_root = "." if pdir == repo_dir else pdir.relative_to(repo_dir).as_posix()
+        rel_prefix = "" if rel_root == "." else (rel_root + "/")
+        ws_id = profiles.workspace_id_for(repo_dir)
         touched = []
         if args.from_labs_csv:
             cmd_add_labs(argparse.Namespace(patient_dir=str(repo_dir), from_csv=args.from_labs_csv, profile=eff_prof))
@@ -884,11 +899,11 @@ def main(argv=None):
                     env_sub.pop("MEDCARE_PROFILE", None)
                 subprocess.run(["bash", str(ENGINE_ROOT / "scripts/refresh.sh")], env=env_sub, check=True)
         else:
-            snap_dest = profiles.assert_no_symlinks_in_relpath(pdir, "state/records.json")
+            snap_dest = profiles.default_state_dir(repo_dir, eff_prof, pdir) / "records.json"
             snap = sync.publish_snapshot(repo_dir, snap_dest, profile=eff_prof)
             commit = snap["commit"]
         if args.reports_dir:
-            p_st = profiles.assert_no_symlinks_in_relpath(pdir, "state")
+            p_st = profiles.default_state_dir(repo_dir, eff_prof, pdir)
             st_dir = str(p_st) if p_st.is_dir() else None
             rdir = Path(args.reports_dir).resolve(strict=True)
             e_head = reconcile.engine_git_head()
@@ -897,6 +912,7 @@ def main(argv=None):
                     hp, report_id=hp.stem, records_commit=commit,
                     imaging_token=args.imaging_token, engine_head=e_head,
                     files=files, state_dir=st_dir,
+                    profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
                 )
         res = {"commit": commit, "touched_files": touched, "check1_verdict": c1["verdict"]}
         if eff_prof is not None:

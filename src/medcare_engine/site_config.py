@@ -79,7 +79,7 @@ def local_client(patient_dir, python_executable=None, server_name="medcare", pro
     repo_root = raw_p.resolve(strict=True)
     from . import profiles as prof_mod
     eff_prof, pdir = prof_mod.resolve_profile(repo_root, profile)
-    state_dir = pdir / "state"
+    state_dir = prof_mod.default_state_dir(repo_root, eff_prof, pdir)
     records_file = state_dir / "records.json"
     py = os.path.abspath(python_executable or sys.executable)
     src_dir = str((ENGINE_ROOT / "src").resolve())

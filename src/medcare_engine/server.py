@@ -11,21 +11,20 @@ from . import clinical, compute3d, dicom_seg, evidence, family, multimodal, onco
 
 def _configured_server_profile() -> str | None:
     from . import profiles as prof_mod
-    raw_env = os.getenv("MEDCARE_PROFILE")
-    if raw_env is not None and raw_env != "":
-        return prof_mod.validate_slug(raw_env)
-    vm_cfg = os.getenv("MEDCARE_VM_CONFIG", "").strip()
-    if vm_cfg and Path(vm_cfg).is_file() and os.access(vm_cfg, os.R_OK):
-        cfg_data = json.loads(Path(vm_cfg).read_text(encoding="utf-8"))
-        cfg_prof = cfg_data.get("profile")
-        if cfg_prof is not None and cfg_prof != "":
-            return prof_mod.validate_slug(str(cfg_prof))
+    inst_dest = os.getenv("MEDCARE_INSTALL_DEST", "").strip() or None
+    vm_cfg = os.getenv("MEDCARE_VM_CONFIG", "").strip() or None
+    if inst_dest or vm_cfg:
+        prof, _, _ = prof_mod.resolve_vm_runtime(inst_dest, vm_config=vm_cfg)
+        return prof
+    raw_env = prof_mod.effective_selector(None, use_env=True)
+    if raw_env is not None:
+        return raw_env
     pdir_env = os.getenv("MEDCARE_PATIENT_DIR", "").strip()
     if pdir_env:
         repo_root = sync.patient_root(pdir_env)
         if (repo_root / ".git").exists():
             try:
-                if not sync.git(repo_root, "status", "--porcelain"):
+                if not sync.git(repo_root, "status", "--porcelain", "-z"):
                     eff_prof, _ = prof_mod.resolve_profile_in_git(
                         repo_root, sync.head(repo_root), None, reject_untracked_disk_manifest=True
                     )

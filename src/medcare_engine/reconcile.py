@@ -44,6 +44,10 @@ def compute_manifest_hash(payload: dict) -> str:
     return _sha256_bytes(canon)
 
 
+def compute_records_sha256(files: dict) -> str:
+    return _sha256_bytes(json.dumps(files, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
 def _strip_manifest_block(txt: str) -> str:
     return _MANIFEST_TAG_RE.sub("", txt)
 
@@ -211,15 +215,38 @@ def stamp_html_report_manifest(
     age: float | None = None,
     sex: str = "",
     state_dir: str | Path | None = None,
+    profile: str | None = None,
+    profile_root: str | None = None,
+    workspace_id: str | None = None,
 ) -> dict:
     """Embed or refresh a cryptographic `medcare-reconcile-chain.v1` JSON manifest (with body_sha256 & claim verification)."""
     if not records_commit or records_commit == "working-tree":
         raise ValueError("check6 forbids stamping reports with uncommitted 'working-tree' records")
+    from . import profiles as prof_mod
+    norm_prof = prof_mod.validate_slug(profile) if profile else None
     p = Path(html_path).resolve(strict=True)
     txt = p.read_text(encoding="utf-8")
     e_head = engine_head or engine_git_head()
     c_cnt = core_tools_count if core_tools_count is not None else len(probe.CORE_TOOLS)
     t_cnt = total_tools_count if total_tools_count is not None else (c_cnt + 6)
+    rec_sha = compute_records_sha256(files) if files is not None else None
+
+    old_m = _MANIFEST_TAG_RE.search(txt)
+    if old_m:
+        try:
+            old_mf = json.loads(old_m.group(1))
+        except Exception as exc:
+            raise ValueError(f"{p.name} contains malformed existing manifest: {exc}") from exc
+        if old_mf.get("profile") != norm_prof:
+            raise ValueError(
+                f"{p.name} is bound to profile {old_mf.get('profile')!r}, refusing to stamp for {norm_prof!r}"
+            )
+        if workspace_id and old_mf.get("workspace_id") and old_mf.get("workspace_id") != workspace_id:
+            raise ValueError(f"{p.name} belongs to another workspace, refusing to stamp")
+        if profile_root and old_mf.get("profile_root") and old_mf.get("profile_root") != profile_root:
+            raise ValueError(f"{p.name} profile_root mismatch ({old_mf.get('profile_root')!r} != {profile_root!r})")
+        if rec_sha and old_mf.get("records_sha256") and old_mf.get("records_commit") == records_commit and old_mf.get("records_sha256") != rec_sha:
+            raise ValueError(f"{p.name} patient records_sha256 mismatch at commit {records_commit[:12]}, refusing to overwrite patient provenance")
 
     # Synchronize human-visible commit / engine stamps in footers if present
     txt = re.sub(r"commit=[0-9a-f]{8,40}(\.\.\.)?", f"commit={records_commit[:12]}...", txt)
@@ -250,6 +277,14 @@ def stamp_html_report_manifest(
         claims_verified_count=claims_cnt,
         stamped_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
+    if rec_sha is not None:
+        manifest["records_sha256"] = rec_sha
+    if norm_prof is not None:
+        manifest["profile"] = norm_prof
+    if profile_root is not None:
+        manifest["profile_root"] = profile_root
+    if workspace_id is not None:
+        manifest["workspace_id"] = workspace_id
     manifest["manifest_sha256"] = compute_manifest_hash(manifest)
     block = f'<script type="application/json" id="medcare-reconcile-manifest">\n{json.dumps(manifest, ensure_ascii=False, indent=2)}\n</script>'
 
@@ -508,29 +543,70 @@ def check4_deployment_parity(
                     mismatched.append(f"plugins/gpu/{src_f.name}")
             except Exception as exc:
                 mismatched.append(f"plugins/gpu/{src_f.name} ({exc})")
+        if (dest / "serve").exists():
+            try:
+                b_srv = _read_bytes_cli(dest / "serve")
+                compared += 1
+                if _sha256_bytes((ENGINE_ROOT / "scripts/serve.sh").read_bytes()) != _sha256_bytes(b_srv):
+                    mismatched.append("serve")
+            except Exception as exc:
+                mismatched.append(f"serve ({exc})")
         checks_done["installed_files_compared"] = compared
         if mismatched:
             violations.append(f"installed runtime SHA-256 drift at {dest}: {mismatched}")
 
-        # Verify published records.json commit & profile identity == patient_dir Git HEAD
+        # Verify published records.json commit, profile identity & launcher serve target == patient_dir Git HEAD
         if patient_dir and (Path(patient_dir) / ".git").exists():
             from . import profiles as prof_mod
+            cfg_dict = None
+            eff_vm_cfg = vm_config or (str(Path(f"/etc/{dest.name}.json")) if Path(f"/etc/{dest.name}.json").exists() else None)
+            if eff_vm_cfg:
+                try:
+                    cfg_dict = json.loads(_read_bytes_cli(Path(eff_vm_cfg)).decode("utf-8"))
+                except Exception as exc:
+                    violations.append(f"unable to read VM config {eff_vm_cfg}: {exc}")
             try:
                 repo_root = sync.patient_root(patient_dir)
                 git_head = sync.head(repo_root)
-                eff_prof, _ = prof_mod.resolve_profile_in_git(
-                    repo_root, git_head, profile, reject_untracked_disk_manifest=True
+                sel = prof_mod.effective_selector(profile)
+                cfg_prof = prof_mod.validate_slug(str(cfg_dict["profile"])) if (cfg_dict and cfg_dict.get("profile")) else None
+                if sel is not None and cfg_prof is not None and sel != cfg_prof:
+                    raise ValueError(f"profile selector {sel!r} disagrees with VM config profile {cfg_prof!r}")
+                eff_prof, rel_root = prof_mod.resolve_profile_in_git(
+                    repo_root, git_head, sel or cfg_prof, reject_untracked_disk_manifest=True, use_env=False
                 )
             except Exception as exc:
                 violations.append(f"unable to resolve profile against patient Git HEAD: {exc}")
-                eff_prof = profile
+                eff_prof = None
+                rel_root = "."
                 git_head = None
             if git_head is not None:
                 rec_path = (dest / "profiles" / eff_prof / "records.json") if eff_prof else (dest / "records.json")
                 try:
+                    served_prof, served_rec, _ = prof_mod.resolve_vm_runtime(
+                        dest,
+                        vm_config_dict=(cfg_dict or {}),
+                        explicit_profile=profile,
+                    )
+                    checks_done["served_records_path"] = str(served_rec)
+                    if served_prof != eff_prof or served_rec != rec_path.resolve(strict=False):
+                        violations.append(
+                            f"launcher serve target ({served_prof!r} -> {served_rec}) disagrees with refreshed target ({eff_prof!r} -> {rec_path})"
+                        )
+                except Exception as exc:
+                    violations.append(f"launcher serve target validation failed: {exc}")
+                try:
                     rec_raw = _read_bytes_cli(rec_path)
                     rec_obj = json.loads(rec_raw.decode("utf-8"))
-                    prof_mod.verify_snapshot_profile(rec_obj, eff_prof, str(rec_path))
+                    prof_mod.verify_snapshot_profile(
+                        rec_obj,
+                        eff_prof,
+                        str(rec_path),
+                        expected_profile_root=rel_root,
+                        expected_workspace_id=(prof_mod.workspace_id_for(repo_root) if eff_prof else None),
+                    )
+                    if eff_prof is not None and "workspace_id" not in rec_obj:
+                        raise ValueError(f"published {rec_path} missing workspace_id provenance")
                     pub_commit = rec_obj.get("commit")
                     checks_done["published_records_commit"] = pub_commit
                     if eff_prof is not None:
@@ -846,7 +922,12 @@ def check6_report_manifests(
     age: float | None = None,
     sex: str = "",
     state_dir: str | Path | None = None,
+    expected_profile: str | None = None,
+    expected_profile_root: str | None = None,
+    expected_workspace_id: str | None = None,
 ) -> dict:
+    from . import profiles as prof_mod
+    norm_exp_prof = prof_mod.validate_slug(expected_profile) if expected_profile else None
     violations = []
     rdir = Path(reports_dir).resolve()
     if not rdir.is_dir():
@@ -856,6 +937,7 @@ def check6_report_manifests(
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=[f"no .html deliverables in {rdir}"])
 
     ledger = build_ground_truth_ledger(files, expected_commit, age=age, sex=sex, state_dir=state_dir) if files is not None else None
+    exp_rec_sha = compute_records_sha256(files) if files is not None else None
 
     verified = []
     total_claims_verified = 0
@@ -884,6 +966,17 @@ def check6_report_manifests(
             violations.append(f"{hp.name}: forbidden uncommitted 'working-tree' anchor")
         elif expected_commit and rc != expected_commit:
             violations.append(f"{hp.name}: stale records_commit ({rc[:12]} != {expected_commit[:12]})")
+        if mf.get("profile") != norm_exp_prof:
+            violations.append(f"{hp.name}: report profile mismatch (manifest={mf.get('profile')!r}, expected={norm_exp_prof!r})")
+        if expected_profile_root is not None and (norm_exp_prof is not None or mf.get("profile_root") is not None):
+            if mf.get("profile_root") != expected_profile_root:
+                violations.append(f"{hp.name}: report profile_root mismatch ({mf.get('profile_root')!r} != {expected_profile_root!r})")
+        if expected_workspace_id is not None and (norm_exp_prof is not None or mf.get("workspace_id") is not None):
+            if mf.get("workspace_id") != expected_workspace_id:
+                violations.append(f"{hp.name}: report workspace provenance mismatch")
+        if exp_rec_sha is not None and (norm_exp_prof is not None or mf.get("records_sha256") is not None):
+            if mf.get("records_sha256") != exp_rec_sha:
+                violations.append(f"{hp.name}: patient records_sha256 content digest mismatch")
         if expected_token and mf.get("imaging_token") not in (expected_token, "not_applicable"):
             violations.append(f"{hp.name}: stale imaging_token ({mf.get('imaging_token')[:12]} != {expected_token[:12]})")
         if expected_engine_head and mf.get("engine_head") != expected_engine_head:
@@ -937,11 +1030,38 @@ def run_all_six_checks(
     c5 = check5_empirical_ground_truth(files, commit, state_dir=state_dir, token=token, age=age, sex=sex)
     checks = [c1, c2, c3, c4, c5]
     if reports_dir:
-        c6 = check6_report_manifests(
-            reports_dir, expected_commit=commit, expected_token=token,
-            expected_engine_head=engine_git_head(), files=files, age=age, sex=sex, state_dir=state_dir,
-        )
-        checks.append(c6)
+        from . import profiles as prof_mod
+        exp_prof = None
+        exp_root = None
+        exp_ws = None
+        if patient_dir:
+            try:
+                rroot = sync.patient_root(patient_dir)
+                exp_ws = prof_mod.workspace_id_for(rroot)
+                if (rroot / ".git").exists() and not sync.git(rroot, "status", "--porcelain", "-z"):
+                    exp_prof, exp_root = prof_mod.resolve_profile_in_git(
+                        rroot, sync.head(rroot), profile, reject_untracked_disk_manifest=True
+                    )
+                else:
+                    exp_prof, pdir = prof_mod.resolve_profile(rroot, profile)
+                    exp_root = "." if pdir == rroot else pdir.relative_to(rroot).as_posix()
+            except Exception as exc:
+                checks.append(dict(
+                    principle="check6_report_manifests (账表相符)",
+                    verdict="FAIL",
+                    verified_reports=[],
+                    violations=[f"unable to resolve patient context for check6: {exc}"],
+                ))
+                reports_dir = None
+        else:
+            exp_prof = prof_mod.effective_selector(profile)
+        if reports_dir:
+            c6 = check6_report_manifests(
+                reports_dir, expected_commit=commit, expected_token=token,
+                expected_engine_head=engine_git_head(), files=files, age=age, sex=sex, state_dir=state_dir,
+                expected_profile=exp_prof, expected_profile_root=exp_root, expected_workspace_id=exp_ws,
+            )
+            checks.append(c6)
     overall_pass = all(c["verdict"] == "PASS" for c in checks)
     summary_payload = dict(
         schema=MANIFEST_SCHEMA,

@@ -1,11 +1,13 @@
 """Backward-compatible multi-profile manifest (`medcare-profiles.v1`) and deterministic identity triage router."""
-import datetime, json, math, os, re, tempfile
+import datetime, hashlib, json, math, os, re, tempfile
 from pathlib import Path
 from . import sync
 from .viewer import ENGINE_ROOT
 
 SCHEMA = "medcare-profiles.v1"
 MANIFEST_FILENAME = "profiles.json"
+VM_ROUTING_SCHEMA = "medcare-vm-routing.v1"
+VM_ROUTING_FILENAME = "active_profile.json"
 SLUG_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
 _NAME_SEP_RE = re.compile(r"[\s^·•]+")
 _RESERVED_TOP_DIRS = {"records", "imaging", "raw", "state", "inbox", ".git"}
@@ -28,6 +30,21 @@ def validate_slug(slug: str) -> str:
     if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
         raise ValueError(f"invalid profile slug {slug!r}: must match ^[a-z0-9][a-z0-9_-]{{0,47}}$")
     return slug
+
+
+def effective_selector(explicit_profile: str | None = None, *, use_env: bool = True) -> str | None:
+    if explicit_profile is not None and explicit_profile != "":
+        return validate_slug(explicit_profile)
+    if use_env:
+        env_val = os.environ.get("MEDCARE_PROFILE")
+        if env_val is not None and env_val != "":
+            return validate_slug(env_val)
+    return None
+
+
+def workspace_id_for(repo_dir: str | Path) -> str:
+    root = _resolve_repo_root(repo_dir, strict=True)
+    return hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:24]
 
 
 def normalize_sex(sex: str | None) -> str:
@@ -91,7 +108,14 @@ def assert_no_symlinks_in_relpath(base_root: Path, rel_path: str | Path) -> Path
 
 
 def _validate_rel_root_syntax(raw_root: str) -> str:
-    if not isinstance(raw_root, str) or not raw_root or "\0" in raw_root or "\\" in raw_root:
+    if (
+        not isinstance(raw_root, str)
+        or not raw_root
+        or "\0" in raw_root
+        or "\\" in raw_root
+        or ":" in raw_root
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_root)
+    ):
         raise ValueError(f"invalid profile root: {raw_root!r}")
     if raw_root == ".":
         return "."
@@ -177,8 +201,15 @@ def validate_manifest_data(data: dict, repo_root: Path | None = None) -> dict:
     return {"schema": SCHEMA, "default_profile": dflt, "profiles": out_profiles}
 
 
-def verify_snapshot_profile(data: dict, expected_profile: str | None, source_desc: str = "records.json") -> dict:
-    if not isinstance(data, dict) or "commit" not in data or "files" not in data:
+def verify_snapshot_profile(
+    data: dict,
+    expected_profile: str | None,
+    source_desc: str = "records.json",
+    *,
+    expected_profile_root: str | None = None,
+    expected_workspace_id: str | None = None,
+) -> dict:
+    if not isinstance(data, dict) or "commit" not in data or "files" not in data or not isinstance(data["files"], dict):
         raise ValueError(f"malformed snapshot {source_desc}: missing commit or files")
     if expected_profile is not None:
         validate_slug(expected_profile)
@@ -193,7 +224,104 @@ def verify_snapshot_profile(data: dict, expected_profile: str | None, source_des
         raise ValueError(
             f"snapshot profile mismatch in {source_desc}: expected {expected_profile!r}, got {snap_prof!r}"
         )
+    if expected_profile_root is not None and "profile_root" in data and data["profile_root"] != expected_profile_root:
+        raise ValueError(
+            f"snapshot profile_root mismatch in {source_desc}: expected {expected_profile_root!r}, got {data['profile_root']!r}"
+        )
+    if expected_workspace_id is not None and "workspace_id" in data and data["workspace_id"] != expected_workspace_id:
+        raise ValueError(
+            f"snapshot workspace provenance mismatch in {source_desc}: foreign workspace snapshot rejected"
+        )
     return data
+
+
+def read_vm_config_profile(vm_config: str | Path | None) -> str | None:
+    if not vm_config:
+        return None
+    p = Path(vm_config)
+    if p.is_symlink():
+        raise ValueError(f"symlink forbidden for VM config: {p}")
+    if not p.is_file() or not os.access(p, os.R_OK):
+        return None
+    cfg = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"malformed VM config: {p}")
+    raw = cfg.get("profile")
+    if raw is None or raw == "":
+        return None
+    return validate_slug(str(raw))
+
+
+def resolve_vm_runtime(
+    install_dest: str | Path | None = None,
+    *,
+    vm_config: str | Path | None = None,
+    vm_config_dict: dict | None = None,
+    explicit_profile: str | None = None,
+    state_dir: str | Path | None = None,
+    use_env: bool = True,
+) -> tuple[str | None, Path | None, Path]:
+    env_prof = effective_selector(explicit_profile, use_env=use_env)
+    if vm_config_dict is not None:
+        raw_c = vm_config_dict.get("profile")
+        cfg_prof = validate_slug(str(raw_c)) if (raw_c is not None and raw_c != "") else None
+    else:
+        cfg_prof = read_vm_config_profile(vm_config)
+    if env_prof is not None and cfg_prof is not None and env_prof != cfg_prof:
+        raise ValueError(f"profile selector {env_prof!r} disagrees with VM config profile {cfg_prof!r}")
+
+    dest: Path | None = None
+    rt_mode: str | None = None
+    rt_default: str | None = None
+    if install_dest:
+        dp = Path(install_dest)
+        if dp.is_symlink():
+            raise ValueError(f"symlink forbidden for install_dest: {dp}")
+        dest = dp.resolve(strict=False)
+        rt_file = dest / VM_ROUTING_FILENAME
+        if rt_file.is_symlink():
+            raise ValueError(f"symlink forbidden: {rt_file}")
+        if rt_file.is_file():
+            raw_rt = rt_file.read_text(encoding="utf-8") if os.access(rt_file, os.R_OK) else None
+            if raw_rt is None:
+                from . import reconcile
+                raw_rt = reconcile._read_bytes_cli(rt_file).decode("utf-8")
+            rt = json.loads(raw_rt)
+            if not isinstance(rt, dict) or rt.get("schema") != VM_ROUTING_SCHEMA or rt.get("mode") not in ("legacy", "profile"):
+                raise ValueError(f"malformed {rt_file}")
+            rt_mode = rt["mode"]
+            if rt.get("default_profile") is not None and rt.get("default_profile") != "":
+                rt_default = validate_slug(str(rt["default_profile"]))
+        elif (dest / "profiles").exists():
+            if env_prof is None and cfg_prof is None:
+                raise ValueError(f"profiled installation at {dest} missing {VM_ROUTING_FILENAME} and explicit profile")
+            rt_mode = "profile"
+
+    cand = env_prof or cfg_prof or rt_default
+    if rt_mode == "legacy" and cand is not None:
+        raise ValueError(f"legacy VM installation cannot serve profile {cand!r}")
+    if rt_mode == "profile" and cand is None:
+        raise ValueError("profile-mode VM installation requires an active profile (set MEDCARE_PROFILE, vm_config profile, or manifest default_profile)")
+
+    eff_prof = validate_slug(cand) if cand is not None else None
+    inst_name = dest.name if dest is not None else "medcare"
+    if state_dir:
+        sp = Path(state_dir)
+        if sp.is_symlink():
+            raise ValueError(f"symlink forbidden for state_dir: {sp}")
+        eff_state = sp.resolve(strict=False)
+    elif eff_prof is not None:
+        eff_state = Path(f"/var/lib/{inst_name}/profiles/{eff_prof}")
+    else:
+        eff_state = Path(f"/var/lib/{inst_name}")
+
+    if dest is None:
+        rec_path = None
+    elif eff_prof is not None:
+        rec_path = dest / "profiles" / eff_prof / "records.json"
+    else:
+        rec_path = dest / "records.json"
+    return eff_prof, rec_path, eff_state
 
 
 def _resolve_repo_root(repo_dir: str | Path, strict: bool = True) -> Path:
@@ -215,7 +343,7 @@ def load_manifest(repo_dir: str | Path) -> dict:
 
 
 def load_manifest_from_git_tree(repo_root: Path, tree_or_commit: str, reject_untracked_disk_manifest: bool = False) -> dict:
-    ls_out = sync.git(repo_root, "ls-tree", tree_or_commit, "--", MANIFEST_FILENAME)
+    ls_out = sync.git(repo_root, "ls-tree", "-z", tree_or_commit, "--", MANIFEST_FILENAME)
     if not ls_out:
         disk_mf = repo_root / MANIFEST_FILENAME
         if reject_untracked_disk_manifest and (disk_mf.exists() or disk_mf.is_symlink()):
@@ -237,38 +365,53 @@ def resolve_profile_in_git(
     commit: str,
     profile: str | None = None,
     reject_untracked_disk_manifest: bool = False,
+    *,
+    use_env: bool = True,
 ) -> tuple[str | None, str]:
     repo_root = _resolve_repo_root(repo_dir, strict=True)
+    sel = effective_selector(profile, use_env=use_env)
     manifest = load_manifest_from_git_tree(
         repo_root, commit, reject_untracked_disk_manifest=reject_untracked_disk_manifest
     )
-    if profile is None or profile == "":
+    if sel is None:
         dflt = manifest["default_profile"]
         if dflt:
             return dflt, manifest["profiles"][dflt]["root"]
         return None, "."
-    validate_slug(profile)
-    if profile not in manifest["profiles"]:
-        raise ValueError(f"unknown profile {profile!r} in Git commit {commit[:12]}")
-    return profile, manifest["profiles"][profile]["root"]
+    if sel not in manifest["profiles"]:
+        raise ValueError(f"unknown profile {sel!r} in Git commit {commit[:12]}")
+    return sel, manifest["profiles"][sel]["root"]
 
 
-def resolve_profile(repo_dir: str | Path, profile: str | None = None) -> tuple[str | None, Path]:
+def resolve_profile(
+    repo_dir: str | Path,
+    profile: str | None = None,
+    *,
+    use_env: bool = True,
+) -> tuple[str | None, Path]:
     repo_root = _resolve_repo_root(repo_dir, strict=True)
+    sel = effective_selector(profile, use_env=use_env)
     manifest = load_manifest(repo_root)
-    if profile is None or profile == "":
+    if sel is None:
         dflt = manifest["default_profile"]
         if dflt:
             return dflt, resolve_rel_root(repo_root, manifest["profiles"][dflt]["root"])
         return None, repo_root
-    validate_slug(profile)
-    if profile not in manifest["profiles"]:
-        raise ValueError(f"unknown profile {profile!r} in {repo_root}")
-    return profile, resolve_rel_root(repo_root, manifest["profiles"][profile]["root"])
+    if sel not in manifest["profiles"]:
+        raise ValueError(f"unknown profile {sel!r} in {repo_root}")
+    return sel, resolve_rel_root(repo_root, manifest["profiles"][sel]["root"])
 
 
 def resolve_profile_dir(repo_dir: str | Path, profile: str | None = None) -> Path:
     return resolve_profile(repo_dir, profile)[1]
+
+
+def default_state_dir(repo_root: Path, eff_profile: str | None, pdir: Path) -> Path:
+    if eff_profile is None:
+        return assert_no_symlinks_in_relpath(repo_root, "state")
+    if pdir == repo_root:
+        return assert_no_symlinks_in_relpath(repo_root, f"state/profiles/{eff_profile}")
+    return assert_no_symlinks_in_relpath(pdir, "state")
 
 
 def _file_status(pdir: Path) -> dict:
@@ -356,7 +499,6 @@ def init_profile(
         if other_slug == slug and other_entry["root"] != rel_root:
             raise ValueError(f"profile {slug!r} already registered with root {other_entry['root']!r}")
 
-    # Verify zero symlinks across all scaffold directories and files BEFORE reading or writing
     check_dirs = ("records", "records/labs", "records/followup", "records/updates", "imaging")
     for sub in check_dirs:
         assert_no_symlinks_in_relpath(target_dir, sub)
