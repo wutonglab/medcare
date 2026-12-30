@@ -458,7 +458,11 @@ def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
             raise ValueError(
                 f"unverified extra file(s) in {root} not listed in {MODELS_MANIFEST_FILENAME}: {unlisted[:3]}"
             )
-        return {"format": MANIFEST_SCHEMA, "verified_files": len(files)}
+        return {
+            "format": MANIFEST_SCHEMA,
+            "verified_files": len(files),
+            "verified_relpaths": frozenset(norm_manifest_keys),
+        }
 
     lg_bytes = _read_manifest_file_strict_perms(root, MODELS_LEDGER_FILENAME, max_bytes=8_000_000)
     if lg_bytes is not None:
@@ -485,7 +489,11 @@ def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
         unlisted_lg = sorted(disk_weights - expected_ledger_rels)
         if unlisted_lg:
             raise ValueError(f"unverified extra file(s) in {root / 'weights'} not listed in {MODELS_LEDGER_FILENAME}: {unlisted_lg[:3]}")
-        return {"format": LEDGER_SCHEMA, "verified_files": checked}
+        return {
+            "format": LEDGER_SCHEMA,
+            "verified_files": checked,
+            "verified_relpaths": frozenset(expected_ledger_rels),
+        }
 
     raise ValueError(
         f"--model-root {root} lacks a verified {MODELS_MANIFEST_FILENAME} (or {MODELS_LEDGER_FILENAME}) checksum manifest"
@@ -2165,12 +2173,23 @@ def _verify_loadable_model_files(base_dir: Path, rel_sub: str, rel_files: list[s
             raise ValueError(f"3D organ segmentation weights at {base_dir / rel_sub} require unpacked Dataset*/.../checkpoint_final.pth")
 
 
-def _locate_model_in_root_nofollow(root_dir: Path, m: dict) -> tuple[str, str, list[str]] | None:
+def _locate_model_in_root_nofollow(
+    root_dir: Path,
+    m: dict,
+    *,
+    verified_inventory: set[str] | frozenset[str] | None = None,
+) -> tuple[str, str, list[str]] | None:
     preferred_dst, cands = _model_candidate_relpaths(m)
     for cand in cands:
         files = _scan_rel_subtree_files_nofollow(root_dir, cand)
         data_files = [f for f in files if Path(f).name != SHA256SUMS_FILENAME]
         if data_files:
+            if verified_inventory is not None:
+                outside = sorted(set(data_files) - set(verified_inventory))
+                if outside:
+                    raise ValueError(
+                        f"model directory {root_dir / cand} contains file(s) outside verified manifest/ledger inventory: {outside[:3]}"
+                    )
             return cand, preferred_dst, data_files
     return None
 
@@ -2349,29 +2368,6 @@ def _download_model_from_upstream(m: dict, stage_model_dir: Path, *, hf_token: s
         )
     if provider == "huggingface":
         repo_id = eff_up[len("https://huggingface.co/"):].strip("/")
-        if importlib.util.find_spec("huggingface_hub") is not None:
-            import huggingface_hub, inspect
-            dl_kw: dict = {
-                "repo_id": repo_id,
-                "revision": rev,
-                "local_dir": str(stage_model_dir),
-                "endpoint": "https://huggingface.co",
-                "token": hf_token or None,
-            }
-            if "local_dir_use_symlinks" in inspect.signature(huggingface_hub.snapshot_download).parameters:
-                dl_kw["local_dir_use_symlinks"] = False
-            try:
-                huggingface_hub.snapshot_download(**dl_kw)
-            except Exception as exc:
-                raise RuntimeError(_sanitize_and_truncate(f"HuggingFace download failed for {repo_id}@{rev}: {exc}", limit=400, tail=False)) from None
-            cache_sub = stage_model_dir / ".cache"
-            if cache_sub.exists():
-                shutil.rmtree(cache_sub)
-            cnt = len(_scan_rel_subtree_files_nofollow(stage_model_dir.parent, stage_model_dir.name))
-            if cnt <= 0:
-                raise RuntimeError(f"no files downloaded for {repo_id}@{rev}")
-            return cnt
-
         tree_url = f"https://huggingface.co/api/models/{repo_id}/tree/{urllib.parse.quote(rev, safe='')}?recursive=true"
         entries = json.loads(_http_get_bytes(tree_url, provider="huggingface", hf_token=hf_token))
         if not isinstance(entries, list) or not entries:
@@ -2560,24 +2556,48 @@ def install_pack(
         raise ValueError(f"pack {pk['id']!r} install requires --source-root <dir> or --from-upstream (or --dry-run)")
 
     existing_packs: list[str] = []
+    existing_files_map: dict[str, str] = {}
+    checked_dst: Path | None = None
     if dst_dir.exists():
         checked_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
-        if _read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME) is not None:
+        existing_mf_raw = _read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME)
+        if existing_mf_raw is not None:
             verify_model_root_manifest(checked_dst)
-            existing_doc = json.loads(_read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME).decode("utf-8"))
+            existing_doc = json.loads(existing_mf_raw.decode("utf-8"))
             existing_packs = [x for x in (existing_doc.get("verified_packs") or []) if isinstance(x, str)]
+            existing_files_map = {Path(k).as_posix(): v.lower() for k, v in (existing_doc.get("files") or {}).items()}
+        elif _read_manifest_file_strict_perms(checked_dst, MODELS_LEDGER_FILENAME) is not None:
+            raise ValueError(
+                f"refusing to mutate {MODELS_LEDGER_FILENAME}-managed root {checked_dst}; "
+                "specify a dedicated --target-root directory"
+            )
+        elif _scan_model_root_regular_files_nofollow(checked_dst):
+            raise ValueError(
+                f"target model root {checked_dst} contains unverified files without {MODELS_MANIFEST_FILENAME}; "
+                "refusing to install over unverified directory"
+            )
 
     staged_models: list[str] = []
     skipped_optional: list[str] = []
     staged_files_count = 0
     sums_verified = False
+    merged_packs = list(dict.fromkeys([*existing_packs, pk["id"]]))
 
-    with tempfile.TemporaryDirectory(prefix="mcpack_stage_") as tmp_stage_s:
-        tmp_stage = Path(tmp_stage_s)
-        os.chmod(tmp_stage, 0o700)
-        stage_dfd = _open_dir_fd_strict_nofollow(tmp_stage, create=False)
-        staged_digests: list[tuple[str, str]] = []
+    parent_dfd = _open_dir_fd_strict_nofollow(dst_dir.parent, create=True, mode=0o755)
+    nonce = f"{os.getpid()}.{os.urandom(4).hex()}"
+    tx_name = f".{dst_dir.name}.mc_tx.{nonce}"
+    bak_name = f".{dst_dir.name}.mc_bak.{nonce}"
+    tx_dir = dst_dir.parent / tx_name
+    bak_dir = dst_dir.parent / bak_name
+    try:
+        os.mkdir(tx_name, 0o700, dir_fd=parent_dfd)
+        tx_dfd = os.open(tx_name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_dfd)
         try:
+            if checked_dst is not None and existing_files_map:
+                for ex_rel, ex_sha in sorted(existing_files_map.items()):
+                    _stage_rel_file_nofollow(checked_dst, ex_rel, tx_dfd, ex_rel, expected_sha256=ex_sha)
+
+            staged_digests: list[tuple[str, str]] = []
             if src_dir is not None:
                 top_sums = _parse_sha256sums_nofollow(src_dir)
                 for m in cand_models:
@@ -2617,10 +2637,10 @@ def install_pack(
                             if inner_rel not in local_sums:
                                 raise ValueError(f"unlisted source file {inner_rel!r} missing from {src_sub}/{SHA256SUMS_FILENAME}")
                             exp_sha = local_sums[inner_rel]
-                        copied_sha = _stage_rel_file_nofollow(src_dir, srel, stage_dfd, drel, expected_sha256=exp_sha)
+                        copied_sha = _stage_rel_file_nofollow(src_dir, srel, tx_dfd, drel, expected_sha256=exp_sha)
                         staged_digests.append((drel, copied_sha))
                         staged_model_rels.append(drel)
-                    _verify_loadable_model_files(tmp_stage, dst_sub, staged_model_rels, m)
+                    _verify_loadable_model_files(tx_dir, dst_sub, staged_model_rels, m)
                     staged_models.append(m["model_id"])
             else:
                 if any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes") for k in ("HF_HUB_OFFLINE", "MEDCARE_OFFLINE")):
@@ -2648,28 +2668,50 @@ def install_pack(
                             raise RuntimeError(f"upstream download produced zero verifiable files for {m['model_id']}")
                         staged_model_rels = []
                         for r_f in rel_files:
-                            copied_sha = _stage_rel_file_nofollow(tmp_dl, r_f, stage_dfd, r_f)
+                            copied_sha = _stage_rel_file_nofollow(tmp_dl, r_f, tx_dfd, r_f)
                             staged_digests.append((r_f, copied_sha))
                             staged_model_rels.append(r_f)
-                        _verify_loadable_model_files(tmp_stage, dst_sub, staged_model_rels, m)
+                        _verify_loadable_model_files(tx_dir, dst_sub, staged_model_rels, m)
                         staged_models.append(m["model_id"])
                 sums_verified = True
-        finally:
-            os.close(stage_dfd)
 
-        dst_root_dfd = _open_dir_fd_strict_nofollow(dst_dir, create=True, mode=0o755)
+            staged_files_count = len(staged_digests)
+            os.fchmod(tx_dfd, 0o755)
+        finally:
+            os.close(tx_dfd)
+
+        mf_payload = write_models_manifest(tx_dir, pack_ids=merged_packs)
+        for drel, exp_copied_sha in staged_digests:
+            if mf_payload["files"].get(drel) != exp_copied_sha:
+                raise ValueError(f"published manifest digest mismatch on {drel!r}")
+        validate_model_root(tx_dir, pack_id=pk["id"])
+
         try:
-            for drel, exp_copied_sha in staged_digests:
-                _stage_rel_file_nofollow(tmp_stage, drel, dst_root_dfd, drel, expected_sha256=exp_copied_sha)
-                staged_files_count += 1
-        finally:
-            os.close(dst_root_dfd)
+            dst_st = os.stat(dst_dir.name, dir_fd=parent_dfd, follow_symlinks=False)
+            if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISDIR(dst_st.st_mode):
+                raise ValueError(f"symlink or non-directory forbidden at target_root: {dst_dir}")
+            had_existing_dst = True
+        except FileNotFoundError:
+            had_existing_dst = False
 
-    merged_packs = list(dict.fromkeys([*existing_packs, pk["id"]]))
-    mf_payload = write_models_manifest(dst_dir, pack_ids=merged_packs)
-    for drel, exp_copied_sha in staged_digests:
-        if mf_payload["files"].get(drel) != exp_copied_sha:
-            raise ValueError(f"published manifest digest mismatch on {drel!r}")
+        if not had_existing_dst:
+            os.rename(tx_name, dst_dir.name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+            os.fsync(parent_dfd)
+        else:
+            os.rename(dst_dir.name, bak_name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+            try:
+                os.rename(tx_name, dst_dir.name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+                os.fsync(parent_dfd)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    os.rename(bak_name, dst_dir.name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
+                raise
+            shutil.rmtree(bak_dir, ignore_errors=True)
+    finally:
+        os.close(parent_dfd)
+        if tx_dir.exists():
+            shutil.rmtree(tx_dir, ignore_errors=True)
+
     verified_target = validate_model_root(dst_dir, pack_id=pk["id"])
     assert verified_target is not None
 
@@ -2802,7 +2844,7 @@ else:
 sys.stdout.write(json.dumps({
     "ok": True,
     "worker_pid": os.getpid(),
-    "offline_enforced": True,
+    "offline_guard": "best_effort_env_and_python_socket",
     "action": action,
     "result": res,
 }))
@@ -3033,9 +3075,10 @@ def run_pack(
         else str((st["pack_configs"].get(pk["id"]) or {}).get("model_root") or os.environ.get("MEDCARE_MODEL_ROOT", "")).strip()
     )
     verified_mroot = validate_model_root(raw_mroot, pack_id=pk["id"]) if raw_mroot else None
+    verified_inventory = verify_model_root_manifest(Path(verified_mroot), pack_id=pk["id"])["verified_relpaths"] if verified_mroot else None
     resolved_model_dir: str | None = None
     if verified_mroot and sel_model["pinned_revision"] != "builtin" and sel_model["model_id"] != "RapidAI/RapidOCR":
-        loc = _locate_model_in_root_nofollow(Path(verified_mroot), sel_model)
+        loc = _locate_model_in_root_nofollow(Path(verified_mroot), sel_model, verified_inventory=verified_inventory)
         if loc is not None:
             _verify_loadable_model_files(Path(verified_mroot), loc[0], loc[2], sel_model)
             resolved_model_dir = str(Path(verified_mroot) / loc[0])
@@ -3047,6 +3090,9 @@ def run_pack(
     if in_spec is not None:
         _validate_input_for_kind(input_kind, in_spec, in_file, pdir)
     out_file = _validate_prospective_path_no_symlinks(output_path, allow_inside_engine=False) if (output_path and str(output_path).strip()) else None
+    is_seg_action = disp["action"] in ("totalseg", "monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr", "cli_totalspineseg", "cli_nnunet_predict")
+    if out_file is not None and not is_seg_action and out_file.name.lower().endswith((".tar.gz", ".tgz", ".nii.gz", ".nii")):
+        raise ValueError(f"--output for non-segmentation action {disp['action']!r} must be a JSON receipt file path, got {out_file.name!r}")
 
     verified_rev: str | None = (
         "builtin" if sel_model["pinned_revision"] == "builtin"
@@ -3171,13 +3217,16 @@ def run_pack(
                 diagnostic=_sanitize_and_truncate(f"Failed to execute isolated CPU subprocess adapter: {exc}"),
             ))
         if proc.returncode == PACK_EXIT_RUNTIME_UNAVAILABLE:
-            err_doc = json.loads(proc.stdout.decode("utf-8")) if proc.stdout else {}
-            miss = err_doc.get("missing_modules") or disp.get("runtime_modules") or []
+            try:
+                err_doc = json.loads(proc.stdout.decode("utf-8", errors="replace")) if proc.stdout else {}
+            except Exception:
+                err_doc = {}
+            miss = (err_doc.get("missing_modules") if isinstance(err_doc, dict) else None) or disp.get("runtime_modules") or []
             return _sanitize_obj(dict(
                 base_receipt,
                 status="RUNTIME_UNAVAILABLE",
                 exit_code=PACK_EXIT_RUNTIME_UNAVAILABLE,
-                adapter_pid=err_doc.get("worker_pid"),
+                adapter_pid=err_doc.get("worker_pid") if isinstance(err_doc, dict) else None,
                 missing_runtime=miss,
                 diagnostic=(
                     f"Optional CPU pack runtime {miss} is not installed in {adapter_py}. "
@@ -3193,7 +3242,17 @@ def run_pack(
                 exit_code=PACK_EXIT_ADAPTER_FAILED,
                 diagnostic=f"Isolated CPU subprocess adapter exited {proc.returncode}: {stderr_tail}",
             ))
-        child = json.loads(proc.stdout.decode("utf-8"))
+        try:
+            child = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+            if not isinstance(child, dict) or not child.get("ok"):
+                raise RuntimeError("malformed CPU adapter response payload")
+        except Exception as exc:
+            return _sanitize_obj(dict(
+                base_receipt,
+                status="ADAPTER_FAILED",
+                exit_code=PACK_EXIT_ADAPTER_FAILED,
+                diagnostic=_sanitize_and_truncate(f"Invalid JSON response from CPU subprocess adapter: {exc}"),
+            ))
         receipt = dict(
             base_receipt,
             status="SUCCEEDED",
@@ -3201,7 +3260,7 @@ def run_pack(
             isolated_subprocess=True,
             model_source="verified_local_model_root",
             adapter_pid=child.get("worker_pid"),
-            offline_enforced=bool(child.get("offline_enforced")),
+            offline_guard=child.get("offline_guard", "best_effort_env_and_python_socket"),
             result=child.get("result") or {},
         )
     else:
