@@ -2,7 +2,13 @@
 
 **English** | **[简体中文](README.zh-CN.md)** · **[System Architecture](docs/ARCHITECTURE.md)** · **[5-Min Quickstart](docs/QUICKSTART.md)** · **[Third-Party Citations](THIRD_PARTY_NOTICES.md)** · **License: Apache-2.0**
 
-**MedCare** is an open-source, **Zero-PHI** clinical record governance and quantitative 3D DICOM surgical review **Model Context Protocol (MCP)** engine for clinicians, researchers, and patient families using AI Agents (Claude Code, Orca Bot, Devin, Cursor, Codex).
+**MedCare** is an open-source, **Zero-PHI**, **CPU-first** clinical record governance, specialty-aware on-demand model pack platform, and quantitative 3D DICOM review **Model Context Protocol (MCP)** engine for clinicians, researchers, IT/AI teams, and patient families using AI Agents (Devin, Cursor, Orca Bot, Claude Code, Codex).
+
+### End-to-End Clinical & AI-Clinician Journey
+1. **Digital Hospital Intake**: Drop hospital PDFs, lab slip photos, outpatient audio notes, cloud-film `.dcm` exports, or DICOM CDs into an isolated local workspace (`inbox/` & `raw/`).
+2. **Agent-Driven Pure-CPU Base Setup**: `medcare up` extracts local drafts, builds de-identified 16-bit 3D spatial indexes, and activates **36 deterministic CPU MCP tools** (`core-cpu`, **0 GPU required**).
+3. **Specialty- & Hardware-Aware On-Demand Packs**: `medcare pack recommend` inspects case modalities (hepatobiliary CT/MR, spine MRI, dental CBCT/OPG, clinic audio, literature RAG) and host hardware (`cpu | gpu-16g | gpu-24g | uma-128g`) to recommend pinned CPU/GPU model packs with license guardrails (`--allow-noncommercial`) and shared read-only model roots (`--model-root /mnt/models/medcare`).
+4. **Standardized Dual-Track Reference Reports & Showcase**: Generates provenance-signed (`check1..check6`) **Clinician MDT Reference Briefs** alongside **Patient/Family Plain-Language Guides**—giving IT/AI engineers and clinicians a concrete, zero-hallucination collaboration bridge across specialties.
 
 <p align="center">
   <img src="docs/assets/medcare-architecture-en.png" alt="MedCare System Architecture and Zero-PHI Data Boundary" width="100%" />
@@ -46,12 +52,30 @@ bash scripts/setup.sh && ./bin/medcare demo
 #    • Reviewed timeline & lab CSVs     -->  ~/medcare-cases/case-01/records/ & imaging/
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude
 
-# 4. (Optional) Auto-generate Zero-Layer Family & Clinician HTML Papers and run full Six-Principles + Claim Verification:
+# 4. Inspect case modalities & hardware tier, then optionally enable specialty CPU/GPU packs:
+./bin/medcare pack recommend ~/medcare-cases/case-01
+./bin/medcare pack list --tier all
+
+# 5. Auto-generate standardized dual-track Zero-Layer Family & Clinician Reference Papers + full verification:
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ./bin/medcare verify-all ~/medcare-cases/case-01 --reports-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ```
 
 `medcare up` automatically extracts offline `inbox/` drafts, detects standard `DICOMDIR` CDs vs. exported `.dcm` folders, builds de-identified 3D spatial indexes, installs 3 built-in Agent Skills (`medcare-onboarding`, `clinical-review`, `medical-report-typesetting`), and probes all 36 (or 42) MCP tools.
+
+### Declarative Specialty & Modality Model Packs (`medcare pack`)
+
+| Pack ID | Tier | Peak RAM / VRAM / UMA | License Class | Clinical Scope & Pinned Upstream Components |
+|---|---|---|---|---|
+| `core-cpu` | CPU *(built-in)* | `2.0 GiB` RAM · `0` GPU | `commercial_ok` | 36 deterministic clinical calculators, 16-bit DICOM physics, `SimpleITK` 3D registration, MPR/CPR/WebGL, `DICOM-SEG`, `check1..check6` |
+| `voice-clinic-cpu` | CPU | `1.5 GiB` RAM · `0` GPU | `attribution_required` | Offline consultation/ward-round ASR (`FunAudioLLM/SenseVoiceSmall` + `Systran/faster-whisper-small`) |
+| `research-rag-cpu` | CPU | `0.9 GiB` RAM · `0` GPU | `commercial_ok` | PubMed `ncbi/MedCPT` Query+Article encoders (`CC0-1.0`) + IBSI radiomics / `tableone` / `lifelines` |
+| `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | Hepatobiliary/PDAC CT/MR (`TotalSegmentator`, `MONAI DiNTS`, `PANTHER`, `Merlin`, *`Qwen2.5-VL-3B`, *`PANORAMA CC-BY-NC-SA-4.0`) |
+| `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | Spine MRI/CT (`neuropoly/totalspineseg` LGPL-3.0 subprocess + `vertebrae_body` Apache-2.0 + optional *`SpineNet` non-commercial code & weights) |
+| `dental-cbct-gpu` | GPU | `12.0 GiB` VRAM / UMA | `attribution_required` | Dental/craniofacial CBCT & OPG (`SlicerDentalSegmentator` + `TotalSegmentator` 77-class `teeth` & `craniofacial_structures` + optional `ToothFairy2`) |
+| `general-multimodal-gpu` | GPU | `3.6–58.5 GiB` *(capacity-scaled)* | `gated_terms_required`* | Promptable `MedSAM` + `BiomedCLIP` + optional *`MedSAM2` (research/education weights) + optional gated `MedSigLIP-448` & `MedGemma` (`4B` / `27B`) |
+
+*\*Packs containing non-commercial research weights are hard-blocked unless `--allow-noncommercial` is passed (and `MEDCARE_ALLOW_NONCOMMERCIAL=1` on the GPU worker). Pass `--model-root /mnt/models/medcare` (with a verified `medcare_models_manifest.json`) to mount a shared read-only weight library.*
 
 ---
 
@@ -106,5 +130,5 @@ Because the GPU worker executes **one stateless ephemeral subprocess per call** 
 ## 5. Documentation, Upstream Citations & License
 
 - **[System Architecture & Zero-PHI Design (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** · **[5-Min Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** · **[GPU Plugin (`plugins/gpu/README.md`)](plugins/gpu/README.md)** · **[Dual-VM Production (`docs/DEPLOY-VM.md`)](docs/DEPLOY-VM.md)**
-- **[Third-Party Notices & Academic Citations (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)** — Full citations and SPDX licenses for `TotalSegmentator`, `nnU-Net v2`, `DKFZ PANORAMA` (*upstream weights: `CC-BY-NC-4.0` non-commercial*), `DKFZ PANTHER` (`CC-BY-4.0`), `Stanford Merlin`, `MONAI`, `TorchXRayVision`, `Qwen2.5-VL`, `RapidOCR`, `SimpleITK`, `pydicom`, `highdicom`, `OpenCV`, and `mcp`. No third-party model weights are distributed in this repository.
+- **[Third-Party Notices & Academic Citations (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)** — Full citations and SPDX licenses for `TotalSegmentator`, `nnU-Net v2`, `MIC-DKFZ/nnUNet_panorama` (*upstream weights: `CC-BY-NC-SA-4.0` non-commercial*), `DKFZ PANTHER` (`CC-BY-4.0`), `Stanford Merlin`, `MONAI`, `TorchXRayVision`, `Qwen2.5-VL` (*code `Apache-2.0`, 3B weights `Qwen Research License`*), `RapidOCR`, `SimpleITK`, `pydicom`, `highdicom`, `OpenCV`, and `mcp`. No third-party model weights are distributed in this repository.
 - **License**: **[Apache License 2.0](LICENSE)** · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

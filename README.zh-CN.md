@@ -2,7 +2,13 @@
 
 **[English](README.md)** | **简体中文** · **[系统总体架构方案](docs/ARCHITECTURE.md)** · **[5分钟上手](docs/QUICKSTART.md)** · **[第三方开源与论文致谢](THIRD_PARTY_NOTICES.md)** · **协议：Apache-2.0**
 
-**MedCare** 是一套面向临床医生、医工研究者与患者家庭的开源 **Zero-PHI（代码仓零患者隐私）** 多模态医疗证据引擎，支持无缝接入 Claude Code、Orca Bot、Devin、Cursor 与 Codex 等智能体。
+**MedCare** 是一套面向临床医生、医工/AI 团队与患者家庭的开源 **Zero-PHI（代码仓零患者隐私）**、**CPU 优先**、支持**跨专科按需模型包（Model Packs）**的多模态医疗证据引擎，无缝接入 Devin、Cursor、Orca Bot、Claude Code 与 Codex 等智能体。
+
+### 端到端四步标准闭环（连接临床一线与 AI 工程团队）
+1. **数字病历与云胶片/光盘统一归集**：将医院电子报告 PDF、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
+2. **Agent 驱动纯 CPU 零门槛建库**：`medcare up` 离线解析草稿、构建去标识 16-bit 三维空间索引，零 GPU 即可启用 **36 项确定性核心工具（`core-cpu`）**。
+3. **`medcare pack recommend` 专科与算力自适应按需挂载**：自动识别病例模态（肝胆胰腹盆 CT/MR、脊柱 MRI、口腔颌面 CBCT/全景片、门诊问诊录音、科研文献检索）与主机硬件档位（`cpu | gpu-16g | gpu-24g | uma-128g`），推荐固定版本 CPU/GPU 模型包，内置非商用许可证硬门禁（`--allow-noncommercial`）与共享只读模型库校验（`--model-root /mnt/models/medcare`）。
+4. **跨专科双轨标准参考报告与医工协同展示**：输出经 `check1..check6` 密码学签名的**《临床医生 MDT 参考简报》**与**《患者及家属门诊沟通单》**，为医院信息科/AI 工程师与各专科临床团队提供可复核的协作样板。
 
 <p align="center">
   <img src="docs/assets/medcare-architecture-zh.png" alt="MedCare 四层协同拓扑与患者数据零外泄边界图" width="100%" />
@@ -46,10 +52,28 @@ bash scripts/setup.sh && ./bin/medcare demo
 #    • 核对后的时间轴与结构化 CSV     -->  ~/medcare-cases/case-01/records/ 与 imaging/
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude
 
-# 4. （可选）一键生成零层平铺《家属门诊指南》与《外科MDT简报》，并执行六原则 + 表内数值溯源全栈对账：
+# 4. 自动检测病例专科模态与本机硬件档位，按需查看或启用 CPU / GPU 专科模型包：
+./bin/medcare pack recommend ~/medcare-cases/case-01
+./bin/medcare pack list --tier all
+
+# 5. 一键生成跨专科双轨零层平铺《家属门诊沟通单》与《临床医生 MDT 参考简报》并全栈对账：
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ./bin/medcare verify-all ~/medcare-cases/case-01 --reports-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ```
+
+### 七大跨专科声明式模型包（`medcare pack`）
+
+| 模型包 ID | 算力层 | 峰值内存 / 显存 / 统一内存 | 许可证分级 | 适用专科与固定版本上游核心组件 |
+|---|---|---|---|---|
+| `core-cpu` | CPU（内置） | `2.0 GiB` RAM · `0` GPU | `commercial_ok` | 36 项确定性临床公式、16-bit DICOM 物理值、`SimpleITK` 配准、MPR/CPR/WebGL、`DICOM-SEG` 与 `check1..check6` |
+| `voice-clinic-cpu` | CPU | `1.5 GiB` RAM · `0` GPU | `attribution_required` | 离线门诊/查房语音转写（`FunAudioLLM/SenseVoiceSmall` + `Systran/faster-whisper-small`） |
+| `research-rag-cpu` | CPU | `0.9 GiB` RAM · `0` GPU | `commercial_ok` | `ncbi/MedCPT` 双编码器（`CC0` 公有领域）+ 确定性临床检索与 `PyRadiomics / tableone / lifelines` 队列统计 |
+| `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | 肝胆胰腹盆 CT/MR + 胸片 + 双路离线单据对账（含 *`PANORAMA CC-BY-NC-SA-4.0` 与 *`Qwen2.5-VL-3B` 科研许可门禁） |
+| `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | 脊柱 MRI/CT（`neuropoly/totalspineseg` LGPL 子进程 + `vertebrae_body` Apache-2.0 + 可选代码与权重均限非商用科研的 *`SpineNet v2`） |
+| `dental-cbct-gpu` | GPU | `12.0 GiB` VRAM / UMA | `attribution_required` | 口腔颌面 CBCT/全景片（`SlicerDentalSegmentator` + `TotalSegmentator` 77 类牙位/颅颌面骨 + 可选 `ToothFairy2`） |
+| `general-multimodal-gpu` | GPU | `3.6–58.5 GiB`（按实际容量缩放） | `gated_terms_required`* | 交互分割 `MedSAM` + `BiomedCLIP` + 可选科研权重 *`MedSAM2` + 可选受控条款 `MedSigLIP-448` / `MedGemma`（`4B` / `27B`） |
+
+*\*含非商用科研权重的模型包默认硬拦截，须显式传入 `--allow-noncommercial`（且 GPU Worker 显式开启 `MEDCARE_ALLOW_NONCOMMERCIAL=1`）；共享只读权重盘须含校验清单 `medcare_models_manifest.json` 并传 `--model-root /mnt/models/medcare`。*
 
 ---
 
@@ -76,5 +100,5 @@ bash scripts/setup.sh && ./bin/medcare demo
 ## 四、深入文档、社区开源致谢与许可证
 
 - **[《系统总体结构与隐私安全设计方案（含高清架构与业务泳道图）》](docs/ARCHITECTURE.md)** · **[《5 分钟快速上手》](docs/QUICKSTART.md)** · **[《GPU 插件手册》](plugins/gpu/README.md)** · **[《双 VM 部署手册》](docs/DEPLOY-VM.md)**
-- **[《第三方开源组件与学术论文引用清单（THIRD_PARTY_NOTICES.md）》](THIRD_PARTY_NOTICES.md)**：完整引用致谢 `TotalSegmentator`、`nnU-Net v2`、`DKFZ PANORAMA`（*注：上游权重为 `CC-BY-NC-4.0` 科研/个人非商用许可*）、`DKFZ PANTHER`（`CC-BY-4.0`）、`Stanford Merlin`、`MONAI`、`TorchXRayVision`、`Qwen2.5-VL`、`RapidOCR`、`SimpleITK`、`pydicom`、`highdicom`、`OpenCV` 与 `mcp`。本仓不打包分发任何第三方模型权重。
+- **[《第三方开源组件与学术论文引用清单（THIRD_PARTY_NOTICES.md）》](THIRD_PARTY_NOTICES.md)**：完整引用致谢 `TotalSegmentator`、`nnU-Net v2`、`MIC-DKFZ/nnUNet_panorama`（*注：上游权重为 `CC-BY-NC-SA-4.0` 非商用科研许可*）、`DKFZ PANTHER`（`CC-BY-4.0`）、`Stanford Merlin`、`MONAI`、`TorchXRayVision`、`Qwen2.5-VL`（*代码 `Apache-2.0`、3B 权重 `Qwen Research License`*）、`RapidOCR`、`SimpleITK`、`pydicom`、`highdicom`、`OpenCV` 与 `mcp`。本仓不打包分发任何第三方模型权重。
 - **许可证**：**[Apache License 2.0](LICENSE)** · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

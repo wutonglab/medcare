@@ -42,3 +42,6 @@ medcare = "medcare_engine.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["medcare_engine*"]
+
+[tool.setuptools.package-data]
+medcare_engine = ["*.json"]

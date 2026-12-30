@@ -1,0 +1,922 @@
+import contextlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, types, unittest, zipfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+import numpy as np
+import SimpleITK as sitk
+from pydicom import Dataset, FileMetaDataset
+from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+from medcare_engine import cli, packs, profiles, viewer
+from medcare_engine.viewer import ENGINE_ROOT
+
+GPU_PLUGIN_DIR = str((ENGINE_ROOT / "plugins/gpu").resolve())
+if GPU_PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, GPU_PLUGIN_DIR)
+from medcare_gpu_plugin import client as gpu_client, worker as gpu_worker  # noqa: E402
+
+
+def _write_ct_16(study_dir: Path) -> None:
+    study_dir.mkdir(parents=True, exist_ok=True)
+    st_uid, se_uid, ref_uid = generate_uid(), generate_uid(), generate_uid()
+    for idx in range(16):
+        d = Dataset()
+        d.file_meta = FileMetaDataset()
+        d.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        d.SOPClassUID = d.file_meta.MediaStorageSOPClassUID = CTImageStorage
+        d.SOPInstanceUID = d.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        d.PatientID, d.PatientName = "SYN16", "Synthetic^Sixteen"
+        d.StudyInstanceUID, d.SeriesInstanceUID, d.FrameOfReferenceUID = st_uid, se_uid, ref_uid
+        d.StudyDate, d.StudyTime, d.StudyID = "20260301", "090000", "1"
+        d.Modality, d.SeriesNumber, d.InstanceNumber = "CT", 1, idx + 1
+        d.Rows = d.Columns = 8
+        d.PixelSpacing = [1.0, 1.0]
+        d.SamplesPerPixel, d.PhotometricInterpretation = 1, "MONOCHROME2"
+        d.BitsAllocated = d.BitsStored = 16
+        d.HighBit, d.PixelRepresentation = 15, 0
+        d.RescaleSlope, d.RescaleIntercept, d.RescaleType = 1.0, -1000.0, "HU"
+        d.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+        d.ImagePositionPatient = [0, 0, float(idx * 2)]
+        d.PixelData = bytes([100, 4] * 64)
+        d.save_as(study_dir / f"im_{idx + 1:02d}.dcm", enforce_file_format=True)
+
+
+def _write_valid_pth_zip(out_path: Path, payload: bytes = b"VERIFIED_NNUNET_CKPT") -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/version", "3\n")
+        zf.writestr("archive/data.pkl", payload)
+    out_path.write_bytes(buf.getvalue())
+
+
+def _populate_totalseg_spec(results_dir: Path, did: int, slug: str, trainer: str, plans: str, model: str, fold: int = 0) -> None:
+    tr = results_dir / f"Dataset{did:03d}_{slug}" / f"{trainer}__{plans}__{model}"
+    (tr / f"fold_{fold}").mkdir(parents=True, exist_ok=True)
+    (tr / "dataset.json").write_text('{"labels":{}}', encoding="utf-8")
+    (tr / "plans.json").write_text(json.dumps({"plans_name": plans}), encoding="utf-8")
+    _write_valid_pth_zip(tr / f"fold_{fold}/checkpoint_final.pth")
+
+
+def _write_nnunet_safetensors(out_path: Path) -> None:
+    """Write a spec-compliant `nnunetv2-checkpoint` `.safetensors` binary with F32 weights + tagged JSON state."""
+    w_bytes = np.array([1.5, -2.0, 3.25, 0.5], dtype="<f4").tobytes()
+    state_json = json.dumps({
+        "trainer_name": "nnUNetTrainer",
+        "init_args": {"configuration": "3d_fullres"},
+        "inference_allowed_mirroring_axes": {"$type": "tuple", "items": [0, 1, 2]},
+        "network_weights": {"$type": "OrderedDict", "items": [["conv.weight", {"$type": "tensor", "name": "conv.weight"}]]},
+    }).encode("utf-8")
+    header = {
+        "__metadata__": {
+            "format": json.dumps("nnunetv2-checkpoint"),
+            "format_version": json.dumps(1),
+            "trainer_name": json.dumps("nnUNetTrainer"),
+        },
+        "conv.weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, len(w_bytes)]},
+        "__nnunet_checkpoint_state__": {"dtype": "U8", "shape": [len(state_json)], "data_offsets": [len(w_bytes), len(w_bytes) + len(state_json)]},
+    }
+    hdr_b = json.dumps(header).encode("utf-8")
+    out_path.write_bytes(struct.pack("<Q", len(hdr_b)) + hdr_b + w_bytes + state_json)
+
+
+class _FakeCudaTensor:
+    """Simulates a CUDA tensor that raises TypeError on direct NumPy conversion unless .detach().cpu() is called first."""
+    def __init__(self, arr, on_cuda: bool = True):
+        self._arr = np.asarray(arr)
+        self._on_cuda = on_cuda
+
+    def detach(self):
+        return _FakeCudaTensor(self._arr, on_cuda=self._on_cuda)
+
+    def cpu(self):
+        return _FakeCudaTensor(self._arr, on_cuda=False)
+
+    def numpy(self):
+        if self._on_cuda:
+            raise TypeError("can't convert cuda:0 device type tensor to numpy. Use Tensor.cpu() first.")
+        return self._arr
+
+    def __array__(self, dtype=None):
+        if self._on_cuda:
+            raise TypeError("can't convert cuda:0 device type tensor to numpy. Use Tensor.cpu() first.")
+        return np.asarray(self._arr, dtype=dtype) if dtype is not None else self._arr
+
+
+class ModelPacksAndGpuExpansionTests(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.base = Path(t.name)
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for k in (
+            "MEDCARE_PROFILE", "MEDCARE_HARDWARE_TIER", "MEDCARE_HARDWARE_PROFILE_JSON",
+            "MEDCARE_MODEL_ROOT", "MEDCARE_ALLOWED_MODEL_ROOTS", "MEDCARE_ALLOW_NONCOMMERCIAL",
+            "MEDCARE_PATIENT_DIR", "MEDCARE_MOUNT", "MEDCARE_VM_CONFIG", "MEDCARE_INSTALL_DEST",
+            "TOTALSEG_HOME_DIR", "TOTALSEG_WEIGHTS_PATH",
+        ):
+            os.environ.pop(k, None)
+
+    def _cli_json(self, argv: list[str]) -> dict:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli.main([*argv, "--json"])
+        return json.loads(buf.getvalue())
+
+    def test_catalog_notices_panorama_panther_spinenet_and_medsam2_metadata(self):
+        all_res = self._cli_json(["pack", "list", "--tier", "all"])
+        self.assertEqual([p["id"] for p in all_res["packs"]], list(packs.REQUIRED_PACK_IDS))
+        gm = self._cli_json(["pack", "inspect", "general-multimodal-gpu"])
+        self.assertIn("wanglab/MedSAM2", gm["noncommercial_models"])
+
+        hb = self._cli_json(["pack", "inspect", "hepatobiliary-gpu"])
+        by_m = {m["model_id"]: m for m in hb["models"]}
+        self.assertEqual(by_m["MIC-DKFZ/nnUNet_panorama"]["spdx_license"], "CC-BY-NC-SA-4.0")
+        self.assertEqual(by_m["MIC-DKFZ/nnUNet_panorama"]["pinned_revision"], "d348a65ed375e28cde517514bcfc117fcc41f485")
+        self.assertEqual(by_m["MIC-DKFZ/PANTHER_Task1_T1CE_MRI"]["upstream"], "https://zenodo.org/records/17212158")
+
+        sp = self._cli_json(["pack", "inspect", "spine-mri-gpu"])
+        self.assertIn("code and pretrained weights", sp["license_note"])
+
+        notices = (ENGINE_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertIn("CC-BY-NC-SA-4.0", notices)
+        self.assertIn("17212158", notices)
+        self.assertNotIn("13715924", notices)
+        self.assertIn("Qwen Research License", notices)
+        self.assertIn("both code and pretrained weights", notices)
+
+    def test_word_boundaries_shell_quoting_and_activation_vs_preconfigure(self):
+        c_plain = self.base / "case with spaces $HOME"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(c_plain), orca_bot_dir="", server_name="medcare"))
+        (c_plain / "records/timeline.md").write_text(
+            "# Notes\n- Discharge instructions recorded after mobile visit; cervical lymph node benign; cardiac implant stable.\n",
+            encoding="utf-8",
+        )
+        (c_plain / "inbox/visit.m4a").write_bytes(b"FAKEAUDIO")
+        rec_plain = self._cli_json(["pack", "recommend", str(c_plain), "--hardware", "cpu"])
+        self.assertEqual(rec_plain["case_inspection"]["detected_specialties"], ["voice"])
+        vc_cmd = next(p for p in rec_plain["recommended_packs"] if p["id"] == "voice-clinic-cpu")["enable_command"]
+        self.assertEqual(shlex.split(vc_cmd)[3], str(c_plain.resolve()))
+
+        c_sp = self.base / "case spine"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(c_sp), orca_bot_dir="", server_name="medcare"))
+        (c_sp / "state/imaging_index.json").write_text(
+            json.dumps({"series": [{"modality": "MR", "description": "Lumbar Spine Sagittal T2 Pfirrmann L4-L5"}]}),
+            encoding="utf-8",
+        )
+        rec_cpu_nc = self._cli_json(["pack", "recommend", str(c_sp), "--hardware", "cpu", "--allow-noncommercial"])
+        sp_def = next(p for p in rec_cpu_nc["optional_gpu_upgrades"] if p["id"] == "spine-mri-gpu")
+        self.assertFalse(sp_def["activation_ready"])
+        self.assertIsNone(sp_def["enable_command"])
+        self.assertIsNotNone(sp_def["preconfigure_command"])
+
+        rec_gpu_no_nc = self._cli_json(["pack", "recommend", str(c_sp), "--hardware", "gpu-16g"])
+        for item in [*rec_gpu_no_nc["recommended_packs"], *rec_gpu_no_nc["optional_gpu_upgrades"]]:
+            self.assertEqual(item["enable_command"] is not None, item["activation_ready"])
+
+    def test_unrounded_memory_thresholds_uma_tiers_and_declared_default(self):
+        c_hb = self.base / "case_hpb"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(c_hb), orca_bot_dir="", server_name="medcare"))
+        (c_hb / "records/timeline.md").write_text("# Notes\n- Pancreatic head PDAC CT and lumbar spine MRI.\n", encoding="utf-8")
+        (c_hb / "state/imaging_index.json").write_text('{"modalities":["CT","MR"]}', encoding="utf-8")
+
+        with patch("medcare_engine.packs._read_host_ram_gib", return_value=32.0), \
+             patch("pathlib.Path.exists", autospec=True, side_effect=lambda p: True if str(p) == "/dev/nvidiactl" else os.path.exists(p)), \
+             patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch("subprocess.check_output", return_value=b"GPU, 16383\n"):
+            hw_edge = packs.detect_hardware_tier()
+            self.assertEqual(hw_edge["detected_tier"], "gpu-sub16g")
+            self.assertEqual(hw_edge["memory_source"], "measured")
+            self.assertLess(hw_edge["vram_gib"], 16.0)
+            rec_edge = packs.recommend_packs(c_hb, hardware="auto")
+            self.assertIn("hepatobiliary-gpu", [p["id"] for p in rec_edge["optional_gpu_upgrades"]])
+
+        # Operator MEDCARE_HARDWARE_PROFILE_JSON without memory_source MUST default to 'declared'
+        for uma_val, exp_tier in [(31.99, "uma-sub32g"), (32.0, "uma-32g"), (64.0, "uma-64g"), (128.0, "uma-128g")]:
+            with patch.dict(os.environ, {"MEDCARE_HARDWARE_PROFILE_JSON": json.dumps({
+                "memory_architecture": "unified_uma", "uma_gib": uma_val, "host_ram_gib": uma_val,
+            })}):
+                hw_u = packs.detect_hardware_tier()
+                self.assertEqual(hw_u["detected_tier"], exp_tier)
+                self.assertEqual(hw_u["memory_source"], "declared")
+
+        with patch("medcare_engine.packs._read_host_ram_gib", return_value=64.0), \
+             patch("pathlib.Path.exists", autospec=True, side_effect=lambda p: True if str(p) == "/dev/nvidiactl" else os.path.exists(p)), \
+             patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+             patch("subprocess.check_output", return_value=b"NVIDIA GB10, [N/A]\n"), \
+             patch("medcare_engine.packs._verified_uma_from_sysfs", return_value=(57.6, "estimated")):
+            hw_est = packs.detect_hardware_tier()
+            self.assertEqual(hw_est["detected_tier"], "uma-32g")
+            self.assertEqual(hw_est["memory_source"], "estimated")
+
+    def test_preresolve_medcare_home_dual_gates_and_multiprofile_mounted_vlm_ocr(self):
+        ws = self.base / "real_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+        _write_ct_16(ws / "raw/CT16")
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+
+        sym_anc = self.base / "sym_anc"
+        sym_anc.symlink_to(self.base)
+        with self.assertRaises(ValueError):
+            packs.inspect_case(sym_anc / "real_ws")
+
+        os.environ["MEDCARE_HOME"] = str(ws / "state")
+        cat = viewer.catalog()
+        tok, sid = cat["token"], cat["series"][0]["series"]
+
+        m_sitk = sitk.GetImageFromArray(np.ones((16, 8, 8), dtype=np.uint8))
+        m_sitk.SetSpacing([1.0, 1.0, 2.0])
+        tmp_mask = self.base / "pdac_lesion.nii.gz"
+        sitk.WriteImage(m_sitk, str(tmp_mask), useCompression=True)
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            tf.add(str(tmp_mask), arcname="pdac_lesion.nii.gz")
+        tar_bytes = tar_buf.getvalue()
+
+        cache_dir = (ws / "state/totalseg" / tok / f"{sid}_panorama_resenc")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / "pdac_lesion.nii.gz").write_bytes(tmp_mask.read_bytes())
+        (cache_dir / ".complete").write_text("ok\n", encoding="utf-8")
+
+        # Pre-resolve MEDCARE_HOME ancestor symlink MUST fail BEFORE viewer.home() resolves it!
+        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(sym_anc / "real_ws/state"), "MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
+            with self.assertRaises(ValueError):
+                gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
+
+        # Worker gate off blocks BOTH local cache and remote cache; worker gate on succeeds with CC-BY-NC-SA-4.0
+        with self.assertRaises(PermissionError):
+            gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
+        with patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": False}, b"")):
+            with self.assertRaises(PermissionError):
+                gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama", plugin_cfg={"ssh": "medcare-gpu@gpu-host"})
+
+        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
+            res_cached = gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
+            self.assertEqual(res_cached["backend"], "cached")
+            self.assertTrue(res_cached["spdx_license"].startswith("CC-BY-NC-SA-4.0"))
+
+        (cache_dir / ".complete").unlink()
+        with patch.object(gpu_client, "_ssh_call", side_effect=lambda _g, hdr, _p=b"", timeout=600: (
+            ({"ok": True, "noncommercial_runtime_enabled": True}, b"") if hdr["action"] == "ping" else ({"ok": True}, tar_bytes)
+        )):
+            res_rem = gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama", plugin_cfg={"ssh": "medcare-gpu@gpu-host"})
+            self.assertEqual(res_rem["backend"], "remote_dgx_spark_gpu")
+
+        # Multi-profile mounted vlm_dual_intake (MEDCARE_HOME + MEDCARE_MOUNT + MEDCARE_PROFILE, no MEDCARE_PATIENT_DIR):
+        # MUST read mnt/profiles/case-beta/inbox/slip.png and NEVER leak top-level mnt/inbox/slip.png!
+        mp_ws = self.base / "mp_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(mp_ws), orca_bot_dir="", server_name="medcare"))
+        profiles.init_profile(mp_ws, "case-alpha", name="Alpha", sex="M", birth_year=1960, root=".", set_default=True)
+        profiles.init_profile(mp_ws, "case-beta", name="Beta", sex="F", birth_year=1964, set_default=True)
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-beta", "--allow-noncommercial"])
+
+        mnt_root = self.base / "nfs_mount"
+        (mnt_root / "inbox").mkdir(parents=True)
+        (mnt_root / "inbox/slip.png").write_bytes(b"TOP_WRONG_SLIP")
+        (mnt_root / "profiles/case-beta/inbox").mkdir(parents=True)
+        (mnt_root / "profiles/case-beta/inbox/slip.png").write_bytes(b"BETA_ONLY_SLIP")
+
+        seen_payloads = []
+        def _fake_vlm(img_b, suffix=".png", allow_noncommercial=False):
+            seen_payloads.append(img_b)
+            return {
+                "ok": True,
+                "channel_a_rapidocr": {"text": "ALT\t42\tU/L 0-40"},
+                "channel_b_vlm": {"parsed": {"document_type": "lab_slip", "labs": [{"test": "ALT", "value": "42", "unit": "U/L"}]}},
+            }, b""
+
+        with patch.dict(os.environ, {
+            "MEDCARE_HOME": str(mp_ws / "profiles/case-beta/state"),
+            "MEDCARE_MOUNT": str(mnt_root),
+            "MEDCARE_PROFILE": "case-beta",
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }), patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            vlm_beta = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(vlm_beta["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"BETA_ONLY_SLIP"])
+
+            # Dedicated PROFILE marker mismatch on mount MUST fail closed
+            (mnt_root / "PROFILE").write_text("case-alpha\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                gpu_client.vlm_dual_intake("slip.png")
+
+        # Local unmounted default-profile fallback (MEDCARE_HOME=<mp_ws>/state, NO MEDCARE_PROFILE/MOUNT/PATIENT_DIR):
+        # Consent AND inbox MUST bind to the exact same default profile (`case-beta`), NEVER accepting unprofiled/alpha state!
+        (mp_ws / "inbox").mkdir(exist_ok=True)
+        (mp_ws / "inbox/slip.png").write_bytes(b"ALPHA_TOP_SLIP")
+        (mp_ws / "profiles/case-beta/inbox").mkdir(parents=True, exist_ok=True)
+        (mp_ws / "profiles/case-beta/inbox/slip.png").write_bytes(b"LOCAL_BETA_SLIP")
+        self._cli_json(["pack", "disable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-beta"])
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-alpha", "--allow-noncommercial"])
+        (mp_ws / "state/packs.json").write_text(json.dumps({
+            "schema": packs.STATE_SCHEMA,
+            "profile": None,
+            "enabled_packs": ["core-cpu", "hepatobiliary-gpu"],
+            "pack_configs": {"hepatobiliary-gpu": {"allow_noncommercial": True}},
+        }), encoding="utf-8")
+
+        seen_payloads.clear()
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(mp_ws / "state"), "MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
+            with self.assertRaises(PermissionError):
+                gpu_client.vlm_dual_intake("slip.png")
+
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-beta", "--allow-noncommercial"])
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(mp_ws / "state"), "MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
+             patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            vlm_def = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(vlm_def["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"LOCAL_BETA_SLIP"])
+
+        # Custom manifest profile root (`nested/custom`):
+        # Case A (MEDCARE_PATIENT_DIR + legacy global MEDCARE_HOME=<mp_ws>/state) AND
+        # Case B (no MEDCARE_PATIENT_DIR, direct MEDCARE_HOME=<mp_ws>/nested/custom/state + MEDCARE_PROFILE=case-custom)
+        profiles.init_profile(mp_ws, "case-custom", name="Custom", sex="M", birth_year=1972, root="nested/custom", set_default=True)
+        (mp_ws / "nested/custom/inbox").mkdir(parents=True, exist_ok=True)
+        (mp_ws / "nested/custom/inbox/slip.png").write_bytes(b"CUSTOM_ROOT_SLIP")
+        (mp_ws / "state/packs.json").write_text(json.dumps({
+            "schema": packs.STATE_SCHEMA,
+            "profile": None,
+            "enabled_packs": ["core-cpu"],
+            "pack_configs": {},
+        }), encoding="utf-8")
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+
+        seen_payloads.clear()
+        with patch.dict(os.environ, {
+            "MEDCARE_PATIENT_DIR": str(mp_ws),
+            "MEDCARE_HOME": str(mp_ws / "state"),
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }), patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            res_ca = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(res_ca["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"CUSTOM_ROOT_SLIP"])
+
+        seen_payloads.clear()
+        with patch.dict(os.environ, {
+            "MEDCARE_HOME": str(mp_ws / "nested/custom/state"),
+            "MEDCARE_PROFILE": "case-custom",
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }), patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            res_cb = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(res_cb["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"CUSTOM_ROOT_SLIP"])
+        with patch.dict(os.environ, {
+            "MEDCARE_HOME": str(mp_ws / "nested/custom/state"),
+            "MEDCARE_PROFILE": "case-alpha",
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }):
+            with self.assertRaises(ValueError):
+                gpu_client.vlm_dual_intake("slip.png")
+
+        # Exact MEDCARE_HOME path consistency with viewer.home() (no expanduser/strip divergence on literal '~')
+        tilde_cwd = self.base / "tilde_cwd"
+        tilde_cwd.mkdir(mode=0o700)
+        (tilde_cwd / "~").symlink_to(ws)
+        old_cwd = os.getcwd()
+        os.chdir(tilde_cwd)
+        try:
+            with patch.dict(os.environ, {"MEDCARE_HOME": "~/state"}):
+                with self.assertRaises(ValueError):
+                    packs.validated_runtime_state_dir()
+        finally:
+            os.chdir(old_cwd)
+
+    def test_panorama_safetensors_dints_cuda_tensors_totalseg_fallback_and_qwen_processor_template(self):
+        mroot = self.base / "models_ro"
+        monai_d = mroot / "monai_bundles/pancreas_ct_dints_segmentation/models"
+        monai_d.mkdir(parents=True)
+        (monai_d / "search_code_18590.json").write_text(
+            json.dumps({"arch_code_a": [[1, 0], [0, 1]], "arch_code_c": [[0, 1], [1, 0]], "node_a": [1, 1]}),
+            encoding="utf-8",
+        )
+        (monai_d / "model.safetensors").write_bytes(b"FAKE_ST")
+
+        # Populate teeth + craniofacial_structures (113->115->298) in shared mroot, but OMIT 305 (vertebrae_body) from mroot
+        ts_res = mroot / "totalsegmentator/nnunet/results"
+        _populate_totalseg_spec(ts_res, 113, "ToothFairy3", "nnUNetTrainer_onlyMirror01", "nnUNetPlans", "3d_lowres_high")
+        _populate_totalseg_spec(ts_res, 115, "mandible", "nnUNetTrainer_DASegOrd0_NoMirroring", "nnUNetPlans", "3d_fullres")
+        _populate_totalseg_spec(ts_res, 298, "TotalSegmentator_total_6mm_1559subj", "nnUNetTrainer_4000epochs_NoMirroring", "nnUNetPlans", "3d_fullres")
+
+        # Real nnunetv2-checkpoint `checkpoint_final.safetensors` inside PANORAMA fold_all!
+        pan_d = mroot / "panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres"
+        (pan_d / "fold_all").mkdir(parents=True)
+        (pan_d / "dataset.json").write_text("{}", encoding="utf-8")
+        (pan_d / "plans.json").write_text("{}", encoding="utf-8")
+        _write_nnunet_safetensors(pan_d / "fold_all/checkpoint_final.safetensors")
+
+        ptr_d = mroot / "panther_mr"
+        (ptr_d / "fold_0").mkdir(parents=True)
+        (ptr_d / "dataset.json").write_text("{}", encoding="utf-8")
+        (ptr_d / "plans.json").write_text("{}", encoding="utf-8")
+        _write_valid_pth_zip(ptr_d / "fold_0/checkpoint_best.pth", b"PANTHER_PTH")
+
+        # Shared Qwen has whitespace-only chat_template.jinja coexisting with valid chat_template.json:
+        # Per Transformers v4.51.3 file-existence precedence, MUST reject sq (NEVER fall back to sq/chat_template.json)!
+        sq = mroot / "qwen25vl"
+        sq.mkdir(parents=True)
+        for fn, body in [
+            ("config.json", "{}"), ("preprocessor_config.json", "{}"),
+            ("tokenizer_config.json", '{"chat_template":"{{ messages }}"}'), ("tokenizer.json", "{}"),
+            ("chat_template.jinja", "   \n\t  "),
+            ("chat_template.json", '{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}'),
+            ("model.safetensors", "SAFEWEIGHTS"),
+        ]:
+            (sq / fn).write_text(body, encoding="utf-8")
+
+        packs.write_models_manifest(mroot)
+        os.chmod(mroot, 0o555)
+        self.addCleanup(lambda: os.chmod(mroot, 0o700))
+
+        # Verify real safetensors binary checkpoint decoding without pickle
+        decoded_ck = gpu_worker.load_nnunet_safetensors_checkpoint(
+            pan_d / "fold_all/checkpoint_final.safetensors",
+            keys=("network_weights", "trainer_name", "init_args", "inference_allowed_mirroring_axes"),
+            as_torch=False,
+        )
+        self.assertEqual(decoded_ck["trainer_name"], "nnUNetTrainer")
+        self.assertEqual(decoded_ck["init_args"]["configuration"], "3d_fullres")
+        self.assertEqual(decoded_ck["inference_allowed_mirroring_axes"], (0, 1, 2))
+        np.testing.assert_allclose(decoded_ck["network_weights"]["conv.weight"], np.array([[1.5, -2.0], [3.25, 0.5]], dtype=np.float32))
+
+        def_home = self.base / "gpu_home"
+        local_ts = def_home / ".totalsegmentator/nnunet/results"
+        # Populate Dataset305 with ONLY checkpoint_final.safetensors (missing checkpoint_final.pth!) -> TotalSegmentator MUST reject!
+        safets_fold = local_ts / "Dataset305_vertebrae_discs_1559subj/nnUNetTrainer_DASegOrd0__nnUNetPlans__3d_fullres/fold_0"
+        safets_fold.mkdir(parents=True)
+        (safets_fold.parent / "dataset.json").write_text("{}", encoding="utf-8")
+        (safets_fold.parent / "plans.json").write_text("{}", encoding="utf-8")
+        _write_nnunet_safetensors(safets_fold / "checkpoint_final.safetensors")
+
+        with patch.dict(os.environ, {
+            "HOME": str(def_home),
+            "TOTALSEG_HOME_DIR": str(def_home / ".totalsegmentator"),
+            "MEDCARE_MODEL_ROOT": str(mroot),
+        }):
+            st_p = gpu_worker.probe_gpu()
+            self.assertTrue(st_p["panorama_resenc_ready"])
+            self.assertEqual(gpu_worker.resolve_panorama_dir()[1], "checkpoint_final.safetensors")
+            self.assertFalse(st_p["qwen25_vl_ready"])  # whitespace chat_template.jinja MUST NOT fall back to sq/chat_template.json!
+
+            # Even WITH a valid manifest on def_home, safetensors-only TotalSegmentator Dataset305 (missing checkpoint_final.pth) MUST fail closed!
+            gpu_worker.build_worker_models_manifest(def_home)
+            with patch("subprocess.run") as mock_safets_only:
+                with self.assertRaises(RuntimeError):
+                    gpu_worker.run_totalseg_local(b"NII", task="vertebrae_body", fast=False, device="gpu")
+                mock_safets_only.assert_not_called()
+
+            # Add real checkpoint_final.pth + local qwen25vl with chat_template.json and regenerate worker manifest via build_worker_models_manifest!
+            _write_valid_pth_zip(safets_fold / "checkpoint_final.pth", b"FAKE_PTH")
+            dq = def_home / "qwen25vl"
+            dq.mkdir()
+            valid_qwen_tmpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
+            for fn, body in [
+                ("config.json", "{}"), ("preprocessor_config.json", "{}"),
+                ("tokenizer_config.json", "{}"), ("tokenizer.json", "{}"),
+                ("chat_template.json", json.dumps({"chat_template": valid_qwen_tmpl})),
+                ("model.safetensors", "SAFEWEIGHTS"),
+            ]:
+                (dq / fn).write_text(body, encoding="utf-8")
+            gpu_worker.build_worker_models_manifest(def_home)
+
+            self.assertTrue(gpu_worker.probe_gpu()["qwen25_vl_ready"])
+            self.assertEqual(gpu_worker.resolve_qwen25vl_bundle(), (dq.resolve(), valid_qwen_tmpl))
+
+            # Verify run_vlm_dual_ocr_local passes validated chat_template explicitly to processor.apply_chat_template
+            seen_ct_kwargs = {}
+            fake_proc_obj = MagicMock()
+            fake_proc_obj.apply_chat_template.side_effect = lambda msgs, **kw: (seen_ct_kwargs.update(kw) or "PROMPT")
+            fake_inputs = MagicMock(input_ids=[[1, 2]])
+            fake_inputs.to.return_value = fake_inputs
+            fake_proc_obj.return_value = fake_inputs
+            fake_proc_obj.batch_decode.return_value = ['{"document_type":"lab_slip","labs":[]}']
+            fake_vlm_mod = MagicMock()
+            fake_vlm_mod.to.return_value = fake_vlm_mod
+            fake_vlm_mod.generate.return_value = [[1, 2, 3]]
+            fake_tf = types.SimpleNamespace(
+                AutoProcessor=types.SimpleNamespace(from_pretrained=lambda *a, **k: fake_proc_obj),
+                Qwen2_5_VLForConditionalGeneration=types.SimpleNamespace(from_pretrained=lambda *a, **k: fake_vlm_mod),
+            )
+            fake_pil = types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda _b: MagicMock(convert=lambda _m: "IMG")))
+            fake_t = types.SimpleNamespace(
+                device=lambda d: types.SimpleNamespace(type=d.split(":")[0]),
+                cuda=types.SimpleNamespace(is_available=lambda: False),
+                bfloat16="bf16", float32="fp32",
+                no_grad=lambda: MagicMock(__enter__=lambda s: None, __exit__=lambda *a: False),
+            )
+            with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
+                 patch.dict(sys.modules, {"torch": fake_t, "PIL": fake_pil, "transformers": fake_tf}), \
+                 patch.object(gpu_worker, "run_ocr_local", return_value=({"text": ""}, b"")):
+                gpu_worker.run_vlm_dual_ocr_local(b"PNG", suffix=".png", allow_noncommercial=True)
+            self.assertEqual(seen_ct_kwargs.get("chat_template"), valid_qwen_tmpl)
+
+            for open_task, exp_wp in [
+                ("teeth", ts_res.resolve()),
+                ("craniofacial_structures", ts_res.resolve()),
+                ("vertebrae_body", local_ts.resolve()),
+            ]:
+                with self.assertRaises(ValueError):
+                    gpu_worker.run_totalseg_local(b"NII", task=open_task, fast=True, device="gpu")
+                with self.assertRaises(ValueError):
+                    gpu_worker.run_totalseg_local(b"NII", task=open_task, roi_subset=["mandible"], device="gpu")
+
+                fake_proc = MagicMock(returncode=0, stdout=b"", stderr=b"")
+                with patch("subprocess.run", return_value=fake_proc) as mock_run:
+                    meta, _ = gpu_worker.run_totalseg_local(b"NII", task=open_task, fast=False, device="gpu")
+                    self.assertTrue(meta["ok"])
+                    c_env = mock_run.call_args.kwargs["env"]
+                    self.assertEqual(c_env["TOTALSEG_HOME_DIR"], str((def_home / ".totalsegmentator").resolve()))
+                    self.assertEqual(c_env["TOTALSEG_WEIGHTS_PATH"], str(exp_wp))
+
+            # Verify MONAI DiNTS moves CUDA tensors via .detach().cpu() before NumPy conversion
+            _, arch_p, wt_p = gpu_worker.resolve_monai_bundle_dir()
+            seen_arch = []
+
+            def _fake_topo(**kwargs):
+                for arr in kwargs["arch_code"]:
+                    self.assertIsInstance(arr, np.ndarray)
+                    seen_arch.append(arr.shape)
+                return "SPACE"
+
+            fake_net = MagicMock()
+            fake_net.to.return_value = fake_net
+            fake_monai = types.SimpleNamespace(
+                networks=types.SimpleNamespace(nets=types.SimpleNamespace(
+                    TopologyInstance=_fake_topo,
+                    DiNTS=lambda **kw: fake_net,
+                ))
+            )
+            fake_torch = types.SimpleNamespace(as_tensor=lambda x: np.asarray(x))
+            cuda_arch = {
+                "arch_code_a": _FakeCudaTensor([[1, 0], [0, 1]], on_cuda=True),
+                "arch_code_c": _FakeCudaTensor([[0, 1], [1, 0]], on_cuda=True),
+                "node_a": _FakeCudaTensor([1, 1], on_cuda=True),
+            }
+            with patch.dict(sys.modules, {"monai": fake_monai, "torch": fake_torch}), \
+                 patch.object(gpu_worker, "_load_safe_checkpoint", side_effect=[cuda_arch, {"model": {}}]):
+                gpu_worker.build_monai_dints_network(arch_p, wt_p, "cuda:0")
+            self.assertEqual(seen_arch, [(2, 2), (2, 2)])
+
+        # Verify TotalSegmentator v2.18.0 open task IDs, lung_vessels=117 (not 258), licensed exclusion, and fail-fast prewarm verifier
+        self.assertEqual([s[0] for s in gpu_worker.TOTALSEG_TASK_SPECS[("lung_vessels", False)]], [117, 297])
+        self.assertIn(117, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        self.assertNotIn(258, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        self.assertNotIn(481, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        self.assertNotIn(925, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        for tname in gpu_worker.OPEN_PREWARM_TOTALSEG_TASKS:
+            self.assertNotIn(tname, gpu_worker.LICENSED_TOTALSEG_TASKS)
+            for f_mode in ((False, True) if tname in gpu_worker.FAST_ALLOWED_TASKS else (False,)):
+                req_ids = {s[0] for s in gpu_worker._required_specs_for_totalseg(
+                    tname, f_mode, ["spleen"] if tname in gpu_worker.ROI_SUBSET_ALLOWED_TASKS else None
+                )}
+                self.assertTrue(req_ids.issubset(set(gpu_worker.OPEN_PREWARM_TASK_IDS)), tname)
+
+        setup_sh = (ENGINE_ROOT / "plugins/gpu/scripts/dgx-spark-setup.sh").read_text(encoding="utf-8")
+        self.assertIn("OPEN_PREWARM_TASK_IDS", setup_sh)
+        self.assertIn("verify_open_totalseg_prewarm", setup_sh)
+        self.assertNotIn("skip weight", setup_sh)
+
+        # Partial prewarm MUST fail closed without writing manifest; full 24-dataset prewarm succeeds,
+        # and re-running on a truncated/corrupted cached 117/checkpoint_final.pth MUST fail non-zero,
+        # preserve the existing trusted manifest untouched, and NEVER print Ready!
+        pw_root = self.base / "prewarm_check"
+        pw_res = pw_root / ".totalsegmentator/nnunet/results"
+        _populate_totalseg_spec(pw_res, 117, "lung_airways_arteries_veins_282subj", "nnUNetTrainerSkeletonRecall", "nnUNetPlans", "3d_fullres")
+        with self.assertRaises(RuntimeError):
+            gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertFalse((pw_root / gpu_worker.MODELS_MANIFEST_FILENAME).exists())
+
+        seen_dids = {117}
+        for specs in gpu_worker.TOTALSEG_TASK_SPECS.values():
+            for did, tr_name, pl_name, mod_name, _folds in specs:
+                if did in gpu_worker.OPEN_PREWARM_TASK_IDS and did not in seen_dids:
+                    _populate_totalseg_spec(pw_res, did, f"syn_{did}", tr_name, pl_name, mod_name)
+                    seen_dids.add(did)
+        self.assertEqual(seen_dids, set(gpu_worker.OPEN_PREWARM_TASK_IDS))
+
+        pw_ok = gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(len(pw_ok["verified_open_tasks"]), len(gpu_worker.OPEN_PREWARM_TOTALSEG_TASKS))
+        self.assertEqual(pw_ok["not_prewarmed_licensed_tasks"], ["tissue_types", "tissue_types_mr"])
+        mf_file = pw_root / gpu_worker.MODELS_MANIFEST_FILENAME
+
+        # Simulate mutable .totalsegmentator/config.json (including legacy manifest entry + prediction_counter 1 -> 2):
+        # Prewarm rerun MUST succeed, migrate/prune .totalsegmentator/config.json out of manifest, and keep all 72 weight entries!
+        mutable_cfg = pw_root / ".totalsegmentator/config.json"
+        mutable_cfg.write_text('{"totalseg_id":"totalseg_TEST","send_usage_stats":false,"prediction_counter":1}', encoding="utf-8")
+        legacy_doc = json.loads(mf_file.read_text(encoding="utf-8"))
+        legacy_doc["files"][".totalsegmentator/config.json"] = "0" * 64  # stale digest from prediction_counter=0!
+        mf_file.write_text(json.dumps(legacy_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mutable_cfg.write_text('{"totalseg_id":"totalseg_TEST","send_usage_stats":false,"prediction_counter":2}', encoding="utf-8")
+
+        self.assertIsNotNone(gpu_worker.verify_existing_models_manifest(pw_root))
+        pw_migrated = gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(len(pw_migrated["verified_open_tasks"]), len(gpu_worker.OPEN_PREWARM_TOTALSEG_TASKS))
+        migrated_doc = json.loads(mf_file.read_text(encoding="utf-8"))
+        self.assertNotIn(".totalsegmentator/config.json", migrated_doc["files"])
+        self.assertEqual(len(migrated_doc["files"]), 24 * 3)
+        orig_mf_bytes = mf_file.read_bytes()
+
+        # Verify idempotent runtime config migration on upgrade ($DEST_DIR/weights/.totalsegmentator/config.json -> $DEST_DIR/totalseg-home/config.json):
+        # preserves send_usage_stats, prediction_counter, and license_number, never overwrites existing target config, and fresh install defaults telemetry off!
+        upg_node = self.base / "upgrade_gpu_node"
+        upg_weights = upg_node / "weights"
+        upg_home = upg_node / "totalseg-home"
+        (upg_weights / ".totalsegmentator").mkdir(parents=True)
+        upg_home.mkdir(parents=True)
+        (upg_weights / ".totalsegmentator/config.json").write_text(json.dumps({
+            "totalseg_id": "totalseg_LEGACY99",
+            "send_usage_stats": False,
+            "prediction_counter": 42,
+            "license_number": "aca_1234567890ABCD",
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"HOME": str(upg_weights)}, clear=False):
+            os.environ.pop("TOTALSEG_HOME_DIR", None)
+            os.environ.pop("MEDCARE_MODEL_ROOT", None)
+            chosen_home = gpu_worker._writable_totalseg_home(self.base)
+        self.assertEqual(chosen_home, upg_home.resolve())
+        mig_cfg = json.loads((upg_home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(mig_cfg["totalseg_id"], "totalseg_LEGACY99")
+        self.assertIs(mig_cfg["send_usage_stats"], False)
+        self.assertEqual(mig_cfg["prediction_counter"], 42)
+        self.assertEqual(mig_cfg["license_number"], "aca_1234567890ABCD")
+
+        mig_cfg["prediction_counter"] = 99
+        (upg_home / "config.json").write_text(json.dumps(mig_cfg), encoding="utf-8")
+        gpu_worker.ensure_totalseg_runtime_config(upg_home, upg_weights)
+        self.assertEqual(json.loads((upg_home / "config.json").read_text(encoding="utf-8"))["prediction_counter"], 99)
+
+        fresh_home = self.base / "fresh_totalseg_home"
+        fresh_home.mkdir()
+        gpu_worker.ensure_totalseg_runtime_config(fresh_home, self.base / "nonexistent_weights")
+        self.assertIs(json.loads((fresh_home / "config.json").read_text(encoding="utf-8"))["send_usage_stats"], False)
+
+        # (a) Existing 0-byte target config.json MUST keep its exact inode and 0-byte content untouched (no O_TRUNC)!
+        empty_home = self.base / "empty_target_home"
+        empty_home.mkdir()
+        empty_cfg = empty_home / "config.json"
+        empty_cfg.write_bytes(b"")
+        ino_before = empty_cfg.lstat().st_ino
+        gpu_worker.ensure_totalseg_runtime_config(empty_home, upg_weights)
+        self.assertEqual(empty_cfg.lstat().st_ino, ino_before)
+        self.assertEqual(empty_cfg.read_bytes(), b"")
+        self.assertEqual(list(empty_home.glob(".config.json.tmp.*")), [])
+
+        # (b) Concurrent writer creating target config.json (prediction_counter=21) before os.link MUST NOT be rolled back!
+        race_home = self.base / "race_target_home"
+        race_home.mkdir()
+        real_link = os.link
+
+        def _concurrent_writer_before_link(src, dst, *a, **kw):
+            Path(dst).write_text('{"totalseg_id":"totalseg_CONC","send_usage_stats":false,"prediction_counter":21}', encoding="utf-8")
+            return real_link(src, dst, *a, **kw)
+
+        with patch("os.link", side_effect=_concurrent_writer_before_link):
+            gpu_worker.ensure_totalseg_runtime_config(race_home, upg_weights)
+        self.assertEqual(json.loads((race_home / "config.json").read_text(encoding="utf-8"))["prediction_counter"], 21)
+        self.assertEqual(list(race_home.glob(".config.json.tmp.*")), [])
+
+        # (b2) Short write (stalled 0-byte return or EFBIG/RLIMIT_FSIZE mid-write) MUST fail without publishing partial config.json,
+        # while multi-chunk partial writes loop cleanly to completion!
+        short_home = self.base / "short_write_home"
+        short_home.mkdir()
+        real_os_write = os.write
+        calls_zero = [0]
+
+        def _stalled_short_write(fd, buf):
+            calls_zero[0] += 1
+            return real_os_write(fd, buf[:8]) if calls_zero[0] == 1 else 0
+
+        with patch("os.write", side_effect=_stalled_short_write):
+            with self.assertRaises(OSError):
+                gpu_worker.ensure_totalseg_runtime_config(short_home, upg_weights)
+        self.assertFalse((short_home / "config.json").exists())
+        self.assertEqual(list(short_home.glob(".config.json.tmp.*")), [])
+
+        calls_efbig = [0]
+
+        def _efbig_mid_write(fd, buf):
+            calls_efbig[0] += 1
+            if calls_efbig[0] == 1:
+                return real_os_write(fd, buf[:16])
+            raise OSError(27, "File too large")
+
+        with patch("os.write", side_effect=_efbig_mid_write):
+            with self.assertRaises(OSError):
+                gpu_worker.ensure_totalseg_runtime_config(short_home, upg_weights)
+        self.assertFalse((short_home / "config.json").exists())
+        self.assertEqual(list(short_home.glob(".config.json.tmp.*")), [])
+
+        chunked_home = self.base / "chunked_write_home"
+        chunked_home.mkdir()
+        with patch("os.write", side_effect=lambda fd, buf: real_os_write(fd, buf[:7])):
+            gpu_worker.ensure_totalseg_runtime_config(chunked_home, upg_weights)
+        self.assertEqual(json.loads((chunked_home / "config.json").read_text(encoding="utf-8"))["prediction_counter"], 42)
+        self.assertEqual(list(chunked_home.glob(".config.json.tmp.*")), [])
+
+        # (c) Source & execute the ACTUAL production functions in dgx-spark-setup.sh (NO copy-paste!) across:
+        # 1) default path, 2) explicit path containing spaces + '}' brace, and 3) relative path executed from another cwd,
+        # verifying all 4 places (mkdir, config migration, run-worker entrypoint with conflicting env, and --prewarm-weights)!
+        setup_script_path = ENGINE_ROOT / "plugins/gpu/scripts/dgx-spark-setup.sh"
+        self.assertNotIn("MEDCARE_SETUP_NO_PRIV", setup_script_path.read_text(encoding="utf-8"))
+        plugin_root_path = ENGINE_ROOT / "plugins/gpu"
+        stub_site = self.base / "stub_totalseg_site"
+        (stub_site / "totalsegmentator").mkdir(parents=True)
+        (stub_site / "totalsegmentator/__init__.py").write_text("", encoding="utf-8")
+        (stub_site / "totalsegmentator/libs.py").write_text(
+            "import io, json, os, zipfile\n"
+            "from pathlib import Path\n"
+            "from medcare_gpu_plugin.worker import TOTALSEG_TASK_SPECS\n"
+            "SPEC_BY_DID = {did: (tr, pl, mod) for sp in TOTALSEG_TASK_SPECS.values() for did, tr, pl, mod, _ in sp}\n"
+            "def download_pretrained_weights(tid):\n"
+            "    log_f = os.environ.get('MEDCARE_TEST_PREWARM_LOG')\n"
+            "    if log_f:\n"
+            "        Path(log_f).write_text(os.environ.get('TOTALSEG_HOME_DIR', ''), encoding='utf-8')\n"
+            "    wdir = Path(os.environ['TOTALSEG_WEIGHTS_PATH'])\n"
+            "    tr, pl, mod = SPEC_BY_DID[int(tid)]\n"
+            "    fdir = wdir / f'Dataset{int(tid):03d}_syn' / f'{tr}__{pl}__{mod}' / 'fold_0'\n"
+            "    fdir.mkdir(parents=True, exist_ok=True)\n"
+            "    (fdir.parent / 'dataset.json').write_text('{}', encoding='utf-8')\n"
+            "    (fdir.parent / 'plans.json').write_text(json.dumps({'plans_name': pl}), encoding='utf-8')\n"
+            "    ck = fdir / 'checkpoint_final.pth'\n"
+            "    if not ck.exists():\n"
+            "        b = io.BytesIO()\n"
+            "        with zipfile.ZipFile(b, 'w') as zf:\n"
+            "            zf.writestr('archive/version', '3\\n')\n"
+            "            zf.writestr('archive/data.pkl', b'OK')\n"
+            "        ck.write_bytes(b.getvalue())\n",
+            encoding="utf-8",
+        )
+        wrap_py = self.base / "wrap_python.sh"
+        wrap_py.write_text(
+            f"#!/usr/bin/env bash\n"
+            f"if [[ -n \"${{MEDCARE_TEST_WORKER_ENV_LOG:-}}\" ]]; then\n"
+            f"  printf '%s' \"${{TOTALSEG_HOME_DIR:-}}\" > \"$MEDCARE_TEST_WORKER_ENV_LOG\"\n"
+            f"fi\n"
+            f"export PYTHONPATH=\"{stub_site}${{PYTHONPATH:+:$PYTHONPATH}}\"\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(wrap_py, 0o755)
+
+        install_cwd = self.base / "install_cwd"
+        other_cwd = self.base / "other_runtime_cwd"
+        install_cwd.mkdir()
+        other_cwd.mkdir()
+
+        # Test-only bash shims for OS privilege primitives (`sudo`, `install`, `chown`, `chgrp`) so the unmodified
+        # production functions (`run_as_gpu_user`, `create_gpu_runtime_dirs`, `install_worker_and_entrypoint`,
+        # `run_prewarm_weights`) run verbatim AND log every privilege drop / SSH dir creation!
+        test_priv_shims = (
+            'sudo() { printf "sudo %s %s\\n" "$1" "$2" >> "$PRIV_LOG"; shift 2; "$@"; }; '
+            'chown() { printf "chown %s\\n" "$1" >> "$PRIV_LOG"; }; '
+            'chgrp() { printf "chgrp %s\\n" "$1" >> "$PRIV_LOG"; }; '
+            'install() { '
+            '  local args=(); '
+            '  while [[ $# -gt 0 ]]; do '
+            '    case "$1" in '
+            '      -o|-g) printf "install %s %s\\n" "$1" "$2" >> "$PRIV_LOG"; shift 2 ;; '
+            '      /var/lib/medcare-gpu-login*) printf "sshdir %s\\n" "$1" >> "$PRIV_LOG"; args+=("$DEST_DIR/ssh_stub${1#/var/lib/medcare-gpu-login}"); shift ;; '
+            '      *) args+=("$1"); shift ;; '
+            '    esac; '
+            '  done; '
+            '  command install "${args[@]}"; '
+            '}; '
+        )
+
+        for mode_tag, raw_env_dir, exp_target, no_priv_val in [
+            ("default", None, (self.base / "inst_default/totalseg-home").resolve(), "0"),
+            ("special_brace", str(self.base / "custom dir } brace"), (self.base / "custom dir } brace").resolve(), "1"),
+            ("relative_cwd", "rel sub/ts } home", (install_cwd / "rel sub/ts } home").resolve(), None),
+        ]:
+            dest_d = self.base / f"inst_{mode_tag}"
+            (dest_d / "weights/.totalsegmentator").mkdir(parents=True)
+            (dest_d / "weights/.totalsegmentator/config.json").write_text(
+                '{"totalseg_id":"totalseg_INST","send_usage_stats":false,"prediction_counter":17,"license_number":"aca_INST1234567890"}',
+                encoding="utf-8",
+            )
+            pw_log = self.base / f"pw_home_{mode_tag}.txt"
+            wk_log = self.base / f"wk_home_{mode_tag}.txt"
+            priv_log = self.base / f"priv_{mode_tag}.txt"
+            sub_env = dict(
+                os.environ,
+                MEDCARE_GPU_DEST=str(dest_d),
+                MEDCARE_TEST_PREWARM_LOG=str(pw_log),
+                PRIV_LOG=str(priv_log),
+            )
+            if no_priv_val is None:
+                sub_env.pop("MEDCARE_SETUP_NO_PRIV", None)
+            else:
+                sub_env["MEDCARE_SETUP_NO_PRIV"] = no_priv_val
+            if raw_env_dir is None:
+                sub_env.pop("TOTALSEG_HOME_DIR", None)
+            else:
+                sub_env["TOTALSEG_HOME_DIR"] = raw_env_dir
+
+            subprocess.run(
+                [
+                    "bash", "-c",
+                    'set -euo pipefail; source "$1"; ' + test_priv_shims +
+                    'resolve_gpu_setup_paths; create_gpu_runtime_dirs; '
+                    'install_worker_and_entrypoint "$2" "$3"; run_prewarm_weights "$3"',
+                    "--", str(setup_script_path), str(plugin_root_path), str(wrap_py),
+                ],
+                cwd=str(install_cwd), env=sub_env, capture_output=True, text=True, check=True,
+            )
+            # Even with MEDCARE_SETUP_NO_PRIV=0 or =1, production script MUST still drop privileges & create SSH login dirs!
+            priv_lines = priv_log.read_text(encoding="utf-8")
+            self.assertGreaterEqual(priv_lines.count("sudo -u medcare-gpu"), 2)
+            self.assertIn("sshdir /var/lib/medcare-gpu-login/.ssh", priv_lines)
+            self.assertIn("install -o medcare-gpu", priv_lines)
+            # 1 & 2: directory created + legacy config migrated to exact resolved target
+            inst_cfg = json.loads((exp_target / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(inst_cfg["prediction_counter"], 17)
+            self.assertEqual(inst_cfg["license_number"], "aca_INST1234567890")
+            self.assertIs(inst_cfg["send_usage_stats"], False)
+            # 4: prewarm saw exact resolved target and published manifest
+            self.assertEqual(pw_log.read_text(encoding="utf-8"), str(exp_target))
+            self.assertTrue((dest_d / "weights/medcare_models_manifest.json").is_file())
+
+            # 3: execute real generated run-worker from DIFFERENT cwd with CONFLICTING inherited TOTALSEG_HOME_DIR!
+            pkt_in = io.BytesIO()
+            gpu_worker.write_packet(pkt_in, {"action": "ping"}, b"")
+            run_env = dict(
+                os.environ,
+                TOTALSEG_HOME_DIR=str(self.base / "CONFLICTING_STALE_ENV_DIR"),
+                MEDCARE_TEST_WORKER_ENV_LOG=str(wk_log),
+            )
+            run_env.pop("SSH_ORIGINAL_COMMAND", None)
+            rw_proc = subprocess.run(
+                [str(dest_d / "run-worker")],
+                input=pkt_in.getvalue(), cwd=str(other_cwd), env=run_env, capture_output=True, check=True,
+            )
+            resp_meta, _ = gpu_worker.read_packet(io.BytesIO(rw_proc.stdout))
+            self.assertTrue(resp_meta["ok"])
+            self.assertEqual(wk_log.read_text(encoding="utf-8"), str(exp_target))
+
+            # Forced-command guard on generated run-worker still exits 126
+            deny_proc = subprocess.run(
+                [str(dest_d / "run-worker")],
+                cwd=str(other_cwd), env=dict(run_env, SSH_ORIGINAL_COMMAND="id"), capture_output=True, check=False,
+            )
+            self.assertEqual(deny_proc.returncode, 126)
+
+        # Verify pre-publish snapshot stability: if a scanned checkpoint disappears (directory still present) or mutates
+        # after single-fd scan and before task check / atomic publish, prewarm MUST fail closed and leave existing manifest untouched!
+        ckpt_117 = next(pw_res.glob("Dataset117_*/**/checkpoint_final.pth"))
+        saved_117 = ckpt_117.read_bytes()
+        real_scan = gpu_worker._scan_worker_models_snapshot
+
+        def _scan_then_unlink(r):
+            res = real_scan(r)
+            ckpt_117.unlink()
+            return res
+
+        with patch.object(gpu_worker, "_scan_worker_models_snapshot", side_effect=_scan_then_unlink):
+            with self.assertRaises(ValueError):
+                gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)
+        ckpt_117.write_bytes(saved_117)
+
+        def _scan_then_mutate(r):
+            res = real_scan(r)
+            _write_valid_pth_zip(ckpt_117, b"POST_SCAN_MUTATION")
+            return res
+
+        with patch.object(gpu_worker, "_scan_worker_models_snapshot", side_effect=_scan_then_mutate):
+            with self.assertRaises(ValueError):
+                gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)
+        ckpt_117.write_bytes(saved_117)
+
+        ckpt_117.write_bytes(ckpt_117.read_bytes()[:20])  # non-empty truncated invalid ZIP!
+        with self.assertRaises(ValueError):
+            gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)  # trusted manifest NOT overwritten!
+
+        prewarm_sim = subprocess.run(
+            [
+                "bash", "-c",
+                'set -euo pipefail; "$1" -c "import sys; sys.path.insert(0, sys.argv[1]); '
+                'from medcare_gpu_plugin.worker import verify_existing_models_manifest, verify_open_totalseg_prewarm; '
+                'verify_existing_models_manifest(sys.argv[2]); verify_open_totalseg_prewarm(sys.argv[2])" '
+                '"$2" "$3"; echo "MedCare GPU Plugin Worker Ready"',
+                "--", sys.executable, GPU_PLUGIN_DIR, str(pw_root),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(prewarm_sim.returncode, 0)
+        self.assertNotIn("Ready", prewarm_sim.stdout + prewarm_sim.stderr)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)
+
+        # Even on first run (no manifest yet), a non-empty truncated .pth MUST fail ZIP structural verification!
+        mf_file.unlink()
+        with self.assertRaises(ValueError):
+            gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertFalse(mf_file.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
