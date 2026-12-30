@@ -22,6 +22,7 @@ PACK_EXIT_OK = 0
 PACK_EXIT_RUNTIME_UNAVAILABLE = 3
 PACK_EXIT_ADAPTER_FAILED = 4
 VALID_DISPATCH_MODES = ("builtin_core", "builtin_cpu_ocr", "subprocess_cpu", "gpu_worker", "subprocess_gpu")
+NONCOMMERCIAL_DISPATCH_ACTIONS = frozenset({"nnunet_panorama", "vlm_dual_ocr"})
 REQUIRED_PACK_IDS = (
     "core-cpu",
     "voice-clinic-cpu",
@@ -426,7 +427,7 @@ def _shared_model_root_lock_if_present(root: Path):
         os.close(r_dfd)
 
 
-_IGNORED_MODEL_META_FILES = frozenset({".gitattributes", ".DS_Store"})
+_IGNORED_MODEL_META_FILES = frozenset({".gitattributes", ".DS_Store", ".sha256", ".verified"})
 
 
 def _scan_model_root_regular_files_nofollow(root: Path, *, sub_rel: str = "") -> list[str]:
@@ -2184,6 +2185,8 @@ def _parse_sha256sums_nofollow(base_dir: Path, rel_sums: str = SHA256SUMS_FILENA
             raise ValueError(f"malformed {SHA256SUMS_FILENAME} entry at line {lineno} in {base_dir / rel_sums}")
         sha_hex = m.group(1).lower()
         norm_rel = _normalize_safe_relpath(m.group(2))
+        if Path(norm_rel).name in _IGNORED_MODEL_META_FILES:
+            continue
         if norm_rel in out and out[norm_rel] != sha_hex:
             raise ValueError(f"conflicting {SHA256SUMS_FILENAME} digests for {norm_rel!r}")
         out[norm_rel] = sha_hex
@@ -2712,14 +2715,17 @@ def install_pack(
                     local_sums = _parse_sha256sums_nofollow(src_dir, f"{src_sub}/{SHA256SUMS_FILENAME}") if top_sums is None else None
                     if top_sums is not None:
                         sums_verified = True
-                        expected_under_sub = {k for k in top_sums if k == src_sub or k.startswith(f"{src_sub}/")}
+                        expected_under_sub = {
+                            k for k in top_sums
+                            if (k == src_sub or k.startswith(f"{src_sub}/")) and Path(k).name != SHA256SUMS_FILENAME
+                        }
                         missing_from_disk = sorted(expected_under_sub - set(src_rel_files))
                         if missing_from_disk:
                             raise ValueError(f"missing source files declared in {SHA256SUMS_FILENAME}: {missing_from_disk[:3]}")
                     elif local_sums is not None:
                         sums_verified = True
                         rel_set = {Path(srel).relative_to(src_sub).as_posix() for srel in src_rel_files}
-                        missing_local = sorted(set(local_sums) - rel_set)
+                        missing_local = sorted({k for k in local_sums if Path(k).name != SHA256SUMS_FILENAME} - rel_set)
                         if missing_local:
                             raise ValueError(f"missing source files declared in {src_sub}/{SHA256SUMS_FILENAME}: {missing_local[:3]}")
 
@@ -3217,21 +3223,25 @@ def run_pack(
         valid_ids = [a["model_id"] for a in actions]
         raise ValueError(f"unknown --model {model!r} for pack {pk['id']!r}; choose from {valid_ids}")
 
-    needs_nc = pk["contains_noncommercial"] or sel_model["license_classification"] == "non_commercial_research_only"
-    if needs_nc:
+    disp = sel_model["dispatch"]
+    if pk["contains_noncommercial"]:
         require_state_noncommercial_opt_in(state_dir, pk["id"], expected_profile=eff_prof, strict_profile=True)
-        if not allow_noncommercial:
-            raise PermissionError(
-                f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --allow-noncommercial on `medcare pack run`"
-            )
+    needs_nc = (
+        sel_model["license_classification"] == "non_commercial_research_only"
+        or disp["action"] in NONCOMMERCIAL_DISPATCH_ACTIONS
+    )
+    if needs_nc and not allow_noncommercial:
+        raise PermissionError(
+            f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --allow-noncommercial on `medcare pack run`"
+        )
 
-    needs_gt = pk["contains_gated_terms"] or sel_model["license_classification"] == "gated_terms_required"
-    if needs_gt:
+    if pk["contains_gated_terms"]:
         require_state_gated_terms_opt_in(state_dir, pk["id"], expected_profile=eff_prof, strict_profile=True)
-        if not accept_gated_terms:
-            raise PermissionError(
-                f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --accept-gated-terms on `medcare pack run`"
-            )
+    needs_gt = sel_model["license_classification"] == "gated_terms_required"
+    if needs_gt and not accept_gated_terms:
+        raise PermissionError(
+            f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --accept-gated-terms on `medcare pack run`"
+        )
 
     raw_mroot = (
         str(model_root).strip()
@@ -3247,7 +3257,6 @@ def run_pack(
             _verify_loadable_model_files(Path(verified_mroot), loc[0], loc[2], sel_model)
             resolved_model_dir = str(Path(verified_mroot) / loc[0])
 
-    disp = sel_model["dispatch"]
     input_kind = disp.get("input_kind", "file")
     eff_task = str(task or "").strip() or disp.get("default_task")
     in_spec, in_file = _resolve_input_spec_no_symlinks(input_path or "", pdir) if (input_path and str(input_path).strip()) else (None, None)
@@ -3285,10 +3294,10 @@ def run_pack(
         "python_packages": pk["python_packages"],
         "license_gate": {
             "noncommercial_required": needs_nc,
-            "workspace_noncommercial_opt_in": needs_nc,
+            "workspace_noncommercial_opt_in": pk["contains_noncommercial"],
             "cli_allow_noncommercial": bool(allow_noncommercial),
             "gated_terms_required": needs_gt,
-            "workspace_gated_terms_opt_in": needs_gt,
+            "workspace_gated_terms_opt_in": pk["contains_gated_terms"],
             "cli_accept_gated_terms": bool(accept_gated_terms),
             "worker_env_required": "MEDCARE_ALLOW_NONCOMMERCIAL=1" if needs_nc else None,
             "local_host_noncommercial_env_set": is_noncommercial_env_enabled(),
