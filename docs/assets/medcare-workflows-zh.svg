@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 460" role="img" aria-label="MedCare v2.0 四大标准业务数据流向图">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 468" role="img" aria-label="MedCare v2.0 四大标准业务数据流向图">
   <style>
   :root {
     --bg: #f8fafc; --bg-grid: #e2e8f0; --mask: #f8fafc; --text: #0f172a; --text-muted: #475569; --arrow: #475569;
@@ -26,7 +26,7 @@
   <rect x="170" y="76" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="404" y="76" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="638" y="76" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="872" y="76" width="220" height="64" rx="7" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
   <text class="t-lane" x="91" y="104" text-anchor="middle">流程 A</text><text class="t-note" x="91" y="124" text-anchor="middle">新单据离线入库</text>
   <text class="t-step" x="184" y="99">① 拍单放入 inbox/</text><text class="t-note" x="184" y="118">OpenCV 透视拉平与防串行切分</text>
-  <text class="t-step" x="418" y="99">② 本机CPU或内网双路识读</text><text class="t-note" x="418" y="118">远端OCR传原图；外发LLM前须人工脱敏</text>
+  <text class="t-step" x="418" y="99">② 本机CPU或内网双路识读</text><text class="t-note" x="418" y="118">远端OCR传原图；外发LLM前须调用方脱敏</text>
   <text class="t-step" x="652" y="99">③ check1 恒等式守恒验账</text><text class="t-note" x="652" y="118">核验 TBil=DBil+IBil 等内生守恒</text>
   <text class="t-step" x="886" y="99">④ Git 提交与快照发布</text><text class="t-note" x="886" y="118">生成不可变 commit 与 records.json</text>
   <rect x="28" y="166" width="126" height="64" rx="7" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
@@ -50,5 +50,5 @@
   <text class="t-step" x="418" y="369">② 无头真实中文字体审计</text><text class="t-note" x="418" y="388">check-layout --zero-layer 零重叠</text>
   <text class="t-step" x="652" y="369">③ 签入不可变 SHA-256 清单</text><text class="t-note" x="652" y="388">绑定 commit / token / engine_head</text>
   <text class="t-step" x="886" y="369">④ 六原则 6/6 对账放行</text><text class="t-note" x="886" y="388">账理/账构/账码/账署/账实/账表全绿</text>
-  <text class="t-sub" x="28" y="440">注：受管权重路径经 O_NOFOLLOW 校验 medcare_models_manifest.json；TorchXRayVision 与 Merlin 当前直调上游加载器（尚未接入本仓清单核验）。</text>
+  <text class="t-note" x="28" y="434">注：CLI 显式传 --model-root 时强制校验 medcare_models_manifest.json 或 LEDGER.json；worker.py 运行时对 TotalSeg / PANORAMA / PANTHER 始终强制核验清单，</text><text class="t-note" x="28" y="452">MONAI(JSON+safetensors) 与 Qwen2.5-VL 仅在共享候选根(MEDCARE_MODEL_ROOT)下强制清单（默认本地候选目录可选），TorchXRayVision 与 Merlin 直调上游加载器未走本仓清单。</text>
 </svg>
