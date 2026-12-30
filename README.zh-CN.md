@@ -9,13 +9,13 @@
 MedCare 立足三大工程与科研准则：
 1. **充分致谢与零权重捆绑尊重上游医疗 AI**：本仓**不打包分发任何第三方模型权重**。全部 `N=24` 款外部模型（横跨 `N=7` 个专科包，完整出处与文献引用见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）均由用户从上游官方源按需拉取或经哈希校验通过（checksum-verified）的只读模型根挂载，严格区分并执行开放商用/署名、独立 `LGPL-3.0-only` CLI 子进程、非商用科研双门禁（`--allow-noncommercial` + Worker `MEDCARE_ALLOW_NONCOMMERCIAL=1`）及具约束力的 `LicenseRef-Google-HAI-DEF` 门控条款。
 2. **自主构建确定性临床计算与零隐私工程底座**：本仓全部临床公式、16-bit 物理测绘、配准、隔离与对账均为自主编写的 `Apache-2.0` 确定性工程代码——含 **36 项纯 CPU 核心 MCP 工具**（`0` GPU 依赖，`check2` 静态严禁 `import torch`）、**Zero-PHI 三层解耦隔离**（纯 CPU 控制面 + 只读 `NFSv4.1 ro,root_squash` DICOM 与哈希校验模型根 + 无状态 GPU 节点）、**`check1..check6` 六原则密码学对账链**及**医患双轨零层平铺报告**。
-3. **Agent 优先开箱即用与 Skill 化工作流**：任何人克隆本仓后只需将一句话交给 **Devin、Cursor、Claude Code、Codex 或 Orca Bot**，`medcare up` 自动写入对应 MCP 配置（`--agent orca` 额外将 `templates/skills/` 下 **3 个内置临床与排版 Skill** `medcare-onboarding`、`clinical-review`、`medical-report-typesetting` 拷入 Bot 工作区，其余 CLI 直接引用本仓 `templates/skills/`），零手工胶水代码跑通端到端交付。
+3. **Agent 优先开箱即用与 Skill 化工作流**：任何人克隆本仓后只需将一句话交给 **Devin、Cursor、Claude Code、Codex 或 Orca Bot**，`medcare up --agent <devin|cursor|claude|codex|orca>` 自动写入对应 MCP 配置，并以 `O_NOFOLLOW` 安全原子拷贝将 `templates/skills/` 下全部 **5 个内置 Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`）安装至各 CLI 原生发现目录（`.devin/skills/`、`.cursor/skills/`、`.claude/skills/`、`.codex/skills/` 及 Orca 脚手架），零手工胶水代码跑通端到端交付。
 
 | 维度 | 我们致谢引用的上游成果（零捆绑分发权重） | 我们自主构建的确定性底座（`wutonglab/medcare` · `Apache-2.0`） |
 |---|---|---|
 | **临床与三维核心** | 同行评议临床公式（`CKD-EPI 2021`、`MELD-Na`、`ALBI`、`ARISCAT`、`RCRI`、`Caprini`、`NRS-2002`、`ISGPS`、`IBSI`）与开源标准库（`SimpleITK`、`pydicom`、`highdicom`、`OpenCV`、`mcp`）。 | **36 项纯 CPU MCP 工具**：12 组内生生化恒等式、慢病药洗脱冲突、16-bit `HU/ADC/PDFF` 物理值、`SimpleITK` 三维弹性配准、360° 血管接触角、MPR/CPR、离线 WebGL、`DICOM-SEG` 及 `medcare ward` `0700` 多床位隔离看板。 |
 | **跨专科模型（`N=24`）** | **7 大包共 24 款独立外部模型**（`TotalSegmentator`、`PANORAMA`*、`PANTHER`、`MONAI DiNTS`、`Merlin`、`TorchXRayVision`、`Qwen2.5-VL-3B`*、`RapidOCR`、`TotalSpineSeg`、`SpineNet`*、`DentalSegmentator`、`ToothFairy2`、`MedSAM`、`MedSAM2`*、`BiomedCLIP`、`SenseVoiceSmall`、`faster-whisper` `small`/`large-v3-turbo`、`MedCPT` 双编码器、`bge-m3`、`MedSigLIP-448`、`MedGemma` `4B`/`27B`）。 | **`medcare pack` 声明式注册与硬件适配引擎**（`26` 条目录项）、`O_NOFOLLOW` 无软链 `medcare_models_manifest.json`/`LEDGER.json` 哈希校验、非商用双层门禁、受限 `OpenSSH ForceCommand`（`exit 126`）与 **+6 项无状态 GPU MCP 工具**（合计 `42` 项）。 |
-| **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集、**3 大内置 Skill**（`templates/skills/`）、`check1..check6` 哈希校验清单及零页签/零弹窗**《临床医生 MDT 参考简报》+《家属门诊沟通单》**（`verify-all` 全单元格验账）。 |
+| **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集、**5 大内置 Skill**（`templates/skills/`）、`check1..check6` 哈希校验清单及零页签/零弹窗**《临床医生 MDT 参考简报》+《家属门诊沟通单》**（`verify-all` 全单元格验账）。 |
 
 ### 端到端四步工作流（连接临床一线与 AI 工程团队）
 1. **数字病历与云胶片/光盘统一归集**：将医院电子报告 PDF、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
@@ -54,7 +54,7 @@ MedCare 立足三大工程与科研准则：
 git clone https://github.com/wutonglab/medcare.git && cd medcare
 bash scripts/setup.sh && ./bin/medcare demo
 
-# 2. 在代码仓外部创建患者独立目录（自动写入 MCP 配置；--agent orca 额外复制 templates/skills/ 下三大 Skill）：
+# 2. 在代码仓外部创建患者独立目录（自动写入 MCP 配置并以 O_NOFOLLOW 原子安装全部 5 个内置 Skill）：
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude   # 可选：orca | devin | claude | cursor | codex
 
 # 3. 把手头文件直接放进两个目录，再跑一次 medcare up 即自动读取：

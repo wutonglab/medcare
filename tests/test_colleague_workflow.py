@@ -1,9 +1,11 @@
-import io, json, tempfile, unittest
+import contextlib, io, json, tempfile, tomllib, unittest
 from pathlib import Path
 from PIL import Image
 from pydicom import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+import medcare_engine
 from medcare_engine import cli, site_config
+from medcare_engine.viewer import ENGINE_ROOT
 
 
 class ColleagueWorkflowTests(unittest.TestCase):
@@ -20,14 +22,11 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertTrue((pdir / "records/timeline.md").is_file())
             self.assertTrue((pdir / "DROP_FILES_HERE.md").is_file())
             self.assertTrue((botdir / "SOUL.md").is_file())
-            self.assertTrue((botdir / "skills/clinical-review/SKILL.md").is_file())
-            self.assertTrue((botdir / "skills/medical-report-typesetting/SKILL.md").is_file())
-            self.assertTrue((botdir / "skills/medcare-onboarding/SKILL.md").is_file())
-            self.assertTrue((botdir / ".devin/skills/clinical-review/SKILL.md").is_file())
-            self.assertTrue((botdir / ".devin/skills/medical-report-typesetting/SKILL.md").is_file())
-            self.assertTrue((botdir / ".devin/skills/medcare-onboarding/SKILL.md").is_file())
+            for sname in cli.BUILTIN_SKILLS:
+                self.assertTrue((botdir / "skills" / sname / "SKILL.md").is_file())
+                self.assertTrue((botdir / ".devin/skills" / sname / "SKILL.md").is_file())
             self.assertTrue((botdir / ".devin/mcp_config.local.json").is_file())
-            self.assertEqual(len(init_res["orca_bot_files"]), 8)
+            self.assertEqual(len(init_res["orca_bot_files"]), 12)
 
             # 1a. Verify zero-PHI synthetic `medcare demo` and single-command `medcare up` Golden Path
             demo_res = cli.cmd_demo(cli.argparse.Namespace(target_dir=""))
@@ -38,6 +37,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
             up_init = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(up_dir), agent="claude", agent_dir="", server_name="medcare"))
             self.assertEqual(up_init["status"], "READY")
             self.assertTrue((up_dir / ".mcp.json").is_file())
+            self.assertEqual(len(up_init["skills_installed"]), 5)
 
             # 1b. Verify HTML layout & typesetting static audit gate catches SVG defects and passes clean A4 sheets
             bad_html = base / "bad.html"
@@ -222,3 +222,95 @@ class ColleagueWorkflowTests(unittest.TestCase):
             chart = plotter.plot_labs(pdir, ["总胆红素"], pdir / "state/trends.png")
             with Image.open(io.BytesIO(chart.read_bytes())) as im:
                 self.assertEqual(im.format, "PNG")
+
+    def test_v2_version_alignment_and_repo_skill_mirror_parity(self):
+        self.assertEqual(medcare_engine.__version__, "2.0.0")
+        ver_buf = io.StringIO()
+        with contextlib.redirect_stdout(ver_buf), self.assertRaises(SystemExit) as cm_ver:
+            cli.main(["--version"])
+        self.assertEqual(cm_ver.exception.code, 0)
+        self.assertEqual(ver_buf.getvalue().strip(), "medcare 2.0.0")
+
+        pyproj = tomllib.loads((ENGINE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(pyproj["project"]["version"], "2.0.0")
+        self.assertEqual(json.loads((ENGINE_ROOT / "plugins/gpu/plugin.json").read_text(encoding="utf-8"))["version"], "2.0.0")
+        self.assertIn('version: "2.0.0"', (ENGINE_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+        self.assertIn("## [2.0.0]", (ENGINE_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+
+        tpl_names = sorted(p.parent.name for p in (ENGINE_ROOT / "templates/skills").glob("*/SKILL.md"))
+        dev_names = sorted(p.parent.name for p in (ENGINE_ROOT / ".devin/skills").glob("*/SKILL.md"))
+        self.assertEqual(tpl_names, sorted(cli.BUILTIN_SKILLS))
+        self.assertEqual(dev_names, tpl_names)
+        for sname in tpl_names:
+            self.assertEqual(
+                (ENGINE_ROOT / "templates/skills" / sname / "SKILL.md").read_bytes(),
+                (ENGINE_ROOT / ".devin/skills" / sname / "SKILL.md").read_bytes(),
+            )
+
+    def test_up_installs_all_five_skills_for_all_clis_and_rejects_symlinks(self):
+        expected_layout = {
+            "devin": ([".devin/skills"], ".devin/mcp_config.local.json"),
+            "claude": ([".claude/skills"], ".mcp.json"),
+            "cursor": ([".cursor/skills"], ".cursor/mcp.json"),
+            "codex": ([".codex/skills"], "codex_mcp.toml"),
+            "orca": (["orca-bot/skills", "orca-bot/.devin/skills"], "orca-bot/.devin/mcp_config.local.json"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for agent, (skill_roots, mcp_rel) in expected_layout.items():
+                cdir = base / f"case-{agent}"
+                res = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(cdir), agent=agent, agent_dir="", server_name="medcare"))
+                self.assertEqual(res["status"], "READY")
+                mcp_path = cdir / mcp_rel
+                self.assertTrue(mcp_path.is_file())
+                self.assertEqual(mcp_path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(len(res["skills_installed"]), 5 * len(skill_roots))
+                for sroot in skill_roots:
+                    for sname in cli.BUILTIN_SKILLS:
+                        sf = cdir / sroot / sname / "SKILL.md"
+                        self.assertTrue(sf.is_file() and not sf.is_symlink())
+                        self.assertEqual(sf.read_bytes(), (ENGINE_ROOT / "templates/skills" / sname / "SKILL.md").read_bytes())
+
+            none_res = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(base / "case-none"), agent="none", agent_dir="", server_name="medcare"))
+            self.assertEqual(none_res["skills_installed"], [])
+
+            victim_dir = base / "outside-dir"
+            victim_dir.mkdir(mode=0o700)
+            victim_file = base / "victim.txt"
+            victim_file.write_text("UNTOUCHED", encoding="utf-8")
+            dangling_target = base / "must-not-exist.md"
+
+            # 1) Symlinked skill root / skill subdir
+            sym_dir_case = base / "sym-dir-case"
+            (sym_dir_case / ".claude").mkdir(parents=True)
+            (sym_dir_case / ".claude/skills").symlink_to(victim_dir)
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(sym_dir_case), agent="claude", agent_dir="", server_name="medcare"))
+            self.assertEqual(list(victim_dir.iterdir()), [])
+
+            # 2) Live symlink at target SKILL.md
+            sym_live_case = base / "sym-live-case"
+            (sym_live_case / ".devin/skills/medcare-autopilot").mkdir(parents=True)
+            (sym_live_case / ".devin/skills/medcare-autopilot/SKILL.md").symlink_to(victim_file)
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(sym_live_case), agent="devin", agent_dir="", server_name="medcare"))
+            self.assertEqual(victim_file.read_text(encoding="utf-8"), "UNTOUCHED")
+
+            # 3) Dangling symlink at target SKILL.md + Orca scaffold symlink + symlinked agent_dir
+            sym_dangling_case = base / "sym-dangling-case"
+            (sym_dangling_case / ".codex/skills/medcare-pack-ops").mkdir(parents=True)
+            (sym_dangling_case / ".codex/skills/medcare-pack-ops/SKILL.md").symlink_to(dangling_target)
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(sym_dangling_case), agent="codex", agent_dir="", server_name="medcare"))
+            self.assertFalse(dangling_target.exists())
+
+            sym_orca_case = base / "sym-orca-case"
+            (sym_orca_case / "orca-bot").mkdir(parents=True)
+            (sym_orca_case / "orca-bot/skills").symlink_to(victim_dir)
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(sym_orca_case), agent="orca", agent_dir="", server_name="medcare"))
+
+            sym_agent_root = base / "sym-agent-root"
+            sym_agent_root.symlink_to(victim_dir)
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(base / "clean-case"), agent="cursor", agent_dir=str(sym_agent_root), server_name="medcare"))

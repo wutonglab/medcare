@@ -27,7 +27,7 @@ Place (or ask the user to place) raw materials into the generated folders inside
 ```bash
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude
 ```
-`medcare up` automatically extracts `inbox/` drafts, detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, writes the MCP config, and runs `probe` end-to-end health verification.
+`medcare up` automatically extracts `inbox/` drafts, detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, writes the MCP config, atomically (`O_NOFOLLOW`) installs all 5 built-in Agent Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) into the selected CLI's native discovery directory (`.devin/skills/`, `.claude/skills/`, `.cursor/skills/`, `.codex/skills/`, or Orca scaffold), and runs `probe` end-to-end health verification.
 
 ### 3. Specialty- & Hardware-Aware Model Packs & Optional Stateless GPU Plugin
 Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `voice-clinic-cpu`, `research-rag-cpu`) and optional GPU (`hepatobiliary-gpu`, `spine-mri-gpu`, `dental-cbct-gpu`, `general-multimodal-gpu`) packs matched to present case files and hardware (`auto | cpu | gpu-16g | gpu-24g | uma-128g`):
@@ -44,6 +44,7 @@ Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `v
 
 ### 4. Standardized Cross-Specialty Review & Dual-Track Reporting Skills
 - Follow the 4-step end-to-end journey: **(1) Digital hospital records/cloud-film/CD intake → (2) Agent-driven pure-CPU base setup (`medcare up`) → (3) `medcare pack recommend` specialty- & hardware-aware pack activation → (4) Standardized dual-track Clinician MDT Reference & Patient/Family Communication Reports** (`medcare build-papers` + `medcare verify-all`), bridging IT/AI engineers and clinical teams.
+- Invoke [`medcare-autopilot`](templates/skills/medcare-autopilot/SKILL.md) for the master 6-stage clinical pipeline and [`medcare-pack-ops`](templates/skills/medcare-pack-ops/SKILL.md) for hardware probing, `pack install/manifest/enable/run`, and license guardrails.
 - Invoke [`clinical-review`](templates/skills/clinical-review/SKILL.md) for the 6-step multi-disciplinary clinical & quantitative DICOM review SOP (strict 4-way separation of hospital text, family notes, non-diagnostic DICOM measurements, and physician questions).
 - Invoke [`medical-report-typesetting`](templates/skills/medical-report-typesetting/SKILL.md) and run `./bin/medcare check-layout <html_or_dir> --zero-layer` whenever generating HTML reports.
 
