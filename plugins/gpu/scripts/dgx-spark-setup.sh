@@ -52,7 +52,6 @@ resolve_gpu_setup_paths() {
   local resolved_lines
   resolved_lines="$(python3 -c '
 import os, shlex, sys
-from pathlib import Path
 
 def _has_ctrl(s: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in s)
@@ -62,15 +61,17 @@ def _clean_path(raw: str, label: str, *, require_abs: bool = False) -> str:
         raise ValueError(f"invalid {label}: {raw!r}")
     if require_abs and not raw.startswith("/"):
         raise ValueError(f"{label} must be absolute: {raw!r}")
-    if ".." in Path(raw).parts:
-        raise ValueError(f"parent traversal forbidden in {label}: {raw!r}")
     exp = raw if require_abs else os.path.expanduser(raw)
-    if not exp or not exp.strip() or _has_ctrl(exp) or ".." in Path(exp).parts:
+    if not exp or not exp.strip() or _has_ctrl(exp):
         raise ValueError(f"invalid expanded {label}: {exp!r}")
     norm = os.path.normpath(exp) if require_abs else os.path.abspath(exp)
     if not norm or norm == "/" or not norm.startswith("/") or _has_ctrl(norm):
         raise ValueError(f"invalid normalized {label}: {norm!r}")
     return norm
+
+raw_home_env = os.environ.get("HOME")
+if raw_home_env is not None and _has_ctrl(raw_home_env):
+    raise ValueError(f"invalid HOME: {raw_home_env!r}")
 
 user_mode = sys.argv[1] == "1"
 if user_mode:

@@ -1032,6 +1032,30 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertEqual(list(zw_guard.iterdir()), [])
             self.assertEqual(list(clean_home.iterdir()), [])
 
+        for bad_sys_home in (str(zw_guard / "sys\ttab"), str(zw_guard / "sys\x7fdel"), f"{clean_home}\n"):
+            sys_res = subprocess.run(
+                ["bash", "-c", 'set -euo pipefail; source "$1"; resolve_gpu_setup_paths; mkdir -p "$DEST_DIR"', "--", str(setup_path)],
+                env=dict(os.environ, HOME=bad_sys_home, MEDCARE_GPU_DEST=str(zw_guard / "sys_dest"),
+                         TOTALSEG_HOME_DIR=str(zw_guard / "sys_ts"), MEDCARE_MODEL_ROOT=str(zw_guard / "sys_mr")),
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(sys_res.returncode, 0)
+            self.assertEqual(list(zw_guard.iterdir()), [])
+
+        rel_sub = self.base / "rel_preflight_sub"
+        rel_sub.mkdir()
+        exp_rel_fix = str((self.base / "fixture").resolve())
+        for m_flag in ("", "--user-mode"):
+            rel_proc = subprocess.run(
+                ["bash", "-c", f'set -euo pipefail; source "$1"; resolve_gpu_setup_paths {m_flag}; printf "%s\\n%s\\n%s\\n" "$DEST_DIR" "$TOTALSEG_HOME_TARGET" "$MODEL_ROOT_TARGET"',
+                 "--", str(setup_path)],
+                cwd=str(rel_sub),
+                env=dict(os.environ, HOME=str(clean_home), MEDCARE_GPU_DEST="../fixture",
+                         TOTALSEG_HOME_DIR="../fixture", MEDCARE_MODEL_ROOT="../fixture"),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(rel_proc.stdout.splitlines(), [exp_rel_fix, exp_rel_fix, exp_rel_fix])
+
         user_home = self.base / "spark's \\ dev } home "
         (user_home / ".ssh").mkdir(parents=True, mode=0o755)
         orig_ak = "# existing fleet key\n" + Path(f"{dev_key}.pub").read_text(encoding="utf-8")
