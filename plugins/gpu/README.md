@@ -72,5 +72,5 @@ sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <MEDCARE_VM_IP> /path/to/gpu_cl
 
 - **高隔离生产服务模式（`/etc/medcare.json`）**：
   在 `/etc/medcare.json` 中按需加入 `"plugins": ["gpu"]` 与 `"plugin_configs": {"gpu": {"ssh": "...", "ssh_key": "...", "known_hosts": "..."}}` 即可动态挂载；移除 `"plugins"` 字段即恢复纯 VM 模式。
-- **共享只读模型库（`MEDCARE_MODEL_ROOT`）与非商用双层门禁**：
-  共享只读模型盘（如 `/mnt/models/medcare`）须包含经 SHA-256 校验的 `medcare_models_manifest.json`；GPU Worker 自动分离可写配置目录 `TOTALSEG_HOME_DIR` 与只读权重目录 `TOTALSEG_WEIGHTS_PATH`，并对全部模型执行完整文件集校验后平滑回退至 `/opt/medcare-gpu/weights`。非商用科研模型（`nnunet_panorama`、`vlm_dual_ocr`）同时要求病例侧 `medcare pack enable ... --allow-noncommercial` 与 Worker 侧显式环境变量 `MEDCARE_ALLOW_NONCOMMERCIAL=1`（默认关闭）。
+- **共享只读模型库（`MEDCARE_MODEL_ROOT`）、权重哈希清单与非商用双层门禁**：
+  模型目录（含本机与共享只读盘如 `/mnt/models/medcare`）中的全部 PyTorch/nnU-Net `.pth`/`.pt` 权重在送入下游加载器前均强制校验非全局可写的 `medcare_models_manifest.json` SHA-256 清单；Worker 自动分离可写配置目录 `TOTALSEG_HOME_DIR` 与只读权重目录 `TOTALSEG_WEIGHTS_PATH`（校验 `Dataset*/<trainer>__<plans>__<model>/fold_*/checkpoint_final.pth` 及嵌套裁剪依赖），不完整时平滑回退。非商用科研模型（`nnunet_panorama`、`vlm_dual_ocr`）对本机、远端及本地掩膜缓存统一执行双门禁：病例侧 `medcare pack enable ... --allow-noncommercial`（绑定活动档案）且 Worker 显式设置 `MEDCARE_ALLOW_NONCOMMERCIAL=1`（默认关闭）。

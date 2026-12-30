@@ -54,6 +54,32 @@ def status(plugin_cfg: dict | None = None) -> dict:
     return dict(plugin="gpu", mode="local", **local)
 
 
+def _require_worker_noncommercial_ready(gcfg: dict, action: str) -> None:
+    if gcfg["ssh"]:
+        meta, _ = _ssh_call(gcfg, {"action": "ping"}, b"", timeout=20)
+        if not meta.get("noncommercial_runtime_enabled"):
+            raise PermissionError(
+                f"Non-commercial action {action!r} blocked: remote GPU worker has MEDCARE_ALLOW_NONCOMMERCIAL disabled"
+            )
+    elif not worker.is_worker_noncommercial_enabled():
+        raise PermissionError(
+            f"Non-commercial action {action!r} blocked: set MEDCARE_ALLOW_NONCOMMERCIAL=1 on GPU worker to permit non-commercial weights or cached masks"
+        )
+
+
+def _resolve_inbox_dir() -> Path:
+    pat_env = os.environ.get("MEDCARE_PATIENT_DIR", "").strip()
+    if pat_env:
+        repo_dir = packs.assert_strict_dir_no_symlinks(pat_env)
+        _, prof_dir = profiles.resolve_profile(sync.patient_root(repo_dir), None)
+        return profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox")
+    mnt_env = os.environ.get("MEDCARE_MOUNT", "").strip()
+    if mnt_env:
+        mnt_dir = packs.assert_strict_dir_no_symlinks(mnt_env)
+        return profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
+    return profiles.assert_no_symlinks_in_relpath(viewer.home().parent, "inbox")
+
+
 def segment_organs(
     token: str,
     series: str,
@@ -239,14 +265,15 @@ def run_specialist_model(
       - 'box_guided_2d' (Apache-2.0 OpenCV GrabCut universal bounding-box segmentation across US/MR/CT/XR)
     """
     mtype = model_type.strip().lower()
+    gcfg = resolve_gpu_config(plugin_cfg)
+    if mtype == "nnunet_panorama":
+        packs.require_state_noncommercial_opt_in(viewer.home(), "hepatobiliary-gpu")
+        _require_worker_noncommercial_ready(gcfg, mtype)
     db = evidence.index(token)
     g = db["catalog"][series]
-    gcfg = resolve_gpu_config(plugin_cfg)
 
     if mtype in ("monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr"):
         is_nc = mtype == "nnunet_panorama"
-        if is_nc:
-            packs.require_state_noncommercial_opt_in(viewer.home(), "hepatobiliary-gpu")
         req_mod = "MR" if mtype == "nnunet_panther_mr" else "CT"
         if g["modality"] != req_mod or g["order"] != "spatial" or len(g["rows"]) < 16:
             raise ValueError(f"{mtype} requires a 3D spatial {req_mod} series (>=16 slices)")
@@ -413,16 +440,14 @@ def merlin_3d_findings(
 def vlm_dual_intake(relpath: str, plugin_cfg: dict | None = None) -> dict:
     """Dual-channel consensus document reader: reconciles Channel A (RapidOCR) against Channel B (Qwen2.5-VL-3B-Instruct Qwen Research License)."""
     from medcare_engine import clinical
-    repo_dir = sync.patient_root()
-    eff_prof, prof_dir = profiles.resolve_profile(repo_dir, None)
-    st_dir = profiles.default_state_dir(repo_dir, eff_prof, prof_dir)
-    packs.require_state_noncommercial_opt_in(st_dir, "hepatobiliary-gpu")
-    inbox = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox")
+    gcfg = resolve_gpu_config(plugin_cfg)
+    packs.require_state_noncommercial_opt_in(viewer.home(), "hepatobiliary-gpu")
+    _require_worker_noncommercial_ready(gcfg, "vlm_dual_ocr")
+    inbox = _resolve_inbox_dir()
     target = profiles.assert_no_symlinks_in_relpath(inbox, relpath)
     if not target.is_file():
         raise ValueError("image must reside inside <patient_dir>/inbox/")
     raw = target.read_bytes()
-    gcfg = resolve_gpu_config(plugin_cfg)
     if gcfg["ssh"]:
         meta, _ = _ssh_call(
             gcfg,

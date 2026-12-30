@@ -22,7 +22,7 @@ When users optionally enable the GPU plugin (`plugins/gpu`), weights are fetched
 ## 2. Optional GPU Plugin Models & Frameworks (`plugins/gpu`)
 
 > **Important Commercial vs. Research Licensing Note:**
-> Seven of the eight optional GPU components carry permissive licenses (`Apache-2.0`, `MIT`, or `CC-BY-4.0`). **`DKFZ nnUNet_panorama` (`Dataset147_PANORAMA`) weights are released upstream under `CC-BY-NC-4.0` (Non-Commercial Research & Personal Use Only).** Commercial deployments must either omit `nnunet_panorama` (relying on `TotalSegmentator`, `MONAI DiNTS`, and `PANTHER` under permissive terms) or obtain separate permission from the upstream authors.
+> Core GPU components (`TotalSegmentator`, `nnU-Net v2`, `DKFZ PANTHER`, `MONAI DiNTS`, `Stanford Merlin`, `TorchXRayVision`, `RapidOCR`) carry permissive licenses (`Apache-2.0`, `MIT`, or `CC-BY-4.0`). By contrast, **`DKFZ nnUNet_panorama` (`Dataset147_PANORAMA`, `CC-BY-NC-4.0`)**, **`Qwen2.5-VL-3B-Instruct` pretrained weights (`Qwen Research License`; repository code is `Apache-2.0`)**, and optional specialty pack weights (**`wanglab/MedSAM2`** and **`spinetools/SpineNet`**) are restricted upstream to **non-commercial research/educational use** and are hard-gated behind `--allow-noncommercial` plus worker `MEDCARE_ALLOW_NONCOMMERCIAL=1`. Commercial deployments must leave these non-commercial endpoints disabled (relying on permissive `TotalSegmentator`, `MONAI DiNTS`, `PANTHER`, `Merlin`, and `RapidOCR`, or substituting an `Apache-2.0` checkpoint such as `Qwen2.5-VL-7B-Instruct`) or obtain separate commercial licenses from the upstream rightsholders.
 
 | Model / Project | Upstream Source | SPDX License | Key Academic Reference |
 |---|---|---|---|
@@ -33,7 +33,7 @@ When users optionally enable the GPU plugin (`plugins/gpu`), weights are fetched
 | **5. `MONAI` & `DiNTS` Pancreas Bundle** | https://github.com/Project-MONAI/MONAI · https://github.com/Project-MONAI/model-zoo | Apache-2.0 | Cardoso, M. J. et al. *MONAI: An open-source framework for deep learning in healthcare.* arXiv:2211.02701; He, Y. et al. *DiNTS: Differentiable Neural Network Topology Search for 3D Medical Image Segmentation.* **CVPR** (2021). |
 | **6. `Stanford Merlin` 3D CT Foundation VLM** | https://github.com/StanfordMIMI/Merlin | MIT | Blankemeier, L. et al. *Merlin: A Vision Language Foundation Model for 3D Computed Tomography.* **Nature** (2026). |
 | **7. `TorchXRayVision`** | https://github.com/mlmed/torchxrayvision | Apache-2.0 | Cohen, J. P. et al. *TorchXRayVision: A library of chest X-ray datasets and models.* **MIDL** (2022). |
-| **8. `Qwen2.5-VL-3B-Instruct`** | https://github.com/QwenLM/Qwen2.5-VL | Apache-2.0 | Bai, S. et al. *Qwen2.5-VL Technical Report.* arXiv:2502.13923 (2025). |
+| **8. `Qwen2.5-VL-3B-Instruct`** | https://github.com/QwenLM/Qwen2.5-VL · https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct | Apache-2.0 *(Code)* / **Qwen Research License** *(3B Weights: Non-Commercial)* | Bai, S. et al. *Qwen2.5-VL Technical Report.* arXiv:2502.13923 (2025). |
 | **9. `RapidOCR` (ONNXRuntime)** | https://github.com/RapidAI/RapidOCR | Apache-2.0 | RapidAI Community (based on PaddleOCR PP-OCRv4 architecture, Apache-2.0). |
 
 ---

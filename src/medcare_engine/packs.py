@@ -1,5 +1,5 @@
 """Declarative CPU-first & optional GPU specialty model pack registry, case inspector, and hardware-fit recommender."""
-import csv, datetime, hashlib, io, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tempfile
+import csv, datetime, errno, hashlib, io, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 import pydicom
 from . import profiles, sync
@@ -25,12 +25,12 @@ PACK_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 VALID_TIERS = ("cpu", "gpu")
 VALID_HARDWARE_TIERS = ("auto", "cpu", "gpu-16g", "gpu-24g", "uma-128g")
-HARDWARE_RANK = {"cpu": 0, "gpu-16g": 1, "gpu-24g": 2, "uma-128g": 3}
+HARDWARE_RANK = {"cpu": 0, "gpu-16g": 1, "gpu-24g": 2, "uma-32g": 2, "uma-64g": 3, "uma-128g": 4}
 EXPLICIT_HARDWARE_PROFILES = {
-    "cpu": {"detected_tier": "cpu", "memory_architecture": "cpu", "host_ram_gib": 16.0, "vram_gib": 0.0, "uma_gib": 0.0, "source": "explicit"},
-    "gpu-16g": {"detected_tier": "gpu-16g", "memory_architecture": "discrete_vram", "host_ram_gib": 32.0, "vram_gib": 16.0, "uma_gib": 0.0, "source": "explicit"},
-    "gpu-24g": {"detected_tier": "gpu-24g", "memory_architecture": "discrete_vram", "host_ram_gib": 32.0, "vram_gib": 24.0, "uma_gib": 0.0, "source": "explicit"},
-    "uma-128g": {"detected_tier": "uma-128g", "memory_architecture": "unified_uma", "host_ram_gib": 128.0, "vram_gib": 0.0, "uma_gib": 128.0, "source": "explicit"},
+    "cpu": {"detected_tier": "cpu", "memory_architecture": "cpu", "memory_source": "declared", "host_ram_gib": 16.0, "vram_gib": 0.0, "uma_gib": 0.0, "source": "explicit"},
+    "gpu-16g": {"detected_tier": "gpu-16g", "memory_architecture": "discrete_vram", "memory_source": "declared", "host_ram_gib": 32.0, "vram_gib": 16.0, "uma_gib": 0.0, "source": "explicit"},
+    "gpu-24g": {"detected_tier": "gpu-24g", "memory_architecture": "discrete_vram", "memory_source": "declared", "host_ram_gib": 32.0, "vram_gib": 24.0, "uma_gib": 0.0, "source": "explicit"},
+    "uma-128g": {"detected_tier": "uma-128g", "memory_architecture": "unified_uma", "memory_source": "declared", "host_ram_gib": 128.0, "vram_gib": 0.0, "uma_gib": 128.0, "source": "explicit"},
 }
 VALID_LICENSE_CLASSES = (
     "commercial_ok",
@@ -95,47 +95,13 @@ def _pack_noncommercial_models(pack: dict) -> list[dict]:
     return [m for m in pack.get("models", []) if m.get("license_classification") == "non_commercial_research_only"]
 
 
-def _read_regular_bytes_nofollow(path: Path, max_bytes: int = 2_000_000) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"not a regular file: {path}")
-        if st.st_size > max_bytes:
-            raise ValueError(f"file exceeds size cap ({st.st_size} > {max_bytes}): {path}")
-        chunks = []
-        rem = st.st_size
-        while rem > 0:
-            buf = os.read(fd, min(65536, rem))
-            if not buf:
-                break
-            chunks.append(buf)
-            rem -= len(buf)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
-
-
-def _sha256_file_nofollow(path: Path) -> str:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(path), flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-            raise ValueError(f"artifact must be a non-empty regular file: {path}")
-        h = hashlib.sha256()
-        while True:
-            buf = os.read(fd, 1024 * 1024)
-            if not buf:
-                break
-            h.update(buf)
-        return h.hexdigest()
-    finally:
-        os.close(fd)
-
-
 def assert_strict_dir_no_symlinks(raw_path: str | Path) -> Path:
+    """Validate every path component from root '/' down to raw_path before calling resolve().
+
+    Note on OS boundary: ancestor components above the workspace/model root are verified at entry;
+    all relative reads inside the root additionally use kernel openat(2) per-segment O_DIRECTORY|O_NOFOLLOW
+    descriptor traversal (`_open_rel_nofollow_fd`).
+    """
     raw_s = str(raw_path or "")
     if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
         raise ValueError(f"invalid directory path: {raw_path!r}")
@@ -162,6 +128,89 @@ def assert_strict_dir_no_symlinks(raw_path: str | Path) -> Path:
     if not os.access(resolved, os.R_OK | os.X_OK):
         raise ValueError(f"directory is not readable: {resolved}")
     return resolved
+
+
+def _open_rel_nofollow_fd(base_dir: Path, rel_path: str | Path) -> int:
+    """Traverse rel_path relative to base_dir segment-by-segment via openat(O_DIRECTORY | O_NOFOLLOW)."""
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative path: {rel_path!r}")
+    parts = [pt for pt in rel.parts if pt not in ("", ".")]
+    if not parts:
+        raise ValueError(f"empty relative file path: {rel_path!r}")
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    try:
+        dfd = os.open(str(base_dir), os.O_RDONLY | o_dir | o_nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink forbidden at root: {base_dir}") from exc
+        raise
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_dfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory forbidden in path: {base_dir / rel}") from exc
+                raise
+            os.close(dfd)
+            dfd = next_dfd
+        try:
+            ffd = os.open(parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"symlink forbidden in path: {base_dir / rel}") from exc
+            raise
+        return ffd
+    finally:
+        os.close(dfd)
+
+
+def _read_rel_regular_bytes(base_dir: Path, rel_path: str | Path, max_bytes: int = 2_000_000) -> bytes | None:
+    profiles.assert_no_symlinks_in_relpath(base_dir, rel_path)
+    try:
+        fd = _open_rel_nofollow_fd(base_dir, rel_path)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {base_dir / rel_path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"file exceeds size cap ({st.st_size} > {max_bytes}): {base_dir / rel_path}")
+        chunks = []
+        rem = st.st_size
+        while rem > 0:
+            buf = os.read(fd, min(65536, rem))
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _sha256_rel_nofollow(base_dir: Path, rel_path: str | Path) -> str:
+    profiles.assert_no_symlinks_in_relpath(base_dir, rel_path)
+    try:
+        fd = _open_rel_nofollow_fd(base_dir, rel_path)
+    except FileNotFoundError as exc:
+        raise ValueError(f"missing expected model artifact: {base_dir / rel_path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise ValueError(f"artifact must be a non-empty regular file: {base_dir / rel_path}")
+        h = hashlib.sha256()
+        while True:
+            buf = os.read(fd, 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
 
 
 def write_models_manifest(
@@ -192,7 +241,7 @@ def write_models_manifest(
                     _scan(ep)
                 elif entry.is_file(follow_symlinks=False):
                     rel = ep.relative_to(root).as_posix()
-                    files_map[rel] = _sha256_file_nofollow(ep)
+                    files_map[rel] = _sha256_rel_nofollow(root, rel)
 
     _scan(root)
     if not files_map:
@@ -214,10 +263,9 @@ def write_models_manifest(
 
 
 def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
-    mf_path = profiles.assert_no_symlinks_in_relpath(root, MODELS_MANIFEST_FILENAME)
-    lg_path = profiles.assert_no_symlinks_in_relpath(root, MODELS_LEDGER_FILENAME)
-    if mf_path.exists():
-        data = json.loads(_read_regular_bytes_nofollow(mf_path).decode("utf-8"))
+    mf_bytes = _read_rel_regular_bytes(root, MODELS_MANIFEST_FILENAME)
+    if mf_bytes is not None:
+        data = json.loads(mf_bytes.decode("utf-8"))
         if not isinstance(data, dict) or data.get("schema") != MANIFEST_SCHEMA:
             raise ValueError(f"invalid {MODELS_MANIFEST_FILENAME} schema in {root}")
         files = data.get("files")
@@ -226,22 +274,20 @@ def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
         v_packs = data.get("verified_packs")
         if v_packs is not None:
             if not isinstance(v_packs, list) or any(not isinstance(x, str) for x in v_packs):
-                raise ValueError(f"invalid verified_packs in {mf_path}")
+                raise ValueError(f"invalid verified_packs in {root / MODELS_MANIFEST_FILENAME}")
             if pack_id and pack_id != "core-cpu" and pack_id not in v_packs:
                 raise ValueError(f"--model-root manifest at {root} does not cover pack {pack_id!r}")
         for rel_p, exp_sha in files.items():
             if not isinstance(rel_p, str) or not isinstance(exp_sha, str) or not SHA256_RE.fullmatch(exp_sha.lower()):
-                raise ValueError(f"invalid artifact entry in {mf_path}: {rel_p!r}")
-            target = profiles.assert_no_symlinks_in_relpath(root, rel_p)
-            if not target.exists():
-                raise ValueError(f"missing artifact {rel_p!r} declared in {mf_path}")
-            actual_sha = _sha256_file_nofollow(target)
+                raise ValueError(f"invalid artifact entry in {root / MODELS_MANIFEST_FILENAME}: {rel_p!r}")
+            actual_sha = _sha256_rel_nofollow(root, rel_p)
             if actual_sha != exp_sha.lower():
                 raise ValueError(f"SHA-256 mismatch for model artifact {rel_p!r} in {root}")
         return {"format": MANIFEST_SCHEMA, "verified_files": len(files)}
 
-    if lg_path.exists():
-        data = json.loads(_read_regular_bytes_nofollow(lg_path, max_bytes=8_000_000).decode("utf-8"))
+    lg_bytes = _read_rel_regular_bytes(root, MODELS_LEDGER_FILENAME, max_bytes=8_000_000)
+    if lg_bytes is not None:
+        data = json.loads(lg_bytes.decode("utf-8"))
         if not isinstance(data, dict) or data.get("schema") != LEDGER_SCHEMA:
             raise ValueError(f"invalid {MODELS_LEDGER_FILENAME} schema in {root}")
         checked = 0
@@ -251,12 +297,9 @@ def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
                 rel_f = str(f_ent.get("path") or "").strip()
                 exp_sha = str(f_ent.get("sha256") or "").strip().lower()
                 if not slug or not rel_f or not SHA256_RE.fullmatch(exp_sha):
-                    raise ValueError(f"malformed file entry in {lg_path}")
+                    raise ValueError(f"malformed file entry in {root / MODELS_LEDGER_FILENAME}")
                 cand_rel = f"weights/{slug}/{rel_f}"
-                target = profiles.assert_no_symlinks_in_relpath(root, cand_rel)
-                if not target.exists():
-                    raise ValueError(f"missing ledger artifact {cand_rel!r} in {root}")
-                if _sha256_file_nofollow(target) != exp_sha:
+                if _sha256_rel_nofollow(root, cand_rel) != exp_sha:
                     raise ValueError(f"SHA-256 mismatch for ledger artifact {cand_rel!r} in {root}")
                 checked += 1
         if checked == 0:
@@ -363,13 +406,36 @@ def validate_model_root(model_root: str | Path | None, *, pack_id: str | None = 
     return str(resolved)
 
 
-def _resolve_case_state_dir(case_dir: str | Path, profile: str | None = None) -> tuple[Path, str | None, Path, Path]:
-    repo_dir = sync.patient_root(case_dir)
+def _resolve_case_state_dir(case_dir: str | Path | None, profile: str | None = None) -> tuple[Path, str | None, Path, Path]:
+    raw_target = case_dir if (case_dir is not None and str(case_dir) != "") else os.environ.get("MEDCARE_PATIENT_DIR", "")
+    if not raw_target:
+        raise ValueError("patient directory required (pass path or set MEDCARE_PATIENT_DIR)")
+    # Validate ALL ancestor components for symlinks BEFORE sync.patient_root calls resolve()
+    checked_root = assert_strict_dir_no_symlinks(raw_target)
+    repo_dir = sync.patient_root(checked_root)
     if repo_dir == ENGINE_ROOT or repo_dir.is_relative_to(ENGINE_ROOT):
         raise ValueError("patient workspace must reside outside the medcare program repository")
     eff_prof, pdir = profiles.resolve_profile(repo_dir, profile)
     state_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
     return repo_dir, eff_prof, pdir, state_dir
+
+
+def _active_runtime_profile(explicit_profile: str | None = None) -> str | None:
+    if explicit_profile is not None and explicit_profile != "":
+        return profiles.validate_slug(explicit_profile)
+    env_p = os.environ.get("MEDCARE_PROFILE", "").strip()
+    if env_p:
+        return profiles.validate_slug(env_p)
+    vm_cfg = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
+    if vm_cfg and Path(vm_cfg).is_file():
+        prof = profiles.read_vm_config_profile(vm_cfg)
+        if prof is not None:
+            return prof
+    pat_dir = os.environ.get("MEDCARE_PATIENT_DIR", "").strip()
+    if pat_dir and Path(pat_dir).is_dir() and not Path(pat_dir).is_symlink():
+        eff_p, _ = profiles.resolve_profile(sync.patient_root(pat_dir), None)
+        return eff_p
+    return None
 
 
 def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | None, check_profile: bool = True) -> tuple[list[str], dict[str, dict]]:
@@ -407,9 +473,11 @@ def read_packs_state(case_dir: str | Path, profile: str | None = None) -> dict:
     sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
     enabled = ["core-cpu"]
     configs: dict[str, dict] = {}
-    if sf.exists():
-        st = json.loads(_read_regular_bytes_nofollow(sf).decode("utf-8"))
-        enabled, configs = _validate_packs_state_payload(st, sf, eff_prof, check_profile=True)
+    if state_dir.exists():
+        raw_b = _read_rel_regular_bytes(state_dir, PACKS_STATE_FILENAME)
+        if raw_b is not None:
+            st = json.loads(raw_b.decode("utf-8"))
+            enabled, configs = _validate_packs_state_payload(st, sf, eff_prof, check_profile=True)
     return {
         "schema": STATE_SCHEMA,
         "profile": eff_prof,
@@ -419,17 +487,27 @@ def read_packs_state(case_dir: str | Path, profile: str | None = None) -> dict:
     }
 
 
-def require_state_noncommercial_opt_in(state_dir: str | Path, pack_id: str) -> dict:
+def require_state_noncommercial_opt_in(
+    state_dir: str | Path,
+    pack_id: str,
+    *,
+    expected_profile: str | None = None,
+) -> dict:
     st_root = assert_strict_dir_no_symlinks(state_dir)
     if st_root == ENGINE_ROOT or st_root.is_relative_to(ENGINE_ROOT):
         raise ValueError("patient state directory must reside outside engine repository")
     sf = profiles.assert_no_symlinks_in_relpath(st_root, PACKS_STATE_FILENAME)
-    if not sf.exists():
+    raw_b = _read_rel_regular_bytes(st_root, PACKS_STATE_FILENAME)
+    if raw_b is None:
         raise PermissionError(
             f"non-commercial model blocked: pack {pack_id!r} is not enabled with --allow-noncommercial in {sf}"
         )
-    st = json.loads(_read_regular_bytes_nofollow(sf).decode("utf-8"))
-    enabled, configs = _validate_packs_state_payload(st, sf, st.get("profile"), check_profile=False)
+    st = json.loads(raw_b.decode("utf-8"))
+    want_prof = _active_runtime_profile(expected_profile)
+    try:
+        enabled, configs = _validate_packs_state_payload(st, sf, want_prof, check_profile=True)
+    except ValueError as exc:
+        raise PermissionError(f"non-commercial state validation failed: {exc}") from exc
     if pack_id not in enabled or configs.get(pack_id, {}).get("allow_noncommercial") is not True:
         raise PermissionError(
             f"non-commercial model blocked: pack {pack_id!r} requires explicit `medcare pack enable <case_dir> {pack_id} --allow-noncommercial`"
@@ -474,15 +552,38 @@ def inspect_pack(pack_id: str) -> dict:
     raise ValueError(f"unknown pack {pack_id!r}; available packs: {valid}")
 
 
-def _verified_uma_from_sysfs(host_ram_gib: float | None) -> float | None:
+def _discrete_tier_label(vram_gib_unrounded: float) -> str:
+    if vram_gib_unrounded >= 24.0:
+        return "gpu-24g"
+    if vram_gib_unrounded >= 16.0:
+        return "gpu-16g"
+    if vram_gib_unrounded > 0.0:
+        return "gpu-sub16g"
+    return "cpu"
+
+
+def _uma_tier_label(uma_gib_unrounded: float) -> str:
+    if uma_gib_unrounded >= 128.0:
+        return "uma-128g"
+    if uma_gib_unrounded >= 64.0:
+        return "uma-64g"
+    if uma_gib_unrounded >= 32.0:
+        return "uma-32g"
+    if uma_gib_unrounded > 0.0:
+        return "uma-sub32g"
+    return "cpu"
+
+
+def _verified_uma_from_sysfs(host_ram_gib_unrounded: float | None) -> tuple[float, str] | None:
     proc_gpus = Path("/proc/driver/nvidia/gpus")
     if not proc_gpus.is_dir():
         return None
     for info_f in sorted(proc_gpus.glob("*/information")):
         try:
             txt = info_f.read_text(encoding="utf-8", errors="ignore").lower()
-            if ("gb10" in txt or "grace blackwell" in txt or "integrated" in txt) and host_ram_gib and host_ram_gib >= 32.0:
-                return round(host_ram_gib * 0.95, 2)
+            if ("gb10" in txt or "grace blackwell" in txt or "integrated" in txt) and host_ram_gib_unrounded and host_ram_gib_unrounded > 0.0:
+                # Host RAM is measured via /proc/meminfo, while usable UMA pool (90% headroom) is an estimate
+                return host_ram_gib_unrounded * 0.90, "estimated"
         except Exception:
             continue
     return None
@@ -495,7 +596,7 @@ def _read_host_ram_gib() -> float | None:
             if line.startswith("MemTotal:"):
                 parts = line.split()
                 if len(parts) >= 2 and parts[1].isdigit():
-                    return round(int(parts[1]) / (1024 * 1024), 2)
+                    return int(parts[1]) / (1024.0 * 1024.0)
                 break
     return None
 
@@ -510,15 +611,19 @@ def detect_hardware_tier() -> dict:
         vram = float(raw_p.get("vram_gib", 0.0))
         uma = float(raw_p.get("uma_gib", 0.0))
         hram = float(raw_p.get("host_ram_gib", 16.0))
+        msrc = str(raw_p.get("memory_source") or "measured")
+        if msrc not in ("measured", "estimated", "declared"):
+            raise ValueError(f"invalid memory_source: {msrc!r}")
         if arch == "unified_uma":
-            tier = "uma-128g" if uma >= 64.0 else ("gpu-24g" if uma >= 32.0 else "cpu")
+            tier = _uma_tier_label(uma)
         elif arch == "discrete_vram":
-            tier = "gpu-24g" if vram >= 24.0 else ("gpu-16g" if vram >= 16.0 else ("gpu-sub16g" if vram > 0 else "cpu"))
+            tier = _discrete_tier_label(vram)
         else:
             tier = "cpu"
         return {
             "detected_tier": tier,
             "memory_architecture": arch,
+            "memory_source": msrc,
             "host_ram_gib": hram,
             "vram_gib": vram,
             "uma_gib": uma,
@@ -530,7 +635,6 @@ def detect_hardware_tier() -> dict:
         return dict(EXPLICIT_HARDWARE_PROFILES[env_hw], source="MEDCARE_HARDWARE_TIER")
 
     ram_gib = _read_host_ram_gib()
-
     has_nv = Path("/dev/nvidiactl").exists() or Path("/proc/driver/nvidia/gpus").is_dir()
     if has_nv:
         nv_smi = shutil.which("nvidia-smi")
@@ -553,23 +657,26 @@ def detect_hardware_tier() -> dict:
                     elif "n/a" in mem_s.lower() or "not supported" in mem_s.lower():
                         saw_na_mem = True
                 if discrete_mibs:
-                    max_vram = round(max(discrete_mibs) / 1024.0, 2)
-                    tier = "gpu-24g" if max_vram >= 24.0 else ("gpu-16g" if max_vram >= 16.0 else "gpu-sub16g")
+                    # Strictly unrounded MiB -> GiB conversion before threshold comparison
+                    exact_vram = max(discrete_mibs) / 1024.0
                     return {
-                        "detected_tier": tier,
+                        "detected_tier": _discrete_tier_label(exact_vram),
                         "memory_architecture": "discrete_vram",
+                        "memory_source": "measured",
                         "host_ram_gib": ram_gib,
-                        "vram_gib": max_vram,
+                        "vram_gib": exact_vram,
                         "uma_gib": 0.0,
                         "gpu_names": gpu_names,
                         "source": "nvidia-smi",
                     }
                 if saw_na_mem:
-                    uma_cap = _verified_uma_from_sysfs(ram_gib)
-                    if uma_cap is not None:
+                    uma_res = _verified_uma_from_sysfs(ram_gib)
+                    if uma_res is not None:
+                        uma_cap, uma_msrc = uma_res
                         return {
-                            "detected_tier": "uma-128g" if uma_cap >= 64.0 else "gpu-24g",
+                            "detected_tier": _uma_tier_label(uma_cap),
                             "memory_architecture": "unified_uma",
+                            "memory_source": uma_msrc,
                             "host_ram_gib": ram_gib,
                             "vram_gib": 0.0,
                             "uma_gib": uma_cap,
@@ -580,17 +687,20 @@ def detect_hardware_tier() -> dict:
                 pass
         uma_sysfs = _verified_uma_from_sysfs(ram_gib)
         if uma_sysfs is not None and platform.machine() == "aarch64":
+            uma_cap, uma_msrc = uma_sysfs
             return {
-                "detected_tier": "uma-128g" if uma_sysfs >= 64.0 else "gpu-24g",
+                "detected_tier": _uma_tier_label(uma_cap),
                 "memory_architecture": "unified_uma",
+                "memory_source": uma_msrc,
                 "host_ram_gib": ram_gib,
                 "vram_gib": 0.0,
-                "uma_gib": uma_sysfs,
+                "uma_gib": uma_cap,
                 "source": "sysfs_verified_uma",
             }
     return {
         "detected_tier": "cpu",
         "memory_architecture": "cpu",
+        "memory_source": "measured" if ram_gib is not None else "estimated",
         "host_ram_gib": ram_gib,
         "vram_gib": 0.0,
         "uma_gib": 0.0,
@@ -603,21 +713,21 @@ def _check_pack_hardware_fit(pack: dict, hw: dict) -> tuple[bool, str | None]:
     arch = hw["memory_architecture"]
     if pack["tier"] == "cpu":
         if hram is not None and hram < float(pack["ram_peak_gib"]):
-            return False, f"requires >= {pack['ram_peak_gib']} GiB host RAM (detected {hram} GiB)"
+            return False, f"requires >= {pack['ram_peak_gib']} GiB host RAM (detected {hram:.3f} GiB)"
         return True, None
     if arch == "unified_uma":
         uma = float(hw.get("uma_gib") or 0.0)
         req_uma = max(float(pack["uma_peak_gib"]), float(pack["ram_peak_gib"])) if pack["id"] != "general-multimodal-gpu" else 12.0
         if uma < req_uma:
-            return False, f"requires >= {req_uma} GiB unified memory (detected {uma} GiB UMA)"
+            return False, f"requires >= {req_uma} GiB unified memory (detected {uma:.3f} GiB UMA)"
         return True, None
     if arch == "discrete_vram":
         vram = float(hw.get("vram_gib") or 0.0)
         req_vram = float(pack["vram_peak_gib"])
         if vram < req_vram:
-            return False, f"requires >= {req_vram} GiB discrete VRAM (detected {vram} GiB VRAM)"
+            return False, f"requires >= {req_vram} GiB discrete VRAM (detected {vram:.3f} GiB VRAM)"
         if hram is not None and hram < float(pack["ram_peak_gib"]):
-            return False, f"requires >= {pack['ram_peak_gib']} GiB host RAM (detected {hram} GiB RAM)"
+            return False, f"requires >= {pack['ram_peak_gib']} GiB host RAM (detected {hram:.3f} GiB RAM)"
         return True, None
     return False, f"requires GPU ({pack['vram_peak_gib']} GiB VRAM or {pack['uma_peak_gib']} GiB UMA); current host is CPU-only"
 
@@ -686,7 +796,7 @@ def _walk_checked_tree(base_root: Path, rel_sub: str) -> tuple[list[str], list[P
     if not sub_dir.is_dir():
         raise ValueError(f"expected directory at {sub_dir}")
     dir_names: list[str] = []
-    files: list[Path] = []
+    rel_files: list[Path] = []
 
     def _recurse(cur: Path) -> None:
         with os.scandir(cur) as it:
@@ -700,10 +810,10 @@ def _walk_checked_tree(base_root: Path, rel_sub: str) -> tuple[list[str], list[P
                     dir_names.append(entry.name)
                     _recurse(ep)
                 elif entry.is_file(follow_symlinks=False):
-                    files.append(ep)
+                    rel_files.append(ep.relative_to(base_root))
 
     _recurse(sub_dir)
-    return dir_names, files
+    return dir_names, rel_files
 
 
 def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
@@ -718,67 +828,70 @@ def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
     research_files = 0
     dicom_files = 0
 
-    # 1. Inspect state/imaging_index.json and state/catalog.json with strict symlink + O_NOFOLLOW checks
-    for idx_name in ("imaging_index.json", "catalog.json"):
-        idx_p = profiles.assert_no_symlinks_in_relpath(state_dir, idx_name)
-        if idx_p.exists():
-            raw_idx = _read_regular_bytes_nofollow(idx_p, max_bytes=8_000_000)
-            try:
-                _collect_index_signals(json.loads(raw_idx.decode("utf-8")), modalities, text_blobs)
-            except Exception:
-                pass
+    if state_dir.exists():
+        for idx_name in ("imaging_index.json", "catalog.json"):
+            raw_idx = _read_rel_regular_bytes(state_dir, idx_name, max_bytes=8_000_000)
+            if raw_idx is not None:
+                try:
+                    _collect_index_signals(json.loads(raw_idx.decode("utf-8")), modalities, text_blobs)
+                except Exception:
+                    pass
 
-    # 2. Strictly walk raw/, inbox/, records/, imaging/, and state/drafts/ rejecting symlinks on every segment
-    raw_dirs, raw_files = _walk_checked_tree(pdir, "raw")
+    raw_dirs, raw_rels = _walk_checked_tree(pdir, "raw")
     text_blobs.extend(raw_dirs)
     sampled_dcm = 0
-    for entry in raw_files:
-        ext = entry.suffix.lower()
-        text_blobs.append(entry.stem)
+    for rel_entry in raw_rels:
+        ext = rel_entry.suffix.lower()
+        text_blobs.append(rel_entry.stem)
         if ext in AUDIO_EXTS:
             audio_files += 1
-        elif ext in (".dcm", ".dicom") or entry.name == "DICOMDIR":
+        elif ext in (".dcm", ".dicom") or rel_entry.name == "DICOMDIR":
             dicom_files += 1
             if ext in (".dcm", ".dicom") and sampled_dcm < 8:
                 sampled_dcm += 1
                 try:
-                    raw_hdr = _read_regular_bytes_nofollow(entry, max_bytes=4_000_000)
-                    ds = pydicom.dcmread(io.BytesIO(raw_hdr), stop_before_pixels=True, force=False)
-                    mod = str(ds.get("Modality") or "").strip().upper()
-                    if mod:
-                        modalities.add(mod)
-                    for tag in ("BodyPartExamined", "StudyDescription", "SeriesDescription", "ProtocolName"):
-                        val = str(ds.get(tag) or "").strip()
-                        if val:
-                            text_blobs.append(val)
+                    raw_hdr = _read_rel_regular_bytes(pdir, rel_entry, max_bytes=4_000_000)
+                    if raw_hdr is not None:
+                        ds = pydicom.dcmread(io.BytesIO(raw_hdr), stop_before_pixels=True, force=False)
+                        mod = str(ds.get("Modality") or "").strip().upper()
+                        if mod:
+                            modalities.add(mod)
+                        for tag in ("BodyPartExamined", "StudyDescription", "SeriesDescription", "ProtocolName"):
+                            val = str(ds.get(tag) or "").strip()
+                            if val:
+                                text_blobs.append(val)
                 except Exception:
                     pass
 
-    _, inbox_files = _walk_checked_tree(pdir, "inbox")
-    _, draft_files = _walk_checked_tree(state_dir, "drafts") if state_dir.exists() else ([], [])
-    for f in [*inbox_files, *draft_files]:
-        ext = f.suffix.lower()
-        text_blobs.append(f.stem)
-        if ext in AUDIO_EXTS:
-            audio_files += 1
-        elif ext in RESEARCH_EXTS:
-            research_files += 1
-        elif ext in (".txt", ".md", ".csv") and f.stat().st_size <= 256_000:
-            text_blobs.append(_read_regular_bytes_nofollow(f, max_bytes=256_000).decode("utf-8", errors="ignore"))
+    _, inbox_rels = _walk_checked_tree(pdir, "inbox")
+    for base_d, rel_list in ((pdir, inbox_rels), *(([(state_dir, _walk_checked_tree(state_dir, "drafts")[1])] if state_dir.exists() else []))):
+        for rel_f in rel_list:
+            ext = rel_f.suffix.lower()
+            text_blobs.append(rel_f.stem)
+            if ext in AUDIO_EXTS:
+                audio_files += 1
+            elif ext in RESEARCH_EXTS:
+                research_files += 1
+            elif ext in (".txt", ".md", ".csv"):
+                try:
+                    raw_t = _read_rel_regular_bytes(base_d, rel_f, max_bytes=256_000)
+                    if raw_t is not None:
+                        text_blobs.append(raw_t.decode("utf-8", errors="ignore"))
+                except ValueError as exc:
+                    if "exceeds size cap" not in str(exc):
+                        raise
 
-    # 3. Walk records/ and imaging/ trees first so ANY symlink anywhere under them fails closed immediately
-    _, rec_all = _walk_checked_tree(pdir, "records")
-    _, img_all = _walk_checked_tree(pdir, "imaging")
-    for rf in [*rec_all, *img_all]:
+    _, rec_rels = _walk_checked_tree(pdir, "records")
+    _, img_rels = _walk_checked_tree(pdir, "imaging")
+    for rf in [*rec_rels, *img_rels]:
         if rf.suffix.lower() in AUDIO_EXTS:
             audio_files += 1
         elif rf.suffix.lower() in RESEARCH_EXTS:
             research_files += 1
 
-    idx_csv = profiles.assert_no_symlinks_in_relpath(pdir, "imaging/index.csv")
-    if idx_csv.exists():
-        raw_csv = _read_regular_bytes_nofollow(idx_csv, max_bytes=512_000).decode("utf-8", errors="ignore")
-        for row in csv.DictReader(io.StringIO(raw_csv)):
+    raw_csv_b = _read_rel_regular_bytes(pdir, "imaging/index.csv", max_bytes=512_000)
+    if raw_csv_b is not None:
+        for row in csv.DictReader(io.StringIO(raw_csv_b.decode("utf-8", errors="ignore"))):
             line_join = " ".join(str(v or "") for v in row.values())
             if any(m in line_join for m in _TEMPLATE_MARKERS):
                 continue
@@ -788,10 +901,9 @@ def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
             text_blobs.append(line_join)
 
     for rel_doc in ("records/timeline.md", "imaging/reports.md", "records/events.csv", "records/exams.csv", "records/labs/results.csv", "records/pathology.csv"):
-        doc_p = profiles.assert_no_symlinks_in_relpath(pdir, rel_doc)
-        if doc_p.exists() and doc_p.stat().st_size <= 512_000:
-            txt_doc = _read_regular_bytes_nofollow(doc_p, max_bytes=512_000).decode("utf-8", errors="ignore")
-            for ln in txt_doc.splitlines():
+        raw_doc = _read_rel_regular_bytes(pdir, rel_doc, max_bytes=512_000)
+        if raw_doc is not None:
+            for ln in raw_doc.decode("utf-8", errors="ignore").splitlines():
                 if any(m in ln for m in _TEMPLATE_MARKERS) or "待录入" in ln:
                     continue
                 if rel_doc.endswith(".csv") and ln.startswith(("date,", "drug_name,", "report_id,")):
@@ -828,7 +940,7 @@ def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
     }
 
 
-def _build_enable_argv(
+def _raw_pack_argv(
     case_arg: str,
     pack_id: str,
     profile: str | None,
@@ -853,10 +965,7 @@ def _quote_argv(argv: list[str] | None, has_placeholder_case: bool) -> str | Non
         return None
     if not has_placeholder_case:
         return shlex.join(argv)
-    out = []
-    for tok in argv:
-        out.append("<case_dir>" if tok == "<case_dir>" else shlex.quote(tok))
-    return " ".join(out)
+    return " ".join("<case_dir>" if tok == "<case_dir>" else shlex.quote(tok) for tok in argv)
 
 
 def recommend_packs(
@@ -914,6 +1023,8 @@ def recommend_packs(
         pk = by_id[pid]
         fits_hw, hw_gap = _check_pack_hardware_fit(pk, hw_probe)
         has_nc = pk["contains_noncommercial"]
+        lic_ok = (not has_nc) or allow_noncommercial
+        act_ready = fits_hw and lic_ok
         lic_warn = None
         lic_notice = None
         if has_nc:
@@ -932,8 +1043,13 @@ def recommend_packs(
         elif pk["license_classification"] == "lgpl_subprocess":
             lic_warn = "LGPL-3.0 component runs via isolated CLI subprocess boundary."
 
-        en_argv = _build_enable_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial)
-        sh_argv = _build_enable_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial, model_root=SHARED_MODEL_ROOT_EXAMPLE)
+        cand_argv = _raw_pack_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial)
+        cand_sh_argv = _raw_pack_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial, model_root=SHARED_MODEL_ROOT_EXAMPLE)
+        # Emit executable enable_command ONLY when activation_ready is True; use preconfigure_command when license-consented but hardware-deferred
+        en_argv = cand_argv if act_ready else None
+        sh_argv = cand_sh_argv if act_ready else None
+        precfg_cmd = _quote_argv(cand_argv, has_placeholder_case) if (not fits_hw and lic_ok) else None
+
         entry = {
             "id": pid,
             "title": pk["title"],
@@ -951,7 +1067,7 @@ def recommend_packs(
             "contains_noncommercial": has_nc,
             "requires_allow_noncommercial": has_nc,
             "required_opt_in_flag": "--allow-noncommercial" if (has_nc and not allow_noncommercial) else None,
-            "activation_ready": fits_hw and (not has_nc or allow_noncommercial),
+            "activation_ready": act_ready,
             "license_warning": lic_warn,
             "license_notice": lic_notice,
             "matched_reasons": reasons,
@@ -959,6 +1075,7 @@ def recommend_packs(
             "enable_argv": en_argv,
             "enable_command": _quote_argv(en_argv, has_placeholder_case),
             "shared_model_root_command": _quote_argv(sh_argv, has_placeholder_case),
+            "preconfigure_command": precfg_cmd,
         }
         if fits_hw:
             recommended.append(entry)
@@ -1073,15 +1190,16 @@ def disable_pack(
     sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
     enabled = ["core-cpu"]
     cfgs: dict[str, dict] = {}
-    if sf.exists():
-        raw_st = json.loads(_read_regular_bytes_nofollow(sf).decode("utf-8"))
-        # Allow disabling an invalid/unacknowledged non-commercial entry to remediate tampered state, while still checking remaining entries
-        rem_st = dict(
-            raw_st,
-            enabled_packs=[x for x in (raw_st.get("enabled_packs") or []) if x != pk["id"]],
-            pack_configs={k: v for k, v in (raw_st.get("pack_configs") or {}).items() if k != pk["id"]},
-        )
-        enabled, cfgs = _validate_packs_state_payload(rem_st, sf, eff_prof, check_profile=True)
+    if state_dir.exists():
+        raw_b = _read_rel_regular_bytes(state_dir, PACKS_STATE_FILENAME)
+        if raw_b is not None:
+            raw_st = json.loads(raw_b.decode("utf-8"))
+            rem_st = dict(
+                raw_st,
+                enabled_packs=[x for x in (raw_st.get("enabled_packs") or []) if x != pk["id"]],
+                pack_configs={k: v for k, v in (raw_st.get("pack_configs") or {}).items() if k != pk["id"]},
+            )
+            enabled, cfgs = _validate_packs_state_payload(rem_st, sf, eff_prof, check_profile=True)
 
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
@@ -1149,7 +1267,8 @@ def format_pack_inspect(pk: dict) -> str:
 def format_recommendations(res: dict) -> str:
     hw = res["hardware_probe"]
     lines = [
-        f"MedCare Pack Recommendations (tier={res['effective_hardware_tier']}, arch={hw['memory_architecture']}, vram={hw['vram_gib']} GiB, uma={hw['uma_gib']} GiB):"
+        f"MedCare Pack Recommendations (tier={res['effective_hardware_tier']}, arch={hw['memory_architecture']}, "
+        f"source={hw['memory_source']}, vram={hw['vram_gib']:.2f} GiB, uma={hw['uma_gib']:.2f} GiB):"
     ]
     insp = res.get("case_inspection")
     if insp:
@@ -1171,8 +1290,13 @@ def format_recommendations(res: dict) -> str:
         lines.append("Deferred GPU Pack Upgrades (insufficient local GPU/UMA capacity):")
         for item in res["optional_gpu_upgrades"]:
             gap = f" [{item['hardware_gap_reason']}]" if item.get("hardware_gap_reason") else ""
-            cmd_or_gate = item["enable_command"] or f"requires {item['required_opt_in_flag']} after confirming research eligibility"
-            lines.append(f"  - {item['id']}{gap}: {cmd_or_gate}")
+            if item.get("preconfigure_command"):
+                cmd_desc = f"preconfigure for remote GPU worker: {item['preconfigure_command']}"
+            elif item.get("required_opt_in_flag"):
+                cmd_desc = f"requires {item['required_opt_in_flag']} after confirming research eligibility"
+            else:
+                cmd_desc = "attach qualifying GPU worker first"
+            lines.append(f"  - {item['id']}{gap}: {cmd_desc}")
             if item.get("license_warning"):
                 lines.append(f"    License warning: {item['license_warning']}")
     lines.append(f"Shared Model Library: {res['shared_model_root_instructions']}")
