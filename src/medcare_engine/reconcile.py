@@ -26,6 +26,8 @@ def _sha256_bytes(b: bytes) -> str:
 def _read_bytes_cli(path: Path) -> bytes:
     if os.access(path, os.R_OK):
         return path.read_bytes()
+    if os.access(path.parent, os.R_OK | os.X_OK) and not path.exists():
+        raise FileNotFoundError(path)
     return subprocess.check_output(["sudo", "-n", "cat", str(path)], timeout=10)
 
 
@@ -463,6 +465,7 @@ def check4_deployment_parity(
     install_dest: str | Path | None = None,
     vm_config: str | Path | None = None,
     bot_soul: str | Path | None = None,
+    profile: str | None = None,
 ) -> dict:
     violations = []
     checks_done = {}
@@ -511,15 +514,16 @@ def check4_deployment_parity(
 
         # Verify published records.json commit == patient_dir Git HEAD
         if patient_dir and (Path(patient_dir) / ".git").exists():
+            rec_path = (dest / "profiles" / profile / "records.json") if profile else (dest / "records.json")
             try:
-                rec_raw = _read_bytes_cli(dest / "records.json")
+                rec_raw = _read_bytes_cli(rec_path)
                 pub_commit = json.loads(rec_raw.decode("utf-8")).get("commit")
                 git_head = sync.head(Path(patient_dir))
                 checks_done["published_records_commit"] = pub_commit
                 if pub_commit != git_head:
-                    violations.append(f"published {dest}/records.json commit ({pub_commit}) != patient Git HEAD ({git_head})")
+                    violations.append(f"published {rec_path} commit ({pub_commit}) != patient Git HEAD ({git_head})")
             except Exception as exc:
-                violations.append(f"unable to verify {dest}/records.json against patient Git HEAD: {exc}")
+                violations.append(f"unable to verify {rec_path} against patient Git HEAD: {exc}")
 
     # 3. Remote GPU Worker SHA-256 parity (when vm_config has gpu ssh enabled)
     if vm_config:
@@ -909,11 +913,12 @@ def run_all_six_checks(
     enabled_plugins: list[str] | None = None,
     age: float | None = None,
     sex: str = "",
+    profile: str | None = None,
 ) -> dict:
     c1 = check1_conservation(files, state_dir=state_dir)
     c2 = check2_architecture()
     c3 = check3_code_coverage(state_dir=state_dir, enabled_plugins=enabled_plugins)
-    c4 = check4_deployment_parity(patient_dir=patient_dir, install_dest=install_dest, vm_config=vm_config, bot_soul=bot_soul)
+    c4 = check4_deployment_parity(patient_dir=patient_dir, install_dest=install_dest, vm_config=vm_config, bot_soul=bot_soul, profile=profile)
     c5 = check5_empirical_ground_truth(files, commit, state_dir=state_dir, token=token, age=age, sex=sex)
     checks = [c1, c2, c3, c4, c5]
     if reports_dir:

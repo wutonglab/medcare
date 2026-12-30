@@ -22,10 +22,16 @@ def build_mcp_server() -> FastMCP:
             with open(source, encoding="utf8") as f:
                 data = json.load(f)
             return data["commit"], data["files"]
-        pdir = sync.patient_root()
-        if (pdir / ".git").exists():
-            commit = sync.head(pdir)
-            return commit, {p: sync.git(pdir, "show", commit + ":" + p).decode() for p in sync.docs_in_git(pdir, commit)}
+        repo_root = sync.patient_root()
+        from . import profiles as prof_mod
+        _, pdir = prof_mod.resolve_profile(repo_root, os.getenv("MEDCARE_PROFILE") or None)
+        if (repo_root / ".git").exists():
+            commit = sync.head(repo_root)
+            rel_prefix = "" if pdir == repo_root else (pdir.relative_to(repo_root).as_posix() + "/")
+            return commit, {
+                p: sync.git(repo_root, "show", commit + ":" + rel_prefix + p).decode()
+                for p in sync.docs_in_git(repo_root, commit, prefix=rel_prefix)
+            }
         paths = sync.docs_on_disk(pdir)
         files = {p: (pdir / p).read_text(encoding="utf-8") for p in paths}
         return "working-tree", files

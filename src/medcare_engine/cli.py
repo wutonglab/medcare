@@ -1,7 +1,7 @@
 """Unified CLI for MedCare: initialize a patient workspace, ingest/audit reports & DICOMs, wire up Orca/Devin/Codex/Claude."""
 import argparse, asyncio, json, os, shutil, sys
 from pathlib import Path
-from . import clinical, intake_local, plugin_loader, probe, site_config, sync, viewer
+from . import clinical, intake_local, plugin_loader, probe, profiles, site_config, sync, viewer
 from .viewer import ENGINE_ROOT
 
 
@@ -63,13 +63,19 @@ def cmd_init(args):
 
 def cmd_prepare(args):
     pdir = Path(args.patient_dir).resolve(strict=True)
+    prof = getattr(args, "profile", None) or None
     state_dir = Path(args.state_dir).resolve() if args.state_dir else (pdir / "state")
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
     os.environ["MEDCARE_HOME"] = str(state_dir)
     os.environ.pop("MEDCARE_VM_CONFIG", None)
-    records_out = Path(args.records_out).resolve() if args.records_out else (state_dir / "records.json")
-    snap = sync.publish_snapshot(pdir, records_out, strict_git=args.strict_git, expected_repo=args.repo)
+    if args.records_out:
+        records_out = Path(args.records_out).resolve()
+    elif prof:
+        records_out = state_dir / "profiles" / prof / "records.json"
+    else:
+        records_out = state_dir / "records.json"
+    snap = sync.publish_snapshot(pdir, records_out, strict_git=args.strict_git, expected_repo=args.repo, profile=prof)
     raw_dir = Path(args.dicom_dir).resolve(strict=True) if args.dicom_dir else (pdir / "raw")
     imaging_res = {"indexed": False, "reason": "no_subdirectories_in_raw"}
     if raw_dir.is_dir() and any(x.is_dir() and not x.name.startswith(".") for x in raw_dir.iterdir()):
@@ -110,7 +116,8 @@ def cmd_probe(args):
 
 def cmd_add_labs(args):
     import csv, io, tempfile
-    pdir = Path(args.patient_dir).resolve(strict=True)
+    repo_dir = Path(args.patient_dir).resolve(strict=True)
+    pdir = profiles.resolve_profile_dir(repo_dir, getattr(args, "profile", None))
     dest = pdir / "records/labs/results.csv"
     src_csv = Path(args.from_csv).resolve(strict=True)
     full_hdr = ["date", "sample_time", "specimen", "panel", "test", "unit", "result_as_recorded", "ref_range", "review", "source", "locator"]
@@ -313,6 +320,7 @@ def main(argv=None):
     s_prep.add_argument("--allow-folder-dicom", action="store_true", help="Allow hospital exported DICOM folders that lack a DICOMDIR file")
     s_prep.add_argument("--strict-git", action="store_true", help="Require clean Git main matching private origin")
     s_prep.add_argument("--repo", default=os.environ.get("MEDCARE_EXPECTED_REMOTE", ""))
+    s_prep.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_cfg = sub.add_parser("mcp-config", help="Generate MCP config (JSON for Orca/Devin/Claude/Gemini or TOML for Codex)")
     s_cfg.add_argument("patient_dir", nargs="?", default="")
@@ -345,9 +353,33 @@ def main(argv=None):
     p_dis.add_argument("patient_dir")
     p_dis.add_argument("name")
 
+    s_prof = sub.add_parser("profile", help="Manage backward-compatible multi-profile manifest (profiles.json)")
+    prof_sub = s_prof.add_subparsers(dest="profile_action", required=True)
+    pf_ls = prof_sub.add_parser("list", help="List registered profiles, resolved roots, and file status")
+    pf_ls.add_argument("patient_dir")
+    pf_in = prof_sub.add_parser("init", help="Scaffold an isolated profile directory (or register --root .) in profiles.json")
+    pf_in.add_argument("patient_dir")
+    pf_in.add_argument("slug")
+    pf_in.add_argument("--name", required=True, help="Canonical patient name for deterministic identity triage")
+    pf_in.add_argument("--sex", default="", help="Patient biological sex (M/F)")
+    pf_in.add_argument("--birth-year", type=int, default=None, help="Patient 4-digit birth year")
+    pf_in.add_argument("--label", default="", help="Human-readable display label")
+    pf_in.add_argument("--root", default=None, help="Optional relative root (e.g. '.' for existing root-level patient)")
+    pf_in.add_argument("--set-default", action="store_true", help="Set as default_profile in profiles.json")
+    pf_in.add_argument("--alias", action="append", default=[], help="Optional name alias (repeatable)")
+
+    s_tri = sub.add_parser("triage", help="Deterministic identity triage guard (MATCHED / UNKNOWN / AMBIGUOUS / CONFLICT)")
+    s_tri.add_argument("patient_dir")
+    s_tri.add_argument("--name", required=True, help="Patient name on incoming document/DICOM")
+    s_tri.add_argument("--sex", default="", help="Patient sex on incoming document (M/F)")
+    s_tri.add_argument("--birth-year", type=int, default=None, help="Patient 4-digit birth year on incoming document")
+    s_tri.add_argument("--age", type=float, default=None, help="Patient age in years on incoming document")
+    s_tri.add_argument("--as-of-year", type=int, default=None, help="Reference document year when checking --age")
+
     s_add_l = sub.add_parser("add-labs", help="Validate, deduplicate and append batch lab CSV rows into records/labs/results.csv")
     s_add_l.add_argument("patient_dir")
     s_add_l.add_argument("--from-csv", required=True, help="Input CSV with lab rows to validate and merge")
+    s_add_l.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_aud_l = sub.add_parser("audit-labs", help="Audit full laboratory dataset, quality alerts & deterministic clinical scores")
     s_aud_l.add_argument("patient_dir")
@@ -355,12 +387,14 @@ def main(argv=None):
     s_aud_l.add_argument("--sex", default="")
     s_aud_l.add_argument("--weight-kg", type=float, default=None)
     s_aud_l.add_argument("--height-cm", type=float, default=None)
+    s_aud_l.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_plt = sub.add_parser("plot-labs", help="Plot longitudinal lab curves from records/labs/results.csv")
     s_plt.add_argument("patient_dir")
     s_plt.add_argument("--tests", required=True, help="Comma-separated test names, e.g. 总胆红素,直接胆红素")
     s_plt.add_argument("--out", default="", help="Output PNG path (default: <patient_dir>/state/lab-trends.png)")
     s_plt.add_argument("--title", default="纵向检验指标趋势图（去标识复核）")
+    s_plt.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_syn = sub.add_parser("sync", help="Reviewed whitelist Git sync for a private patient repository")
     s_syn.add_argument("patient_dir")
@@ -438,6 +472,7 @@ def main(argv=None):
     s_rec.add_argument("--plugins", default="")
     s_rec.add_argument("--age", type=float, default=None)
     s_rec.add_argument("--sex", default="")
+    s_rec.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_rnd = sub.add_parser("render-reports", help="Deterministically rebuild/stamp HTML reports with immutable commit, body_sha256 & claim reconciliation (check6)")
     s_rnd.add_argument("patient_dir")
@@ -448,6 +483,7 @@ def main(argv=None):
     s_rnd.add_argument("--rebuild-mdt-file", default="")
     s_rnd.add_argument("--age", type=float, default=None)
     s_rnd.add_argument("--sex", default="")
+    s_rnd.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_bpr = sub.add_parser("build-papers", help="Generate Zero-Layer Flat Academic Paper reports (01 Family Guide + 02 Clinician MDT Brief) with provenance bindings")
     s_bpr.add_argument("patient_dir")
@@ -458,6 +494,7 @@ def main(argv=None):
     s_bpr.add_argument("--clinic-date", default="")
     s_bpr.add_argument("--age", type=float, default=None)
     s_bpr.add_argument("--sex", default="")
+    s_bpr.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_val = sub.add_parser("verify-all", help="Programmatic full-stack gate: Six-Principles (check1..check6 claim/body audit) + Zero-Layer HTML layout audit")
     s_val.add_argument("patient_dir")
@@ -472,6 +509,7 @@ def main(argv=None):
     s_val.add_argument("--browser-cjk", action="store_true")
     s_val.add_argument("--age", type=float, default=None)
     s_val.add_argument("--sex", default="")
+    s_val.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_chk = sub.add_parser("check-layout", help="Audit HTML reports for Zero-Layer Paper rules, SVG/CSS defects & real-CJK layout compliance")
     s_chk.add_argument("target_path", help="Single .html file or directory of .html deliverables")
@@ -530,10 +568,35 @@ def main(argv=None):
             pdir = Path(args.patient_dir).resolve(strict=True)
             st = plugin_loader.set_workspace_plugin(pdir / "state", args.name, False)
             res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"]}
+    elif args.cmd == "profile":
+        if args.profile_action == "list":
+            res = profiles.list_profiles(args.patient_dir)
+        else:
+            res = profiles.init_profile(
+                args.patient_dir,
+                args.slug,
+                name=args.name,
+                sex=args.sex,
+                birth_year=args.birth_year,
+                display_label=args.label,
+                root=args.root,
+                set_default=args.set_default,
+                aliases=args.alias or None,
+            )
+    elif args.cmd == "triage":
+        res = profiles.triage_identity(
+            args.patient_dir,
+            name=args.name,
+            sex=args.sex,
+            birth_year=args.birth_year,
+            age=args.age,
+            as_of_year=args.as_of_year,
+        )
     elif args.cmd == "add-labs":
         res = cmd_add_labs(args)
     elif args.cmd == "audit-labs":
-        pdir = Path(args.patient_dir).resolve(strict=True)
+        repo_dir = Path(args.patient_dir).resolve(strict=True)
+        pdir = profiles.resolve_profile_dir(repo_dir, args.profile)
         paths = sync.docs_on_disk(pdir)
         files = {p: (pdir / p).read_text(encoding="utf-8") for p in paths}
         res = clinical.clinical_overview(
@@ -542,8 +605,10 @@ def main(argv=None):
         )
     elif args.cmd == "plot-labs":
         from . import plotter
-        pdir = Path(args.patient_dir).resolve(strict=True)
-        out = Path(args.out) if args.out else (pdir / "state" / "lab-trends.png")
+        repo_dir = Path(args.patient_dir).resolve(strict=True)
+        pdir = profiles.resolve_profile_dir(repo_dir, args.profile)
+        default_png = f"lab-trends-{args.profile}.png" if args.profile else "lab-trends.png"
+        out = Path(args.out) if args.out else (repo_dir / "state" / default_png)
         names = [x.strip() for x in args.tests.split(",") if x.strip()]
         saved = plotter.plot_labs(pdir, names, out, title=args.title)
         res = {"saved": str(saved), "tests": names}
@@ -604,12 +669,15 @@ def main(argv=None):
             res = ward.build_ward_round_board_html(args.ward_dir, args.out)
     elif args.cmd == "reconcile":
         from . import reconcile, ward
+        prof = getattr(args, "profile", None) or None
         commit, files = ("none", {})
         if args.records_json:
+            if args.patient_dir:
+                profiles.resolve_profile_dir(Path(args.patient_dir).resolve(strict=True), prof)
             d = json.loads(reconcile._read_bytes_cli(Path(args.records_json)).decode("utf-8"))
             commit, files = d["commit"], d["files"]
         elif args.patient_dir:
-            commit, files = ward._load_case_files(Path(args.patient_dir).resolve(strict=True))
+            commit, files = ward._load_case_files(Path(args.patient_dir).resolve(strict=True), profile=prof)
         en_plugins = [x.strip() for x in args.plugins.split(",") if x.strip()] if args.plugins else None
         st_dir = args.state_dir or (str(Path(args.patient_dir).resolve() / "state") if args.patient_dir else "")
         if args.target == "check1":
@@ -619,7 +687,7 @@ def main(argv=None):
         elif args.target == "check3":
             res = reconcile.check3_code_coverage(state_dir=st_dir or None, enabled_plugins=en_plugins)
         elif args.target == "check4":
-            res = reconcile.check4_deployment_parity(patient_dir=args.patient_dir or None, install_dest=args.install_dest or None, vm_config=args.vm_config or None, bot_soul=args.bot_soul or None)
+            res = reconcile.check4_deployment_parity(patient_dir=args.patient_dir or None, install_dest=args.install_dest or None, vm_config=args.vm_config or None, bot_soul=args.bot_soul or None, profile=prof)
         elif args.target == "check5":
             res = reconcile.check5_empirical_ground_truth(files, commit, state_dir=st_dir or None, token=args.imaging_token, age=args.age, sex=args.sex)
         elif args.target == "check6":
@@ -634,7 +702,7 @@ def main(argv=None):
                 patient_dir=args.patient_dir or None, install_dest=args.install_dest or None,
                 vm_config=args.vm_config or None, bot_soul=args.bot_soul or None,
                 reports_dir=args.reports_dir or None, enabled_plugins=en_plugins,
-                age=args.age, sex=args.sex,
+                age=args.age, sex=args.sex, profile=prof,
             )
         verdict = res.get("overall_verdict") or res.get("verdict")
         if verdict != "PASS":
@@ -642,21 +710,24 @@ def main(argv=None):
             sys.exit(1)
     elif args.cmd == "render-reports":
         from . import reconcile, ward
-        pdir = Path(args.patient_dir).resolve(strict=True)
+        repo_dir = Path(args.patient_dir).resolve(strict=True)
+        prof = getattr(args, "profile", None) or None
+        pdir = profiles.resolve_profile_dir(repo_dir, prof)
         if args.records_json:
             d = json.loads(reconcile._read_bytes_cli(Path(args.records_json)).decode("utf-8"))
             commit, files = d["commit"], d["files"]
         else:
-            commit, files = ward._load_case_files(pdir)
+            commit, files = ward._load_case_files(repo_dir, profile=prof)
         if not commit or commit == "working-tree":
             raise ValueError("render-reports requires an immutable commit (run prepare or git commit/refresh first)")
-        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else "")
+        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else (str(repo_dir / "state") if (repo_dir / "state").is_dir() else ""))
         rdir = Path(args.reports_dir).resolve(strict=True)
         if args.rebuild_mdt_file:
             ward.build_mdt_deck_html(
-                pdir, rdir / args.rebuild_mdt_file,
+                repo_dir, rdir / args.rebuild_mdt_file,
                 age=args.age, sex=args.sex,
                 records_json=args.records_json, imaging_token=args.imaging_token,
+                profile=prof,
             )
         e_head = reconcile.engine_git_head()
         stamped = []
@@ -677,25 +748,30 @@ def main(argv=None):
         res = {"records_commit": commit, "engine_head": e_head, "stamped_reports": stamped, "check6_verdict": c6["verdict"]}
     elif args.cmd == "build-papers":
         from . import family, ward
-        pdir = Path(args.patient_dir).resolve(strict=True)
-        commit, files = ward._load_case_files(pdir, records_json=args.records_json)
-        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else "")
+        repo_dir = Path(args.patient_dir).resolve(strict=True)
+        prof = getattr(args, "profile", None) or None
+        pdir = profiles.resolve_profile_dir(repo_dir, prof)
+        commit, files = ward._load_case_files(repo_dir, records_json=args.records_json, profile=prof)
+        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else (str(repo_dir / "state") if (repo_dir / "state").is_dir() else ""))
         res = family.build_zero_layer_papers(
             files, commit, args.out_dir, age=args.age, sex=args.sex,
             imaging_token=args.imaging_token, clinic_date=args.clinic_date, state_dir=st_dir or None,
         )
     elif args.cmd == "verify-all":
         from . import reconcile, ward
-        pdir = Path(args.patient_dir).resolve(strict=True)
-        commit, files = ward._load_case_files(pdir, records_json=args.records_json)
-        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else "")
+        repo_dir = Path(args.patient_dir).resolve(strict=True)
+        prof = getattr(args, "profile", None) or None
+        pdir = profiles.resolve_profile_dir(repo_dir, prof)
+        commit, files = ward._load_case_files(repo_dir, records_json=args.records_json, profile=prof)
+        st_dir = args.state_dir or (str(pdir / "state") if (pdir / "state").is_dir() else (str(repo_dir / "state") if (repo_dir / "state").is_dir() else ""))
         en_plugins = [x.strip() for x in args.plugins.split(",") if x.strip()] if args.plugins else None
         rdir = Path(args.reports_dir).resolve(strict=True)
         six = reconcile.run_all_six_checks(
             files, commit, state_dir=st_dir or None, token=args.imaging_token,
-            patient_dir=str(pdir), install_dest=args.install_dest or None,
+            patient_dir=str(repo_dir), install_dest=args.install_dest or None,
             vm_config=args.vm_config or None, bot_soul=args.bot_soul or None,
             reports_dir=str(rdir), enabled_plugins=en_plugins, age=args.age, sex=args.sex,
+            profile=prof,
         )
         paper_files = [hp for hp in sorted(rdir.glob("*.html")) if 'class="paper"' in hp.read_text(encoding="utf-8")]
         lay_violations = []

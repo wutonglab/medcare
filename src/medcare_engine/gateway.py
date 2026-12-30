@@ -93,8 +93,11 @@ def storage_pair():
     return {"source": s["source"], "generation": s["generation"]}
 
 
-def publish(dest, patient_dir=None, expected_repo=None, strict_git=True):
-    return sync.publish_snapshot(patient_dir, dest, strict_git=strict_git, expected_repo=expected_repo)
+def publish(dest, patient_dir=None, expected_repo=None, strict_git=True, profile=None):
+    eff_profile = (profile if profile is not None else os.environ.get("MEDCARE_PROFILE")) or None
+    return sync.publish_snapshot(
+        patient_dir, dest, strict_git=strict_git, expected_repo=expected_repo, profile=eff_profile
+    )
 
 
 def capacity(gib, monthly, months):
@@ -115,6 +118,7 @@ def main(argv=None):
     p_pub.add_argument("file", type=Path)
     p_pub.add_argument("--patient-dir", default=os.environ.get("MEDCARE_PATIENT_DIR"))
     p_pub.add_argument("--repo", default=os.environ.get("MEDCARE_EXPECTED_REMOTE"))
+    p_pub.add_argument("--profile", default=os.environ.get("MEDCARE_PROFILE"))
     size = sub.add_parser("size")
     size.add_argument("current_gib", type=float)
     size.add_argument("monthly_growth_gib", type=float)
@@ -123,7 +127,7 @@ def main(argv=None):
     if a.action == "size":
         result = capacity(a.current_gib, a.monthly_growth_gib, a.months)
     elif a.action == "publish":
-        result = publish(a.file, patient_dir=a.patient_dir, expected_repo=a.repo, strict_git=True)
+        result = publish(a.file, patient_dir=a.patient_dir, expected_repo=a.repo, strict_git=True, profile=a.profile)
     elif a.action == "audit":
         result = audit(allow_unindexed=a.allow_folder_dicom)
     else:

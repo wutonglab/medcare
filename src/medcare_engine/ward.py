@@ -107,12 +107,19 @@ def verify_ward_isolation(ward_dir: str | Path) -> dict:
     return {"isolated": True, "cases_checked": checked_cases, "audit": audit_res}
 
 
-def _load_case_files(cdir: Path, records_json: str = "") -> tuple[str, dict]:
+def _load_case_files(cdir: Path, records_json: str = "", profile: str | None = None) -> tuple[str, dict]:
     if records_json:
         from . import reconcile
         d = json.loads(reconcile._read_bytes_cli(Path(records_json)).decode("utf-8"))
         return d["commit"], d["files"]
-    snap = cdir / "state/records.json"
+    from . import profiles as prof_mod
+    eff_profile, pdir = prof_mod.resolve_profile(cdir, profile)
+    if profile:
+        snap = cdir / "state/profiles" / profile / "records.json"
+        if not snap.is_file() and pdir != cdir:
+            snap = pdir / "state/records.json"
+    else:
+        snap = cdir / "state/records.json"
     if snap.is_file():
         d = json.loads(snap.read_text(encoding="utf-8"))
         return d["commit"], d["files"]
@@ -120,11 +127,15 @@ def _load_case_files(cdir: Path, records_json: str = "") -> tuple[str, dict]:
         try:
             if not sync.git(cdir, "status", "--porcelain"):
                 commit = sync.head(cdir)
-                return commit, {p: sync.git(cdir, "show", commit + ":" + p).decode("utf-8") for p in sync.docs_in_git(cdir, commit)}
+                rel_prefix = "" if pdir == cdir else (pdir.relative_to(cdir).as_posix() + "/")
+                return commit, {
+                    p: sync.git(cdir, "show", commit + ":" + rel_prefix + p).decode("utf-8")
+                    for p in sync.docs_in_git(cdir, commit, prefix=rel_prefix)
+                }
         except Exception:
             pass
-    paths = sync.docs_on_disk(cdir)
-    return "working-tree", {p: (cdir / p).read_text(encoding="utf-8") for p in paths}
+    paths = sync.docs_on_disk(pdir)
+    return "working-tree", {p: (pdir / p).read_text(encoding="utf-8") for p in paths}
 
 
 def build_ward_round_board_html(ward_dir: str | Path, out_html: str | Path) -> dict:
@@ -230,10 +241,11 @@ def build_mdt_deck_html(
     height_cm: float | None = None,
     records_json: str = "",
     imaging_token: str = "not_applicable",
+    profile: str | None = None,
 ) -> dict:
     """Generate a standardized 16:9 widescreen Hospital MDT Conference Slide Deck HTML from a verified patient workspace."""
     pdir = Path(patient_dir).resolve(strict=True)
-    commit, files = _load_case_files(pdir, records_json=records_json)
+    commit, files = _load_case_files(pdir, records_json=records_json, profile=profile)
     cov = clinical.clinical_overview(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
     onc = oncology_icu.oncology_icu_overview(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
 
