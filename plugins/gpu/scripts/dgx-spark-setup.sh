@@ -31,7 +31,7 @@ def openssh_opt_dequote(s: str, pos: int = 0):
     return "".join(out), pos + 1
 
 wp = sys.argv[1]
-if not wp or any(ch in wp for ch in ("\x00", "\r", "\n")) or "\\\"" in wp or wp.endswith("\\"):
+if not wp or not wp.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in wp) or "\\\"" in wp or wp.endswith("\\"):
     raise ValueError(f"unsupported characters in worker path for OpenSSH ForceCommand: {wp!r}")
 cmd = shlex.quote(wp)
 if "\\\"" in cmd or cmd.endswith("\\"):
@@ -49,25 +49,67 @@ resolve_gpu_setup_paths() {
   if [[ "${1:-}" == "--user-mode" ]]; then
     user_mode=1
   fi
-  local default_dest="/opt/medcare-gpu"
-  if [[ $user_mode == 1 ]]; then
-    if [[ -z "${HOME:-}" || "${HOME}" == "/" || "${HOME}" != /* ]]; then
-      echo "Invalid HOME for --user-mode" >&2
-      return 2
-    fi
-    default_dest="$HOME/medcare-gpu"
-  fi
-  local raw_dest="${MEDCARE_GPU_DEST:-$default_dest}"
-  DEST_DIR="$(python3 -c 'import os, sys; sys.stdout.write(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_dest")"
+  local resolved_lines
+  resolved_lines="$(python3 -c '
+import os, shlex, sys
+from pathlib import Path
+
+def _has_ctrl(s: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in s)
+
+def _clean_path(raw: str, label: str, *, require_abs: bool = False) -> str:
+    if not raw or not raw.strip() or _has_ctrl(raw):
+        raise ValueError(f"invalid {label}: {raw!r}")
+    if require_abs and not raw.startswith("/"):
+        raise ValueError(f"{label} must be absolute: {raw!r}")
+    if ".." in Path(raw).parts:
+        raise ValueError(f"parent traversal forbidden in {label}: {raw!r}")
+    exp = raw if require_abs else os.path.expanduser(raw)
+    if not exp or not exp.strip() or _has_ctrl(exp) or ".." in Path(exp).parts:
+        raise ValueError(f"invalid expanded {label}: {exp!r}")
+    norm = os.path.normpath(exp) if require_abs else os.path.abspath(exp)
+    if not norm or norm == "/" or not norm.startswith("/") or _has_ctrl(norm):
+        raise ValueError(f"invalid normalized {label}: {norm!r}")
+    return norm
+
+user_mode = sys.argv[1] == "1"
+if user_mode:
+    home_norm = _clean_path(os.environ.get("HOME", ""), "HOME", require_abs=True)
+    default_dest = os.path.join(home_norm, "medcare-gpu")
+else:
+    default_dest = "/opt/medcare-gpu"
+
+raw_env_dest = os.environ.get("MEDCARE_GPU_DEST", "")
+dest_dir = _clean_path(raw_env_dest if raw_env_dest != "" else default_dest, "MEDCARE_GPU_DEST")
+wp = os.path.join(dest_dir, "run-worker")
+if _has_ctrl(wp) or "\\\"" in wp or wp.endswith("\\"):
+    raise ValueError(f"unsupported worker path for OpenSSH ForceCommand: {wp!r}")
+q_wp = shlex.quote(wp)
+if "\\\"" in q_wp or q_wp.endswith("\\"):
+    raise ValueError(f"unrepresentable OpenSSH ForceCommand: {wp!r}")
+
+raw_env_ts = os.environ.get("TOTALSEG_HOME_DIR", "")
+ts_home = _clean_path(raw_env_ts if raw_env_ts != "" else os.path.join(dest_dir, "totalseg-home"), "TOTALSEG_HOME_DIR")
+weights_dir = _clean_path(os.path.join(dest_dir, "weights"), "WEIGHTS_DIR")
+
+raw_env_mr = os.environ.get("MEDCARE_MODEL_ROOT", "")
+if _has_ctrl(raw_env_mr):
+    raise ValueError(f"invalid MEDCARE_MODEL_ROOT: {raw_env_mr!r}")
+model_root = _clean_path(raw_env_mr, "MEDCARE_MODEL_ROOT") if raw_env_mr.strip() else ""
+
+for out_line in (dest_dir, ts_home, weights_dir, model_root, "OK"):
+    print(out_line)
+' "$user_mode")"
+  local _ok_tag=""
+  {
+    IFS= read -r DEST_DIR
+    IFS= read -r TOTALSEG_HOME_TARGET
+    IFS= read -r WEIGHTS_DIR
+    IFS= read -r MODEL_ROOT_TARGET
+    IFS= read -r _ok_tag
+  } <<< "$resolved_lines"
+  [[ "$_ok_tag" == "OK" ]]
   encode_openssh_worker_cmd "$DEST_DIR/run-worker" >/dev/null
-  local raw_ts_home="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"
-  TOTALSEG_HOME_TARGET="$(python3 -c 'import os, sys; sys.stdout.write(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_ts_home")"
-  WEIGHTS_DIR="$DEST_DIR/weights"
-  if [[ -n "${MEDCARE_MODEL_ROOT:-}" && -n "${MEDCARE_MODEL_ROOT//[[:space:]]/}" ]]; then
-    MODEL_ROOT_TARGET="$(python3 -c 'import os, sys; sys.stdout.write(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$MEDCARE_MODEL_ROOT")"
-  else
-    MODEL_ROOT_TARGET=""
-  fi
   TOTALSEG_WEIGHTS_TARGET="$WEIGHTS_DIR/.totalsegmentator/nnunet/results"
 }
 
@@ -197,10 +239,10 @@ if end_idx != len(cmd_escaped) + 2 or deq_check != expected_cmd or shlex.split(d
     raise ValueError(f"OpenSSH opt_dequote verification failed for {worker_path!r}")
 
 raw_env_home = os.environ.get("HOME", "")
-if not raw_env_home or any(ch in raw_env_home for ch in ("\x00", "\r", "\n")):
+if not raw_env_home or not raw_env_home.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in raw_env_home):
     raise ValueError("invalid HOME for --user-mode")
 home_raw = os.path.normpath(raw_env_home)
-if not home_raw or home_raw == "/" or not os.path.isabs(home_raw):
+if not home_raw or home_raw == "/" or not os.path.isabs(home_raw) or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in home_raw):
     raise ValueError("invalid HOME for --user-mode")
 home_st = os.lstat(home_raw)
 if stat.S_ISLNK(home_st.st_mode) or not stat.S_ISDIR(home_st.st_mode):

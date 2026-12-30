@@ -1007,6 +1007,31 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertNotEqual(bad_ak_res.returncode, 0)
         self.assertEqual(list(bad_home.iterdir()), [])
 
+        # C0/DEL control chars (TAB, DEL) in HOME and trailing LF in MEDCARE_GPU_DEST MUST fail non-zero with zero writes!
+        zw_guard = self.base / "zero_write_ctrl"
+        zw_guard.mkdir()
+        clean_home = self.base / "clean_ctrl_home"
+        clean_home.mkdir()
+        full_user_flow = (
+            'set -euo pipefail; source "$1"; resolve_gpu_setup_paths --user-mode; '
+            'create_gpu_runtime_dirs --user-mode; install_authorized_key 198.51.100.10 "$2" --user-mode'
+        )
+        for bad_ctrl_env in (
+            dict(os.environ, HOME=str(zw_guard / "home\ttab")),
+            dict(os.environ, HOME=str(zw_guard / "home\x7fdel")),
+            dict(os.environ, HOME=str(clean_home), MEDCARE_GPU_DEST=f"{zw_guard / 'dest_lf'}\n"),
+            dict(os.environ, HOME=f"{clean_home}\n", MEDCARE_GPU_DEST=str(zw_guard / "clean_dest")),
+        ):
+            if "MEDCARE_GPU_DEST" not in bad_ctrl_env:
+                bad_ctrl_env.pop("MEDCARE_GPU_DEST", None)
+            ctrl_res = subprocess.run(
+                ["bash", "-c", full_user_flow, "--", str(setup_path), f"{wk_key}.pub"],
+                env=bad_ctrl_env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(ctrl_res.returncode, 0)
+            self.assertEqual(list(zw_guard.iterdir()), [])
+            self.assertEqual(list(clean_home.iterdir()), [])
+
         user_home = self.base / "spark's \\ dev } home "
         (user_home / ".ssh").mkdir(parents=True, mode=0o755)
         orig_ak = "# existing fleet key\n" + Path(f"{dev_key}.pub").read_text(encoding="utf-8")
