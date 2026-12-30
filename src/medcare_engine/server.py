@@ -47,16 +47,26 @@ def build_mcp_server() -> FastMCP:
         return [json.dumps(info), Image(data=data, format="png")]
 
     def snapshot():
-        from . import profiles as prof_mod
+        from . import profiles as prof_mod, ward
         expected_prof = _configured_server_profile()
         source = os.getenv("MEDCARE_RECORDS")
+        pdir_env = os.getenv("MEDCARE_PATIENT_DIR", "").strip()
         if source:
             src_p = Path(source)
             if src_p.is_symlink():
                 raise ValueError(f"symlink forbidden for MEDCARE_RECORDS: {source}")
+            if pdir_env:
+                repo_root = sync.patient_root(pdir_env)
+                commit, files, eff_prof, _, _, _ = ward._load_case_context(
+                    repo_root, records_json=str(src_p), profile=expected_prof
+                )
+                if eff_prof != expected_prof:
+                    raise ValueError(f"snapshot profile {eff_prof!r} != configured server profile {expected_prof!r}")
+                return commit, files
             with open(src_p, encoding="utf8") as f:
                 data = json.load(f)
-            prof_mod.verify_snapshot_profile(data, expected_prof, str(src_p))
+            inst_dest = os.getenv("MEDCARE_INSTALL_DEST", "").strip() or None
+            prof_mod.verify_vm_snapshot_provenance(data, inst_dest, expected_prof, str(src_p))
             return data["commit"], data["files"]
         repo_root = sync.patient_root()
         raw_env = os.getenv("MEDCARE_PROFILE") or None

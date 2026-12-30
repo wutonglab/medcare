@@ -7,8 +7,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PATIENT_DIR="${1:-${MEDCARE_PATIENT_DIR:-}}"
 EXPECTED_REPO="${2:-${MEDCARE_EXPECTED_REMOTE:-}}"
 DEST_DIR="${MEDCARE_INSTALL_DEST:-/opt/medcare}"
-INST_NAME="$(basename "$DEST_DIR")"
-CFG_FILE="${MEDCARE_VM_CONFIG:-/etc/$INST_NAME.json}"
 [[ -n "$PATIENT_DIR" && -n "$EXPECTED_REPO" ]] || { echo "usage: MEDCARE_PATIENT_DIR=/path/to/patient MEDCARE_EXPECTED_REMOTE=owner/repo bash scripts/refresh.sh"; exit 2; }
 if [[ -n "${MEDCARE_PROFILE:-}" ]]; then
   [[ "$MEDCARE_PROFILE" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || { echo "invalid MEDCARE_PROFILE slug: $MEDCARE_PROFILE" >&2; exit 2; }
@@ -17,14 +15,15 @@ PY="${MEDCARE_PYTHON:-$ROOT/.venv/bin/python}"
 [[ -x "$PY" ]] || PY="python3"
 REQ_PROFILE="$(PYTHONPATH="$ROOT/src" "$PY" -B -c '
 import sys
-from medcare_engine.profiles import effective_selector, read_vm_config_profile
-env_p = effective_selector(None, use_env=True)
-cfg_p = read_vm_config_profile(sys.argv[1])
+from medcare_engine import profiles, site_config
+env_p = profiles.effective_selector(None, use_env=True)
+cfg_path = site_config.resolve_vm_config_path(sys.argv[1])
+cfg_p = profiles.read_vm_config_profile(cfg_path)
 if env_p is not None and cfg_p is not None and env_p != cfg_p:
     sys.stderr.write(f"MEDCARE_PROFILE ({env_p}) disagrees with VM config profile ({cfg_p})\n")
     sys.exit(2)
 print(env_p or cfg_p or "")
-' "$CFG_FILE")"
+' "$DEST_DIR")"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.cli sync "$PATIENT_DIR" pull --repo "$EXPECTED_REPO" >/dev/null
@@ -40,16 +39,30 @@ from pathlib import Path
 from medcare_engine import profiles, sync
 pub = json.loads(sys.argv[1])
 repo_root = sync.patient_root(sys.argv[2])
+snap_data = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+dest_dir = Path(sys.argv[4])
 mf = profiles.load_manifest_from_git_tree(repo_root, pub["commit"], reject_untracked_disk_manifest=True)
 eff = pub.get("profile")
+prev_profs = {}
+old_rt = profiles._load_vm_routing_file(dest_dir)
+if old_rt and old_rt.get("mode") == "profile" and isinstance(old_rt.get("profiles"), dict):
+    prev_profs = dict(old_rt["profiles"])
+if eff:
+    prev_profs[eff] = {
+        "commit": snap_data["commit"],
+        "profile_root": snap_data.get("profile_root"),
+        "workspace_id": snap_data.get("workspace_id"),
+    }
 rt = {
     "schema": profiles.VM_ROUTING_SCHEMA,
     "mode": "profile" if eff else "legacy",
     "default_profile": mf["default_profile"] if eff else None,
 }
-Path(sys.argv[3]).write_text(json.dumps(rt) + "\n", encoding="utf-8")
+if eff:
+    rt["profiles"] = prev_profs
+Path(sys.argv[5]).write_text(json.dumps(rt) + "\n", encoding="utf-8")
 print(eff or "")
-' "$PUB_JSON" "$PATIENT_DIR" "$tmp/active_profile.json")"
+' "$PUB_JSON" "$PATIENT_DIR" "$tmp/records.json" "$DEST_DIR" "$tmp/active_profile.json")"
 sudo install -d -o root -g mcview -m 0750 "$DEST_DIR"
 if [[ -n "$EFF_PROFILE" ]]; then
   [[ "$EFF_PROFILE" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || { echo "invalid effective profile slug: $EFF_PROFILE" >&2; exit 2; }

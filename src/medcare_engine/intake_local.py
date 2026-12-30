@@ -353,10 +353,19 @@ function exportCsv() {{
     return dict(verification_html=str(out), total_ocr_rows=len(row_boxes), prefilled_candidates=cand_count, flagged_for_attention=flagged_count)
 
 
-def extract_inbox(patient_dir: Path) -> dict:
-    pdir = Path(patient_dir).resolve(strict=True)
-    inbox = pdir / "inbox"
-    drafts = pdir / "state" / "drafts"
+def extract_inbox(patient_dir: Path, state_dir: Path | None = None) -> dict:
+    from . import profiles as prof_mod, sync
+    pdir = sync.patient_root(patient_dir)
+    inbox = prof_mod.assert_no_symlinks_in_relpath(pdir, "inbox")
+    if state_dir is not None:
+        st_in = Path(state_dir)
+        if st_in.is_symlink():
+            raise ValueError(f"symlink forbidden for state_dir: {st_in}")
+        st_root = st_in.resolve()
+    else:
+        st_root = prof_mod.assert_no_symlinks_in_relpath(pdir, "state")
+    st_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    drafts = prof_mod.assert_no_symlinks_in_relpath(st_root, "drafts")
     drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(drafts.parent, 0o700)
     os.chmod(drafts, 0o700)

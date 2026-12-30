@@ -1,5 +1,5 @@
 """Backward-compatible multi-profile manifest (`medcare-profiles.v1`) and deterministic identity triage router."""
-import datetime, hashlib, json, math, os, re, tempfile
+import datetime, hashlib, json, math, os, re, stat, tempfile
 from pathlib import Path
 from . import sync
 from .viewer import ENGINE_ROOT
@@ -236,20 +236,64 @@ def verify_snapshot_profile(
 
 
 def read_vm_config_profile(vm_config: str | Path | None) -> str | None:
-    if not vm_config:
+    from . import site_config
+    cfg = site_config.load_vm_config(vm_config)
+    if not cfg:
         return None
-    p = Path(vm_config)
-    if p.is_symlink():
-        raise ValueError(f"symlink forbidden for VM config: {p}")
-    if not p.is_file() or not os.access(p, os.R_OK):
-        return None
-    cfg = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(cfg, dict):
-        raise ValueError(f"malformed VM config: {p}")
     raw = cfg.get("profile")
     if raw is None or raw == "":
         return None
     return validate_slug(str(raw))
+
+
+def _load_vm_routing_file(dest: Path) -> dict | None:
+    rt_file = dest / VM_ROUTING_FILENAME
+    try:
+        st = rt_file.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"symlink forbidden: {rt_file}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"VM routing file must be a regular file: {rt_file}")
+    rt = json.loads(rt_file.read_bytes().decode("utf-8"))
+    if not isinstance(rt, dict) or rt.get("schema") != VM_ROUTING_SCHEMA or rt.get("mode") not in ("legacy", "profile"):
+        raise ValueError(f"malformed {rt_file}")
+    return rt
+
+
+def verify_vm_snapshot_provenance(
+    data: dict,
+    install_dest: str | Path | None,
+    expected_profile: str | None,
+    source_desc: str = "records.json",
+) -> dict:
+    exp_root = None
+    exp_ws = None
+    exp_commit = None
+    if install_dest:
+        dp = Path(install_dest)
+        if dp.is_symlink():
+            raise ValueError(f"symlink forbidden for install_dest: {dp}")
+        rt = _load_vm_routing_file(dp.resolve(strict=False))
+        if rt is not None and expected_profile is not None:
+            pmeta = (rt.get("profiles") or {}).get(expected_profile)
+            if isinstance(pmeta, dict):
+                exp_root = pmeta.get("profile_root")
+                exp_ws = pmeta.get("workspace_id")
+                exp_commit = pmeta.get("commit")
+    verify_snapshot_profile(
+        data,
+        expected_profile,
+        source_desc,
+        expected_profile_root=exp_root,
+        expected_workspace_id=exp_ws,
+    )
+    if expected_profile is not None and ("workspace_id" not in data or "profile_root" not in data):
+        raise ValueError(f"snapshot {source_desc} missing profile_root/workspace_id provenance")
+    if exp_commit and data.get("commit") != exp_commit:
+        raise ValueError(f"snapshot {source_desc} commit mismatch against active_profile.json")
+    return data
 
 
 def resolve_vm_runtime(
@@ -261,12 +305,14 @@ def resolve_vm_runtime(
     state_dir: str | Path | None = None,
     use_env: bool = True,
 ) -> tuple[str | None, Path | None, Path]:
+    from . import site_config
     env_prof = effective_selector(explicit_profile, use_env=use_env)
     if vm_config_dict is not None:
         raw_c = vm_config_dict.get("profile")
         cfg_prof = validate_slug(str(raw_c)) if (raw_c is not None and raw_c != "") else None
     else:
-        cfg_prof = read_vm_config_profile(vm_config)
+        cfg_path = site_config.resolve_vm_config_path(install_dest, vm_config)
+        cfg_prof = read_vm_config_profile(cfg_path)
     if env_prof is not None and cfg_prof is not None and env_prof != cfg_prof:
         raise ValueError(f"profile selector {env_prof!r} disagrees with VM config profile {cfg_prof!r}")
 
@@ -278,17 +324,8 @@ def resolve_vm_runtime(
         if dp.is_symlink():
             raise ValueError(f"symlink forbidden for install_dest: {dp}")
         dest = dp.resolve(strict=False)
-        rt_file = dest / VM_ROUTING_FILENAME
-        if rt_file.is_symlink():
-            raise ValueError(f"symlink forbidden: {rt_file}")
-        if rt_file.is_file():
-            raw_rt = rt_file.read_text(encoding="utf-8") if os.access(rt_file, os.R_OK) else None
-            if raw_rt is None:
-                from . import reconcile
-                raw_rt = reconcile._read_bytes_cli(rt_file).decode("utf-8")
-            rt = json.loads(raw_rt)
-            if not isinstance(rt, dict) or rt.get("schema") != VM_ROUTING_SCHEMA or rt.get("mode") not in ("legacy", "profile"):
-                raise ValueError(f"malformed {rt_file}")
+        rt = _load_vm_routing_file(dest)
+        if rt is not None:
             rt_mode = rt["mode"]
             if rt.get("default_profile") is not None and rt.get("default_profile") != "":
                 rt_default = validate_slug(str(rt["default_profile"]))

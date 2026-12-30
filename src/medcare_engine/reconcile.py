@@ -26,7 +26,10 @@ def _sha256_bytes(b: bytes) -> str:
 def _read_bytes_cli(path: Path) -> bytes:
     if os.access(path, os.R_OK):
         return path.read_bytes()
-    if os.access(path.parent, os.R_OK | os.X_OK) and not path.exists():
+    anc = path.parent
+    while not os.path.lexists(anc) and anc != anc.parent:
+        anc = anc.parent
+    if os.access(anc, os.R_OK | os.X_OK) and not os.path.lexists(path):
         raise FileNotFoundError(path)
     return subprocess.check_output(["sudo", "-n", "cat", str(path)], timeout=10)
 
@@ -505,6 +508,19 @@ def check4_deployment_parity(
     violations = []
     checks_done = {}
 
+    from . import profiles as prof_mod, site_config
+    cfg_dict = None
+    cfg_load_failed = False
+    has_explicit_cfg = bool(vm_config or os.environ.get("MEDCARE_VM_CONFIG", "").strip())
+    eff_vm_cfg_path = site_config.resolve_vm_config_path(install_dest, vm_config) if (install_dest or has_explicit_cfg) else None
+    if eff_vm_cfg_path is not None:
+        try:
+            cfg_dict = site_config.load_vm_config(eff_vm_cfg_path)
+            if cfg_dict is None and vm_config:
+                raise FileNotFoundError(f"VM config not found: {eff_vm_cfg_path}")
+        except Exception as exc:
+            cfg_load_failed = True
+            violations.append(f"VM config validation failed at {eff_vm_cfg_path}: {exc}")
     # 1. Check SOUL.md template tool count contract
     tpl_soul = ENGINE_ROOT / "templates/orca-bot/SOUL.md"
     n_core = len(probe.CORE_TOOLS)
@@ -556,15 +572,7 @@ def check4_deployment_parity(
             violations.append(f"installed runtime SHA-256 drift at {dest}: {mismatched}")
 
         # Verify published records.json commit, profile identity & launcher serve target == patient_dir Git HEAD
-        if patient_dir and (Path(patient_dir) / ".git").exists():
-            from . import profiles as prof_mod
-            cfg_dict = None
-            eff_vm_cfg = vm_config or (str(Path(f"/etc/{dest.name}.json")) if Path(f"/etc/{dest.name}.json").exists() else None)
-            if eff_vm_cfg:
-                try:
-                    cfg_dict = json.loads(_read_bytes_cli(Path(eff_vm_cfg)).decode("utf-8"))
-                except Exception as exc:
-                    violations.append(f"unable to read VM config {eff_vm_cfg}: {exc}")
+        if patient_dir and (Path(patient_dir) / ".git").exists() and not cfg_load_failed:
             try:
                 repo_root = sync.patient_root(patient_dir)
                 git_head = sync.head(repo_root)
@@ -617,9 +625,9 @@ def check4_deployment_parity(
                     violations.append(f"unable to verify {rec_path} against patient Git HEAD: {exc}")
 
     # 3. Remote GPU Worker SHA-256 parity (when vm_config has gpu ssh enabled)
-    if vm_config:
+    if cfg_dict and "gpu" in (cfg_dict.get("plugins") or []):
         try:
-            cfg = json.loads(_read_bytes_cli(Path(vm_config)).decode("utf-8"))
+            cfg = cfg_dict
             if "gpu" in (cfg.get("plugins") or []):
                 import sys
                 gpu_dir = str(ENGINE_ROOT / "plugins/gpu")

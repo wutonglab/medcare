@@ -1,8 +1,8 @@
 """Storage VM gate and dedicated local operator actions. No model-accessible shell."""
-import argparse, json, os, re, subprocess, tempfile
+import argparse, json, os, re, stat, subprocess, tempfile
 from math import ceil
 from pathlib import Path
-from . import profiles, sync, viewer
+from . import profiles, site_config, sync, viewer
 
 MOUNT = Path(os.environ.get("MEDCARE_MOUNT", "/mnt/medcare"))
 RAW = MOUNT / "raw"
@@ -10,8 +10,7 @@ CONFIG = Path(os.environ.get("MEDCARE_VM_CONFIG") or "/etc/medcare.json")
 
 
 def _config_path() -> Path:
-    env_cfg = os.environ.get("MEDCARE_VM_CONFIG")
-    return Path(env_cfg) if env_cfg else CONFIG
+    return site_config.resolve_vm_config_path()
 
 
 def inspect_mount(source, entry, mount_target=None):
@@ -34,16 +33,35 @@ def _active_vm_profile(cfg: dict) -> str | None:
 
 def storage():
     cfg_p = _config_path()
-    if cfg_p.is_symlink():
-        raise ValueError("invalid VM config symlink")
-    cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    cfg = site_config.load_vm_config(cfg_p)
+    if cfg is None:
+        raise FileNotFoundError(f"VM config not found: {cfg_p}")
     prof = _active_vm_profile(cfg)
     mount = Path(cfg.get("mount", os.environ.get("MEDCARE_MOUNT", str(MOUNT))))
+    prof_marker = mount / "PROFILE"
+    try:
+        pm_st = prof_marker.lstat()
+    except FileNotFoundError:
+        pm_st = None
+    if pm_st is not None:
+        if stat.S_ISLNK(pm_st.st_mode) or not stat.S_ISREG(pm_st.st_mode) or pm_st.st_size > 64:
+            raise ValueError("invalid profile marker")
+        export_prof = profiles.validate_slug(prof_marker.read_text(encoding="utf-8").strip())
+    else:
+        export_prof = None
+
     if prof is None:
+        if export_prof is not None:
+            raise ValueError(f"storage export bound to profile {export_prof!r}, cannot use in unprofiled mode")
+        raw = mount / "raw"
+    elif export_prof is not None:
+        if export_prof != prof:
+            raise ValueError(f"storage export bound to {export_prof!r} != active profile {prof!r}")
         raw = mount / "raw"
     else:
-        prof_raw = mount / "profiles" / prof / "raw"
-        raw = (mount / "raw") if (cfg.get("profile") == prof and not prof_raw.exists()) else prof_raw
+        if (mount / "profiles").is_symlink() or (mount / "profiles" / prof).is_symlink():
+            raise ValueError("invalid raw directory")
+        raw = mount / "profiles" / prof / "raw"
     data = subprocess.check_output(["findmnt", "--json", "--mountpoint", str(mount),
         "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"], timeout=10)
     rows = json.loads(data)["filesystems"]

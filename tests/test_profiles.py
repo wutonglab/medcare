@@ -1,10 +1,12 @@
 import asyncio, contextlib, io, json, math, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
+import numpy as np
+import SimpleITK as sitk
 from pydicom import Dataset, FileMetaDataset
 from pydicom.fileset import FileSet
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
-from medcare_engine import cli, family, gateway, plotter, probe, profiles, reconcile, server, sync, viewer, ward
+from medcare_engine import cli, family, gateway, plotter, probe, profiles, reconcile, server, site_config, sync, viewer, ward
 from medcare_engine.viewer import ENGINE_ROOT
 
 
@@ -136,12 +138,54 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertIn("beta_slip", (beta_dir / "records/labs/results.csv").read_text(encoding="utf-8"))
         self.assertIn("Beta复诊", (beta_dir / "records/events.csv").read_text(encoding="utf-8"))
 
+        # Round-3 #3: import-fhir, import-dicomweb, import-nifti, and extract-inbox honor MEDCARE_PROFILE
+        fhir_p = self.base / "bundle_beta.json"
+        fhir_p.write_text(json.dumps({
+            "resourceType": "Bundle",
+            "entry": [{
+                "resource": {
+                    "resourceType": "MedicationStatement",
+                    "id": "m1",
+                    "status": "active",
+                    "medicationCodeableConcept": {"text": "BetaOnlyDrug"},
+                }
+            }],
+        }), encoding="utf-8")
+        nii_p = self.base / "beta_vol.nii.gz"
+        sitk.WriteImage(sitk.GetImageFromArray(np.zeros((2, 8, 8), dtype=np.int16)), str(nii_p))
+        dcm_one = next((repo / "raw/AlphaStudy").glob("*.dcm")).read_bytes()
+        wado_p = self.base / "beta_wado.bin"
+        wado_p.write_bytes(b"--b1\r\nContent-Type: application/dicom\r\n\r\n" + dcm_one + b"\r\n--b1--\r\n")
+        (beta_dir / "inbox/note.txt").write_text("总胆红素    88.0↑    μmol/L 3.4-20.5\n", encoding="utf-8")
+        with patch.dict(os.environ, {"MEDCARE_PROFILE": "case-beta"}):
+            fh_res = self._run_cli(["import-fhir", str(repo), str(fhir_p)])
+            self.assertEqual(fh_res["profile"], "case-beta")
+            dw_res = self._run_cli([
+                "import-dicomweb", str(repo), str(wado_p),
+                "--content-type", 'multipart/related; type="application/dicom"; boundary=b1',
+                "--study-name", "WadoBeta",
+            ])
+            self.assertEqual(dw_res["profile"], "case-beta")
+            ni_res = self._run_cli(["import-nifti", str(repo), str(nii_p), "--study-name", "NiiBeta"])
+            self.assertEqual(ni_res["profile"], "case-beta")
+            inb_res = self._run_cli(["extract-inbox", str(repo)])
+            self.assertEqual(inb_res["profile"], "case-beta")
+            self.assertEqual(inb_res["processed"], 1)
+        self.assertNotIn("BetaOnlyDrug", (repo / "records/medications.csv").read_text(encoding="utf-8"))
+        self.assertIn("BetaOnlyDrug", (beta_dir / "records/medications.csv").read_text(encoding="utf-8"))
+        self.assertFalse((repo / "raw/WadoBeta").exists())
+        self.assertFalse((repo / "raw/NiiBeta").exists())
+        self.assertTrue((beta_dir / "raw/WadoBeta/wado_00001.dcm").is_file())
+        self.assertTrue((beta_dir / "raw/NiiBeta/slice_0001.dcm").is_file())
+        shutil.rmtree(beta_dir / "raw/WadoBeta")
+        shutil.rmtree(beta_dir / "raw/NiiBeta")
+
         prep_beta = self._run_cli(["prepare", str(repo), "--profile", "case-beta", "--allow-folder-dicom"])
         self.assertFalse(prep_beta["imaging"]["indexed"])
 
         git_sha = _git_init_and_commit(repo, "commit alpha and beta")
 
-        # Round-2 #2a: Snapshot from a DIFFERENT workspace with the SAME slug ("case-beta") MUST be rejected
+        # Round-2 #2a & Round-3 #2: Snapshot from a DIFFERENT workspace with SAME slug rejected by ward AND MCP server
         foreign_ws = self.base / "foreign_repo"
         profiles.init_profile(foreign_ws, "case-beta", name="ForeignBeta", sex="F", birth_year=1958, set_default=True)
         _git_init_and_commit(foreign_ws, "foreign init")
@@ -149,6 +193,17 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         sync.publish_snapshot(foreign_ws, foreign_snap, profile="case-beta")
         with self.assertRaises(ValueError):
             ward._load_case_files(repo, records_json=str(foreign_snap), profile="case-beta")
+        mcp_srv = server.build_mcp_server()
+        mcp_pf = mcp_srv._tool_manager._tools["patient_files"].fn
+        with patch.dict(os.environ, {
+            "MEDCARE_PATIENT_DIR": str(repo),
+            "MEDCARE_PROFILE": "case-beta",
+            "MEDCARE_RECORDS": str(foreign_snap),
+        }, clear=False):
+            os.environ.pop("MEDCARE_INSTALL_DEST", None)
+            os.environ.pop("MEDCARE_VM_CONFIG", None)
+            with self.assertRaises(ValueError):
+                mcp_pf()
 
         # Round-2 #2b: Alpha MDT deck stamped from the SAME Git commit MUST FAIL Beta check6 & render-reports
         alpha_deck_dir = self.base / "alpha_deck_only"
@@ -277,17 +332,62 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertEqual(prb_vm["commit"], sha_beta)
 
         # Removing active_profile.json makes check4 & serve fail closed instead of serving stale legacy Alpha!
+        saved_rt = (dest_dir / "active_profile.json").read_bytes()
         (dest_dir / "active_profile.json").unlink()
         c4_fail = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir, vm_config=vm_cfg)
         self.assertEqual(c4_fail["verdict"], "FAIL")
+        (dest_dir / "active_profile.json").write_bytes(saved_rt)
 
-        # Round-2 #4: Approved legacy Alpha VM catalog in shared state MUST be rejected when Beta profile is active
+        # Round-3 #1a: check4 without --vm-config MUST honor MEDCARE_VM_CONFIG and fail closed on profile mismatch
+        profiles.init_profile(repo, "case-alpha", name="CaseAlpha", root=".")
+        _git_init_and_commit(repo, "register alpha alongside beta")
+        subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ref_run2 = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env=env_ref, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(ref_run2.returncode, 0)
+        cfg_alpha_vm = self.base / "medcare_alpha_vm.json"
+        cfg_alpha_vm.write_text(json.dumps({"source": "storage:/exp", "mount": str(mnt_dir), "profile": "case-alpha"}), encoding="utf-8")
+        with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(cfg_alpha_vm)}, clear=False):
+            os.environ.pop("MEDCARE_PROFILE", None)
+            c4_env_mismatch = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir)
+            self.assertEqual(c4_env_mismatch["verdict"], "FAIL")
+
+        # Round-3 #1b: Unreadable VM config MUST fail closed across load_vm_config, refresh.sh, serve.sh, and check4
+        unreadable_cfg = self.base / "medcare_unreadable.json"
+        unreadable_cfg.write_text(json.dumps({"source": "storage:/exp", "mount": str(mnt_dir), "profile": "case-alpha"}), encoding="utf-8")
+        unreadable_cfg.chmod(0o000)
+        try:
+            with self.assertRaises(PermissionError):
+                site_config.load_vm_config(unreadable_cfg)
+            bad_ref = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env={**env_ref, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad_ref.returncode, 0)
+            bad_srv = subprocess.run(
+                [str(serve_bin)],
+                env={"MEDCARE_INSTALL_DEST": str(dest_dir), "MEDCARE_PYTHON": sys.executable, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad_srv.returncode, 0)
+            with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(unreadable_cfg)}, clear=False):
+                c4_unread = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir)
+                self.assertEqual(c4_unread["verdict"], "FAIL")
+        finally:
+            unreadable_cfg.chmod(0o600)
+
+        # Round-2 #4 & Round-3 #4: VM imaging catalog isolation + zero fallback to unscoped legacy raw dir
         shared_st = self.base / "shared_img_state"
         shared_st.mkdir(mode=0o700)
         fake_findmnt = json.dumps({"filesystems": [{
             "target": str(mnt_dir), "source": "storage:/exp", "fstype": "nfs4",
             "options": "ro,nosuid,nodev,noexec,vers=4.1",
         }]}).encode("utf-8")
+        vm_cfg_gamma = self.base / "medcare_gamma.json"
+        vm_cfg_gamma.write_text(json.dumps({"source": "storage:/exp", "mount": str(mnt_dir), "profile": "case-gamma"}), encoding="utf-8")
         with patch.dict(os.environ, {"MEDCARE_HOME": str(shared_st), "MEDCARE_VM_CONFIG": str(vm_cfg)}, clear=False):
             os.environ.pop("MEDCARE_PROFILE", None)
             os.environ.pop("MEDCARE_INSTALL_DEST", None)
@@ -295,11 +395,24 @@ class MultiProfileAndTriageTests(unittest.TestCase):
                 aud_a = gateway.audit()
                 gateway.approve(aud_a["token"])
                 self.assertEqual(viewer.catalog()["total"], 1)
-                # Now switch to Beta with the SAME shared state override -> MUST fail closed!
+                # Switch to Beta with SAME shared state override -> MUST fail closed!
                 os.environ["MEDCARE_PROFILE"] = "case-beta"
                 with self.assertRaises(ValueError):
                     viewer.catalog()
+                # Round-3 #4: Explicit profile in VM config with missing profiles/case-gamma/raw MUST NOT fall back to unscoped mnt_dir/raw!
+                os.environ.pop("MEDCARE_PROFILE", None)
+                os.environ["MEDCARE_VM_CONFIG"] = str(vm_cfg_gamma)
+                with self.assertRaises(ValueError):
+                    gateway.storage()
+                # Dedicated per-patient export bound via mnt_dir/PROFILE marker succeeds ONLY for matching profile
+                (mnt_dir / "PROFILE").write_text("case-gamma\n", encoding="utf-8")
+                self.assertEqual(gateway.storage()["profile"], "case-gamma")
+                os.environ["MEDCARE_VM_CONFIG"] = str(vm_cfg)
+                with self.assertRaises(ValueError):
+                    gateway.storage()
+                (mnt_dir / "PROFILE").unlink()
                 # Provision isolated mount/profiles/case-beta/raw -> Beta audit/approve succeeds cleanly
+                os.environ["MEDCARE_PROFILE"] = "case-beta"
                 _write_ct_study(mnt_dir / "profiles/case-beta/raw/CD01", pid="BETA_VM", pname="Beta^VM", as_fileset=True)
                 aud_b = gateway.audit()
                 gateway.approve(aud_b["token"])

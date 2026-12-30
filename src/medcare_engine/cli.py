@@ -213,9 +213,11 @@ def cmd_up(args):
     if args.agent == "orca":
         orca_dir = args.agent_dir or str(pdir / "orca-bot")
     init_res = cmd_init(argparse.Namespace(patient_dir=str(pdir), orca_bot_dir=orca_dir, server_name=args.server_name))
+    eff_prof, prof_dir = profiles.resolve_profile(pdir, getattr(args, "profile", None))
+    st_dir = profiles.default_state_dir(pdir, eff_prof, prof_dir)
 
     # Auto-group loose top-level .dcm files dropped directly in raw/ into raw/imported_study/
-    raw_dir = pdir / "raw"
+    raw_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "raw")
     loose_dcms = [f for f in raw_dir.iterdir() if f.is_file() and f.suffix.lower() in (".dcm", ".dicom")] if raw_dir.is_dir() else []
     if loose_dcms:
         imp_sub = raw_dir / "imported_study"
@@ -223,25 +225,30 @@ def cmd_up(args):
         for lf in loose_dcms:
             shutil.move(str(lf), str(imp_sub / lf.name))
 
-    inbox_dir = pdir / "inbox"
+    inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox")
     inbox_res = {"processed": 0, "items": []}
     if inbox_dir.is_dir() and any(f.is_file() and not f.name.startswith(".") for f in inbox_dir.iterdir()):
-        inbox_res = intake_local.extract_inbox(pdir)
+        inbox_res = intake_local.extract_inbox(prof_dir, state_dir=st_dir)
 
     subdirs = [x for x in raw_dir.iterdir() if x.is_dir() and not x.name.startswith(".")] if raw_dir.is_dir() else []
     need_folder_mode = any(not (sd / "DICOMDIR").is_file() for sd in subdirs)
 
     prep_res = cmd_prepare(argparse.Namespace(
         patient_dir=str(pdir), dicom_dir="", state_dir="", records_out="",
-        allow_folder_dicom=need_folder_mode, strict_git=False, repo="",
+        allow_folder_dicom=need_folder_mode, strict_git=False, repo="", profile=eff_prof,
     ))
 
     agent_target = Path(args.agent_dir).resolve() if args.agent_dir else pdir
     mcp_written = None
     if args.agent == "orca":
-        mcp_written = str(Path(orca_dir).resolve() / ".devin/mcp_config.local.json")
+        mcp_dst = Path(orca_dir).resolve() / ".devin/mcp_config.local.json"
+        if eff_prof is not None:
+            cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name, profile=eff_prof)
+            mcp_dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            os.chmod(mcp_dst, 0o600)
+        mcp_written = str(mcp_dst)
     elif args.agent in ("devin", "claude", "cursor", "codex"):
-        cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name)
+        cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name, profile=eff_prof)
         if args.agent == "devin":
             dst = agent_target / ".devin/mcp_config.local.json"
             dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -262,7 +269,8 @@ def cmd_up(args):
         mcp_written = str(dst)
 
     probe_res = cmd_probe(argparse.Namespace(
-        patient_dir=str(pdir), server_name=args.server_name, expected_commit=prep_res["records"]["commit"],
+        patient_dir=str(pdir), server_name=args.server_name,
+        expected_commit=prep_res["records"]["commit"], profile=eff_prof,
     ))
     return {
         "status": "READY",
@@ -326,6 +334,7 @@ def main(argv=None):
     s_up.add_argument("--agent", choices=["orca", "devin", "claude", "cursor", "codex", "none"], default="devin")
     s_up.add_argument("--agent-dir", default="", help="Optional Agent workspace directory to write MCP config into")
     s_up.add_argument("--server-name", default="medcare")
+    s_up.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_init = sub.add_parser("init", help="Scaffold a new patient directory (and optional Orca/Devin bot config)")
     s_init.add_argument("patient_dir")
@@ -334,6 +343,7 @@ def main(argv=None):
 
     s_inb = sub.add_parser("extract-inbox", help="Offline extract PDF/image/text files in <patient_dir>/inbox into state/drafts")
     s_inb.add_argument("patient_dir")
+    s_inb.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_prep = sub.add_parser("prepare", help="Validate & publish records.json and audit/index raw DICOM studies")
     s_prep.add_argument("patient_dir")
@@ -367,6 +377,7 @@ def main(argv=None):
     plg_sub = s_plg.add_subparsers(dest="plugin_action", required=True)
     p_ls = plg_sub.add_parser("list", help="List available plugins and workspace activation state")
     p_ls.add_argument("patient_dir", nargs="?", default="")
+    p_ls.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     p_en = plg_sub.add_parser("enable", help="Enable an optional plugin (such as 'gpu') for a patient workspace")
     p_en.add_argument("patient_dir")
     p_en.add_argument("name")
@@ -374,9 +385,11 @@ def main(argv=None):
     p_en.add_argument("--gpu-key", default="", help="Optional dedicated SSH private key path for GPU worker")
     p_en.add_argument("--gpu-known-hosts", default="", help="Optional known_hosts file path for GPU worker")
     p_en.add_argument("--gpu-port", default="", help="Optional SSH port for GPU worker")
+    p_en.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     p_dis = plg_sub.add_parser("disable", help="Disable a plugin and return workspace to pure VM-Core mode")
     p_dis.add_argument("patient_dir")
     p_dis.add_argument("name")
+    p_dis.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_prof = sub.add_parser("profile", help="Manage backward-compatible multi-profile manifest (profiles.json)")
     prof_sub = s_prof.add_subparsers(dest="profile_action", required=True)
@@ -431,21 +444,26 @@ def main(argv=None):
     s_fhir.add_argument("patient_dir")
     s_fhir.add_argument("bundle_path")
     s_fhir.add_argument("--source-label", default="fhir-r4")
+    s_fhir.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_dweb = sub.add_parser("import-dicomweb", help="Unpack a DICOMweb WADO-RS multipart/related binary stream into <patient_dir>/raw/<study>")
     s_dweb.add_argument("patient_dir")
     s_dweb.add_argument("payload_path")
     s_dweb.add_argument("--content-type", required=True)
     s_dweb.add_argument("--study-name", default="WADO_Study")
+    s_dweb.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_nii = sub.add_parser("import-nifti", help="Convert an external 3D .nii/.nii.gz scientific volume into Part-10 DICOM slices")
     s_nii.add_argument("patient_dir")
     s_nii.add_argument("nifti_path")
     s_nii.add_argument("--study-name", default="imported_nifti")
     s_nii.add_argument("--modality", default="CT")
+    s_nii.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_seg = sub.add_parser("export-dicom-seg", help="Export cached 3D masks as a standard multi-frame binary DICOM-SEG (.dcm) file")
-    s_seg.add_argument("--state-dir", required=True)
+    s_seg.add_argument("--state-dir", default="", help="Explicit state directory (or pass --patient-dir [--profile])")
+    s_seg.add_argument("--patient-dir", default="", help="Optional patient workspace directory to resolve profile state")
+    s_seg.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     s_seg.add_argument("--token", required=True)
     s_seg.add_argument("--series", required=True)
     s_seg.add_argument("--structures", required=True, help="Comma-separated mask names")
@@ -564,7 +582,12 @@ def main(argv=None):
     elif args.cmd == "init":
         res = cmd_init(args)
     elif args.cmd == "extract-inbox":
-        res = intake_local.extract_inbox(Path(args.patient_dir))
+        repo_dir = sync.patient_root(args.patient_dir)
+        eff_prof, pdir = profiles.resolve_profile(repo_dir, getattr(args, "profile", None))
+        st_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
+        res = intake_local.extract_inbox(pdir, state_dir=st_dir)
+        if eff_prof is not None:
+            res["profile"] = eff_prof
     elif args.cmd == "prepare":
         res = cmd_prepare(args)
     elif args.cmd == "mcp-config":
@@ -576,7 +599,9 @@ def main(argv=None):
         if args.plugin_action == "list":
             active = []
             if args.patient_dir:
-                pf = Path(args.patient_dir).resolve() / "state/plugins.json"
+                repo_dir = sync.patient_root(args.patient_dir)
+                eff_prof, pdir = profiles.resolve_profile(repo_dir, getattr(args, "profile", None))
+                pf = profiles.default_state_dir(repo_dir, eff_prof, pdir) / "plugins.json"
                 if pf.is_file():
                     active = json.loads(pf.read_text(encoding="utf-8")).get("enabled", [])
             res = {
@@ -586,15 +611,19 @@ def main(argv=None):
                 ],
             }
         elif args.plugin_action == "enable":
-            pdir = Path(args.patient_dir).resolve(strict=True)
+            repo_dir = sync.patient_root(args.patient_dir)
+            eff_prof, pdir = profiles.resolve_profile(repo_dir, getattr(args, "profile", None))
+            st_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
             pcfg = {}
             if args.name == "gpu":
                 pcfg = {"ssh": args.gpu_ssh, "ssh_key": args.gpu_key, "known_hosts": args.gpu_known_hosts, "ssh_port": args.gpu_port}
-            st = plugin_loader.set_workspace_plugin(pdir / "state", args.name, True, pcfg)
+            st = plugin_loader.set_workspace_plugin(st_dir, args.name, True, pcfg)
             res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"], "plugin_tools_added": avail[args.name].get("tools", [])}
         else:
-            pdir = Path(args.patient_dir).resolve(strict=True)
-            st = plugin_loader.set_workspace_plugin(pdir / "state", args.name, False)
+            repo_dir = sync.patient_root(args.patient_dir)
+            eff_prof, pdir = profiles.resolve_profile(repo_dir, getattr(args, "profile", None))
+            st_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
+            st = plugin_loader.set_workspace_plugin(st_dir, args.name, False)
             res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"]}
     elif args.cmd == "profile":
         if args.profile_action == "list":
@@ -651,19 +680,43 @@ def main(argv=None):
             res = {"commit": sync.push(args.patient_dir, args.rest[0], expected_repo=args.repo)}
     elif args.cmd == "import-fhir":
         from . import interop
-        res = interop.import_fhir_bundle(args.patient_dir, args.bundle_path, source_label=args.source_label)
+        res = interop.import_fhir_bundle(
+            args.patient_dir, args.bundle_path,
+            source_label=args.source_label, profile=getattr(args, "profile", None),
+        )
     elif args.cmd == "import-dicomweb":
         from . import interop
-        pdir = Path(args.patient_dir).resolve(strict=True)
+        repo_dir = sync.patient_root(args.patient_dir)
+        eff_prof, pdir = profiles.resolve_profile(repo_dir, getattr(args, "profile", None))
+        safe_study = interop._safe_study_name(args.study_name)
+        study_dest = profiles.assert_no_symlinks_in_relpath(pdir, Path("raw") / safe_study)
         raw_b = Path(args.payload_path).read_bytes()
-        res = interop.unpack_dicomweb_multipart(raw_b, args.content_type, pdir / "raw" / args.study_name)
+        res = interop.unpack_dicomweb_multipart(raw_b, args.content_type, study_dest)
+        if eff_prof is not None:
+            res["profile"] = eff_prof
     elif args.cmd == "import-nifti":
         from . import interop
-        res = interop.import_nifti_volume(args.patient_dir, args.nifti_path, study_name=args.study_name, modality=args.modality)
+        res = interop.import_nifti_volume(
+            args.patient_dir, args.nifti_path,
+            study_name=args.study_name, modality=args.modality,
+            profile=getattr(args, "profile", None),
+        )
     elif args.cmd == "export-dicom-seg":
         from . import dicom_seg
+        eff_prof = profiles.effective_selector(getattr(args, "profile", None))
+        if args.patient_dir:
+            repo_dir = sync.patient_root(args.patient_dir)
+            eff_prof, pdir = profiles.resolve_profile(repo_dir, eff_prof)
+            st_target = Path(args.state_dir).resolve() if args.state_dir else profiles.default_state_dir(repo_dir, eff_prof, pdir)
+        elif args.state_dir:
+            st_target = Path(args.state_dir).resolve()
+        else:
+            raise ValueError("--state-dir or --patient-dir required for export-dicom-seg")
         old_h = os.environ.get("MEDCARE_HOME")
-        os.environ["MEDCARE_HOME"] = str(Path(args.state_dir).resolve())
+        old_p = os.environ.get("MEDCARE_PROFILE")
+        os.environ["MEDCARE_HOME"] = str(st_target)
+        if eff_prof is not None:
+            os.environ["MEDCARE_PROFILE"] = eff_prof
         try:
             structs = [x.strip() for x in args.structures.split(",") if x.strip()]
             res = dicom_seg.export_dicom_seg(args.token, args.series, structs, out_dcm_path=args.out)
@@ -672,6 +725,10 @@ def main(argv=None):
                 os.environ.pop("MEDCARE_HOME", None)
             else:
                 os.environ["MEDCARE_HOME"] = old_h
+            if old_p is None:
+                os.environ.pop("MEDCARE_PROFILE", None)
+            else:
+                os.environ["MEDCARE_PROFILE"] = old_p
     elif args.cmd == "family-pack":
         from . import family, ward
         commit, files, eff_prof, rel_root, ws_id, _ = ward._load_case_context(

@@ -1,7 +1,44 @@
 """Generate MCP configurations for local single-machine mode or restricted-SSH VM mode."""
-import ipaddress, json, os, re, subprocess, sys
+import ipaddress, json, os, re, stat, subprocess, sys
 from pathlib import Path
 from .viewer import ENGINE_ROOT
+
+
+def resolve_vm_config_path(
+    install_dest: str | Path | None = None,
+    vm_config: str | Path | None = None,
+) -> Path:
+    if vm_config is not None and str(vm_config).strip() != "":
+        return Path(vm_config)
+    env_cfg = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg)
+    dest_str = str(install_dest).strip() if install_dest else os.environ.get("MEDCARE_INSTALL_DEST", "").strip()
+    inst_name = Path(dest_str).name if dest_str else "medcare"
+    return Path(f"/etc/{inst_name}.json")
+
+
+def load_vm_config(vm_config: str | Path | None) -> dict | None:
+    if vm_config is None or str(vm_config).strip() == "":
+        return None
+    p = Path(vm_config)
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"symlink forbidden for VM config: {p}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"VM config must be a regular file: {p}")
+    raw = p.read_bytes()
+    cfg = json.loads(raw.decode("utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"malformed VM config: {p}")
+    raw_prof = cfg.get("profile")
+    if raw_prof is not None and raw_prof != "":
+        from . import profiles as prof_mod
+        prof_mod.validate_slug(str(raw_prof))
+    return cfg
 
 
 def address(host):
