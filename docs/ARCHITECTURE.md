@@ -1,191 +1,136 @@
-# MedCare 系统总体结构与隐私安全设计方案（System Architecture & Zero-PHI Design）
+# MedCare v2.0 系统总体架构、24 模型作战手册与零隐私安全设计方案（System Architecture & 24-Model Playbook）
 
-本文档系统阐述 **MedCare（单患者/科室级多模态病历治理与定量医学影像复核引擎）** 的总体工程架构，重点说明项目所使用的**硬件资源、软件底座、开源项目生态、分层组织方式与设计动机、与在线前沿大模型及 Orca Bot 的协同机制、各组件流程与依赖关系、核心业务收益以及纵深病人隐私保护体系**。
+本文档阐述 **MedCare v2.0（CPU 优先跨专科多模态病历治理、按需声明式模型包与定量三维医学影像复核 MCP 引擎）** 的工程架构，涵盖：**三层无状态拓扑、Agent 按需装包决策流、7 大模型包与 24 款开源医学 AI 模型完整作战矩阵、四档算力容量规划、纵深零隐私（Zero-PHI）与许可证硬门禁体系，以及医患双轨零层平铺（Zero-Layer）标准化报告闭环**。
 
 ---
 
-## 一、系统定位与总体拓扑概览
+## 一、v2.0 三层解耦拓扑与 Agent 按需装包闭环（CPU-First + On-Demand Packs）
 
-MedCare 并非“用提示词让通用大模型直接读图算分”的轻量脚本，而是一套遵循**「确定性计算归本地引擎、重算力分割归无状态 GPU、临床推理与双受众表达归前沿大模型、会话编排与权限隔离归 Orca Bot」**原则构建的受控医疗证据系统。
+MedCare v2.0 告别单一专科重耦合部署，遵循**「确定性计算归纯 CPU 控制面、原始影像与模型正本归只读共享存储、重算力三维分割与多模态推理归瞬时无状态 GPU 节点、跨学科推理与双受众表达归前沿大模型 + Agent」**原则构建。
 
 <p align="center">
-  <img src="assets/medcare-architecture-zh.png" alt="MedCare 四层协同拓扑与患者数据零外泄边界图" width="100%" />
+  <img src="assets/medcare-architecture-zh.png" alt="MedCare 协同拓扑与患者数据零外泄边界图" width="100%" />
 </p>
 
----
+### 1. 三层物理职责边界（Three-Tier Topology）
 
-## 二、硬件资源清单与职责边界
-
-系统采用**「低成本常驻 CPU 控制面 + 只读存储专卷 + 按需唤醒无状态 GPU 算力面」**的三节点拓扑。无 GPU 时，单台普通虚机即可独立运行全部 36 项核心能力。
-
-| 节点角色 | 典型硬件配置 | 实测日常负载水位 | 承担职责与安全属性 |
+| 架构层级 | 标准配置与运行时环境 | 实测资源水位与存储属性 | 核心职责与安全隔离边界 |
 |---|---|---|---|
-| **1. 主控与确定性计算节点（`MedCare VM`）** | 4 核 vCPU（x86_64/ARM64）+ `15 GiB` RAM + `62 GiB` SSD | 内存常驻约 `2.0 GiB`（余量 `>80%`）；磁盘占用 `<25%`；全套三维分割 `.nii.gz` 掩膜缓存仅占约 `80–120 MiB` | 运行 Orca Bot 工作区、MedCare 36 项纯 CPU 核心 MCP 工具、`SimpleITK` 弹性配准与几何测绘、生化/围术期公式引擎、报告渲染与无头浏览器排版质检。 |
-| **2. 原始影像只读存储节点（`Storage VM`）** | 独立存储虚机 / NAS 专卷（初期 `20–50 GiB` 可在线扩容） | 4 套薄层多期增强 CT/MR + 造影光盘约占 `5.2 GiB` | 存放医院原始 DICOM 光盘目录，通过 `NFSv4.1 ro,root_squash` **严格只读导出**至 `MedCare VM`，防止任何进程或误操作篡改原始医学证据。 |
-| **3. 可插拔深度学习协处理节点（`GPU Worker`，如 `NVIDIA DGX Spark`）** | NVIDIA Grace Blackwell `GB10`（ARM64 + CUDA，`121.7 GiB` 统一内存）或任意 `>=16 GiB` CUDA 节点 | 仅在新光盘三维分割或双通道单据核验那几十秒调用；推理峰值 `7–14 GiB`（余量 `>100 GiB`） | **完全无状态（Stateless）**：不挂载病历仓、不挂载 DICOM 盘；仅在 `/dev/shm` 内存盘接收匿名三维体素流完成推理并立即销毁临时目录，磁盘患者残留恒为 **`0` 字节**。 |
+| **第 1 层：纯 CPU 36 工具常驻控制面**<br>（`Pure-CPU Control Plane` / `MedCare VM`） | `2–4` 核 vCPU（`x86_64`/`aarch64`）+ `8–16 GiB` RAM + `30–60 GB` SSD；轻量 `requirements.txt`（**零 `torch` / 零 `CUDA`**，由 `check2` 静态门禁强制拦截） | 常驻内存约 `2.0 GiB`；控制面**零本地模型权重**；已生成的三维 `.nii.gz` 掩膜缓存在 `0700` 状态目录（每例约 `80–120 MiB`）供纯 CPU 毫秒级复用 | 运行智能体工作区与无特权 `mcview` MCP 服务端（`OpenSSH ForceCommand` 锁定唯一入口，越权附加命令返回 `exit 126`），提供 **36 项确定性临床计算、16-bit DICOM 物理值、`SimpleITK` 弹性配准、360° 血管接触角、MPR/CPR/WebGL、`DICOM-SEG` 与 `check1..check6` 对账门禁**。 |
+| **第 2 层：只读共享模型库与 DICOM 存储层**<br>（`Read-Only Shared Model & DICOM Storage`） | 独立 NAS / 存储专卷导出两类只读面：① 原始影像卷（`NFSv4.1 ro,root_squash`）；② 共享模型正本库（如 `/mnt/models/medcare`） | 多期薄层 CT/MR 光盘约 `5–10 GiB`/例；开放预置模型库约 `16–28 GiB`（含可选 `27B` 完整包约 `70+ GiB`） | ① **原始 DICOM 卷物理防篡改**：经 `admin.sh audit/approve` 映射为不可逆 SHA-256 匿名 `token`（原始路径锁于仓外 `0600` 表）；② **模型正本密码学校验**：经 `openat(O_DIRECTORY \| O_NOFOLLOW)` 禁软链遍历并核验 `medcare_models_manifest.json` 全文件 SHA-256。 |
+| **第 3 层：按需瞬时无状态 GPU 协处理节点**<br>（`Ephemeral Stateless GPU Worker`） | `NVIDIA DGX Spark`（`GB10` `sm_121`、`aarch64`、CUDA `13.0`、Python `3.12`、**`121.69 GiB` 可用统一内存**）或任意 `>=16 GiB` 独显 CUDA 节点；独立 `venv`（`torch==2.11.0+cu130` 三件套锁版） | 支持系统态 `/opt/medcare-gpu` 或免 `sudo` 用户态 `--user-mode`（`$HOME/medcare-gpu`，`0750`）；10 套件 GB10 合成基准单任务最高 CUDA 分配仅 **`4.15 GiB`**（`<4%` UMA），506 层全腹 CT 最高峰 `16.5 GiB` UMA | **100% 无状态零落盘**：不挂载病历仓与原始 DICOM 盘；`run-worker` 强制 `umask 077`、`HF_HUB_OFFLINE=1`、`TRANSFORMERS_OFFLINE=1`，在 `/dev/shm`（`0700`）接收剥离全部患者标签的纯体素流，单请求单子进程算完即销毁，**GPU 磁盘与 `/dev/shm` 残留恒为 `0` 字节**。 |
+
+### 2. Agent 驱动按需装包决策循环（`medcare pack recommend -> inspect -> enable`）
+
+当用户向病例目录投递报告、录音或影像后，Agent 按确定性四步闭环按需激活能力，绝不盲目全量预装重型依赖：
+
+```bash
+# 1) 纯 CPU 零门槛初始化与离线索引（自动抽取 inbox/ PDF/拍单草稿，索引 raw/ DICOMDIR 或云胶片 .dcm，就绪 36 项核心 MCP 工具）：
+./bin/medcare up ~/medcare-cases/case-01 --agent devin          # 可选：orca | devin | claude | cursor | codex | none
+
+# 2) 病例模态 + 主机算力自适应推荐（扫描 imaging_index、DICOM 头部位/模态、音频/文献后缀及主机 RAM/VRAM/GB10 sysfs UMA）：
+./bin/medcare pack recommend ~/medcare-cases/case-01 --hardware auto --json
+
+# 3) 装包前审计模型清单（核对精确 model_id、pinned_revision、SPDX 许可证、VRAM/UMA 峰值与非商用/受控门禁属性）：
+./bin/medcare pack inspect spine-mri-gpu
+
+# 4) 绑定共享只读模型库按需启用（非商用科研包须显式确认 --allow-noncommercial；GPU 包按需挂载 plugins/gpu）：
+./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu --model-root /mnt/models/medcare
+./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --model-root /mnt/models/medcare --allow-noncommercial
+./bin/medcare plugin enable ~/medcare-cases/case-01 gpu --gpu-ssh <USER>@<GPU_HOST> --gpu-key ~/.ssh/gpu_id --gpu-known-hosts ~/.ssh/gpu_known_hosts
+```
+
+- **智能分级推荐逻辑**：`recommend` 始终将纯 CPU 包排在首位（`core-cpu` 内置常驻；检出 `.mp3/.wav/.m4a/.flac/.ogg` 触发 `voice-clinic-cpu`；检出 `.bib/.ris/.nbib` 或队列统计关键词触发 `research-rag-cpu`），再按专科解剖词与 DICOM `Modality` 匹配 `hepatobiliary-gpu`、`spine-mri-gpu`、`dental-cbct-gpu`、`general-multimodal-gpu`。若当前主机算力不足，自动归入 `optional_gpu_upgrades` 并给出 `preconfigure_command`；若含非商用权重且未传 `--allow-noncommercial`，自动扣留启用命令并输出合规提示。
 
 ---
 
-## 三、软件资源与运行时分层
+## 二、7 大声明式模型包与 24 款开源医学模型全景作战手册（Playbook Matrix）
 
-1. **操作系统与权限沙箱层**：
-   - Linux（Ubuntu 24.04 LTS），服务运行态与管理态物理分离：MCP 服务端以专用无特权系统账户（如 `mcview`）运行，仅对已发布的只读 `records.json` 快照与 `/mnt/<instance>` 只读影像卷具备读取权，无权写入患者 Git 仓库或访问管理员私钥。
-   - **OpenSSH `ForceCommand` 单向受限信道**：客户端与 MCP 服务端、主控虚机与远端 GPU Worker 之间均通过专用 Ed25519 密钥加 `restrict,from="...",command="..."` 强制绑定唯一入口脚本，任何越权附加 Shell 命令均以退出码 `126` 拒绝。
-2. **双 Python 虚拟环境物理隔离**：
-   - **虚机轻量环境（`requirements.txt`）**：仅包含 `mcp`、`pydicom`、`SimpleITK`、`numpy`、`Pillow`、`opencv-python-headless`、`highdicom` 等确定性科学计算与医学标准库，**零 PyTorch / 零 CUDA 依赖**，秒级启动、极易审计。
-   - **GPU 节点独立环境（`plugins/gpu/requirements-gpu-node.txt`）**：部署于远端 GPU 节点的 `/opt/medcare-gpu/venv`，承载 PyTorch、`nnUNetv2`、`MONAI`、`Transformers` 等重型深度学习依赖，不污染主控虚机。
-3. **状态存储与双仓 Git 治理**：
-   - **通用引擎代码仓（`wutonglab/medcare`）**：Git + GitHub Actions 全量回归与零隐私扫描 CI 门禁；
-   - **患者私有数据仓（`<owner>/<patient-repo>`）**：仅存纯文本结构化 CSV 与 Markdown，每次更新生成不可变 `40` 位 Git `commit` 并原子发布为 `records.json`；
-   - **阅片状态库（`rounds.sqlite`）**：SQLite WAL 模式记录全量防漏阅片的网格挑战码回执、分母闭合与待复核队列。
-4. **智能体编排与自动化验版环境**：
-   - **Orca Runtime & Bot 框架**：承载 `SOUL.md` 角色契约、`MEMORY.md` 长期工程记忆、`Items` 交付追踪及内置无头 Chromium 侧车（用于挂载真实全宽中文字体执行 HTML 报告像素级排版防溢出验收）。
+### 1. 七大跨专科模型包总览（源自 `src/medcare_engine/packs_catalog.json`）
+
+| 模型包 ID | 算力层与插件 | 磁盘（基础/全选） | 峰值 RAM / VRAM / UMA | 最低档位 | 许可证分类 | 覆盖专科与触发模态 |
+|---|---|---:|---|---:|---|---|
+| **`core-cpu`** *(内置)* | CPU · 无插件 | `0.30 GB` | `2.0` / `0` / `0 GiB` | `cpu` | `commercial_ok` | 全科通用、围术期、肿瘤、家属沟通（`CT/MR/US/DX/CR/XA/SR/PT/LABS/EHR`） |
+| **`voice-clinic-cpu`** | CPU · 无插件 | `1.43 GB` (`+1.62 GB`) | `1.5` / `0` / `1.8 GiB` | `cpu` | `attribution_required` | 门诊问诊、口腔椅旁沟通、查房离线语音转写（`AUDIO`） |
+| **`research-rag-cpu`** | CPU · 无插件 | `1.76 GB` (`+4.59 GB`) | `0.9` / `0` / `1.2 GiB` | `cpu` | `commercial_ok` | 临床文献循证 RAG、生存分析与影像组学队列统计（`TEXT/EHR/LABS/CT/MR`） |
+| **`hepatobiliary-gpu`** | GPU · `plugins/gpu` | `13.20 GB` | `16.0` / `16.0` / `32.0 GiB` | `gpu-16g` | `non_commercial_research_only`* | 肝胆胰脾腹盆外科三维重建、残肝比 `FLR%`、胸片与双路拍单核对（`CT/MR/DX/CR/IMAGE_OCR`） |
+| **`spine-mri-gpu`** | GPU · `plugins/gpu` | `3.22 GB` | `6.0` / `4.0` / `4.0 GiB` | `gpu-16g` | `lgpl_subprocess`* | 脊柱骨科/神外颈胸腰椎与椎间盘、椎管、脊髓分割及退变分级（`MR/CT`） |
+| **`dental-cbct-gpu`** | GPU · `plugins/gpu` | `2.45 GB` | `12.0` / `12.0` / `12.0 GiB` | `gpu-16g` | `attribution_required` | 口腔颌面种植、阻生智齿与下牙槽神经管（IAN）净距测算（`CBCT/CT/OPG/PX/IO`） |
+| **`general-multimodal-gpu`** | GPU · `plugins/gpu` | `2.31 GB` (`69.37 GB`) | `6.0` / `10.0` / `58.5 GiB` | `gpu-16g` | `gated_terms_required`* | 跨模态提示框分割、零样本模态/切面分诊与大容量本地医疗多模态 VLM（全模态） |
+
+*\*注：`packs_catalog.json` 共登记 **26 条分包目录项**，对应 `core-cpu` 的 **36 项纯 CPU 确定性工具**与下方 **24 款独立开源 AI 模型**（其中 `TotalSegmentator v2.18.0` 按肝胆全器官、脊柱椎体、口腔牙列颅颌面分列 3 条目录项；`RapidOCR` 作为内置 Apache-2.0 离线版面识别底座与 `Qwen2.5-VL-3B` 协同）。*
+
+### 2. 24 款医学模型逐项作战矩阵（有什么模型 · 什么时候用 · 怎么用 · 算力与显存 · 许可红线 · 验证状态）
+
+- **调用通道边界**：#1–#8 已直接封装为 `plugins/gpu` 的 **6 个在线 MCP 工具**（及 `medcare up` 离线抽取）；#9–#24 由 `medcare pack enable` 完成工作区许可证门禁与 `--model-root` SHA-256 清单验签（`execution_scope="workspace_pack_state"`，写入 `state/packs.json`），当前通过隔离 `venv` 的 **外部 Pack CLI / Python 脚本**读取验签权重执行，再经 `medcare import-nifti` / `add-labs` / `inbox/` 回流主控引擎（尚未内置为 `plugins/gpu` MCP 工具）。
+- **验证状态四级标识**：**`(a)` GB10 CUDA 13.0 离线合成零 PHI 基准实测通过**（全跑于 `/dev/shm`，残留文件均为 `0`）｜**`(b)` 前期肝胆胰全流程部署实测通过**｜**`(c)` 已入共享只读模型库完成 SHA-256 验签、待跑基准**｜**`(d)` 上游受控条款门禁（Google HAI-DEF）**。
+
+| # | 模型名称、上游 ID 与锁定版本（有什么模型） | 所属包 | 专科/模态与 Agent 触发时机（什么时候用） | 当前调用方式（怎么用：MCP 工具 vs Pack CLI/脚本） | 算力档位、目录峰值与 GB10 实测性能（算力与显存） | SPDX 许可证与合规红线 | 验证状态 |
+|---:|---|---|---|---|---|---|---|
+| **底座** | **`medcare-core-36-tools`**<br>`wutonglab/medcare-core-36-tools` (`builtin`) | `core-cpu` | 所有病例默认必启：纵向检验守恒、围术期风险卡、16-bit HU/ADC/PDFF、`SimpleITK` 三维配准、360° 血管接触角、MPR/CPR/WebGL、`DICOM-SEG` | `medcare up` 自动挂载 **36 项纯 CPU MCP 工具**（`clinical_overview`、`register_3d`、`vessel_invasion_3d` 等） | `cpu`（`0` GPU）· `0.3 GB` 盘 · `2.0 GiB` RAM | `Apache-2.0`（`commercial_ok`，商用无限制） | **`(a)+(b)`** 21+ 单测、受限 SSH 回环与生产实测通过 |
+| **1** | **`TotalSegmentator v2.18.0`**<br>`wasserth/TotalSegmentator` (`184fa476`) | `hepatobiliary-gpu`<br>`spine-mri-gpu`<br>`dental-cbct-gpu` | ① 胸腹盆 `CT/MR` 117/50 类全器官、Couinaud 肝八段 `FLR%`、肝肺血管与胸腔积液；② 脊柱 `CT/MR` 椎体（`vertebrae_body`/`vertebrae_mr`）；③ 口腔 `CBCT/CT` 77 类 FDI 牙位/牙髓/修复体（`teeth`）与颅颌面骨（`craniofacial_structures`） | **`plugins/gpu` MCP**：`gpu_segment_organs(token, series, task="total"\|"total_mr"\|"liver_segments"\|"vertebrae_body"\|"teeth"\|"craniofacial_structures", fast=...)`（后三项按 v2.18.0 契约禁用 `fast`/`roi_subset`） | `gpu-16g` · 盘 `2.4+0.85 GB` · 目录峰值 `10.5 GiB` VRAM / `14.5 GiB` UMA；**GB10 实测**：`vertebrae_body`(`80³`) **`5.81 s` / `1,127 MiB`**；`teeth`/`cranio`(`80³`) **`23.93 s`(`1,333 MiB`) / `12.44 s`(`277 MiB`)**；`total` full·fast / `total_mr` fast(`64³`) **`18.27 s`·`14.31 s` / `5.64 s` (`1,349 MiB`)** | `Apache-2.0`（`commercial_ok`；注：`tissue_types`/`tissue_types_mr` 需上游独立许可，默认不预热） | **`(a)+(b)`** GB10 CUDA 13.0 合成实测 + 肝胆生产实测通过 |
+| **2** | **`PANORAMA` (`ResEncUNet-L`)**<br>`MIC-DKFZ/nnUNet_panorama` (`d348a65e`) | `hepatobiliary-gpu` *(可选)* | 薄层增强腹部 `CT`（`>=16` 层）疑似胰腺导管腺癌（PDAC）、胆总管/主胰管扩张及胰周动静脉受累评估（6 类同步分割） | **`plugins/gpu` MCP**：`gpu_specialist_models(token, series, model_type="nnunet_panorama")`（支持免 pickle `.safetensors` 加载） | `gpu-16g` · `1.6 GB` 盘 · **`12.5 GiB` VRAM / `16.5 GiB` UMA**（506 层 1mm CT 全设备高斯滑窗最高峰） | **`CC-BY-NC-SA-4.0`**（`non_commercial_research_only`；双门禁：`--allow-noncommercial` + Worker `MEDCARE_ALLOW_NONCOMMERCIAL=1`） | **`(b)`** 前期肝胆胰 3D CT 部署实测通过 |
+| **3** | **`PANTHER Task 1`**<br>`MIC-DKFZ/PANTHER_Task1_T1CE_MRI` (`zenodo.17212158`) | `hepatobiliary-gpu` | 动态增强 `T1w CE MRI`（`>=16` 层）胰腺肿瘤与实质零种子三维分割，并与 CT 掩膜做跨模态配准及 `ensemble_uncertainty_3d` 切缘不确定性环融合 | **`plugins/gpu` MCP**：`gpu_specialist_models(token, series, model_type="nnunet_panther_mr")` | `gpu-16g` · `1.1 GB` 盘 · **`7.5 GiB` VRAM / `9.5 GiB` UMA** | `CC-BY-4.0`（`attribution_required`，单折 `fold_0` 开源权重，需署名） | **`(b)`** 前期肝胆胰增强 MR 部署实测通过 |
+| **4** | **`MONAI DiNTS`**<br>`MONAI/pancreas_ct_dints_segmentation` (`8527b960`) | `hepatobiliary-gpu` | 腹部 `CT`（`>=16` 层）需商用友好协议的胰腺实质与肿瘤异构 NAS 分割，或与 `PANORAMA`/`PANTHER` 构建多模型体素投票共识核 | **`plugins/gpu` MCP**：`gpu_specialist_models(token, series, model_type="monai_pancreas_tumor")`（`weights_only=True` 安全反序列化） | `gpu-16g` · `0.25 GB` 盘 · **`6.8 GiB` VRAM / `10.5 GiB` UMA**（`96³` 滑窗 `sw_batch=8`） | `Apache-2.0`（`commercial_ok`） | **`(b)`** 前期肝胆胰 3D CT 部署实测通过 |
+| **5** | **`Stanford Merlin 3D VLM`**<br>`stanfordmimi/Merlin` (`66dd0758`) | `hepatobiliary-gpu` | 全腹盆/胸腹薄层 `CT`（`>=16` 层）整卷 20+ 项腹部征象（胆管扩张、腹水、门脉血栓、淋巴结肿大、脂肪肝等）零样本独立“二审防漏筛查” | **`plugins/gpu` MCP**：`gpu_merlin_3d_findings(token, series, custom_findings=...)` | `gpu-16g` · `1.2 GB` 盘 · **`5.2 GiB` VRAM / `7.0 GiB` UMA** | `MIT`（`commercial_ok`） | **`(b)`** 前期肝胆胰全卷 CT 二审实测通过 |
+| **6** | **`TorchXRayVision`**<br>`mlmed/torchxrayvision` (`ca6de710`, `densenet121-res224-all`) | `hepatobiliary-gpu` | 术前或床旁胸部平片（`DX`/`CR`）18 类肺不张、胸腔积液、浸润与心影征象概率筛查，配合纯 CPU `xray_chest_abdomen` 确定性心胸比（CTR） | **`plugins/gpu` MCP**：`gpu_specialist_models(token, series, model_type="xray_18_pathologies", number=...)` | `gpu-16g`（亦支持 CPU）· `0.15 GB` 盘 · **`1.3 GiB` VRAM / `2.0 GiB` UMA** | `Apache-2.0`（`commercial_ok`） | **`(b)`** 前期围术期胸片筛查实测通过 |
+| **7** | **`Qwen2.5-VL-3B-Instruct`**<br>`Qwen/Qwen2.5-VL-3B-Instruct` (`66285546`) | `hepatobiliary-gpu` *(可选)* | `inbox/` 复杂多栏拍照化验单、病理单或手术记录的离线第二通道视觉识读，与 `RapidOCR` 逐位交叉比对（单数字不一致即标红拦截） | **`plugins/gpu` MCP**：`gpu_vlm_dual_intake(relpath)`（Channel B，强制 `use_safetensors=True` + 原生 `SDPA`） | `gpu-16g` · `6.5 GB` 盘 · **`10.2 GiB` VRAM / `11.8 GiB` UMA**（`BF16`） | **`LicenseRef-Qwen-Research`**（`non_commercial_research_only` 3B 权重，代码 `Apache-2.0`；双门禁同 #2；商用可仅用 `RapidOCR` 或换 `7B` Apache-2.0） | **`(b)`** 前期双通道离线拍单对账实测通过 |
+| **8** | **`RapidOCR` (`ONNXRuntime`)**<br>`RapidAI/RapidOCR` (`v1.4.4`, PP-OCRv4) | `core-cpu` /<br>`hepatobiliary-gpu` | 所有投递至 `inbox/` 的手机斜拍化验单与纸质报告：配合 `OpenCV` 四角透视拉平与阴影均衡，输出行对齐文本框及原单切片核对页 | **双入口就绪**：① 纯 CPU `medcare up`（`intake_local.py`）；② **`plugins/gpu` MCP** `gpu_ocr_inbox_image(relpath)` 及 `gpu_vlm_dual_intake`（Channel A） | `cpu` · `0.02 GB` 盘 · `0 GiB` VRAM / `0.9 GiB` RAM；**GB10 Armv9 CPU 实测**：`720×240` 化验单 **`407.4 ms` / `0 MiB` CUDA**（远端受限 SSH 端到端 `1.37 s`） | `Apache-2.0`（`commercial_ok`） | **`(a)+(b)`** GB10 合成基准 + 生产拍单实测通过 |
+| **9** | **`TotalSpineSeg`**<br>`neuropoly/totalspineseg` (`b062b10e`, `r20260730`) | `spine-mri-gpu` | 脊柱外科/骨科/神外颈胸腰骶 `MR` 或 `CT` 多序列检查，需逐节精细分割椎体、椎间盘、脊髓（spinal cord）与椎管（canal） | **Pack 独立 CLI 子进程**：`medcare pack enable <case> spine-mri-gpu` 后于 GPU `venv` 跨进程调用 `totalspineseg` CLI（锁 `kornia<0.9`），结果经 `medcare import-nifti` / `export_dicom_seg` 接入 | `gpu-16g` · `2.1 GB` 盘 · 目录 `3.5 GiB` VRAM/UMA；**GB10 实测**：`96³` MR Step 1+2 端到端 **`10.18 s`**（Step 1 `3.78 s` + Step 2 `2.88 s`）/ **`4,247 MiB`（`4.15 GiB`）Peak CUDA** | **`LGPL-3.0-only`**（`lgpl_subprocess`：严格走独立 CLI 子进程边界，零 Python 库静态/动态链接污染 Apache-2.0 主引擎） | **`(a)`** GB10 CUDA 13.0 合成基准实测通过 |
+| **10** | **`SpineNet`**<br>`spinetools/SpineNet` (`c8e7d84c`) | `spine-mri-gpu` *(可选)* | 学术科研场景下腰椎矢状位 `T2 MRI` 椎间盘退变自动分级（Pfirrmann 分级、中央管/椎间孔狭窄、椎体滑脱、Modic 终板改变） | **Pack 脚本调用**：`medcare pack enable <case> spine-mri-gpu --allow-noncommercial` 校验后，通过 GPU 离线分级脚本读取验签权重输出结构化 JSON | `gpu-16g` · `0.82 GB` 盘 · 目录峰值 **`2.2 GiB` VRAM / `2.2 GiB` UMA** | **`LicenseRef-SpineNet-Non-Commercial`**（`non_commercial_research_only`：**代码与权重均限非商用学术科研**，未开 `--allow-noncommercial` 硬拦截） | **`(c)`** 已入共享只读库完成 SHA-256 验签，待跑基准 |
+| **11** | **`DentalSegmentator`**<br>`gaudot/SlicerDentalSegmentator` (`1e9cdb8e`, `Dataset111`) | `dental-cbct-gpu` | 口腔种植、正颌与颌面外科 `CBCT`/`CT`：分割上颌骨、下颌骨、上下牙列及双侧下颌神经管（IAN），配合 `SimpleITK` Maurer 距离图测算牙根/植体距神经管毫米净距 | **Pack CLI 调用**：`medcare pack enable <case> dental-cbct-gpu` 后调用 GPU `venv` `nnUNetv2`（`Dataset111`）CLI 生成 `.nii.gz` 掩膜并导入 `MedCare`（与 #1 `teeth` 互证） | `gpu-16g` · `0.23 GB` 盘 · 目录 `4.2 GiB` VRAM/UMA；**GB10 实测**：`96³` `0.5mm` CBCT **`3.17 s`**（冷加载 `0.78 s`）/ **`1,233 MiB` Peak CUDA** | `Apache-2.0 AND CC-BY-4.0`（`attribution_required`，代码 Apache-2.0、权重 CC-BY-4.0 需署名） | **`(a)`** GB10 CUDA 13.0 合成基准实测通过 |
+| **12** | **`ToothFairy2`**<br>`MIC-DKFZ/nnUNet_toothfairy2` (`226b649c`) | `dental-cbct-gpu` *(可选)* | 高分辨率口腔 `CBCT` 复杂修复病例：需精细区分 42 类 FDI 单颗牙位编号、下牙槽神经、上颌窦、种植体、牙冠与固定桥 | **Pack CLI 调用**：`medcare pack enable <case> dental-cbct-gpu` 后通过 `nnUNetv2` CLI 加载验签权重输出多标签 NIfTI 并经 `export_dicom_seg` 导出 | `gpu-16g` · `1.67 GB` 盘 · 目录峰值 **`8.5 GiB` VRAM / `8.5 GiB` UMA** | `CC-BY-SA-4.0`（`attribution_required`，衍生权重/掩膜须遵循相同方式共享与署名） | **`(c)`** 已入共享只读库完成 SHA-256 验签，待跑基准 |
+| **13** | **`MedSAM` (`ViT-B`)**<br>`bowang-lab/MedSAM` (`zenodo.10689643`) | `general-multimodal-gpu` | 超出专科固定类别的罕见病灶或任意模态（`CT/MR/US/DX/OPG`）二维关键层面：由医生/Agent 给定边界框（Box Prompt）精确提取目标轮廓 | **Pack 脚本调用**：`medcare pack enable <case> general-multimodal-gpu` 后运行离线 `medsam_vit_b` 推理脚本（注：实时轻量 2D 框分割亦可直接调 MCP `gpu_specialist_models(model_type="box_guided_2d")`） | `gpu-16g` · `0.38 GB` 盘 · 目录 `2.4 GiB`；**GB10 实测**：`1024×1024` 切片框提示推理 **`241.2 ms`**（合成病灶 `IoU=0.9817`）/ **`3,126 MiB` Peak CUDA** | `Apache-2.0 AND CC-BY-4.0`（`attribution_required`） | **`(a)`** GB10 CUDA 13.0 合成基准实测通过 |
+| **14** | **`MedSAM2`**<br>`wanglab/MedSAM2` (`e4a6f35e`) | `general-multimodal-gpu` *(可选)* | 科研与教学场景下，对三维 `CT/MR` 体数据或动态超声序列只需单层提示即可沿 Z 轴/时间轴自动记忆传播分割整颗病灶 | **Pack 脚本调用**：`medcare pack enable <case> general-multimodal-gpu --allow-noncommercial` 后调用离线三维记忆注意力传播脚本 | `gpu-16g` · `1.14 GB` 盘 · 目录峰值 **`3.6 GiB` VRAM / `3.6 GiB` UMA** | **`Apache-2.0 AND LicenseRef-MedSAM2-Research-Education-Only`**（`non_commercial_research_only`：权重限科研教学，受 `--allow-noncommercial` 门禁约束） | **`(c)`** 已入共享只读库完成 SHA-256 验签，待跑基准 |
+| **15** | **`BiomedCLIP`**<br>`microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224` (`9f341de2`) | `general-multimodal-gpu` | 患者混杂归档图像（未标模态截图、病理 H&E 切片、胸片、脑/腹 MRI）的离线零样本模态/解剖切面自动分诊与跨模态图文检索 | **Pack 脚本调用**：`medcare pack enable <case> general-multimodal-gpu` 后运行 `open_clip` 离线脚本（配本地硬链 `BertConfig` `config.json` 垫片，100% 断网零外连） | `gpu-16g` · `0.79 GB` 盘 · 目录 `1.9 GiB`；**GB10 实测**：`4` 图 × `5` 提示词批量推理 **`50.8 ms`** / **`806 MiB` Peak CUDA** | `MIT`（`commercial_ok`） | **`(a)`** GB10 CUDA 13.0 断网合成基准实测通过 |
+| **16** | **`SenseVoiceSmall`**<br>`FunAudioLLM/SenseVoiceSmall` (`e8033a3e`) | `voice-clinic-cpu` | 门诊问诊、术前谈话、口腔椅旁交待或查房录音（`.mp3/.wav/.m4a/.flac/.ogg`）离线高速多语种（中/英/粤/日/韩）转写草稿 | **Pack 脚本调用**：`medcare pack enable <case> voice-clinic-cpu` 后运行离线 `funasr` 转写脚本生成 `inbox/` 待核文本草稿 | `cpu`（`0` GPU 可跑）· `0.94 GB` 盘 · `1.5 GiB` RAM / `1.8 GiB` UMA；**GB10 CUDA 实测**：`15.44s` 中英混说音频 **`81.3 ms`**（`RTF=0.0053`，`190×` 实时）/ **`945 MiB` Peak CUDA** | `LicenseRef-FunASR-Model-1.1`（`attribution_required`，允许私有与商用部署，需保留署名） | **`(a)`** GB10 CUDA 13.0 合成基准实测通过 |
+| **17** | **`faster-whisper-small`**<br>`Systran/faster-whisper-small` (`536b0662`) | `voice-clinic-cpu` | 无 GPU 笔记本或纯 CPU 虚机上的离线医疗语音转写兜底（`CTranslate2 INT8`/`FP16` + `av>=12,<17` 原生音频解码） | **Pack 脚本调用**：`medcare pack enable <case> voice-clinic-cpu` 后运行离线 `faster-whisper` CPU 转写脚本 | `cpu` · `0.49 GB` 盘 · `1.0 GiB` RAM / `1.2 GiB` UMA；**GB10 Armv9 CPU (`INT8`) 实测**：`8.63s` 英 / `6.81s` 中 MP3 **`1.16 s` / `1.02 s`（`0 MiB` CUDA）** | `MIT`（`commercial_ok`） | **`(a)`** GB10 Armv9 CPU 合成基准实测通过 |
+| **18** | **`faster-whisper-large-v3-turbo`**<br>`mobiuslabsgmbh/faster-whisper-large-v3-turbo` (`0a363e91`) | `voice-clinic-cpu` *(可选)* | 具备 `>=16 GiB` GPU/UMA 时，针对重度方言口音、远场嘈杂诊室多人对话的高精度语音转写升级选项 | **Pack 脚本调用**：`medcare pack enable <case> voice-clinic-cpu`（`recommend` 在 `gpu-16g+` 上自动标记 `hardware_fit=true`）+ `faster-whisper` CUDA 脚本 | `gpu-16g` · `1.62 GB` 盘 · 目录峰值 **`2.4 GiB` VRAM / `2.4 GiB` UMA** | `MIT`（`commercial_ok`） | **`(c)`** 已入共享只读库完成 SHA-256 验签，待跑基准 |
+| **19** | **`NCBI MedCPT-Query-Encoder`**<br>`ncbi/MedCPT-Query-Encoder` (`d83a36cc`) | `research-rag-cpu` | 临床科研与罕见病例文献循证：将临床问题（PICOS）编码为基于 2.55 亿条 PubMed 点击日志训练的 `768` 维语义向量 | **Pack 脚本调用**：`medcare pack enable <case> research-rag-cpu` 后运行离线双塔检索脚本，联动 PubMed E-utilities / ClinicalTrials.gov v2 / OpenFDA | `cpu` · `0.88 GB` 盘 · `0.8 GiB` RAM / `0.8 GiB` UMA；**GB10 CUDA 实测**（与 #20 配对 `3×3` 检索矩阵）：**`72.3 ms`**（`Top-1=3/3`）/ **`852 MiB` Peak CUDA** | `CC0-1.0`（`commercial_ok`，美国国立医学图书馆公有领域） | **`(a)`** GB10 CUDA 13.0 合成基准实测通过 |
+| **20** | **`NCBI MedCPT-Article-Encoder`**<br>`ncbi/MedCPT-Article-Encoder` (`d05a736d`) | `research-rag-cpu` | 与 #19 配对：离线编码本地 PubMed 摘要库、专科指南与去标识化队列摘要，配合 `pyradiomics`/`tableone`/`lifelines` 做科研统计 | **Pack 脚本调用**：`medcare pack enable <case> research-rag-cpu` 离线文献与指南向量化索引脚本 | `cpu` · `0.88 GB` 盘 · `0.9 GiB` RAM / `1.2 GiB` UMA；**GB10 CUDA 实测**（同上双塔联合）：**`72.3 ms` / `852 MiB` Peak CUDA** | `CC0-1.0`（`commercial_ok`） | **`(a)`** GB10 CUDA 13.0 合成基准实测通过 |
+| **21** | **`BAAI/bge-m3`**<br>`BAAI/bge-m3` (`5617a9f6`) | `research-rag-cpu` *(可选)* | 需同时检索中文国内诊疗规范（CSCO/中华医学会）与英文国际指南（NCCN/ESMO）的超长上下文（`8192` token）稠密+稀疏混合检索 | **Pack 脚本调用**：`medcare pack enable <case> research-rag-cpu`（`gpu-16g+` 可选加速）+ 本地 `transformers` 双语指南嵌入脚本 | `gpu-16g` · `4.59 GB` 盘 · 目录峰值 **`2.8 GiB` VRAM / `2.8 GiB` UMA** | `MIT`（`commercial_ok`） | **`(c)`** 已入共享只读库完成 SHA-256 验签，待跑基准 |
+| **22** | **`MedSigLIP-448`**<br>`google/medsiglip-448` (`9cea28a1`) | `general-multimodal-gpu` *(可选)* | 需 `448×448` 高分辨率细节（细微胸片结节、皮肤镜、眼底或高倍病理切块）的离线医学图文特征提取与零样本分诊 | **Pack 脚本调用**：签署上游条款并验签入库后，经 `medcare pack enable <case> general-multimodal-gpu` + 本地 `transformers` 编码脚本调用 | `gpu-16g` · `3.52 GB` 盘 · 目录峰值 **`4.2 GiB` VRAM / `4.2 GiB` UMA** | **`LicenseRef-Google-HAI-DEF`**（`gated_terms_required`：须在 Hugging Face 签署 Google HAI-DEF 条款） | **`(d)`** 上游 HAI-DEF 条款门控（待跑基准） |
+| **23** | **`MedGemma 1.5 4B`**<br>`google/medgemma-1.5-4b-it` (`91850547`) | `general-multimodal-gpu` *(可选)* | 完全断网（无公网大模型）环境下，在 `>=16 GiB` 独显或 `>=32 GiB` UMA 节点执行本地轻量放射/病理/病历多模态图文初筛问答 | **Pack 脚本调用**：签署上游条款并验签入库后，经 `general-multimodal-gpu` 本地离线 `transformers` VLM 脚本执行 | `gpu-16g` · `8.64 GB` 盘 · 目录峰值 **`9.8 GiB` VRAM / `9.8 GiB` UMA** | **`LicenseRef-Google-HAI-DEF`**（`gated_terms_required`） | **`(d)`** 上游 HAI-DEF 条款门控（待跑基准） |
+| **24** | **`MedGemma 27B`**<br>`google/medgemma-27b-it` (`2d3e00ea`) | `general-multimodal-gpu` *(可选)* | 大统一内存工作站（`uma-128g`，如 `DGX Spark`）或 `>=64 GiB` 多卡节点上的全离线重型纵向 EHR + 多模态影像深度综合推理（16G/24G 卡自动判 `hardware_fit=false`） | **Pack 脚本调用**：`medcare pack recommend --hardware uma-128g` 自动解锁容量门禁，经离线 `transformers` 大参数 VLM 脚本运行 | `uma-128g` · `54.90 GB` 盘 · 目录峰值 **`58.5 GiB` VRAM / `58.5 GiB` UMA** | **`LicenseRef-Google-HAI-DEF`**（`gated_terms_required`） | **`(d)`** 上游 HAI-DEF 条款门控（待跑基准） |
 
 ---
 
-## 四、开源项目与前沿模型全景矩阵
+## 三、四档硬件选型、纵深零隐私/许可证硬门禁与双受众报告闭环
 
-MedCare 遵循“不重复造轮子、精选国际顶刊开源冠军组件并用确定性工程底座严密封装”的路线，所有组件许可证清晰合规：
+### 1. 四档整体硬件容量规划（为什么总显存需求 ≠ 24 个模型简单相加？）
 
-### 1. 医学标准协议与物理几何计算栈（运行于 CPU 主控虚机）
+由于 `worker.py` 与各 Pack 脚本采用**按次拉起瞬时无状态子进程串行执行**（单次仅加载当前请求的 1 个模型，算完退出即 100% 归零释放 CUDA 显存与 `/dev/shm` 临时体素，生成的三维 `.nii.gz` 掩膜在纯 CPU 控制面持久缓存复用），**标准单病例模式下整体 GPU 容量需求仅由当前启用集合中的 `max(单模型峰值)` 决定**：
 
-| 开源项目 | 版本 | 许可证 | 在 MedCare 中的核心用途 |
+| 硬件档位（CLI `--hardware` / 探测档位） | 独立显卡方案（Discrete GPU） | 统一内存方案（UMA 一体机） | 可运行模型包范围与实测负载表现 |
 |---|---|---|---|
-| **Model Context Protocol (`mcp`)** | `1.29.0` | MIT | 构建 36 核心 + 6 插件共 42 项强类型 Schema 受控工具服务端与探针客户端 |
-| **`pydicom` & `pylibjpeg` / `pyjpegls`** | `3.0.2` | MIT | 解析传统及新一代多帧 `Enhanced CT/MR`、彩超 `RGB/YBR`、透视造影 `XA`、无损 JPEG/JPEG2000/JPEG-LS 原始 16-bit 体素与 `DICOM SR` 结构化剂量报告 |
-| **`highdicom`** | `0.28.2` | MIT | 将多模型分割共识核心、切缘不确定性环及胆胰血管掩膜封装导出为国际标准二进制多帧 **`DICOM-SEG`**（`1.2.840.10008.5.1.4.1.1.66.4`），直连医院 PACS / `3D Slicer` |
-| **`SimpleITK` (ITK C++)** | `2.5.8` | Apache-2.0 | 跨期相呼吸位移刚体/B样条弹性互信息配准（`register_3d`）、跨模态器官距离场刚体配准、Maurer 精确欧氏表面净距、受限连通生长与形态学轮廓提取 |
-| **`OpenCV` (`opencv-python-headless`)** | `4.13.0` | Apache-2.0 | 手机斜拍单据透视拉平、双栏化验单防左右串行切分、超声/造影顶部烧录患者姓名条自动裁剪遮罩 |
-| **`NumPy` & `Pillow`** | `2.5 / 13.0` | BSD / MIT-CMU | 16-bit Modality-LUT 物理重标定（HU / ADC / PDFF / R2*）、3D IBSI 形态与灰度共生矩阵（GLCM）组学特征、72 扇区血管接触角、Voronoi 门脉流域及 Dual Surface Nets 离线 WebGL 三维网格生成 |
+| **档位 0：`--hardware cpu`**<br>（纯 CPU 零显卡版） | **`0 GiB` 显存**（无需任何 GPU） | 普通虚机 / 笔记本 **`8–16 GiB` RAM** | 完整运行 **`core-cpu`（36 项 MCP 工具 + 缓存三维掩膜叠加）+ `voice-clinic-cpu`（`SenseVoiceSmall` + `faster-whisper-small`）+ `research-rag-cpu`（`MedCPT` 双塔）**，峰值内存 `<= 2.0 GiB`。 |
+| **档位 1：`--hardware gpu-16g`**<br>（探测 `gpu-16g` / `uma-32g`） | **`16 GiB` VRAM**（RTX 4080 / A4000 / T4 / L4）+ 主机 **`32 GiB` RAM**（`/dev/shm >= 8 GiB`） | **`32 GiB` 统一内存** | 串行跑通除 `MedGemma 27B` 外的**全部 23 款 AI 模型**（含最高峰 `PANORAMA` `12.5 GiB` VRAM / `16.5 GiB` UMA 与 `TotalSpineSeg` 实测 `4.15 GiB` CUDA）。 |
+| **档位 2：`--hardware gpu-24g` / `uma-128g`**<br>（推荐甜点：探测 `gpu-24g` / `uma-64g` / `uma-128g`） | **`24 GiB` VRAM**（RTX 3090 / 4090 / L4 / A10G）+ 主机 `32–64 GiB` RAM | **`64 – 128 GB` 统一内存**（如 **`NVIDIA DGX Spark GB10`，实测可用 `121.69 GiB` UMA**） | 700+ 层超薄全腹 CT 全设备 GPU 高斯拼接零压力（占 GB10 UMA `<14%`；10 套件合成基准峰值仅占 `<4%`）；**`uma-128g` 档位单机解锁全离线 `MedGemma 27B`（`58.5 GiB` UMA，余量 `>60 GiB`）**。 |
+| **档位 3：科室多床位并发常驻档**<br>（`>= 48 GiB` VRAM / `uma-128g`） | **`>= 48 GiB` VRAM**（L40S / RTX 6000 Ada / H100）+ 主机 `64 GiB` RAM | **`>= 64 GiB`（推荐 `128 GB` DGX Spark）** | 支持高频专科分割与离线多模态模型预热常驻 + 科室多床位（`ward`）2～3 路并发推理。 |
 
-### 2. 八大可插拔深度学习与多模态模型栈（运行于无状态 GPU 节点）
+### 2. 纵深零隐私（Zero-PHI）、内核 `O_NOFOLLOW` 验签与五级许可证硬门禁
 
-| 开源模型 / 项目 | 学术出处与权重来源 | 许可证 | 模态与临床分工 |
-|---|---|---|---|
-| **1. `TotalSegmentator v2`** | Wasserthal et al., *Radiology: AI* | Apache-2.0 | CT 117 类全器官/大血管、MR 50 类器官、Couinaud 肝八段体积（残肝比 `FLR%`）、肝内血管树与双肺含气实质分割 |
-| **2. `MIC-DKFZ/nnUNet_panorama`** | *The Lancet Oncology* 2026 (`ResEncUNet-L`) | CC-BY-NC-SA-4.0 (科研/个人非商用合规) | 薄层增强 CT 零人工种子一次推理同步分割 **6 类胰胆关键结构**（PDAC 实性病灶核、扩张胆总管、主胰管、胰腺实质、胰周动静脉网） |
-| **3. `DKFZ PANTHER Task 1`** | PANTHER 国际挑战赛第一名, *MedIA* 2026 | CC-BY-4.0 | **T1 加权动态增强核磁（T1w CE MRI）** 专属零人工种子胰腺实质与胰腺肿瘤三维分割，支持与 CT 肿瘤掩膜跨模态融合互证 |
-| **4. `MONAI DiNTS`** | NVIDIA / MONAI Model Zoo (`pancreas_ct_dints`) | Apache-2.0 | 神经架构搜索（NAS）异构胰腺与胰头肿瘤分割，与 `PANORAMA` 及物理生长模型共同构成多模型体素投票与切缘不确定性环 |
-| **5. `Stanford Merlin`** | Blankemeier et al., *Nature* 2026 | MIT | 三维腹部 CT 视觉-语言基础大模型，对整套数百层薄层 CT 执行 20+ 项腹部征象零样本独立“二审防漏筛查” |
-| **6. `TorchXRayVision`** | Cohen et al., `densenet121-res224-all` | Apache-2.0 | 术前/床旁胸部平片（DX/CR）18 种心肺胸膜征象筛查，配合确定性心胸比（`CTR`）测量 |
-| **7. `Qwen2.5-VL-3B-Instruct`** | Qwen Team (`Transformers` + 原生 `SDPA`) | Apache-2.0 | 本地离线视觉多模态大模型，用于化验单/检查报告关键数值第二通道独立视觉读取，零云端外发 |
-| **8. `RapidOCR` (ONNXRuntime)** | PP-OCR 架构离线推理引擎 | Apache-2.0 | 高速离线版面文字检测与行对齐识别，与 `Qwen2.5-VL` 组成双通道逐字对账（任一数字两路不一致即标红拦截人工复核） |
+1. **七重病人隐私纵深防线（Defense-in-Depth Zero-PHI）**：
+   - **第 1 层（双仓物理隔离 + CI 阻断）**：`wutonglab/medcare` 仅含通用代码；`check2` 与 GitHub Actions 每次推送全仓扫描 `DICM` 二进制头、私钥与 RFC1918 内网 IP，违规立即红灯阻断。
+   - **第 2 层（DICOM 不可逆哈希去标识）**：`viewer.audit` 将检查与序列映射为 64 位 SHA-256 匿名 `token`，原始路径锁于仓外 `0600` 文件；`sr_summary` 自动剥离 `PersonName / UID`；超声/造影顶部烧录姓名条自动遮罩。
+   - **第 3 层（GPU `/dev/shm` 纯内存零落盘）**：控制面在内存剥离 **100% DICOM 患者身份标签**后将纯几何体素流经受限 SSH 送入 GPU `/dev/shm`（`0700`），`with tempfile.TemporaryDirectory` / `finally` 即时销毁，GPU 固态盘与内存盘残留恒为 **`0` 字节**。
+   - **第 4 层（拍单 100% 本地双通道提取）**：`OpenCV + RapidOCR + Qwen2.5-VL-3B` 全程离线完成透视拉平与逐字对账，严禁上传公有云 OCR。
+   - **第 5 层（在线大模型最小脱敏暴露）**：在线大模型无权读取 `inbox/` 原图或 `/mnt` 原盘，仅通过只读 MCP 读取脱敏结构化指标与去标识切片；打印版 HTML 姓名与病案号栏留白供线下手填。
+   - **第 6 层（只读存储 + `OpenSSH ForceCommand` 原子锁）**：原始影像卷以 `NFSv4.1 ro,root_squash` 只读挂载；`dgx-spark-setup.sh`（含 `--user-mode` `.authorized_keys.medcare.lock` `flock(LOCK_EX)` + `O_NOFOLLOW` 备份原子替换）绑定唯一入口脚本，越权命令一律返回 `exit 126`。
+   - **第 7 层（六原则密码学签名链 `check1..check6`）**：自动校验生化恒等式守恒（`check1`）、纯 CPU 核心零 GPU 耦合与零隐私（`check2`）、42 项工具注册闭合（`check3`）、Git `HEAD` ↔ 运行态 ↔ 远端 `worker_sha256` 四端一致（`check4`）、公式与跨模态实测吻合（`check5`）及交付报告 `medcare-reconcile-chain.v1` 不可变签名（`check6`，严禁 `working-tree` 脏状态签发）。
+2. **内核级 `O_NOFOLLOW` 禁软链遍历与模型权重 SHA-256 强验签**：
+   - `packs.py` 与 `worker.py` 对病例状态目录及 `--model-root` 从根路径逐段校验无符号链接（`assert_strict_dir_no_symlinks`），并通过内核 `os.open(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=...)` 逐级打开文件，彻底阻断软链越界（`ELOOP`）与全局可写篡改（拒绝 `st_mode & 0o022`）。
+   - 因上游 `nnU-Net v2` 加载 `.pth` 涉及 Python `pickle`，Worker 强制要求**所有 `.pth`/`.pt` 权重在送入加载器前 100% 通过 `medcare_models_manifest.json` SHA-256 逐文件校验**（`Qwen2.5-VL` 强制 `.safetensors`，`MONAI DiNTS` 强制 `weights_only=True`），且 `run-worker` 默认锁死 `HF_HUB_OFFLINE=1` 杜绝运行时静默联网下载未审计权重。
+3. **五级许可证治理与非商用双端硬门禁**：
+   - 开放商用（`commercial_ok`：`Apache-2.0`/`MIT`/`CC0-1.0`）与署名商用（`attribution_required`：`CC-BY-4.0`/`CC-BY-SA-4.0`/`FunASR-1.1`）默认直接可用；`LGPL-3.0`（`TotalSpineSeg`）强制走独立 CLI 子进程边界（`lgpl_subprocess`）；
+   - **非商用科研权重/代码**（`PANORAMA`、`Qwen2.5-VL-3B`、`SpineNet`、`MedSAM2`）实施**双端硬门禁**：病例侧必须显式执行 `medcare pack enable <case> <pack> --allow-noncommercial`（按活动 `profile` 持久化写入 `state/packs.json`），**且** GPU Worker 环境必须显式设置 `MEDCARE_ALLOW_NONCOMMERCIAL=1`（远端推理与本地掩膜缓存读取双向校验，缺一即抛 `PermissionError` 阻断）；商业部署保持默认关闭即可 100% 纯净运行开放许可链路。
 
-### 3. GPU 独立显存（VRAM）与统一内存（UMA）需求精算：逐项目明细与整体容量规划
-
-启用可选 `plugins/gpu` 插件时，需严格区分**独立显卡架构（Discrete GPU，显存与系统主存分离）**与**统一内存架构（Unified Memory Architecture, UMA，如 `NVIDIA DGX Spark GB10` / Grace Hopper，CPU 内存、`/dev/shm` 内存盘与 GPU 张量共享同一物理内存池）**的资源占用规律：
-
-<p align="center">
-  <img src="assets/medcare-gpu-memory-zh.png" alt="八大开源 AI 模型峰值显存与统一内存实测对比图" width="100%" />
-</p>
-
-#### （1）八大开源 AI 项目逐项显存 / 统一内存需求明细表
-*(基准测试负载：单套 506 层 `512×512×506` 1.0mm 薄层全腹盆增强 CT、`320×270×80` 3.0T 动态增强 MR 或高清拍照化验单；均已计入 PyTorch CUDA Context 约 `0.8–1.1 GiB` 开销)*
-
-| 开源项目 / 模型 | 推理精度与执行方式 | 预热权重大小 | 单项独立显存峰值（Discrete VRAM） | 单项统一内存峰值（UMA，含 `/dev/shm`） | 单项最低显卡门槛 |
-|---|---|---|---|---|---|
-| **1. `DKFZ nnUNet_panorama`**<br>(`ResEncUNet-L` · 6类 CT 分割) | `FP16` 3D 滑窗 + 全设备 GPU 高斯拼接与 6 类全卷 Softmax | `~0.42 GB` | **`9.5 – 12.5 GiB`**<br>*(全系统单任务最高峰)* | **`13.0 – 16.5 GiB`**<br>*(含重采样与 `/dev/shm` 体素)* | `16 GiB` VRAM<br>*(关闭全GPU拼接可降为 10G)* |
-| **2. `TotalSegmentator v2`**<br>(117类CT / 50类MR / 肝八段) | 5 个分片 3D `nnUNet` 子网依次串行 `FP16` 滑窗推理 | `~2.40 GB` | **`7.5 – 10.5 GiB`**<br>*(`--fast` 模式仅 `3.5–4.5 GiB`)* | **`11.5 – 14.5 GiB`**<br>*(含百余个掩膜内存打包)* | `12 – 16 GiB` VRAM |
-| **3. `Qwen2.5-VL-3B-Instruct`**<br>(本地离线多模态单据核验) | `BF16` 全参加载 + 原生 `SDPA FlashAttention`（上限百万像素） | `~7.50 GB` | **`8.5 – 10.2 GiB`**<br>*(权重占 `~7.6G` + ViT/KV)* | **`10.0 – 11.8 GiB`** | `12 GiB` VRAM |
-| **4. `DKFZ PANTHER Task 1`**<br>(`ResEncUNet-L` · T1w 增强 MR) | `FP16` 3D 滑窗 + GPU 拼接（MR 体素量约为薄层 CT 的 1/18） | `~1.30 GB` | **`5.5 – 7.5 GiB`** | **`7.5 – 9.5 GiB`** | `8 – 12 GiB` VRAM |
-| **5. `MONAI DiNTS`**<br>(NAS 3D CT 胰腺与肿瘤分割) | `AMP FP16` + `96³` 滑窗 (`sw_batch=8`) + 全卷逆变换重采样 | `~0.28 GB` | **`5.0 – 6.8 GiB`**<br>*(`sw_batch=2` 可降至 `3.5G`)* | **`8.0 – 10.5 GiB`**<br>*(含 `1mm³` 逆重采样数组)* | `8 GiB` VRAM |
-| **6. `Stanford Merlin 3D`**<br>(全卷 CT 20+ 征象零样本二审) | 3D 视觉主干 + 文本编码器对比余弦推理 (`torch.no_grad`) | `~1.20 GB` | **`3.8 – 5.2 GiB`** | **`5.5 – 7.0 GiB`** | `8 GiB` VRAM |
-| **7. `TorchXRayVision`**<br>(`DenseNet121` · 18类胸片筛查) | `224×224` 单帧 2D `FP32` 前向推理 | `~0.04 GB` | **`0.9 – 1.3 GiB`** | **`1.5 – 2.0 GiB`** | `4 GiB` VRAM (或纯CPU) |
-| **8. `RapidOCR` (ONNXRuntime)**<br>(高速行对齐单据版面识别) | 轻量三段式 PP-OCR ONNX 模型（默认走 CPU 高速推理） | `~0.02 GB` | **`0 GiB` (CPU 默认)**<br>*(CUDA 模式 `< 0.6 GiB`)* | **`0.5 – 0.9 GiB`** | `0 GiB` (零显存依赖) |
-
-#### （2）MedCare 项目整体的 GPU 显存 / 统一内存总需求（为什么不等于 8 项简单相加？）
-- **关键架构机制——按需瞬时子进程串行释放（Ephemeral Process-per-Request）**：
-  - 若将上述 8 个项目的峰值简单相加，表面总和约为 `41–55 GiB`（VRAM）/ `58–73 GiB`（UMA）；
-  - 但 MedCare 的 `worker.py` 采用 **OpenSSH 受限单次调用短进程模型**：每次仅加载当前被请求的 **1 个**模型，在 `/dev/shm` 完成推理回传后**子进程立即退出，CUDA 显存与 `/dev/shm` 临时体素 100% 归零释放**，且生成的三维 `.nii.gz` 掩膜永久缓存在 `MedCare VM` 供后续纯 CPU 毫秒级复用。
-  - 因此在标准生产模式下：**项目整体 GPU 容量需求 = `max(单项最高峰值)` + 安全余量**，而**不是**所有模型之和。
-- **四档整体硬件选型对标表**：
-
-| 部署档位与适用场景 | 独立显卡方案（Discrete GPU） | 统一内存方案（UMA 一体机） | GPU 节点磁盘需求与运行表现 |
-|---|---|---|---|
-| **档位 0：纯虚机核心版**<br>*(不启用 `plugins/gpu`)* | **`0 GiB` 显存**（无需显卡） | 无需 GPU 节点（主控虚机 `8–16 GiB` RAM 即可） | `0 GB`；完整运行 36 项核心工具与已缓存掩膜叠加。 |
-| **档位 1：单患者全功能最低门槛**<br>*(串行跑通全部 8 个 AI 模型)* | **`16 GiB` VRAM**（如 RTX 4080 / A4000 / T4 / L4）+ 主机 `32 GiB` RAM（`/dev/shm >= 8G`） | **`32 GiB` 统一内存**<br>*(OS `~2.5G` + 单任务 UMA 峰值 `~16.5G`，余量 `~13G`)* | 预热全套 8 项权重约 `13.2 GB` + Python CUDA 环境 `~9.5 GB` ≈ **总计 `25 GB` 磁盘**（患者数据落盘 `0` 字节）。 |
-| **档位 2：单患者/小团队推荐甜点**<br>*(超长 700+ 层胸腹盆薄层零压力)* | **`24 GiB` VRAM**（如 RTX 3090 / 4090 / L4 / A10G）+ 主机 `32–64 GiB` RAM | **`64 GiB` – `128 GB` 统一内存**<br>*(如 **`NVIDIA DGX Spark GB10`，实测可用 `121.69 GiB`**，单任务峰值仅占 **`< 15%`**，空闲 `> 100 GiB`)* | 全设备 GPU 高斯滑窗拼接零降级，单套全器官或专科肿瘤分割耗时约 `15–55 秒`。 |
-| **档位 3：科室级多床位并发常驻版**<br>*(8 大模型全部常驻预热 + 2~3路并发)* | **`48 GiB` VRAM**（如 L40S / RTX 6000 Ada）+ 主机 `64 GiB` RAM | **`>= 64 GiB`（推荐 `128 GB` DGX Spark）**<br>*(8 模型常驻权重合计 `~19 GiB` + 多路并发激活 `~22 GiB` ≈ **`41 GiB`**)* | 免除模型冷加载读盘延迟，单台 `128 GB` DGX Spark 即可支撑全科室多床位并发推理。 |
-
----
-
-## 五、系统是怎么组织在一起的？为什么要这样组织？
-
-### 1. 「代码仓 + 私有病历仓 + 仓外只读影像卷」物理三分离
-- **怎么组织**：
-  - `wutonglab/medcare` 仅存放通用 Python 引擎、脚本、单元测试与文档模板，不包含任何患者文字或像素；
-  - 患者文字病历（时间轴、11 列全保真化验表、用药表、事件表、体征引流表）独立存放在外部私有 Git 仓；
-  - 体积庞大且含原始头信息的 DICOM 光盘独立存放在只读存储卷，经 `admin.sh audit/approve` 脱敏哈希索引后只读访问。
-- **为什么这么组织**：
-  1. **工程可复用与协同进化**：研发团队可随时改进算法、提交 PR、跑云端 GitHub CI、分享给其他家庭或科室同事分析新病例，而绝无泄露患者隐私的风险；
-  2. **证据不可篡改与全历史可回溯**：病历每次修订均有 Git `commit` 审计链，原始 DICOM 挂载为只读文件系统，杜绝 AI 或人工订正时覆盖原始医院记录。
-
-### 2. 「36 工具零 GPU 虚机核心 + 6 工具可插拔无状态 GPU 插件」双层解耦
-- **怎么组织**：
-  - `src/medcare_engine/` 通过静态门禁（`check2`）严禁出现 `import torch` 或任何 GPU 包依赖；
-  - `plugins/gpu/` 通过 `plugin.json` 注册清单与受限 SSH 流式协议按需挂载。
-- **为什么这么组织**：
-  1. **硬件弹性与高可用**：日常查化验、算评分、调阅已缓存三维掩膜轮廓、做 `MPR/CPR` 和 `SimpleITK` 配准全部在轻量 CPU 虚机毫秒至秒级完成；即便远端 GPU 节点关机维护，拔除插件即可 100% 正常使用 36 项核心工具；
-  2. **杜绝“静默降级伪结果”（Zero-Silent-Fallback）**：当显式启用 GPU 插件时，Worker 强制校验 CUDA 可用性与本地代码 `SHA-256` 一致性，禁止静默退回低精度近似，确保科研与临床辅助数据的可信度。
-
-### 3. 「财务六原则可执行对账引擎（`check1..check6`）+ 排版质检 Skill」闭环
-- **怎么组织**：在引擎内建 `medcare reconcile all` 与 `medcare check-layout --browser-cjk`，每次入库或出报告自动执行六项刚性校验：
-  - **账理相符（`check1`）**：核验 `总胆红素 = 直接 + 间接`、`总蛋白 = 白蛋白 + 球蛋白`、`白细胞 = 五分类绝对值之和`、引流累计量防重复相加、肝八段体积占比和 `= 100%`；
-  - **账构相符（`check2`）**：核验核心层零 GPU 耦合、全仓零患者隐私/零内网 IP/零私钥、GPU 零静默回退；
-  - **账码相符（`check3`）**：核验 42 项 MCP 工具 100% 注册与连通覆盖、阅片回执分母闭合；
-  - **账署相符（`check4`）**：核验 Git `HEAD` ↔ 本机生产安装目录 ↔ 远端 GPU `worker.py` `SHA-256` ↔ `SOUL.md` 契约四端字节级一致；
-  - **账实相符（`check5`）**：核验公式实算 `eGFR` 与医院打印值吻合度、CT 与 MR 跨模态左半肝占比及双肾比一致性；
-  - **账表相符（`check6` + `medical-report-typesetting` Skill）**：核验所有交付 HTML 报告内嵌不可变 `records_commit / imaging_token / engine_head` 加密签名，且通过真实中文字体下零文字重叠、零单字孤行与单页 A4 净高 `<=1054px` 零断页检测。
-- **为什么这么组织**：医疗辅助系统最怕“OCR 错认一位小数点”、“旧报告混用过期化验”或“打印出来缺字断页”。用财务级自动勾稽关系锁死数据链，任何一处不一致立即阻断交付。
-
----
-
-## 六、与在线前沿大模型（Online LLM）及 Orca Bot 的协同机制
-
-MedCare 将一次复杂的医工交叉辅助任务拆解给**最擅长各自领域的四个角色**协同完成：
-
-| 协同角色 | 核心职责（做什么） | 严格禁止边界（绝不做什么） |
-|---|---|---|
-| **1. Orca Bot（本地编排与门禁管家）** | 维护 `SOUL.md` 证据四分法纪律与 `MEMORY.md` 工作记忆；管理 `Items` 待办状态与可下载 HTML 报告附件；调用本地 CLI 完成新单据入库、无头浏览器真实中文字体排版验收与六原则对账。 | 不绕过受控快照私自篡改原始病历；不在 `MEMORY.md` 存放明文密钥或未经版本化核实的临床结论。 |
-| **2. 在线前沿大模型（认知推理与医患双语转化大脑）** | 理解家属模糊诉求；按 `clinical-review` SOP 有序调用 MCP 工具收集多维证据；综合跨院化验、用药史、多期影像与专科指南做鉴别分析，识别“减黄好转背后的营养下滑”或“慢病复方药围术期风险”；按 `medical-report-typesetting` Skill 分别输出符合外科主任习惯的 MDT 简报与符合家属动线的大字手写单。 | **绝不凭自身训练记忆心算医学公式**（如 MELD/ALBI/eGFR/接触角）；**绝不直接接触未脱敏原始光盘文件**；**绝不将算法输出断言为确定性病理诊断或擅改医嘱**。 |
-| **3. 本地 MedCare MCP 引擎（确定性物理尺与验账员）** | 提供精确到行号的病历检索、单位自动换算、确定性临床量表计算、16-bit 原始物理值（HU/ADC/PDFF）读取、三维呼吸配准、血管接触角扫描与 `DICOM-SEG / WebGL` 编译，强制校验入参 `commit` 与 `token` 一致性。 | 不做主观临床定性推断；快照版本不匹配时立即报错拦截，拒绝返回陈旧缓存。 |
-| **4. 无状态 GPU 节点（离线重算力专科协处理器）** | 在本地局域网内利用大显存并行运行多套异构三维分割模型（`TotalSegmentator / PANORAMA / PANTHER / MONAI`）、3D 基础模型防漏筛查（`Merlin`）与离线 `Qwen2.5-VL + RapidOCR` 单据双路识读。 | 不联网外发数据、不落盘保存患者图像、不直接向终端用户输出未经主控引擎核验的原始结果。 |
-
-**协同核心逻辑**：在线大模型提供极强的**多学科临床逻辑串联能力与人性化表达能力**，而本地 MedCare MCP + GPU 节点为其装上了**零幻觉的确定性算术尺、毫米级三维影像物理尺与离线隐私盾牌**——既消除了纯大模型在定量医学上的“口算幻觉”，又解决了传统医学影像软件只会出冷冰冰数字、不会结合临床药理与家属场景做综合参谋的痛点。
-
----
-
-## 七、彼此之间的流程与依赖关系
-
-### 1. 组件依赖拓扑与故障隔离关系
-- **核心最小闭环（零外部硬件依赖）**：`病历快照 records.json` + `MedCare VM Core (36 MCP Tools)` + `Orca Bot / LLM` 即可 100% 独立完成病历治理、纵向检验、围术期评分、二维/三维 `SimpleITK` 物理阅片与报告签发。
-- **存储单向只读依赖**：`MedCare VM` 通过只读挂载依赖 `Storage VM` 提供原始 DICOM 字节读取；`Storage VM` 对计算节点零反向访问权。
-- **GPU 按需强契约依赖**：仅当调用 6 项 `gpu_*` 工具且本地未命中 `.nii.gz` 掩膜缓存时，`MedCare VM` 才通过受限 SSH 调用 `GPU Worker`。一旦三维掩膜生成并缓存在 `MedCare VM` 的受控状态目录（`0700`）后，后续的二维轮廓叠加（`frame / mpr / cpr`）、多模型不确定性融合（`ensemble_uncertainty_3d`）、三维网格导出（`export_3d_scene`）与 `DICOM-SEG` 导出均在 `MedCare VM` 纯 CPU 上毫秒级完成，不再依赖 GPU 在线。
-
-### 2. 四条标准端到端业务流程
+### 3. 四角色协同与医患双受众「零层平铺 Paper」标准化报告闭环
 
 <p align="center">
   <img src="assets/medcare-workflows-zh.png" alt="MedCare 四大标准业务数据流向图" width="100%" />
 </p>
 
----
-
-## 八、获得的核心收益与七重病人隐私保护方案
-
-### 1. 四维实质收益
-1. **对患者与陪护家属（防踩雷、降焦虑、可执行）**：自动拆解复方慢病药围术期停换红线、抓出退黄背后的急性蛋白与电解质消耗，把晦涩医学术语转化为门诊“直接照着念的提问卡”、宽行距手写医嘱格与床旁引流颜色报警打卡表。
-2. **对主治与主刀医生（大幅减负、秒级定位）**：将外院杂乱跨期资料清洗为 12 组恒等式验过账的住院级纵向化验单、带精确医院 PACS `Series + 层号` 的四大血管可切除性矩阵、单文件免安装可 360° 旋转三维 WebGL 模型及国际标准 `DICOM-SEG` 文件，把转诊初审翻片整理时间从数十分钟压缩至数分钟。
-3. **对临床决策安全（多源正交互证 + 显式不确定性提示）**：通过 CT 与 MR 双模态异构冠军模型独立分割、多期呼吸纠偏强化动力学曲线与全卷三维防漏筛查形成交叉互证；更重要的是，用**外围切缘不确定性警戒环**诚实标出模型分歧过渡带，提醒术中重点探查与快速冰冻切片，绝不以算法替代病理金标准。
-4. **对团队工程复用（零隐私模板化复制）**：任何新病例仅需一行 `./bin/medcare init ~/cases/new-patient --orca-bot-dir ...` 即可复刻整套病历治理、定量看片、对账门禁与排版 Skill。
-
-### 2. 七重纵深病人隐私保护机制（Defense-in-Depth Zero-PHI）
-
-| 防线层级 | 面临的隐私风险 | MedCare 具体工程解决措施 |
-|---|---|---|
-| **第 1 层：代码与 CI 物理隔离** | 研发提交代码或开源协作时误传患者姓名、报告截图或内网地址 | 程序仓与病历仓物理分离；`check2` 与云端 GitHub Actions 每次推送强制扫描全仓文件，一旦检出 `DICM` 头、私钥、内网 IP 或病例特征词立即阻断构建。 |
-| **第 2 层：DICOM 身份去标识索引** | 医院光盘内含患者姓名、身份证号、医院名、检查号及原始 `UID` | `viewer.audit` 构建索引时将检查与序列映射为不可逆 SHA-256 截断匿名代号，原始路径映射表以 `0600` 权限锁在状态目录内，不进入病历 Git 仓、不暴露给 MCP 输出；`sr_summary` 自动剥离 `PersonName / UID` 与自由文本敏感字段；超声/造影图像支持顶部患者信息栏像素裁剪遮罩。 |
-| **第 3 层：GPU 算力节点零落盘（Zero-Residue）** | 共享或远端大算力服务器磁盘残留患者三维影像切片 | 主控虚机在发送前先在内存构造剥离全部 DICOM Tag 的纯几何匿名三维数组，经加密 SSH 管道直传远端 GPU 节点的 **`/dev/shm` 纯内存文件系统**（权限 `0700`），推理完毕由 `with tempfile.TemporaryDirectory` / `finally` 块即时销毁，GPU 节点固态硬盘患者落盘恒为 **`0` 字节**。 |
-| **第 4 层：单据拍照本地双通道离线脱敏提取** | 手机拍摄的带姓名住院单/化验单上传第三方公有云 OCR 导致泄露 | 在本地虚机与内网 GPU 节点离线部署 `OpenCV + RapidOCR + Qwen2.5-VL-3B`，纸质照片在本地完成双路提取与对账，仅将核实后的去标识化结构化指标写入 CSV。 |
-| **第 5 层：在线大模型最小必要脱敏暴露** | 全量原始病历原件或身份信息无差别发往在线大模型上下文 | 在线大模型无法直接读取 `inbox/` 原始照片或 `/mnt` 原始 DICOM 文件，只能通过受控 MCP 工具读取脱敏后的结构化指标与去标识图像帧；所有交付 HTML 报告姓名与病案号栏留空供线下打印后手填。 |
-| **第 6 层：受限 SSH 与无特权系统账户沙箱** | AI 会话被外部异常文本注入后尝试越权读取系统其他目录或篡改原片 | 原始光盘卷以 `NFSv4.1 ro,root_squash` 只读挂载；MCP 进程以低权限专用用户运行，SSH 密钥绑定 `restrict,command="/opt/medcare/serve"`，任何命令拼接越权尝试直接返回 `exit 126`。 |
-| **第 7 层：不可变密码学签名溯源链** | 多轮修订中混淆草稿数据与正式核验数据 | 每份生成的医患报告底部自动嵌入 `medcare-reconcile-chain.v1` JSON 清单（绑定病历 Git `commit`、影像 `token`、引擎 `HEAD` 与整体 `SHA-256` 签名），`check6` 严禁任何未提交 `working-tree` 脏状态签发报告。 |
+MedCare 由 **Orca Bot / Agent（编排与门禁管家）**、**在线前沿大模型（跨学科临床推理与医患双语表达，严禁心算公式或直触原盘）**、**本地 36 工具纯 CPU MCP 引擎（确定性物理尺与验账员）** 与 **无状态 GPU / 专科模型包（离线重算力协处理器）** 四角色闭环驱动，严格执行「医院原文 / 家属观察 / 模型定量 / 待医生终审」证据四分法，并通过 `medcare build-papers` + `medcare verify-all` + `medcare check-layout --zero-layer --browser-cjk` 一键产出两份经过无头浏览器真实全宽中文字体零碰撞审计（**零页签、零弹窗、零 `onclick`、零折叠隐藏节点**）的标准单页学术长卷：
+1. **《临床医生 MDT 参考简报》**：面向外科/骨科/口腔/内科主诊团队，平铺呈现带精确医院 PACS `Series + 层号` 的关键解剖净距与血管接触角矩阵、多模型体素共识核与**外围切缘不确定性警戒环**、经 `data-mc-lab-table="strict"` 全单元格溯源验账的住院级纵向化验单，以及配套离线 360° 可旋转 **3D WebGL 模型**与国际标准 **`DICOM-SEG`** 文件。
+2. **《患者及家属白话门诊沟通单》**：面向患者与陪护家属，采用 `15px` 高可读大字长卷正面答透核心关切（当前身体底子、营养缺口、术前饮食补充、复方慢病药围术期停换与引流报警红线、手术获益与风险权衡），配齐“直接照着念给医生听的提问卡”与宽行距手写医嘱格。
