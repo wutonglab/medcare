@@ -54,27 +54,27 @@
   <rect x="580" y="408" width="242" height="84" rx="6" fill="var(--color-accent-fill)" stroke="var(--color-accent-stroke)" stroke-width="1.5"/>
   <rect x="834" y="408" width="242" height="84" rx="6" fill="var(--color-connector-fill)" stroke="var(--color-connector-stroke)" stroke-width="1.5"/>
   <text class="t-h1" x="28" y="34">MedCare v2.0 三层解耦与 7 包按需架构：纯 CPU 常驻 36 工具，18/24 模型已完成 GB10 合成零 PHI 实测</text>
-  <text class="t-sub" x="28" y="56">确定性计算归 CPU 控制面 · 原始影像与 17 套模型归只读存储 · 3D 体素去标识传 GPU（远端 OCR 传原图字节，优先 /dev/shm 临时目录）</text>
+  <text class="t-sub" x="28" y="56">确定性计算归 CPU 控制面 · 原始影像与验签模型根归只读存储 · 3D 体素去标识传 GPU（远端 OCR 传原图字节，优先 /dev/shm 临时目录）</text>
   <text class="t-dom" x="44" y="96">Tier 2｜只读模型与 DICOM 存储域</text>
   <text class="t-box" x="56" y="127">16-bit 原始 DICOM 只读专卷</text><text class="t-note" x="56" y="147">NFSv4.1 ro,root_squash · SHA-256 匿名 token</text>
-  <text class="t-box" x="56" y="193">共享只读模型正本库 (17/17 已验签)</text><text class="t-note" x="56" y="213">O_NOFOLLOW 禁软链 · 显式 --model-root 触发验签</text>
+  <text class="t-box" x="56" y="193">已验签模型权重根 (--model-root)</text><text class="t-note" x="56" y="213">O_NOFOLLOW 禁软链 · 须含 manifest/LEDGER.json</text>
   <text class="t-box" x="56" y="259">患者私有纯文本病历 Git 仓</text><text class="t-note" x="56" y="279">11 列化验 / 用药 / 引流 CSV · 不可变 Commit</text>
   <text class="t-note" x="56" y="321">inbox/ 零出机优先用本地 CPU RapidOCR 提取</text>
-  <text class="t-edge" x="304" y="158">只读去标识</text><text class="t-edge" x="748" y="198">只读MCP</text><text class="t-edge" x="652" y="365">3D去标识体素 / 单据原图(受控SSH)</text>
+  <text class="t-edge" x="304" y="158">只读去标识</text><text class="t-edge" x="744" y="198">MCP(OCR待脱敏)</text><text class="t-edge" x="652" y="365">3D去标识体素 / 单据原图(受控SSH)</text>
   <text class="t-dom" x="372" y="96">Tier 1｜纯 CPU 控制面 (36 MCP 工具 · 0 GPU 依赖)</text>
   <text class="t-box" x="386" y="127">f(x) 确定性临床公式与 12 组内生恒等式守恒</text><text class="t-note" x="386" y="147">ALBI · MELD-Na · CKD-EPI eGFR · ARISCAT · Caprini · 药检冲突</text>
   <text class="t-box" x="386" y="193">16-bit 物理测绘、SimpleITK 配准与 GrabCut 2D</text><text class="t-note" x="386" y="213">HU/ADC/PDFF · 呼吸配准 · 360°接触角 · MPR/CPR · ward 隔离看板</text>
   <text class="t-box" x="386" y="259">三维掩膜缓存 (~100 MiB) + 六原则对账 (check1..check6)</text><text class="t-note" x="386" y="279">多模型切缘不确定性警戒环 · 离线 3D WebGL · 标准 DICOM-SEG</text>
   <text class="t-note" x="386" y="321">check2 严禁 import torch · ForceCommand 越权命令返回 exit 126</text>
   <text class="t-dom" x="816" y="96">编排大脑与医患双受众零层交付域</text>
-  <text class="t-box" x="828" y="129">Agent + 在线前沿大模型</text><text class="t-note" x="828" y="149">严禁心算公式 · 严禁直触未脱敏原盘</text><text class="t-note" x="828" y="166">严格四分：院方/家属/模型定量/待医终审</text>
+  <text class="t-box" x="828" y="129">Agent + 在线前沿大模型</text><text class="t-note" x="828" y="149">严禁心算公式 · 单据OCR文本外发前须调用方脱敏</text><text class="t-note" x="828" y="166">严格四分：院方/家属/模型定量/待医终审</text>
   <text class="t-box" x="828" y="211">《临床医生 MDT 参考简报》</text><text class="t-note" x="828" y="231">精确医院 PACS 层号 + 血管净距矩阵</text><text class="t-note" x="828" y="248">全单元格溯源化验表 + 切缘警戒环</text>
   <text class="t-box" x="828" y="293">《患者及家属白话沟通长卷》</text><text class="t-note" x="828" y="313">15px 大字提问卡 + 慢病药停换红线</text><text class="t-note" x="828" y="329">零页签 · 零弹窗 · 零折叠 Paper 版</text>
   <text class="t-dom" x="44" y="397">Agent 按需装包流 (up → recommend[仅建议] → inspect → enable)</text>
   <text class="t-box" x="56" y="427">3 个纯 CPU 包：core-cpu · voice-clinic · research-rag</text><text class="t-note" x="56" y="445">4 个 GPU 包：hepatobiliary* · spine-mri* · dental-cbct · general-multimodal*</text>
   <text class="t-note" x="56" y="479">*含非商用项的包 enable 必传 --allow-noncommercial；Worker 门禁强制拦 PANORAMA/QwenVL</text>
   <text class="t-dom" x="580" y="397">Tier 3｜无状态 GPU 节点 (GB10 总 UMA 121.69G / 可用 ~118G)</text>
-  <text class="t-box" x="592" y="429">worker.py 在线 MCP (#1–#8)</text><text class="t-note" x="592" y="449">GB10已测：#1 TotalSeg · #8 RapidOCR(CPU)</text><text class="t-note" x="592" y="467">已接入待补零PHI收据：#2–#7 (6款)</text><text class="t-note" x="592" y="485">优先用 /dev/shm (不可写时回退系统 tempdir)</text>
+  <text class="t-box" x="592" y="429">worker.py 在线 MCP (#1–#8)</text><text class="t-note" x="592" y="449">GB10已测：#1 TotalSeg · #8 RapidOCR(CPU)</text><text class="t-note" x="592" y="467">代码已接入(待补入库与实测)：#2–#7 (6款)</text><text class="t-note" x="592" y="485">优先用 /dev/shm (不可写时回退系统 tempdir)</text>
   <text class="t-box" x="846" y="429">外部独立 CLI / 脚本 (#9–#24 全已测)</text><text class="t-note" x="846" y="449">14款GB10 CUDA + 2款Grace CPU INT8 实测</text><text class="t-note" x="846" y="467">SpineNet/TF2/MedSAM1·2/CLIP/bge-m3</text><text class="t-note" x="846" y="485">SenseVoice/Whisper/MedCPT/SigLIP/MedGemma</text>
   <text class="t-sub" x="28" y="538">图例：紫框=只读存储域 ｜ 绿框=纯CPU控制面 ｜ 蓝框=按需包状态与双轨报告 ｜ 橙框=无状态GPU与外部脚本 ｜ 红框=权限与许可证执法点</text>
 </svg>

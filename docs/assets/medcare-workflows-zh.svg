@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 460" role="img" aria-label="MedCare v2.0 四大标准业务数据流向图">
+  <style>
+  :root {
+    --bg: #f8fafc; --bg-grid: #e2e8f0; --mask: #f8fafc; --text: #0f172a; --text-muted: #475569; --arrow: #475569;
+    --color-primary-fill: rgba(37,99,235,0.12); --color-primary-stroke: #1d4ed8;
+    --color-secondary-fill: rgba(5,150,105,0.12); --color-secondary-stroke: #059669;
+    --color-tertiary-fill: rgba(15,58,97,0.12); --color-tertiary-stroke: #0f3a61;
+    --color-accent-fill: rgba(217,119,6,0.12); --color-accent-stroke: #b45309;
+    --color-neutral-fill: #ffffff; --color-neutral-stroke: #cbd5e1;
+  }
+  text { font-family: 'Geist', 'JetBrains Mono', 'Noto Sans CJK SC', 'PingFang SC', sans-serif; fill: var(--text); }
+  .t-h1 { font-size: 16px; font-weight: 700; } .t-sub { font-size: 11px; fill: var(--text-muted); }
+  .t-lane { font-size: 12px; font-weight: 700; } .t-step { font-size: 11.5px; font-weight: 700; } .t-note { font-size: 9.6px; fill: var(--text-muted); }
+  </style>
+  <defs><marker id="arw" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--arrow)"/></marker></defs>
+  <rect width="100%" height="100%" fill="var(--bg)"/>
+  <text class="t-h1" x="28" y="32">MedCare v2.0 四大标准受控业务数据流（从原始单据/光盘入库到零层签名报告）</text>
+  <text class="t-sub" x="28" y="53">每条链路显式绑定确定性校验、临时存储前提与调用方脱敏边界</text>
+  <g stroke="var(--arrow)" stroke-width="1.6" marker-end="url(#arw)">
+    <line x1="382" y1="108" x2="402" y2="108"/><line x1="616" y1="108" x2="636" y2="108"/><line x1="850" y1="108" x2="870" y2="108"/>
+    <line x1="382" y1="198" x2="402" y2="198"/><line x1="616" y1="198" x2="636" y2="198"/><line x1="850" y1="198" x2="870" y2="198"/>
+    <line x1="382" y1="288" x2="402" y2="288"/><line x1="616" y1="288" x2="636" y2="288"/><line x1="850" y1="288" x2="870" y2="288"/>
+    <line x1="382" y1="378" x2="402" y2="378"/><line x1="616" y1="378" x2="636" y2="378"/><line x1="850" y1="378" x2="870" y2="378"/>
+  </g>
+  <rect x="28" y="76" width="126" height="64" rx="7" fill="var(--color-tertiary-fill)" stroke="var(--color-tertiary-stroke)" stroke-width="1.5"/>
+  <rect x="170" y="76" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="404" y="76" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="638" y="76" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="872" y="76" width="220" height="64" rx="7" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
+  <text class="t-lane" x="91" y="104" text-anchor="middle">流程 A</text><text class="t-note" x="91" y="124" text-anchor="middle">新单据离线入库</text>
+  <text class="t-step" x="184" y="99">① 拍单放入 inbox/</text><text class="t-note" x="184" y="118">OpenCV 透视拉平与防串行切分</text>
+  <text class="t-step" x="418" y="99">② 本机CPU或内网双路识读</text><text class="t-note" x="418" y="118">远端OCR传原图；外发LLM前须人工脱敏</text>
+  <text class="t-step" x="652" y="99">③ check1 恒等式守恒验账</text><text class="t-note" x="652" y="118">核验 TBil=DBil+IBil 等内生守恒</text>
+  <text class="t-step" x="886" y="99">④ Git 提交与快照发布</text><text class="t-note" x="886" y="118">生成不可变 commit 与 records.json</text>
+  <rect x="28" y="166" width="126" height="64" rx="7" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
+  <rect x="170" y="166" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="404" y="166" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="638" y="166" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="872" y="166" width="220" height="64" rx="7" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
+  <text class="t-lane" x="91" y="194" text-anchor="middle">流程 B</text><text class="t-note" x="91" y="214" text-anchor="middle">新光盘三维分割</text>
+  <text class="t-step" x="184" y="189">① 只读卷审计建库</text><text class="t-note" x="184" y="208">识别光盘/文件夹生成 64位 token</text>
+  <text class="t-step" x="418" y="189">② 内存剥离 3D 标签</text><text class="t-note" x="418" y="208">剔除姓名/UID 转匿名几何体素流</text>
+  <text class="t-step" x="652" y="189">③ 优先 /dev/shm 内存盘推理</text><text class="t-note" x="652" y="208">不可写时回退系统 tempdir · finally 清理</text>
+  <text class="t-step" x="886" y="189">④ 掩膜缓存与跨模态融合</text><text class="t-note" x="886" y="208">SimpleITK 配准生成切缘不确定性环</text>
+  <rect x="28" y="256" width="126" height="64" rx="7" fill="var(--color-primary-fill)" stroke="var(--color-primary-stroke)" stroke-width="1.5"/>
+  <rect x="170" y="256" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="404" y="256" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="638" y="256" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="872" y="256" width="220" height="64" rx="7" fill="var(--color-primary-fill)" stroke="var(--color-primary-stroke)" stroke-width="1.5"/>
+  <text class="t-lane" x="91" y="284" text-anchor="middle">流程 C</text><text class="t-note" x="91" y="304" text-anchor="middle">多学科提问阅片</text>
+  <text class="t-step" x="184" y="279">① 双重快照锁版本</text><text class="t-note" x="184" y="298">读取 patient_files 与 studies 锚点</text>
+  <text class="t-step" x="418" y="279">② 确定性工具取证</text><text class="t-note" x="418" y="298">实算量表、16-bit HU/ADC 与接触角</text>
+  <text class="t-step" x="652" y="279">③ 结束前快照复核</text><text class="t-note" x="652" y="298">重读 commit 与 token 确保零漂移</text>
+  <text class="t-step" x="886" y="279">④ 证据四分法作答</text><text class="t-note" x="886" y="298">严格区分院方/家属/模型定量/待医终审</text>
+  <rect x="28" y="346" width="126" height="64" rx="7" fill="var(--color-accent-fill)" stroke="var(--color-accent-stroke)" stroke-width="1.5"/>
+  <rect x="170" y="346" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="404" y="346" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="638" y="346" width="212" height="64" rx="7" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.4"/><rect x="872" y="346" width="220" height="64" rx="7" fill="var(--color-accent-fill)" stroke="var(--color-accent-stroke)" stroke-width="1.5"/>
+  <text class="t-lane" x="91" y="374" text-anchor="middle">流程 D</text><text class="t-note" x="91" y="394" text-anchor="middle">零层 Paper 签发</text>
+  <text class="t-step" x="184" y="369">① 排版与视觉双门禁</text><text class="t-note" x="184" y="388">生成医生 MDT 简报与家属大字单</text>
+  <text class="t-step" x="418" y="369">② 无头真实中文字体审计</text><text class="t-note" x="418" y="388">check-layout --zero-layer 零重叠</text>
+  <text class="t-step" x="652" y="369">③ 签入不可变 SHA-256 清单</text><text class="t-note" x="652" y="388">绑定 commit / token / engine_head</text>
+  <text class="t-step" x="886" y="369">④ 六原则 6/6 对账放行</text><text class="t-note" x="886" y="388">账理/账构/账码/账署/账实/账表全绿</text>
+  <text class="t-sub" x="28" y="440">注：受管权重路径经 O_NOFOLLOW 校验 medcare_models_manifest.json；TorchXRayVision 与 Merlin 当前直调上游加载器（尚未接入本仓清单核验）。</text>
+</svg>
