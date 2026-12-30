@@ -259,7 +259,7 @@ def _sha256_rel_nofollow(base_dir: Path, rel_path: str | Path) -> str:
         os.close(fd)
 
 
-def _write_all_and_fsync_fd(fd: int, data: bytes | memoryview) -> None:
+def _write_all_fd(fd: int, data: bytes | memoryview) -> None:
     mv = memoryview(data)
     off = 0
     total = len(mv)
@@ -268,6 +268,10 @@ def _write_all_and_fsync_fd(fd: int, data: bytes | memoryview) -> None:
         if n <= 0:
             raise OSError(errno.EIO, f"short write ({off}/{total} bytes written)")
         off += n
+
+
+def _write_all_and_fsync_fd(fd: int, data: bytes | memoryview) -> None:
+    _write_all_fd(fd, data)
     os.fsync(fd)
 
 
@@ -300,7 +304,14 @@ def _open_dir_fd_strict_nofollow(abs_dir: Path, *, create: bool = False, mode: i
         raise
 
 
-def _atomic_write_in_dir_fd(dir_fd: int, filename: str, raw_bytes: bytes, *, mode: int = 0o644) -> None:
+def _atomic_write_in_dir_fd(
+    dir_fd: int,
+    filename: str,
+    raw_bytes: bytes,
+    *,
+    mode: int = 0o644,
+    best_effort_sync: bool = False,
+) -> None:
     if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
         raise ValueError(f"invalid atomic filename: {filename!r}")
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -314,7 +325,12 @@ def _atomic_write_in_dir_fd(dir_fd: int, filename: str, raw_bytes: bytes, *, mod
     tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, mode, dir_fd=dir_fd)
     try:
         os.fchmod(tfd, mode)
-        _write_all_and_fsync_fd(tfd, raw_bytes)
+        if best_effort_sync:
+            _write_all_fd(tfd, raw_bytes)
+            with contextlib.suppress(OSError):
+                os.fsync(tfd)
+        else:
+            _write_all_and_fsync_fd(tfd, raw_bytes)
         os.close(tfd)
         tfd = -1
         try:
@@ -324,7 +340,11 @@ def _atomic_write_in_dir_fd(dir_fd: int, filename: str, raw_bytes: bytes, *, mod
         except FileNotFoundError:
             pass
         os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        os.fsync(dir_fd)
+        if best_effort_sync:
+            with contextlib.suppress(OSError):
+                os.fsync(dir_fd)
+        else:
+            os.fsync(dir_fd)
     except Exception:
         if tfd >= 0:
             os.close(tfd)
@@ -334,10 +354,10 @@ def _atomic_write_in_dir_fd(dir_fd: int, filename: str, raw_bytes: bytes, *, mod
 
 
 @contextlib.contextmanager
-def _flock_in_dir_fd(dir_fd: int, lock_filename: str):
+def _flock_in_dir_fd(dir_fd: int, lock_filename: str, *, mode: int = 0o600):
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        lfd = os.open(lock_filename, os.O_RDWR | os.O_CREAT | o_nofollow, 0o600, dir_fd=dir_fd)
+        lfd = os.open(lock_filename, os.O_RDWR | os.O_CREAT | o_nofollow, mode, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"symlink forbidden at lock file: {lock_filename}") from exc
@@ -348,8 +368,8 @@ def _flock_in_dir_fd(dir_fd: int, lock_filename: str):
             raise ValueError(f"non-regular lock file forbidden: {lock_filename}")
         if st.st_uid not in (0, os.getuid()):
             raise ValueError(f"untrusted lock file owner uid={st.st_uid}: {lock_filename}")
-        if st.st_uid == os.getuid() and (st.st_mode & 0o777) != 0o600:
-            os.fchmod(lfd, 0o600)
+        if st.st_uid == os.getuid() and (st.st_mode & 0o777) != mode:
+            os.fchmod(lfd, mode)
         elif st.st_mode & 0o022:
             raise ValueError(f"lock file must not be group/world writable: {lock_filename}")
         fcntl.flock(lfd, fcntl.LOCK_EX)
@@ -360,6 +380,40 @@ def _flock_in_dir_fd(dir_fd: int, lock_filename: str):
                 fcntl.flock(lfd, fcntl.LOCK_UN)
     finally:
         os.close(lfd)
+
+
+@contextlib.contextmanager
+def _shared_model_root_lock_if_present(root: Path):
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    r_dfd = _open_dir_fd_strict_nofollow(root, create=False)
+    lfd = -1
+    try:
+        try:
+            lfd = os.open(MODELS_LOCK_FILENAME, os.O_RDONLY | o_nofollow, dir_fd=r_dfd)
+        except FileNotFoundError:
+            lfd = -1
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"symlink forbidden at lock file: {root / MODELS_LOCK_FILENAME}") from exc
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                lfd = -1
+            else:
+                raise
+        if lfd >= 0:
+            st = os.fstat(lfd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"non-regular lock file forbidden: {root / MODELS_LOCK_FILENAME}")
+            fcntl.flock(lfd, fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            if lfd >= 0:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        if lfd >= 0:
+            os.close(lfd)
+        os.close(r_dfd)
 
 
 _IGNORED_MODEL_META_FILES = frozenset({".gitattributes", ".DS_Store"})
@@ -404,6 +458,8 @@ def _scan_model_root_regular_files_nofollow(root: Path, *, sub_rel: str = "") ->
 def write_models_manifest(
     model_root: str | Path,
     pack_ids: list[str] | tuple[str, ...] | None = None,
+    *,
+    _lock_held: bool = False,
 ) -> dict:
     root = assert_strict_dir_no_symlinks(model_root)
     if root == ENGINE_ROOT or root.is_relative_to(ENGINE_ROOT):
@@ -418,19 +474,20 @@ def write_models_manifest(
     for pid in v_packs:
         if pid not in cat_ids:
             raise ValueError(f"unknown pack_id {pid!r} for models manifest")
-    rel_list = _scan_model_root_regular_files_nofollow(root)
-    files_map = {rel: _sha256_rel_nofollow(root, rel) for rel in rel_list}
-    if not files_map:
-        raise ValueError(f"cannot build {MODELS_MANIFEST_FILENAME}: no model artifact files found in {root}")
-    payload = {
-        "schema": MANIFEST_SCHEMA,
-        "verified_packs": v_packs,
-        "files": files_map,
-    }
-    raw_mf = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     root_dfd = _open_dir_fd_strict_nofollow(root, create=False)
     try:
-        _atomic_write_in_dir_fd(root_dfd, MODELS_MANIFEST_FILENAME, raw_mf, mode=0o644)
+        with (contextlib.nullcontext() if _lock_held else _flock_in_dir_fd(root_dfd, MODELS_LOCK_FILENAME, mode=0o644)):
+            rel_list = _scan_model_root_regular_files_nofollow(root)
+            files_map = {rel: _sha256_rel_nofollow(root, rel) for rel in rel_list}
+            if not files_map:
+                raise ValueError(f"cannot build {MODELS_MANIFEST_FILENAME}: no model artifact files found in {root}")
+            payload = {
+                "schema": MANIFEST_SCHEMA,
+                "verified_packs": v_packs,
+                "files": files_map,
+            }
+            raw_mf = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            _atomic_write_in_dir_fd(root_dfd, MODELS_MANIFEST_FILENAME, raw_mf, mode=0o644)
     finally:
         os.close(root_dfd)
     return payload
@@ -465,7 +522,12 @@ def _read_manifest_file_strict_perms(root: Path, filename: str, *, max_bytes: in
         os.close(fd)
 
 
-def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
+def verify_model_root_manifest(root: Path, pack_id: str | None = None, *, _lock_held: bool = False) -> dict:
+    with (contextlib.nullcontext() if _lock_held else _shared_model_root_lock_if_present(root)):
+        return _verify_model_root_manifest_unlocked(root, pack_id=pack_id)
+
+
+def _verify_model_root_manifest_unlocked(root: Path, pack_id: str | None = None) -> dict:
     mf_bytes = _read_manifest_file_strict_perms(root, MODELS_MANIFEST_FILENAME)
     if mf_bytes is not None:
         data = json.loads(mf_bytes.decode("utf-8"))
@@ -642,7 +704,12 @@ def normalize_specialty(specialty: str | None) -> str | None:
     return _SPECIALTY_ALIASES[key]
 
 
-def validate_model_root(model_root: str | Path | None, *, pack_id: str | None = None) -> str | None:
+def validate_model_root(
+    model_root: str | Path | None,
+    *,
+    pack_id: str | None = None,
+    _lock_held: bool = False,
+) -> str | None:
     if model_root is None or model_root == "":
         return None
     resolved = assert_strict_dir_no_symlinks(model_root)
@@ -653,7 +720,7 @@ def validate_model_root(model_root: str | Path | None, *, pack_id: str | None = 
         allowed_roots = [assert_strict_dir_no_symlinks(x.strip()) for x in allowed_env.split(":") if x.strip()]
         if not allowed_roots or not any(resolved == ar or resolved.is_relative_to(ar) for ar in allowed_roots):
             raise ValueError(f"--model-root {resolved} is outside approved MEDCARE_ALLOWED_MODEL_ROOTS")
-    verify_model_root_manifest(resolved, pack_id=pack_id)
+    verify_model_root_manifest(resolved, pack_id=pack_id, _lock_held=_lock_held)
     return str(resolved)
 
 
@@ -1603,6 +1670,7 @@ def enable_pack(
     allow_noncommercial: bool = False,
     accept_gated_terms: bool = False,
     model_root: str | Path | None = None,
+    _model_root_lock_held: bool = False,
 ) -> dict:
     pk = inspect_pack(pack_id)
     if pk["contains_noncommercial"] and not allow_noncommercial:
@@ -1617,7 +1685,7 @@ def enable_pack(
             f"pack {pk['id']!r} includes gated-terms models ({gt_str}); "
             "re-run with --accept-gated-terms after accepting upstream terms"
         )
-    valid_mroot = validate_model_root(model_root, pack_id=pk["id"])
+    valid_mroot = validate_model_root(model_root, pack_id=pk["id"], _lock_held=_model_root_lock_held)
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
 
     st_dfd = _open_dir_fd_strict_nofollow(state_dir, create=True, mode=0o700)
@@ -2680,10 +2748,10 @@ def install_pack(
                 if dst_dir.exists():
                     pre_dfd = _open_dir_fd_strict_nofollow(dst_dir, create=False)
                     try:
-                        with _flock_in_dir_fd(pre_dfd, MODELS_LOCK_FILENAME):
+                        with _flock_in_dir_fd(pre_dfd, MODELS_LOCK_FILENAME, mode=0o644):
                             cur_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
                             if _read_manifest_file_strict_perms(cur_dst, MODELS_MANIFEST_FILENAME) is not None:
-                                verify_model_root_manifest(cur_dst)
+                                verify_model_root_manifest(cur_dst, _lock_held=True)
                             elif _scan_model_root_regular_files_nofollow(cur_dst):
                                 raise ValueError(
                                     f"target model root {cur_dst} contains unverified files without {MODELS_MANIFEST_FILENAME}; "
@@ -2718,10 +2786,10 @@ def install_pack(
 
         staged_files_count = len(incoming_map)
 
-        # Phase 2: Acquire exclusive persistent flock inside target_root, re-read live manifest, check conflicts, and publish atomically.
+        # Phase 2: Acquire exclusive persistent flock inside target_root, re-read live manifest, check conflicts, publish, and enable atomically.
         dst_root_dfd = _open_dir_fd_strict_nofollow(dst_dir, create=True, mode=0o755)
         try:
-            with _flock_in_dir_fd(dst_root_dfd, MODELS_LOCK_FILENAME):
+            with _flock_in_dir_fd(dst_root_dfd, MODELS_LOCK_FILENAME, mode=0o644):
                 checked_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
                 dfd_st, path_st = os.fstat(dst_root_dfd), checked_dst.lstat()
                 if (dfd_st.st_dev, dfd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
@@ -2730,7 +2798,7 @@ def install_pack(
                 existing_files_map: dict[str, str] = {}
                 existing_mf_raw = _read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME)
                 if existing_mf_raw is not None:
-                    verify_model_root_manifest(checked_dst)
+                    verify_model_root_manifest(checked_dst, _lock_held=True)
                     existing_doc = json.loads(existing_mf_raw.decode("utf-8"))
                     existing_packs = [x for x in (existing_doc.get("verified_packs") or []) if isinstance(x, str)]
                     existing_files_map = {Path(k).as_posix(): v.lower() for k, v in (existing_doc.get("files") or {}).items()}
@@ -2757,26 +2825,34 @@ def install_pack(
                     if not p.is_symlink() and p.is_dir()
                 }
                 written_rels: list[str] = []
-                manifest_written = False
+                manifest_attempted = False
                 try:
                     for drel, new_sha in sorted(incoming_map.items()):
                         if drel not in existing_files_map:
                             _stage_rel_file_nofollow(in_stage_dir, drel, dst_root_dfd, drel, expected_sha256=new_sha)
                             written_rels.append(drel)
-                    mf_payload = write_models_manifest(checked_dst, pack_ids=merged_packs)
-                    manifest_written = True
+                    manifest_attempted = True
+                    mf_payload = write_models_manifest(checked_dst, pack_ids=merged_packs, _lock_held=True)
                     if mf_payload["files"] != expected_merged_files:
                         raise ValueError("published manifest file map mismatch after atomic merge")
-                    verified_target = validate_model_root(checked_dst, pack_id=pk["id"])
+                    verified_target = validate_model_root(checked_dst, pack_id=pk["id"], _lock_held=True)
                     assert verified_target is not None
                 except Exception:
-                    if manifest_written:
+                    if manifest_attempted:
                         if existing_mf_raw is not None:
                             with contextlib.suppress(Exception):
-                                _atomic_write_in_dir_fd(dst_root_dfd, MODELS_MANIFEST_FILENAME, existing_mf_raw, mode=0o644)
+                                _atomic_write_in_dir_fd(
+                                    dst_root_dfd,
+                                    MODELS_MANIFEST_FILENAME,
+                                    existing_mf_raw,
+                                    mode=0o644,
+                                    best_effort_sync=True,
+                                )
                         else:
                             with contextlib.suppress(FileNotFoundError):
                                 os.unlink(MODELS_MANIFEST_FILENAME, dir_fd=dst_root_dfd)
+                            with contextlib.suppress(OSError):
+                                os.fsync(dst_root_dfd)
                     for wrel in reversed(written_rels):
                         with contextlib.suppress(FileNotFoundError):
                             (checked_dst / wrel).unlink()
@@ -2789,21 +2865,22 @@ def install_pack(
                         with contextlib.suppress(OSError):
                             (checked_dst / drel).rmdir()
                     raise
+
+                en_res = (
+                    enable_pack(
+                        repo_dir,
+                        pk["id"],
+                        profile=eff_prof,
+                        allow_noncommercial=allow_noncommercial,
+                        accept_gated_terms=accept_gated_terms,
+                        model_root=verified_target,
+                        _model_root_lock_held=True,
+                    )
+                    if enable
+                    else None
+                )
         finally:
             os.close(dst_root_dfd)
-
-    en_res = (
-        enable_pack(
-            repo_dir,
-            pk["id"],
-            profile=eff_prof,
-            allow_noncommercial=allow_noncommercial,
-            accept_gated_terms=accept_gated_terms,
-            model_root=verified_target,
-        )
-        if enable
-        else None
-    )
     out = {
         "schema": INSTALL_SCHEMA,
         "status": "INSTALLED",

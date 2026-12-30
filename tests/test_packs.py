@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, threading, types, unittest, zipfile
+import contextlib, errno, hashlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, threading, time, types, unittest, zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -1503,10 +1503,13 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 packs.install_pack(ws, "research-rag-cpu", source_root=conc_src, target_root=self.base / "unapproved_sibling")
 
+        conc_ws = self.base / "conc_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(conc_ws), orca_bot_dir="", server_name="medcare"))
         conc_root = self.base / "conc_mroot"
-        packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=conc_root)
+        packs.install_pack(conc_ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=conc_root)
         stage_barrier = threading.Barrier(2, timeout=10)
         orig_verify_loadable = packs._verify_loadable_model_files
+        orig_write_mf = packs.write_models_manifest
 
         def _synced_verify_loadable(*args, **kwargs):
             orig_verify_loadable(*args, **kwargs)
@@ -1514,20 +1517,38 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
 
         conc_results: list[dict] = []
         conc_errors: list[BaseException] = []
+        mid_publish_threads: list[threading.Thread] = []
 
-        def _worker_install(pid: str, mid: str) -> None:
+        def _mid_publish_enable() -> None:
             try:
-                conc_results.append(packs.install_pack(ws, pid, source_root=conc_src, model_filter=mid, target_root=conc_root, enable=True))
+                packs.enable_pack(conc_ws, "voice-clinic-cpu", model_root=conc_root)
             except BaseException as exc:  # pragma: no cover
                 conc_errors.append(exc)
 
-        with patch.object(packs, "_verify_loadable_model_files", side_effect=_synced_verify_loadable):
+        def _hooked_write_mf(mroot, *args, **kwargs):
+            if Path(mroot).resolve() == conc_root.resolve() and not mid_publish_threads:
+                rt = threading.Thread(target=_mid_publish_enable)
+                mid_publish_threads.append(rt)
+                rt.start()
+                time.sleep(0.03)
+            return orig_write_mf(mroot, *args, **kwargs)
+
+        def _worker_install(pid: str, mid: str) -> None:
+            try:
+                conc_results.append(packs.install_pack(conc_ws, pid, source_root=conc_src, model_filter=mid, target_root=conc_root, enable=True))
+            except BaseException as exc:  # pragma: no cover
+                conc_errors.append(exc)
+
+        with patch.object(packs, "_verify_loadable_model_files", side_effect=_synced_verify_loadable), \
+             patch.object(packs, "write_models_manifest", side_effect=_hooked_write_mf):
             t1 = threading.Thread(target=_worker_install, args=("voice-clinic-cpu", "Systran/faster-whisper-small"))
             t2 = threading.Thread(target=_worker_install, args=("research-rag-cpu", "ncbi/MedCPT-Query-Encoder"))
             t1.start()
             t2.start()
             t1.join(timeout=15)
             t2.join(timeout=15)
+            for rt in mid_publish_threads:
+                rt.join(timeout=15)
         self.assertEqual(conc_errors, [])
         self.assertEqual([r["status"] for r in conc_results], ["INSTALLED", "INSTALLED"])
         self.assertEqual(packs.validate_model_root(conc_root, pack_id="voice-clinic-cpu"), str(conc_root.resolve()))
@@ -1539,7 +1560,45 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         )
         self.assertNotIn(packs.MODELS_LOCK_FILENAME, conc_mf["files"])
         self.assertEqual(gpu_worker.build_worker_models_manifest(conc_root)["files"], conc_mf["files"])
-        self.assertTrue({"voice-clinic-cpu", "research-rag-cpu"}.issubset(set(packs.read_packs_state(ws)["enabled_packs"])))
+        self.assertEqual(set(packs.read_packs_state(conc_ws)["enabled_packs"]), {"core-cpu", "voice-clinic-cpu", "research-rag-cpu"})
+
+        # 9) Post-replace directory fsync(EIO) rollback restores consistent manifest + inventory & allows clean retry!
+        orig_fsync = os.fsync
+        tx_ino = tx_mroot.stat().st_ino
+
+        def _eio_after_mf_replace(fd: int) -> None:
+            if os.fstat(fd).st_ino == tx_ino and (tx_mroot / packs.MODELS_MANIFEST_FILENAME).is_file():
+                if sv_sub in (tx_mroot / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"):
+                    raise OSError(errno.EIO, "simulated dir fsync EIO after manifest replace")
+            orig_fsync(fd)
+
+        with patch("os.fsync", side_effect=_eio_after_mf_replace), self.assertRaises(OSError) as cm_eio:
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=tx_mroot)
+        self.assertEqual(cm_eio.exception.errno, errno.EIO)
+        self.assertFalse((tx_mroot / sv_sub).exists())
+        self.assertNotIn(sv_sub, (tx_mroot / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="research-rag-cpu"), str(tx_mroot.resolve()))
+        retry_ok = packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=tx_mroot)
+        self.assertEqual(retry_ok["status"], "INSTALLED")
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="voice-clinic-cpu"), str(tx_mroot.resolve()))
+
+        fresh_eio = self.base / "fresh_eio_dst"
+        fresh_eio.mkdir()
+        fresh_ino = fresh_eio.stat().st_ino
+
+        def _eio_fresh_mf(fd: int) -> None:
+            if os.fstat(fd).st_ino == fresh_ino and (fresh_eio / packs.MODELS_MANIFEST_FILENAME).is_file():
+                raise OSError(errno.EIO, "simulated fresh dir fsync EIO")
+            orig_fsync(fd)
+
+        with patch("os.fsync", side_effect=_eio_fresh_mf), self.assertRaises(OSError):
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=fresh_eio)
+        self.assertFalse((fresh_eio / packs.MODELS_MANIFEST_FILENAME).exists())
+        self.assertFalse((fresh_eio / sv_sub).exists())
+        self.assertEqual(
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=fresh_eio)["status"],
+            "INSTALLED",
+        )
 
     def test_pack_run_actions_gates_gpu_dispatch_and_isolated_cpu_subprocess(self):
         ws = self.base / "run_ws"
