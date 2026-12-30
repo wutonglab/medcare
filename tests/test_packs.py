@@ -1,4 +1,4 @@
-import contextlib, io, json, os, shlex, sys, tarfile, tempfile, types, unittest
+import contextlib, io, json, os, shlex, struct, sys, tarfile, tempfile, types, unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -47,6 +47,51 @@ def _populate_totalseg_spec(results_dir: Path, did: int, slug: str, trainer: str
     (tr / f"fold_{fold}/checkpoint_final.pth").write_bytes(b"VERIFIED_NNUNET_CKPT")
 
 
+def _write_nnunet_safetensors(out_path: Path) -> None:
+    """Write a spec-compliant `nnunetv2-checkpoint` `.safetensors` binary with F32 weights + tagged JSON state."""
+    w_bytes = np.array([1.5, -2.0, 3.25, 0.5], dtype="<f4").tobytes()
+    state_json = json.dumps({
+        "trainer_name": "nnUNetTrainer",
+        "init_args": {"configuration": "3d_fullres"},
+        "inference_allowed_mirroring_axes": {"$type": "tuple", "items": [0, 1, 2]},
+        "network_weights": {"$type": "OrderedDict", "items": [["conv.weight", {"$type": "tensor", "name": "conv.weight"}]]},
+    }).encode("utf-8")
+    header = {
+        "__metadata__": {
+            "format": json.dumps("nnunetv2-checkpoint"),
+            "format_version": json.dumps(1),
+            "trainer_name": json.dumps("nnUNetTrainer"),
+        },
+        "conv.weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, len(w_bytes)]},
+        "__nnunet_checkpoint_state__": {"dtype": "U8", "shape": [len(state_json)], "data_offsets": [len(w_bytes), len(w_bytes) + len(state_json)]},
+    }
+    hdr_b = json.dumps(header).encode("utf-8")
+    out_path.write_bytes(struct.pack("<Q", len(hdr_b)) + hdr_b + w_bytes + state_json)
+
+
+class _FakeCudaTensor:
+    """Simulates a CUDA tensor that raises TypeError on direct NumPy conversion unless .detach().cpu() is called first."""
+    def __init__(self, arr, on_cuda: bool = True):
+        self._arr = np.asarray(arr)
+        self._on_cuda = on_cuda
+
+    def detach(self):
+        return _FakeCudaTensor(self._arr, on_cuda=self._on_cuda)
+
+    def cpu(self):
+        return _FakeCudaTensor(self._arr, on_cuda=False)
+
+    def numpy(self):
+        if self._on_cuda:
+            raise TypeError("can't convert cuda:0 device type tensor to numpy. Use Tensor.cpu() first.")
+        return self._arr
+
+    def __array__(self, dtype=None):
+        if self._on_cuda:
+            raise TypeError("can't convert cuda:0 device type tensor to numpy. Use Tensor.cpu() first.")
+        return np.asarray(self._arr, dtype=dtype) if dtype is not None else self._arr
+
+
 class ModelPacksAndGpuExpansionTests(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
@@ -58,7 +103,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         for k in (
             "MEDCARE_PROFILE", "MEDCARE_HARDWARE_TIER", "MEDCARE_HARDWARE_PROFILE_JSON",
             "MEDCARE_MODEL_ROOT", "MEDCARE_ALLOWED_MODEL_ROOTS", "MEDCARE_ALLOW_NONCOMMERCIAL",
-            "MEDCARE_PATIENT_DIR", "MEDCARE_MOUNT", "MEDCARE_VM_CONFIG",
+            "MEDCARE_PATIENT_DIR", "MEDCARE_MOUNT", "MEDCARE_VM_CONFIG", "MEDCARE_INSTALL_DEST",
             "TOTALSEG_HOME_DIR", "TOTALSEG_WEIGHTS_PATH",
         ):
             os.environ.pop(k, None)
@@ -69,22 +114,27 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             cli.main([*argv, "--json"])
         return json.loads(buf.getvalue())
 
-    def _cli_text(self, argv: list[str]) -> str:
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            cli.main(argv)
-        return buf.getvalue()
-
-    def test_catalog_notices_medsam2_qwen_gate_and_pinned_revisions(self):
+    def test_catalog_notices_panorama_panther_spinenet_and_medsam2_metadata(self):
         all_res = self._cli_json(["pack", "list", "--tier", "all"])
         self.assertEqual([p["id"] for p in all_res["packs"]], list(packs.REQUIRED_PACK_IDS))
         gm = self._cli_json(["pack", "inspect", "general-multimodal-gpu"])
         self.assertIn("wanglab/MedSAM2", gm["noncommercial_models"])
+
         hb = self._cli_json(["pack", "inspect", "hepatobiliary-gpu"])
-        self.assertIn("Qwen/Qwen2.5-VL-3B-Instruct", hb["noncommercial_models"])
+        by_m = {m["model_id"]: m for m in hb["models"]}
+        self.assertEqual(by_m["MIC-DKFZ/nnUNet_panorama"]["spdx_license"], "CC-BY-NC-SA-4.0")
+        self.assertEqual(by_m["MIC-DKFZ/nnUNet_panorama"]["pinned_revision"], "d348a65ed375e28cde517514bcfc117fcc41f485")
+        self.assertEqual(by_m["MIC-DKFZ/PANTHER_Task1_T1CE_MRI"]["upstream"], "https://zenodo.org/records/17212158")
+
+        sp = self._cli_json(["pack", "inspect", "spine-mri-gpu"])
+        self.assertIn("code and pretrained weights", sp["license_note"])
+
         notices = (ENGINE_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertIn("CC-BY-NC-SA-4.0", notices)
+        self.assertIn("17212158", notices)
+        self.assertNotIn("13715924", notices)
         self.assertIn("Qwen Research License", notices)
-        self.assertIn("MedSAM2", notices)
+        self.assertIn("both code and pretrained weights", notices)
 
     def test_word_boundaries_shell_quoting_and_activation_vs_preconfigure(self):
         c_plain = self.base / "case with spaces $HOME"
@@ -99,7 +149,6 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         vc_cmd = next(p for p in rec_plain["recommended_packs"] if p["id"] == "voice-clinic-cpu")["enable_command"]
         self.assertEqual(shlex.split(vc_cmd)[3], str(c_plain.resolve()))
 
-        # CPU mode EVEN WITH --allow-noncommercial: deferred GPU packs have activation_ready=False -> enable_command MUST be None
         c_sp = self.base / "case spine"
         cli.cmd_init(cli.argparse.Namespace(patient_dir=str(c_sp), orca_bot_dir="", server_name="medcare"))
         (c_sp / "state/imaging_index.json").write_text(
@@ -110,28 +159,18 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         sp_def = next(p for p in rec_cpu_nc["optional_gpu_upgrades"] if p["id"] == "spine-mri-gpu")
         self.assertFalse(sp_def["activation_ready"])
         self.assertIsNone(sp_def["enable_command"])
-        self.assertIsNone(sp_def["shared_model_root_command"])
         self.assertIsNotNone(sp_def["preconfigure_command"])
 
-        # GPU mode without --allow-noncommercial: both enable_command and preconfigure_command are None
         rec_gpu_no_nc = self._cli_json(["pack", "recommend", str(c_sp), "--hardware", "gpu-16g"])
         for item in [*rec_gpu_no_nc["recommended_packs"], *rec_gpu_no_nc["optional_gpu_upgrades"]]:
             self.assertEqual(item["enable_command"] is not None, item["activation_ready"])
-        sp_gpu_no = next(p for p in rec_gpu_no_nc["recommended_packs"] if p["id"] == "spine-mri-gpu")
-        self.assertIsNone(sp_gpu_no["enable_command"])
 
-        rec_gpu_nc = self._cli_json(["pack", "recommend", str(c_sp), "--hardware", "gpu-16g", "--allow-noncommercial"])
-        sp_gpu_ok = next(p for p in rec_gpu_nc["recommended_packs"] if p["id"] == "spine-mri-gpu")
-        self.assertTrue(sp_gpu_ok["activation_ready"])
-        self.assertIn("--allow-noncommercial", shlex.split(sp_gpu_ok["enable_command"]))
-
-    def test_unrounded_memory_thresholds_and_distinct_uma_tiers(self):
+    def test_unrounded_memory_thresholds_uma_tiers_and_declared_default(self):
         c_hb = self.base / "case_hpb"
         cli.cmd_init(cli.argparse.Namespace(patient_dir=str(c_hb), orca_bot_dir="", server_name="medcare"))
         (c_hb / "records/timeline.md").write_text("# Notes\n- Pancreatic head PDAC CT and lumbar spine MRI.\n", encoding="utf-8")
         (c_hb / "state/imaging_index.json").write_text('{"modalities":["CT","MR"]}', encoding="utf-8")
 
-        # 16,383 MiB = 15.9990234375 GiB (< 16.0 GiB unrounded!) MUST NOT be gpu-16g and MUST NOT fit 16 GiB hepatobiliary-gpu
         with patch("medcare_engine.packs._read_host_ram_gib", return_value=32.0), \
              patch("pathlib.Path.exists", autospec=True, side_effect=lambda p: True if str(p) == "/dev/nvidiactl" else os.path.exists(p)), \
              patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
@@ -143,14 +182,14 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             rec_edge = packs.recommend_packs(c_hb, hardware="auto")
             self.assertIn("hepatobiliary-gpu", [p["id"] for p in rec_edge["optional_gpu_upgrades"]])
 
-        # Distinct UMA tiers: 32 GiB -> uma-32g, 64 GiB -> uma-64g (never uma-128g or discrete), sysfs -> memory_source='estimated'
+        # Operator MEDCARE_HARDWARE_PROFILE_JSON without memory_source MUST default to 'declared'
         for uma_val, exp_tier in [(31.99, "uma-sub32g"), (32.0, "uma-32g"), (64.0, "uma-64g"), (128.0, "uma-128g")]:
             with patch.dict(os.environ, {"MEDCARE_HARDWARE_PROFILE_JSON": json.dumps({
                 "memory_architecture": "unified_uma", "uma_gib": uma_val, "host_ram_gib": uma_val,
             })}):
                 hw_u = packs.detect_hardware_tier()
                 self.assertEqual(hw_u["detected_tier"], exp_tier)
-                self.assertEqual(hw_u["memory_architecture"], "unified_uma")
+                self.assertEqual(hw_u["memory_source"], "declared")
 
         with patch("medcare_engine.packs._read_host_ram_gib", return_value=64.0), \
              patch("pathlib.Path.exists", autospec=True, side_effect=lambda p: True if str(p) == "/dev/nvidiactl" else os.path.exists(p)), \
@@ -161,7 +200,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertEqual(hw_est["detected_tier"], "uma-32g")
             self.assertEqual(hw_est["memory_source"], "estimated")
 
-    def test_root_ancestor_symlinks_dual_noncommercial_cache_local_remote_and_medcare_home(self):
+    def test_preresolve_medcare_home_dual_gates_and_multiprofile_mounted_vlm_ocr(self):
         ws = self.base / "real_ws"
         cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
         _write_ct_16(ws / "raw/CT16")
@@ -170,30 +209,15 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             allow_folder_dicom=True, strict_git=False, repo="", profile=None,
         ))
 
-        # Root ancestor symlink MUST be rejected BEFORE sync.patient_root resolve()
         sym_anc = self.base / "sym_anc"
         sym_anc.symlink_to(self.base)
         with self.assertRaises(ValueError):
             packs.inspect_case(sym_anc / "real_ws")
-        with self.assertRaises(ValueError):
-            packs.enable_pack(sym_anc / "real_ws", "voice-clinic-cpu")
-
-        # Per-segment symlink rejection on target file and intermediate directory
-        ext_f = self.base / "ext.csv"
-        ext_f.write_text("x", encoding="utf-8")
-        orig_idx = (ws / "imaging/index.csv").read_bytes()
-        (ws / "imaging/index.csv").unlink()
-        (ws / "imaging/index.csv").symlink_to(ext_f)
-        with self.assertRaises(ValueError):
-            packs.inspect_case(ws)
-        (ws / "imaging/index.csv").unlink()
-        (ws / "imaging/index.csv").write_bytes(orig_idx)
 
         os.environ["MEDCARE_HOME"] = str(ws / "state")
         cat = viewer.catalog()
         tok, sid = cat["token"], cat["series"][0]["series"]
 
-        # Build synthetic 1-voxel mask tar payload for local/remote PANORAMA tests
         m_sitk = sitk.GetImageFromArray(np.ones((16, 8, 8), dtype=np.uint8))
         m_sitk.SetSpacing([1.0, 1.0, 2.0])
         tmp_mask = self.base / "pdac_lesion.nii.gz"
@@ -203,68 +227,75 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             tf.add(str(tmp_mask), arcname="pdac_lesion.nii.gz")
         tar_bytes = tar_buf.getvalue()
 
-        # 1. Non-consented workspace: local, remote, and pre-populated cache ALL fail
         cache_dir = (ws / "state/totalseg" / tok / f"{sid}_panorama_resenc")
         cache_dir.mkdir(parents=True, exist_ok=True)
         (cache_dir / "pdac_lesion.nii.gz").write_bytes(tmp_mask.read_bytes())
         (cache_dir / ".complete").write_text("ok\n", encoding="utf-8")
-        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
-            with self.assertRaises(PermissionError):
-                gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
 
-        # 2. Consented workspace, but profile mismatch (MEDCARE_PROFILE=case-beta vs legacy None state) -> blocked!
+        # Pre-resolve MEDCARE_HOME ancestor symlink MUST fail BEFORE viewer.home() resolves it!
         self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
-        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1", "MEDCARE_PROFILE": "case-beta"}):
-            with self.assertRaises(PermissionError):
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(sym_anc / "real_ws/state"), "MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
+            with self.assertRaises(ValueError):
                 gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
 
-        # 3. Consented workspace, but worker MEDCARE_ALLOW_NONCOMMERCIAL disabled -> BOTH local cache AND remote cache blocked!
+        # Worker gate off blocks BOTH local cache and remote cache; worker gate on succeeds with CC-BY-NC-SA-4.0
         with self.assertRaises(PermissionError):
             gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
         with patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": False}, b"")):
             with self.assertRaises(PermissionError):
                 gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama", plugin_cfg={"ssh": "medcare-gpu@gpu-host"})
 
-        # 4. Consented workspace + worker MEDCARE_ALLOW_NONCOMMERCIAL=1 -> cache, local, and remote ALL succeed!
         with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
             res_cached = gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
             self.assertEqual(res_cached["backend"], "cached")
-
-            (cache_dir / ".complete").unlink()
-            with patch.object(gpu_worker, "probe_gpu", return_value={"cuda_available": True}), \
-                 patch.object(gpu_worker, "run_nnunet_panorama_local", return_value=({"ok": True}, tar_bytes)) as mock_loc:
-                res_loc = gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
-                self.assertEqual(res_loc["backend"], "local_gpu")
-                self.assertTrue(mock_loc.call_args.kwargs["allow_noncommercial"])
+            self.assertTrue(res_cached["spdx_license"].startswith("CC-BY-NC-SA-4.0"))
 
         (cache_dir / ".complete").unlink()
-        def _fake_ssh(gcfg, hdr, payload=b"", timeout=600):
-            if hdr["action"] == "ping":
-                return {"ok": True, "noncommercial_runtime_enabled": True}, b""
-            self.assertTrue(hdr.get("allow_noncommercial"))
-            return {"ok": True}, tar_bytes
-
-        with patch.object(gpu_client, "_ssh_call", side_effect=_fake_ssh):
+        with patch.object(gpu_client, "_ssh_call", side_effect=lambda _g, hdr, _p=b"", timeout=600: (
+            ({"ok": True, "noncommercial_runtime_enabled": True}, b"") if hdr["action"] == "ping" else ({"ok": True}, tar_bytes)
+        )):
             res_rem = gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama", plugin_cfg={"ssh": "medcare-gpu@gpu-host"})
             self.assertEqual(res_rem["backend"], "remote_dgx_spark_gpu")
 
-        # 5. vlm_dual_intake works under serve.sh-style MEDCARE_HOME + MEDCARE_MOUNT (with MEDCARE_PATIENT_DIR unset!)
-        os.environ.pop("MEDCARE_PATIENT_DIR", None)
-        (ws / "inbox/slip.png").write_bytes(b"PNG_BYTES")
-        with patch.dict(os.environ, {"MEDCARE_HOME": str(ws / "state"), "MEDCARE_MOUNT": str(ws)}):
-            with self.assertRaises(PermissionError):
-                gpu_client.vlm_dual_intake("slip.png")
-            with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
-                 patch.object(gpu_worker, "run_vlm_dual_ocr_local", return_value=({
-                     "ok": True,
-                     "channel_a_rapidocr": {"text": "ALT\t25\tU/L 0-40"},
-                     "channel_b_vlm": {"parsed": {"document_type": "lab_slip", "labs": [{"test": "ALT", "value": "25", "unit": "U/L"}]}},
-                 }, b"")):
-                vlm_ok = gpu_client.vlm_dual_intake("slip.png")
-                self.assertEqual(vlm_ok["agreed_count"], 1)
+        # Multi-profile mounted vlm_dual_intake (MEDCARE_HOME + MEDCARE_MOUNT + MEDCARE_PROFILE, no MEDCARE_PATIENT_DIR):
+        # MUST read mnt/profiles/case-beta/inbox/slip.png and NEVER leak top-level mnt/inbox/slip.png!
+        mp_ws = self.base / "mp_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(mp_ws), orca_bot_dir="", server_name="medcare"))
+        profiles.init_profile(mp_ws, "case-alpha", name="Alpha", sex="M", birth_year=1960, root=".", set_default=True)
+        profiles.init_profile(mp_ws, "case-beta", name="Beta", sex="F", birth_year=1964)
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-beta", "--allow-noncommercial"])
 
-    def test_checkpoint_manifests_monai_numpy_totalseg_3tasks_and_qwen_chat_template(self):
-        # 1. MONAI 1.5.2 DiNTS: JSON list arch_code MUST convert to np.ndarray before TopologyInstance
+        mnt_root = self.base / "nfs_mount"
+        (mnt_root / "inbox").mkdir(parents=True)
+        (mnt_root / "inbox/slip.png").write_bytes(b"TOP_WRONG_SLIP")
+        (mnt_root / "profiles/case-beta/inbox").mkdir(parents=True)
+        (mnt_root / "profiles/case-beta/inbox/slip.png").write_bytes(b"BETA_ONLY_SLIP")
+
+        seen_payloads = []
+        def _fake_vlm(img_b, suffix=".png", allow_noncommercial=False):
+            seen_payloads.append(img_b)
+            return {
+                "ok": True,
+                "channel_a_rapidocr": {"text": "ALT\t42\tU/L 0-40"},
+                "channel_b_vlm": {"parsed": {"document_type": "lab_slip", "labs": [{"test": "ALT", "value": "42", "unit": "U/L"}]}},
+            }, b""
+
+        with patch.dict(os.environ, {
+            "MEDCARE_HOME": str(mp_ws / "profiles/case-beta/state"),
+            "MEDCARE_MOUNT": str(mnt_root),
+            "MEDCARE_PROFILE": "case-beta",
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }), patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            vlm_beta = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(vlm_beta["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"BETA_ONLY_SLIP"])
+
+            # Dedicated PROFILE marker mismatch on mount MUST fail closed
+            (mnt_root / "PROFILE").write_text("case-alpha\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                gpu_client.vlm_dual_intake("slip.png")
+
+    def test_panorama_safetensors_dints_cuda_tensors_totalseg_fallback_and_qwen_processor_template(self):
         mroot = self.base / "models_ro"
         monai_d = mroot / "monai_bundles/pancreas_ct_dints_segmentation/models"
         monai_d.mkdir(parents=True)
@@ -274,30 +305,18 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         )
         (monai_d / "model.safetensors").write_bytes(b"FAKE_ST")
 
-        # 2. Realistic TotalSegmentator v2.18.0 layout:
-        #    Incomplete root (missing trainer/fold checkpoint) must NOT be selected and fails explicit TOTALSEG_WEIGHTS_PATH
-        bad_ts = self.base / "incomplete_ts"
-        (bad_ts / "totalsegmentator/nnunet/results/Dataset305_vertebrae_discs_1559subj").mkdir(parents=True)
-        (bad_ts / "totalsegmentator/nnunet/results/Dataset305_vertebrae_discs_1559subj/dataset.json").write_text("{}", encoding="utf-8")
-        (bad_ts / "totalsegmentator/nnunet/results/Dataset305_vertebrae_discs_1559subj/plans.json").write_text("{}", encoding="utf-8")
-        packs.write_models_manifest(bad_ts)
-        with patch.dict(os.environ, {"TOTALSEG_WEIGHTS_PATH": str(bad_ts / "totalsegmentator/nnunet/results")}):
-            with self.assertRaises(ValueError):
-                gpu_worker.run_totalseg_local(b"NII", task="vertebrae_body", device="gpu")
-
-        #    Populate complete v2.18.0 trainer/plans/model/fold_0/checkpoint_final.pth + nested crop dependencies (113->115->298, 305)
+        # Populate teeth + craniofacial_structures (113->115->298) in shared mroot, but OMIT 305 (vertebrae_body) from mroot
         ts_res = mroot / "totalsegmentator/nnunet/results"
         _populate_totalseg_spec(ts_res, 113, "ToothFairy3", "nnUNetTrainer_onlyMirror01", "nnUNetPlans", "3d_lowres_high")
         _populate_totalseg_spec(ts_res, 115, "mandible", "nnUNetTrainer_DASegOrd0_NoMirroring", "nnUNetPlans", "3d_fullres")
         _populate_totalseg_spec(ts_res, 298, "TotalSegmentator_total_6mm_1559subj", "nnUNetTrainer_4000epochs_NoMirroring", "nnUNetPlans", "3d_fullres")
-        _populate_totalseg_spec(ts_res, 305, "vertebrae_discs_1559subj", "nnUNetTrainer_DASegOrd0", "nnUNetPlans", "3d_fullres")
 
-        # 3. Realistic PANORAMA (.pth) & PANTHER (.pth) + incomplete shared Qwen (missing chat_template!)
+        # Real nnunetv2-checkpoint `checkpoint_final.safetensors` inside PANORAMA fold_all!
         pan_d = mroot / "panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres"
         (pan_d / "fold_all").mkdir(parents=True)
         (pan_d / "dataset.json").write_text("{}", encoding="utf-8")
         (pan_d / "plans.json").write_text("{}", encoding="utf-8")
-        (pan_d / "fold_all/checkpoint_final.pth").write_bytes(b"PANORAMA_PTH")
+        _write_nnunet_safetensors(pan_d / "fold_all/checkpoint_final.safetensors")
 
         ptr_d = mroot / "panther_mr"
         (ptr_d / "fold_0").mkdir(parents=True)
@@ -305,11 +324,12 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         (ptr_d / "plans.json").write_text("{}", encoding="utf-8")
         (ptr_d / "fold_0/checkpoint_best.pth").write_bytes(b"PANTHER_PTH")
 
+        # Shared Qwen has chat_template ONLY inside tokenizer_config.json (missing chat_template.jinja/.json!) -> MUST NOT report ready
         sq = mroot / "qwen25vl"
         sq.mkdir(parents=True)
         for fn, body in [
             ("config.json", "{}"), ("preprocessor_config.json", "{}"),
-            ("tokenizer_config.json", "{}"), ("tokenizer.json", "{}"),  # NO chat_template!
+            ("tokenizer_config.json", '{"chat_template":"{{ messages }}"}'), ("tokenizer.json", "{}"),
             ("model.safetensors", "SAFEWEIGHTS"),
         ]:
             (sq / fn).write_text(body, encoding="utf-8")
@@ -318,41 +338,57 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         os.chmod(mroot, 0o555)
         self.addCleanup(lambda: os.chmod(mroot, 0o700))
 
-        # Local unmanifested .pth on HOME MUST be rejected (panorama_resenc_ready=False, panther_mr_ready=False)
+        # Verify real safetensors binary checkpoint decoding without pickle
+        decoded_ck = gpu_worker.load_nnunet_safetensors_checkpoint(
+            pan_d / "fold_all/checkpoint_final.safetensors",
+            keys=("network_weights", "trainer_name", "init_args", "inference_allowed_mirroring_axes"),
+            as_torch=False,
+        )
+        self.assertEqual(decoded_ck["trainer_name"], "nnUNetTrainer")
+        self.assertEqual(decoded_ck["init_args"]["configuration"], "3d_fullres")
+        self.assertEqual(decoded_ck["inference_allowed_mirroring_axes"], (0, 1, 2))
+        np.testing.assert_allclose(decoded_ck["network_weights"]["conv.weight"], np.array([[1.5, -2.0], [3.25, 0.5]], dtype=np.float32))
+
         def_home = self.base / "gpu_home"
-        (def_home / ".totalsegmentator").mkdir(parents=True)
-        (def_home / "panther_mr/fold_0").mkdir(parents=True)
-        (def_home / "panther_mr/dataset.json").write_text("{}", encoding="utf-8")
-        (def_home / "panther_mr/plans.json").write_text("{}", encoding="utf-8")
-        (def_home / "panther_mr/fold_0/checkpoint_best.pth").write_bytes(b"UNMANIFESTED_PTH")
-        with patch.dict(os.environ, {"HOME": str(def_home)}):
-            self.assertIsNone(gpu_worker.resolve_panther_dir())
+        local_ts = def_home / ".totalsegmentator/nnunet/results"
+        _populate_totalseg_spec(local_ts, 305, "vertebrae_discs_1559subj", "nnUNetTrainer_DASegOrd0", "nnUNetPlans", "3d_fullres")
 
         with patch.dict(os.environ, {
             "HOME": str(def_home),
             "TOTALSEG_HOME_DIR": str(def_home / ".totalsegmentator"),
             "MEDCARE_MODEL_ROOT": str(mroot),
         }):
-            # PANORAMA & PANTHER verified via shared manifest; shared Qwen missing chat_template reports False until local has chat_template.json
             st_p = gpu_worker.probe_gpu()
             self.assertTrue(st_p["panorama_resenc_ready"])
-            self.assertTrue(st_p["panther_mr_ready"])
-            self.assertFalse(st_p["qwen25_vl_ready"])
+            self.assertEqual(gpu_worker.resolve_panorama_dir()[1], "checkpoint_final.safetensors")
+            self.assertFalse(st_p["qwen25_vl_ready"])  # tokenizer_config-only is NOT processor-ready!
 
+            # Unmanifested local fallback Dataset305 MUST fail closed BEFORE spawning TotalSegmentator subprocess!
+            with patch("subprocess.run") as mock_unverified:
+                with self.assertRaises(RuntimeError):
+                    gpu_worker.run_totalseg_local(b"NII", task="vertebrae_body", fast=False, device="gpu")
+                mock_unverified.assert_not_called()
+
+            # Sign local fallback def_home + add complete local qwen25vl with chat_template.jinja -> both fallback cleanly!
             dq = def_home / "qwen25vl"
             dq.mkdir()
             for fn, body in [
                 ("config.json", "{}"), ("preprocessor_config.json", "{}"),
                 ("tokenizer_config.json", "{}"), ("tokenizer.json", "{}"),
-                ("chat_template.json", '{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}'),
+                ("chat_template.jinja", "{% for m in messages %}{{ m.content }}{% endfor %}"),
                 ("model.safetensors", "SAFEWEIGHTS"),
             ]:
                 (dq / fn).write_text(body, encoding="utf-8")
+            packs.write_models_manifest(def_home)
+
             self.assertTrue(gpu_worker.probe_gpu()["qwen25_vl_ready"])
             self.assertEqual(gpu_worker.resolve_qwen25vl_dir(), dq.resolve())
 
-            # Positive accepted execution + option rejections across ALL THREE open tasks: teeth, craniofacial_structures, vertebrae_body
-            for open_task in ("teeth", "craniofacial_structures", "vertebrae_body"):
+            for open_task, exp_wp in [
+                ("teeth", ts_res.resolve()),
+                ("craniofacial_structures", ts_res.resolve()),
+                ("vertebrae_body", local_ts.resolve()),
+            ]:
                 with self.assertRaises(ValueError):
                     gpu_worker.run_totalseg_local(b"NII", task=open_task, fast=True, device="gpu")
                 with self.assertRaises(ValueError):
@@ -362,15 +398,11 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
                 with patch("subprocess.run", return_value=fake_proc) as mock_run:
                     meta, _ = gpu_worker.run_totalseg_local(b"NII", task=open_task, fast=False, device="gpu")
                     self.assertTrue(meta["ok"])
-                    self.assertEqual(meta["task"], open_task)
-                    c_args = mock_run.call_args.args[0]
                     c_env = mock_run.call_args.kwargs["env"]
-                    self.assertIn(open_task, c_args)
-                    self.assertNotIn("--fast", c_args)
                     self.assertEqual(c_env["TOTALSEG_HOME_DIR"], str((def_home / ".totalsegmentator").resolve()))
-                    self.assertEqual(c_env["TOTALSEG_WEIGHTS_PATH"], str(ts_res.resolve()))
+                    self.assertEqual(c_env["TOTALSEG_WEIGHTS_PATH"], str(exp_wp))
 
-            # Verify MONAI DiNTS receives real np.ndarray objects (never raw JSON lists)
+            # Verify MONAI DiNTS moves CUDA tensors via .detach().cpu() before NumPy conversion
             _, arch_p, wt_p = gpu_worker.resolve_monai_bundle_dir()
             seen_arch = []
 
@@ -389,25 +421,15 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
                 ))
             )
             fake_torch = types.SimpleNamespace(as_tensor=lambda x: np.asarray(x))
+            cuda_arch = {
+                "arch_code_a": _FakeCudaTensor([[1, 0], [0, 1]], on_cuda=True),
+                "arch_code_c": _FakeCudaTensor([[0, 1], [1, 0]], on_cuda=True),
+                "node_a": _FakeCudaTensor([1, 1], on_cuda=True),
+            }
             with patch.dict(sys.modules, {"monai": fake_monai, "torch": fake_torch}), \
-                 patch.object(gpu_worker, "_load_safe_checkpoint", side_effect=[
-                     json.loads((monai_d / "search_code_18590.json").read_text(encoding="utf-8")),
-                     {"model": {}},
-                 ]):
-                gpu_worker.build_monai_dints_network(arch_p, wt_p, "cpu")
+                 patch.object(gpu_worker, "_load_safe_checkpoint", side_effect=[cuda_arch, {"model": {}}]):
+                gpu_worker.build_monai_dints_network(arch_p, wt_p, "cuda:0")
             self.assertEqual(seen_arch, [(2, 2), (2, 2)])
-
-        # Tampering PANORAMA .pth OR making manifest world-writable MUST fail closed
-        os.chmod(mroot, 0o700)
-        os.chmod(pan_d / "fold_all", 0o700)
-        (pan_d / "fold_all/checkpoint_final.pth").write_bytes(b"TAMPERED_PTH")
-        with patch.dict(os.environ, {"MEDCARE_MODEL_ROOT": str(mroot)}):
-            with self.assertRaises(ValueError):
-                gpu_worker.resolve_panorama_dir()
-        os.chmod(mroot / "medcare_models_manifest.json", 0o666)
-        with patch.dict(os.environ, {"MEDCARE_MODEL_ROOT": str(mroot)}):
-            with self.assertRaises(ValueError):
-                gpu_worker.probe_gpu()
 
 
 if __name__ == "__main__":

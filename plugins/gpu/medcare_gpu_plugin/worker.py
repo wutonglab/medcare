@@ -329,7 +329,15 @@ def _raise_unlisted(norm_rel: str, base_root: Path):
     raise ValueError(f"unverified artifact {norm_rel!r} in {base_root} missing from {MODELS_MANIFEST_FILENAME}")
 
 
-def _has_valid_qwen_chat_template(base_root: Path, rel_dir: str, mf: dict[str, str] | None, req_mf: bool) -> bool:
+def _resolve_qwen_chat_template(base_root: Path, rel_dir: str, mf: dict[str, str] | None, req_mf: bool) -> str | None:
+    """Follow Transformers v4.51.3 AutoProcessor priority: chat_template.jinja -> chat_template.json."""
+    jinja_f = _verify_file_in_root(base_root, f"{rel_dir}/chat_template.jinja", mf, req_mf)
+    if jinja_f is not None:
+        raw_j = _read_rel_bytes_nofollow(base_root, f"{rel_dir}/chat_template.jinja")
+        if raw_j is not None:
+            tmpl = raw_j.decode("utf-8", errors="strict")
+            if tmpl.strip():
+                return tmpl
     ct_f = _verify_file_in_root(base_root, f"{rel_dir}/chat_template.json", mf, req_mf)
     if ct_f is not None:
         raw_ct = _read_rel_bytes_nofollow(base_root, f"{rel_dir}/chat_template.json")
@@ -337,18 +345,10 @@ def _has_valid_qwen_chat_template(base_root: Path, rel_dir: str, mf: dict[str, s
             try:
                 ct_obj = json.loads(raw_ct.decode("utf-8"))
                 if isinstance(ct_obj, dict) and isinstance(ct_obj.get("chat_template"), str) and ct_obj["chat_template"].strip():
-                    return True
+                    return ct_obj["chat_template"]
             except Exception:
                 pass
-    raw_tc = _read_rel_bytes_nofollow(base_root, f"{rel_dir}/tokenizer_config.json")
-    if raw_tc is not None:
-        try:
-            tc_obj = json.loads(raw_tc.decode("utf-8"))
-            if isinstance(tc_obj, dict) and isinstance(tc_obj.get("chat_template"), str) and tc_obj["chat_template"].strip():
-                return True
-        except Exception:
-            pass
-    return False
+    return None
 
 
 def resolve_qwen25vl_dir() -> Path | None:
@@ -364,7 +364,7 @@ def resolve_qwen25vl_dir() -> Path | None:
             _verify_file_in_root(base_root, f"{rel_dir}/tokenizer.json", mf, is_shared) is not None
             or _verify_file_in_root(base_root, f"{rel_dir}/vocab.json", mf, is_shared) is not None
         )
-        if not has_tok or not _has_valid_qwen_chat_template(base_root, rel_dir, mf, is_shared):
+        if not has_tok or _resolve_qwen_chat_template(base_root, rel_dir, mf, is_shared) is None:
             continue
         if _verify_file_in_root(base_root, f"{rel_dir}/model.safetensors", mf, is_shared) is not None:
             return cdir
@@ -387,10 +387,9 @@ def resolve_qwen25vl_dir() -> Path | None:
     return None
 
 
-def resolve_panorama_dir() -> Path | None:
-    """Resolve DKFZ PANORAMA nnU-Net v2 folder; requires SHA-256 manifest verification for `.pth` pickle weights."""
+def resolve_panorama_dir() -> tuple[Path, str] | None:
+    """Resolve MIC-DKFZ/nnUNet_panorama folder; verifies `.safetensors` (preferred) or `.pth` against trusted SHA-256 manifest."""
     sub = "panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres"
-    req = ("dataset.json", "plans.json", "fold_all/checkpoint_final.pth")
     for base_root, prefix, mf, _is_shared in _candidate_roots():
         if mf is None:
             continue
@@ -398,14 +397,16 @@ def resolve_panorama_dir() -> Path | None:
         cdir = _assert_no_symlinks_rel(base_root, rel_dir)
         if not cdir.is_dir():
             continue
-        if all(_verify_file_in_root(base_root, f"{rel_dir}/{fn}", mf, True) is not None for fn in req):
-            return cdir
+        if any(_verify_file_in_root(base_root, f"{rel_dir}/{fn}", mf, True) is None for fn in ("dataset.json", "plans.json")):
+            continue
+        for ckpt_fn in ("checkpoint_final.safetensors", "checkpoint_final.pth"):
+            if _verify_file_in_root(base_root, f"{rel_dir}/fold_all/{ckpt_fn}", mf, True) is not None:
+                return cdir, ckpt_fn
     return None
 
 
 def resolve_panther_dir() -> tuple[Path, str] | None:
-    """Resolve DKFZ PANTHER nnU-Net v2 folder; requires SHA-256 manifest verification for `.pth` pickle weights."""
-    req = ("dataset.json", "plans.json", "fold_0/checkpoint_best.pth")
+    """Resolve DKFZ PANTHER nnU-Net v2 folder; verifies `.safetensors` or `.pth` against trusted SHA-256 manifest."""
     for base_root, prefix, mf, _is_shared in _candidate_roots():
         if mf is None:
             continue
@@ -413,8 +414,11 @@ def resolve_panther_dir() -> tuple[Path, str] | None:
         cdir = _assert_no_symlinks_rel(base_root, rel_dir)
         if not cdir.is_dir():
             continue
-        if all(_verify_file_in_root(base_root, f"{rel_dir}/{fn}", mf, True) is not None for fn in req):
-            return cdir, "checkpoint_best.pth"
+        if any(_verify_file_in_root(base_root, f"{rel_dir}/{fn}", mf, True) is None for fn in ("dataset.json", "plans.json")):
+            continue
+        for ckpt_fn in ("checkpoint_best.safetensors", "checkpoint_best.pth"):
+            if _verify_file_in_root(base_root, f"{rel_dir}/fold_0/{ckpt_fn}", mf, True) is not None:
+                return cdir, ckpt_fn
     return None
 
 
@@ -503,7 +507,11 @@ def _dataset_specs_present_in_results_dir(
             return False
         if folds is not None:
             for f_idx in folds:
-                if _verify_file_in_root(base_root, f"{tr_rel}/fold_{f_idx}/checkpoint_final.pth", mf, True) is None:
+                has_ck = (
+                    _verify_file_in_root(base_root, f"{tr_rel}/fold_{f_idx}/checkpoint_final.safetensors", mf, True) is not None
+                    or _verify_file_in_root(base_root, f"{tr_rel}/fold_{f_idx}/checkpoint_final.pth", mf, True) is not None
+                )
+                if not has_ck:
                     return False
         else:
             fold_dirs: list[str] = []
@@ -514,7 +522,10 @@ def _dataset_specs_present_in_results_dir(
                     if fe.is_dir(follow_symlinks=False) and fe.name.startswith("fold_") and fe.name != "fold_all":
                         fold_dirs.append(fe.name)
             if not fold_dirs or any(
-                _verify_file_in_root(base_root, f"{tr_rel}/{fd}/checkpoint_final.pth", mf, True) is None
+                (
+                    _verify_file_in_root(base_root, f"{tr_rel}/{fd}/checkpoint_final.safetensors", mf, True) is None
+                    and _verify_file_in_root(base_root, f"{tr_rel}/{fd}/checkpoint_final.pth", mf, True) is None
+                )
                 for fd in sorted(fold_dirs)
             ):
                 return False
@@ -572,7 +583,30 @@ def resolve_totalseg_env(
             if _dataset_specs_present_in_results_dir(mroot, rel_cand, specs, mf):
                 sub_env["TOTALSEG_WEIGHTS_PATH"] = str(_assert_no_symlinks_rel(mroot, rel_cand))
                 return sub_env
-    return sub_env
+
+    # Validate default local fallback root through the SAME structure + SHA-256 manifest verifier before spawning subprocess
+    def_raw = _default_weights_root()
+    if not def_raw.is_symlink() and def_raw.is_dir():
+        def_clean = _assert_strict_dir_no_symlinks(def_raw)
+        for mf_base_rel, res_rels in (
+            ("", (".totalsegmentator/nnunet/results", "totalsegmentator/nnunet/results", "nnunet/results")),
+            (".totalsegmentator", ("nnunet/results",)),
+        ):
+            mf_base = _assert_no_symlinks_rel(def_clean, mf_base_rel) if mf_base_rel else def_clean
+            if not mf_base.is_dir():
+                continue
+            local_mf = _load_manifest_map(mf_base, required=False)
+            if local_mf is None:
+                continue
+            for rel_c in res_rels:
+                if _dataset_specs_present_in_results_dir(mf_base, rel_c, specs, local_mf):
+                    sub_env["TOTALSEG_WEIGHTS_PATH"] = str(_assert_no_symlinks_rel(mf_base, rel_c))
+                    return sub_env
+
+    raise RuntimeError(
+        f"No SHA-256 manifest-verified TotalSegmentator v2.18.0 checkpoints found for task={task!r}; "
+        f"pre-stage verified weights and {MODELS_MANIFEST_FILENAME} (unverified fallback/auto-download is disabled)"
+    )
 
 
 def read_packet(stream) -> tuple[dict, bytes]:
@@ -783,22 +817,35 @@ def _load_safe_checkpoint(path: Path, map_location):
         return torch.load(str(path), map_location=map_location, weights_only=True)
 
 
+def _to_numpy_cpu(val, dtype=None):
+    """Move CUDA/CPU PyTorch tensors to CPU via .detach().cpu() before NumPy conversion (per MONAI DiNTS inference.yaml)."""
+    import numpy as np
+    if hasattr(val, "detach"):
+        val = val.detach().cpu().numpy()
+    elif hasattr(val, "cpu") and hasattr(val, "numpy"):
+        val = val.cpu().numpy()
+    return np.asarray(val, dtype=dtype) if dtype is not None else np.asarray(val)
+
+
 def build_monai_dints_network(arch_path: Path, wt_path: Path, dev):
-    """Build & load MONAI 1.5.2 DiNTS network, converting JSON/ckpt arch_code to NumPy arrays required by TopologyInstance."""
+    """Build & load MONAI 1.5.2 DiNTS network, moving arch_code tensors to CPU before NumPy conversion."""
     import numpy as np
     import torch
     import monai
 
-    arch_ckpt = _load_safe_checkpoint(arch_path, map_location=dev)
-    arch_a = np.asarray(arch_ckpt["arch_code_a"])
-    arch_c = np.asarray(arch_ckpt["arch_code_c"], dtype=np.int64)
+    arch_ckpt = _load_safe_checkpoint(arch_path, map_location="cpu")
+    arch_a = _to_numpy_cpu(arch_ckpt["arch_code_a"])
+    arch_c = _to_numpy_cpu(arch_ckpt["arch_code_c"], dtype=np.int64)
     dints_space = monai.networks.nets.TopologyInstance(
         channel_mul=1, num_blocks=12, num_depths=4, use_downsample=True,
         arch_code=[arch_a, arch_c], device=dev,
     )
+    node_a_val = arch_ckpt["node_a"]
+    if hasattr(node_a_val, "detach"):
+        node_a_val = node_a_val.detach().cpu()
     net = monai.networks.nets.DiNTS(
         dints_space=dints_space, in_channels=1, num_classes=3,
-        use_downsample=True, node_a=torch.as_tensor(arch_ckpt["node_a"]),
+        use_downsample=True, node_a=torch.as_tensor(node_a_val),
     ).to(dev)
     ckpt = _load_safe_checkpoint(wt_path, map_location=dev)
     net.load_state_dict(ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt)
@@ -922,19 +969,182 @@ DEFAULT_MERLIN_FINDINGS = [
 ]
 
 
+_SAFETENSORS_NP_DTYPES = {
+    "F64": "<f8", "F32": "<f4", "F16": "<f2", "I64": "<i8", "I32": "<i4",
+    "I16": "<i2", "I8": "<i1", "U8": "<u1", "BOOL": "|b1",
+}
+
+
+def _decode_nnunet_tagged_json(obj, get_tensor, torch_mod=None):
+    import collections, numpy as np
+    if isinstance(obj, list):
+        return [_decode_nnunet_tagged_json(v, get_tensor, torch_mod) for v in obj]
+    if not isinstance(obj, dict):
+        return obj
+    tag = obj.get("$type")
+    if tag is None:
+        return {k: _decode_nnunet_tagged_json(v, get_tensor, torch_mod) for k, v in obj.items()}
+    if tag == "tensor":
+        return get_tensor(obj["name"])
+    if tag == "tuple":
+        return tuple(_decode_nnunet_tagged_json(v, get_tensor, torch_mod) for v in obj["items"])
+    if tag in ("dict", "OrderedDict"):
+        items = [(_decode_nnunet_tagged_json(k, get_tensor, torch_mod), _decode_nnunet_tagged_json(v, get_tensor, torch_mod)) for k, v in obj["items"]]
+        if tag == "dict":
+            return dict(items)
+        od = collections.OrderedDict(items)
+        for k, v in _decode_nnunet_tagged_json(obj.get("attributes", {}), get_tensor, torch_mod).items():
+            setattr(od, k, v)
+        return od
+    if tag == "ndarray" and "tensor" in obj:
+        t = _decode_nnunet_tagged_json(obj["tensor"], get_tensor, torch_mod)
+        return t.detach().cpu().numpy() if hasattr(t, "detach") else np.asarray(t)
+    if tag in ("numpy", "numpy_list", "ndarray"):
+        dt = np.dtype(obj["dtype"])
+        if tag == "numpy":
+            return dt.type(obj["value"])
+        if tag == "numpy_list":
+            return [dt.type(v) for v in obj["values"]]
+        return np.array(obj["values"], dtype=dt).reshape(obj["shape"])
+    if tag == "torch.device":
+        return torch_mod.device(obj["value"]) if torch_mod is not None else str(obj["value"])
+    if tag == "torch.dtype":
+        return getattr(torch_mod, obj["value"]) if torch_mod is not None else str(obj["value"])
+    raise ValueError(f"unsupported nnUNet safetensors tag: {tag!r}")
+
+
+def load_nnunet_safetensors_checkpoint(
+    st_path: Path,
+    keys: tuple[str, ...] | None = None,
+    *,
+    as_torch: bool = True,
+) -> dict:
+    """Decode an `nnunetv2-checkpoint` `.safetensors` file without pickle (compatible with nnU-Net v2.8.0 and hub)."""
+    import numpy as np
+    torch_mod = None
+    if as_torch:
+        import torch as torch_mod
+
+    raw = _read_rel_bytes_nofollow(st_path.parent, st_path.name, max_bytes=1_500_000_000)
+    if raw is None or len(raw) < 8:
+        raise ValueError(f"invalid or missing safetensors file: {st_path}")
+    (hdr_len,) = struct.unpack("<Q", raw[:8])
+    if hdr_len <= 0 or 8 + hdr_len > len(raw):
+        raise ValueError(f"corrupt safetensors header length in {st_path}")
+    header = json.loads(raw[8:8 + hdr_len].decode("utf-8"))
+    data_base = 8 + hdr_len
+    raw_meta = header.get("__metadata__") or {}
+    meta = {}
+    for k, v in raw_meta.items():
+        try:
+            meta[k] = json.loads(v)
+        except Exception:
+            meta[k] = v
+    if meta.get("format") != "nnunetv2-checkpoint":
+        raise ValueError(f"{st_path} is not an nnunetv2-checkpoint safetensors file")
+    if int(meta.get("format_version", 0)) > 1:
+        raise ValueError(f"unsupported nnunetv2-checkpoint format_version in {st_path}")
+
+    cache = {}
+
+    def _get_raw_bytes(t_name: str) -> tuple[dict, memoryview]:
+        info = header.get(t_name)
+        if not isinstance(info, dict):
+            raise ValueError(f"missing tensor {t_name!r} in {st_path}")
+        s_off, e_off = info["data_offsets"]
+        return info, memoryview(raw)[data_base + int(s_off):data_base + int(e_off)]
+
+    def _get_tensor(t_name: str):
+        if t_name in cache:
+            return cache[t_name]
+        info, mv = _get_raw_bytes(t_name)
+        dt_code = info["dtype"]
+        shape = tuple(int(x) for x in info["shape"])
+        if dt_code == "BF16":
+            if torch_mod is None:
+                arr = np.frombuffer(mv, dtype="<u2").copy().reshape(shape)
+                cache[t_name] = arr
+                return arr
+            t = torch_mod.frombuffer(bytearray(mv), dtype=torch_mod.bfloat16).clone().reshape(shape)
+            cache[t_name] = t
+            return t
+        np_dt = _SAFETENSORS_NP_DTYPES.get(dt_code)
+        if np_dt is None:
+            raise ValueError(f"unsupported safetensors dtype {dt_code!r} in {st_path}")
+        arr = np.frombuffer(mv, dtype=np_dt).copy().reshape(shape)
+        val = torch_mod.from_numpy(arr) if torch_mod is not None else arr
+        cache[t_name] = val
+        return val
+
+    _, st_mv = _get_raw_bytes("__nnunet_checkpoint_state__")
+    state_obj = json.loads(bytes(st_mv).decode("utf-8"))
+    if keys is None:
+        return _decode_nnunet_tagged_json(state_obj, _get_tensor, torch_mod)
+    return {k: _decode_nnunet_tagged_json(state_obj[k], _get_tensor, torch_mod) for k in keys if k in state_obj}
+
+
+def _initialize_nnunet_predictor(predictor, m_folder: Path, use_folds: tuple, ckpt_name: str) -> None:
+    import importlib.util, inspect
+    if ckpt_name.endswith(".pth") or importlib.util.find_spec("nnunetv2.utilities.checkpoints") is not None:
+        predictor.initialize_from_trained_model_folder(
+            str(m_folder), use_folds=use_folds, checkpoint_name=ckpt_name,
+        )
+        return
+
+    from nnunetv2.utilities.find_objects import recursive_find_trainer_class_by_name
+    from nnunetv2.utilities.label_handling.label_handling import determine_num_input_channels
+    from nnunetv2.utilities.plans_handling.plans_handler import PlansManager
+
+    dataset_json = json.loads(_read_rel_bytes_nofollow(m_folder, "dataset.json").decode("utf-8"))
+    plans = json.loads(_read_rel_bytes_nofollow(m_folder, "plans.json").decode("utf-8"))
+    plans_manager = PlansManager(plans)
+    parameters = []
+    trainer_name = None
+    configuration_name = None
+    mirror_axes = None
+    for idx, f in enumerate(use_folds):
+        f_tag = f if f == "all" else int(f)
+        ck = load_nnunet_safetensors_checkpoint(
+            m_folder / f"fold_{f_tag}" / ckpt_name,
+            keys=("network_weights", "trainer_name", "init_args", "inference_allowed_mirroring_axes"),
+            as_torch=True,
+        )
+        if idx == 0:
+            trainer_name = ck["trainer_name"]
+            configuration_name = ck["init_args"]["configuration"]
+            mirror_axes = ck.get("inference_allowed_mirroring_axes")
+        parameters.append(ck["network_weights"])
+
+    cfg_mgr = plans_manager.get_configuration(configuration_name)
+    in_ch = determine_num_input_channels(plans_manager, cfg_mgr, dataset_json)
+    out_ch = plans_manager.get_label_manager(dataset_json).num_segmentation_heads
+    trainer_cls = recursive_find_trainer_class_by_name(trainer_name)
+    sig = inspect.signature(trainer_cls.build_network_architecture)
+    if "plans_manager" in sig.parameters:
+        net = trainer_cls.build_network_architecture(plans_manager, cfg_mgr, in_ch, out_ch, enable_deep_supervision=False)
+    else:
+        net = trainer_cls.build_network_architecture(
+            cfg_mgr.network_arch_class_name, cfg_mgr.network_arch_init_kwargs,
+            cfg_mgr.network_arch_init_kwargs_req_import, in_ch, out_ch, enable_deep_supervision=False,
+        )
+    net.load_state_dict(parameters[0])
+    predictor.manual_initialization(net, plans_manager, cfg_mgr, parameters, dataset_json, trainer_name, mirror_axes)
+
+
 def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu", allow_noncommercial: bool = False) -> tuple[dict, bytes]:
-    """Run DKFZ PANORAMA ResEncUNet-L (Lancet Oncology 2026, CC-BY-NC-4.0) 6-class 3D segmentation in /dev/shm."""
+    """Run MIC-DKFZ/nnUNet_panorama ResEncUNet-L (Lancet Oncology 2026, CC-BY-NC-SA-4.0) 6-class 3D segmentation in /dev/shm."""
     require_worker_noncommercial_opt_in("nnunet_panorama", caller_acknowledged=allow_noncommercial)
     import numpy as np
     import SimpleITK as sitk
     import torch
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
-    m_folder = resolve_panorama_dir()
-    if m_folder is None:
+    resolved = resolve_panorama_dir()
+    if resolved is None:
         raise RuntimeError(
-            "PANORAMA ResEncUNet-L SHA-256 manifest-verified checkpoint directory (fold_all/checkpoint_final.pth) not found"
+            "PANORAMA ResEncUNet-L SHA-256 manifest-verified checkpoint directory (fold_all/checkpoint_final.safetensors or .pth) not found"
         )
+    m_folder, ckpt_name = resolved
 
     dev = torch.device("cuda:0" if (device == "gpu" and torch.cuda.is_available()) else "cpu")
     with tempfile.TemporaryDirectory(dir=_shm_dir(), prefix="mcpan_") as tmp_s:
@@ -957,9 +1167,7 @@ def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu", allow_nonco
             verbose_preprocessing=False,
             allow_tqdm=False,
         )
-        predictor.initialize_from_trained_model_folder(
-            str(m_folder), use_folds=("all",), checkpoint_name="checkpoint_final.pth",
-        )
+        _initialize_nnunet_predictor(predictor, m_folder, use_folds=("all",), ckpt_name=ckpt_name)
         predictor.predict_from_files(
             [[str(in_f)]], [str(out_dir / "case.nii.gz")],
             save_probabilities=False, overwrite=True,
@@ -982,7 +1190,7 @@ def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu", allow_nonco
                 tf.add(str(out_p), arcname=fname)
                 exported.append(fname)
         tb = tar_buf.getvalue()
-        return {"ok": True, "model": "nnUNet_PANORAMA_ResEncUNetL_fold_all", "license": "CC-BY-NC-4.0 (research/personal)", "masks": exported, "payload_bytes": len(tb)}, tb
+        return {"ok": True, "model": "nnUNet_PANORAMA_ResEncUNetL_fold_all", "license": "CC-BY-NC-SA-4.0 (research/personal non-commercial)", "masks": exported, "payload_bytes": len(tb)}, tb
 
 
 def run_nnunet_panther_mr_local(nii_bytes: bytes, device: str = "gpu") -> tuple[dict, bytes]:
@@ -1028,9 +1236,7 @@ def run_nnunet_panther_mr_local(nii_bytes: bytes, device: str = "gpu") -> tuple[
             verbose_preprocessing=False,
             allow_tqdm=False,
         )
-        predictor.initialize_from_trained_model_folder(
-            str(w_root), use_folds=(0,), checkpoint_name=ckpt_name,
-        )
+        _initialize_nnunet_predictor(predictor, w_root, use_folds=(0,), ckpt_name=ckpt_name)
         predictor.predict_from_files(
             [[str(in_f)]], [str(out_dir / "case.nii.gz")],
             save_probabilities=False, overwrite=True,

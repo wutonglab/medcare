@@ -211,7 +211,7 @@
       "uma_peak_gib": 32.0,
       "min_hardware_tier": "gpu-16g",
       "license_classification": "non_commercial_research_only",
-      "license_note": "Includes DKFZ PANORAMA ResEncUNet-L (CC-BY-NC-4.0) and Qwen2.5-VL-3B-Instruct (Qwen Research License), gated behind workspace --allow-noncommercial AND worker MEDCARE_ALLOW_NONCOMMERCIAL=1. Commercial deployments omit those two endpoints and use Apache-2.0/MIT/CC-BY-4.0 models (TotalSegmentator, MONAI DiNTS, PANTHER, Merlin, TorchXRayVision, RapidOCR).",
+      "license_note": "Includes MIC-DKFZ/nnUNet_panorama ResEncUNet-L weights under CC-BY-NC-SA-4.0 (trained on CC-BY-NC-4.0 PANORAMA data) and Qwen2.5-VL-3B-Instruct weights under Qwen Research License, gated behind workspace --allow-noncommercial AND worker MEDCARE_ALLOW_NONCOMMERCIAL=1. Commercial deployments omit those two endpoints and use Apache-2.0/MIT/CC-BY-4.0 models (TotalSegmentator, MONAI DiNTS, PANTHER, Merlin, TorchXRayVision, RapidOCR).",
       "specialties": [
         "hepatobiliary",
         "pancreas",
@@ -257,8 +257,8 @@
         },
         {
           "model_id": "MIC-DKFZ/PANTHER_Task1_T1CE_MRI",
-          "upstream": "https://zenodo.org/records/15192302",
-          "pinned_revision": "doi:10.5281/zenodo.15192302",
+          "upstream": "https://zenodo.org/records/17212158",
+          "pinned_revision": "doi:10.5281/zenodo.17212158",
           "spdx_license": "CC-BY-4.0",
           "license_classification": "attribution_required",
           "disk_gb": 1.1,
@@ -267,13 +267,13 @@
           "uma_req_gib": 9.5,
           "optional": false,
           "min_hardware_tier": "gpu-16g",
-          "role": "Diagnostic T1w contrast-enhanced MRI pancreatic tumor ResEncUNet-L"
+          "role": "Diagnostic T1w contrast-enhanced MRI pancreatic tumor ResEncUNet-L (PANTHER Task 1 release)"
         },
         {
-          "model_id": "DIAGNijmegen/PANORAMA_baseline",
-          "upstream": "https://zenodo.org/records/13715924",
-          "pinned_revision": "doi:10.5281/zenodo.13715924",
-          "spdx_license": "CC-BY-NC-4.0",
+          "model_id": "MIC-DKFZ/nnUNet_panorama",
+          "upstream": "https://huggingface.co/MIC-DKFZ/nnUNet_panorama",
+          "pinned_revision": "d348a65ed375e28cde517514bcfc117fcc41f485",
+          "spdx_license": "CC-BY-NC-SA-4.0",
           "license_classification": "non_commercial_research_only",
           "disk_gb": 1.6,
           "peak_mem_gib": 12.5,
@@ -339,7 +339,7 @@
       "uma_peak_gib": 4.0,
       "min_hardware_tier": "gpu-16g",
       "license_classification": "lgpl_subprocess",
-      "license_note": "TotalSpineSeg is invoked across a clean LGPL-3.0 CLI subprocess boundary and vertebrae_body is Apache-2.0; optional Oxford VGG SpineNet v2 degenerative grading weights are strictly non-commercial research only (--allow-noncommercial required).",
+      "license_note": "TotalSpineSeg is invoked across a clean LGPL-3.0 CLI subprocess boundary and vertebrae_body is Apache-2.0; optional Oxford VGG spinetools/SpineNet LICENCE.md restricts both code and pretrained weights strictly to non-commercial academic research (--allow-noncommercial required).",
       "specialties": [
         "spine",
         "orthopedics",
@@ -382,7 +382,7 @@
           "model_id": "spinetools/SpineNet",
           "upstream": "https://github.com/spinetools/SpineNet",
           "pinned_revision": "c8e7d84cd74ed97e12942a25b06711b30ca5b15e",
-          "spdx_license": "LicenseRef-SpineNet-Non-Commercial",
+          "spdx_license": "LicenseRef-SpineNet-Non-Commercial (Code and Weights)",
           "license_classification": "non_commercial_research_only",
           "disk_gb": 0.82,
           "peak_mem_gib": 2.2,
@@ -390,7 +390,7 @@
           "uma_req_gib": 2.2,
           "optional": true,
           "min_hardware_tier": "gpu-16g",
-          "role": "Optional sagittal T2 Pfirrmann, central/foraminal stenosis, spondylolisthesis, and Modic grading (non-commercial)"
+          "role": "Optional sagittal T2 Pfirrmann, central/foraminal stenosis, spondylolisthesis, and Modic grading (code and weights non-commercial)"
         }
       ]
     },

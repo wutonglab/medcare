@@ -70,8 +70,8 @@ bash scripts/setup.sh && ./bin/medcare demo
 | `core-cpu` | CPU *(built-in)* | `2.0 GiB` RAM · `0` GPU | `commercial_ok` | 36 deterministic clinical calculators, 16-bit DICOM physics, `SimpleITK` 3D registration, MPR/CPR/WebGL, `DICOM-SEG`, `check1..check6` |
 | `voice-clinic-cpu` | CPU | `1.5 GiB` RAM · `0` GPU | `attribution_required` | Offline consultation/ward-round ASR (`FunAudioLLM/SenseVoiceSmall` + `Systran/faster-whisper-small`) |
 | `research-rag-cpu` | CPU | `0.9 GiB` RAM · `0` GPU | `commercial_ok` | PubMed `ncbi/MedCPT` Query+Article encoders (`CC0-1.0`) + IBSI radiomics / `tableone` / `lifelines` |
-| `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | Hepatobiliary/PDAC CT/MR (`TotalSegmentator`, `MONAI DiNTS`, `PANTHER`, `Merlin`, `Qwen2.5-VL`, *`PANORAMA CC-BY-NC-4.0`) |
-| `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | Spine MRI/CT (`neuropoly/totalspineseg` LGPL-3.0 subprocess + `vertebrae_body` Apache-2.0 + optional *`SpineNet` non-commercial) |
+| `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | Hepatobiliary/PDAC CT/MR (`TotalSegmentator`, `MONAI DiNTS`, `PANTHER`, `Merlin`, *`Qwen2.5-VL-3B`, *`PANORAMA CC-BY-NC-SA-4.0`) |
+| `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | Spine MRI/CT (`neuropoly/totalspineseg` LGPL-3.0 subprocess + `vertebrae_body` Apache-2.0 + optional *`SpineNet` non-commercial code & weights) |
 | `dental-cbct-gpu` | GPU | `12.0 GiB` VRAM / UMA | `attribution_required` | Dental/craniofacial CBCT & OPG (`SlicerDentalSegmentator` + `TotalSegmentator` 77-class `teeth` & `craniofacial_structures` + optional `ToothFairy2`) |
 | `general-multimodal-gpu` | GPU | `3.6–58.5 GiB` *(capacity-scaled)* | `gated_terms_required`* | Promptable `MedSAM` + `BiomedCLIP` + optional *`MedSAM2` (research/education weights) + optional gated `MedSigLIP-448` & `MedGemma` (`4B` / `27B`) |
 
@@ -130,5 +130,5 @@ Because the GPU worker executes **one stateless ephemeral subprocess per call** 
 ## 5. Documentation, Upstream Citations & License
 
 - **[System Architecture & Zero-PHI Design (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** · **[5-Min Quickstart (`docs/QUICKSTART.md`)](docs/QUICKSTART.md)** · **[GPU Plugin (`plugins/gpu/README.md`)](plugins/gpu/README.md)** · **[Dual-VM Production (`docs/DEPLOY-VM.md`)](docs/DEPLOY-VM.md)**
-- **[Third-Party Notices & Academic Citations (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)** — Full citations and SPDX licenses for `TotalSegmentator`, `nnU-Net v2`, `DKFZ PANORAMA` (*upstream weights: `CC-BY-NC-4.0` non-commercial*), `DKFZ PANTHER` (`CC-BY-4.0`), `Stanford Merlin`, `MONAI`, `TorchXRayVision`, `Qwen2.5-VL`, `RapidOCR`, `SimpleITK`, `pydicom`, `highdicom`, `OpenCV`, and `mcp`. No third-party model weights are distributed in this repository.
+- **[Third-Party Notices & Academic Citations (`THIRD_PARTY_NOTICES.md`)](THIRD_PARTY_NOTICES.md)** — Full citations and SPDX licenses for `TotalSegmentator`, `nnU-Net v2`, `MIC-DKFZ/nnUNet_panorama` (*upstream weights: `CC-BY-NC-SA-4.0` non-commercial*), `DKFZ PANTHER` (`CC-BY-4.0`), `Stanford Merlin`, `MONAI`, `TorchXRayVision`, `Qwen2.5-VL` (*code `Apache-2.0`, 3B weights `Qwen Research License`*), `RapidOCR`, `SimpleITK`, `pydicom`, `highdicom`, `OpenCV`, and `mcp`. No third-party model weights are distributed in this repository.
 - **License**: **[Apache License 2.0](LICENSE)** · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

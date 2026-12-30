@@ -420,22 +420,49 @@ def _resolve_case_state_dir(case_dir: str | Path | None, profile: str | None = N
     return repo_dir, eff_prof, pdir, state_dir
 
 
-def _active_runtime_profile(explicit_profile: str | None = None) -> str | None:
+def active_runtime_profile(explicit_profile: str | None = None) -> str | None:
     if explicit_profile is not None and explicit_profile != "":
         return profiles.validate_slug(explicit_profile)
+    inst_dest = os.environ.get("MEDCARE_INSTALL_DEST", "").strip()
+    vm_cfg = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
+    if inst_dest or (vm_cfg and Path(vm_cfg).is_file()):
+        prof, _, _ = profiles.resolve_vm_runtime(
+            inst_dest or None,
+            vm_config=vm_cfg or None,
+        )
+        return prof
     env_p = os.environ.get("MEDCARE_PROFILE", "").strip()
     if env_p:
         return profiles.validate_slug(env_p)
-    vm_cfg = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
-    if vm_cfg and Path(vm_cfg).is_file():
-        prof = profiles.read_vm_config_profile(vm_cfg)
-        if prof is not None:
-            return prof
     pat_dir = os.environ.get("MEDCARE_PATIENT_DIR", "").strip()
-    if pat_dir and Path(pat_dir).is_dir() and not Path(pat_dir).is_symlink():
-        eff_p, _ = profiles.resolve_profile(sync.patient_root(pat_dir), None)
+    if pat_dir:
+        checked_pat = assert_strict_dir_no_symlinks(pat_dir)
+        eff_p, _ = profiles.resolve_profile(sync.patient_root(checked_pat), None)
         return eff_p
     return None
+
+
+def validated_runtime_state_dir() -> Path:
+    """Validate raw MEDCARE_HOME (before viewer.home() calls resolve()) so runtime consent checks match CLI ancestor guarantees."""
+    from . import viewer
+    raw_home = os.environ.get("MEDCARE_HOME", "").strip() or str(Path.home() / ".local/share/medcare")
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw_home) or "\\" in raw_home:
+        raise ValueError(f"invalid MEDCARE_HOME path: {raw_home!r}")
+    p = Path(raw_home).expanduser()
+    if ".." in p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden in MEDCARE_HOME: {raw_home!r}")
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    cur = Path(p.anchor)
+    for idx, part in enumerate(p.parts[1:]):
+        cur = cur / part
+        if cur.is_symlink():
+            if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc"):
+                cur = cur.resolve(strict=False)
+                continue
+            raise ValueError(f"symlink component forbidden in MEDCARE_HOME: {cur}")
+    h = viewer.home()
+    return assert_strict_dir_no_symlinks(h)
 
 
 def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | None, check_profile: bool = True) -> tuple[list[str], dict[str, dict]]:
@@ -503,7 +530,7 @@ def require_state_noncommercial_opt_in(
             f"non-commercial model blocked: pack {pack_id!r} is not enabled with --allow-noncommercial in {sf}"
         )
     st = json.loads(raw_b.decode("utf-8"))
-    want_prof = _active_runtime_profile(expected_profile)
+    want_prof = active_runtime_profile(expected_profile)
     try:
         enabled, configs = _validate_packs_state_payload(st, sf, want_prof, check_profile=True)
     except ValueError as exc:
@@ -611,7 +638,7 @@ def detect_hardware_tier() -> dict:
         vram = float(raw_p.get("vram_gib", 0.0))
         uma = float(raw_p.get("uma_gib", 0.0))
         hram = float(raw_p.get("host_ram_gib", 16.0))
-        msrc = str(raw_p.get("memory_source") or "measured")
+        msrc = str(raw_p.get("memory_source") or "declared")
         if msrc not in ("measured", "estimated", "declared"):
             raise ValueError(f"invalid memory_source: {msrc!r}")
         if arch == "unified_uma":

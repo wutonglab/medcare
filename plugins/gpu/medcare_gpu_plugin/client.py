@@ -1,9 +1,9 @@
 """Client dispatcher for the optional MedCare GPU Plugin (local CUDA or remote stateless DGX Spark SSH worker)."""
-import io, os, subprocess, tarfile, tempfile
+import io, os, stat, subprocess, tarfile, tempfile
 from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
-from medcare_engine import compute3d, evidence, intake_local, packs, profiles, sync, viewer
+from medcare_engine import compute3d, evidence, intake_local, packs, profiles, site_config, sync, viewer
 from . import worker
 
 
@@ -67,17 +67,65 @@ def _require_worker_noncommercial_ready(gcfg: dict, action: str) -> None:
         )
 
 
-def _resolve_inbox_dir() -> Path:
+def _resolve_inbox_dir(
+    active_profile: str | None = None,
+    validated_state_dir: Path | None = None,
+) -> Path:
+    prof = packs.active_runtime_profile(active_profile)
     pat_env = os.environ.get("MEDCARE_PATIENT_DIR", "").strip()
     if pat_env:
         repo_dir = packs.assert_strict_dir_no_symlinks(pat_env)
-        _, prof_dir = profiles.resolve_profile(sync.patient_root(repo_dir), None)
+        _, prof_dir = profiles.resolve_profile(sync.patient_root(repo_dir), prof)
         return profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox")
-    mnt_env = os.environ.get("MEDCARE_MOUNT", "").strip()
-    if mnt_env:
-        mnt_dir = packs.assert_strict_dir_no_symlinks(mnt_env)
-        return profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
-    return profiles.assert_no_symlinks_in_relpath(viewer.home().parent, "inbox")
+
+    raw_mnt = os.environ.get("MEDCARE_MOUNT", "").strip()
+    vm_cfg_p = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
+    if vm_cfg_p and Path(vm_cfg_p).is_file():
+        vc = site_config.load_vm_config(vm_cfg_p)
+        if vc and vc.get("mount"):
+            raw_mnt = str(vc["mount"]).strip()
+    if raw_mnt:
+        mnt_dir = packs.assert_strict_dir_no_symlinks(raw_mnt)
+        prof_marker = mnt_dir / "PROFILE"
+        try:
+            pm_st = prof_marker.lstat()
+        except FileNotFoundError:
+            pm_st = None
+        if pm_st is not None:
+            if stat.S_ISLNK(pm_st.st_mode) or not stat.S_ISREG(pm_st.st_mode) or pm_st.st_size > 64:
+                raise ValueError("invalid PROFILE marker on mount")
+            export_prof = profiles.validate_slug(prof_marker.read_text(encoding="utf-8").strip())
+        else:
+            export_prof = None
+
+        if prof is None:
+            if export_prof is not None:
+                raise ValueError(f"mount bound to profile {export_prof!r}, cannot use in unprofiled mode")
+            if (mnt_dir / "profiles.json").exists() or (mnt_dir / "profiles").exists():
+                raise ValueError("multi-profile mount requires an active profile")
+            return profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
+        if export_prof is not None:
+            if export_prof != prof:
+                raise ValueError(f"mount bound to {export_prof!r} != active profile {prof!r}")
+            return profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
+        if (mnt_dir / "profiles.json").exists():
+            _, p_dir = profiles.resolve_profile(mnt_dir, prof)
+            return profiles.assert_no_symlinks_in_relpath(p_dir, "inbox")
+        return profiles.assert_no_symlinks_in_relpath(mnt_dir, f"profiles/{prof}/inbox")
+
+    st_dir = validated_state_dir or packs.validated_runtime_state_dir()
+    if prof is None:
+        case_root = packs.assert_strict_dir_no_symlinks(st_dir.parent)
+        if (case_root / "profiles.json").exists():
+            _, p_dir = profiles.resolve_profile(case_root, None)
+            return profiles.assert_no_symlinks_in_relpath(p_dir, "inbox")
+        return profiles.assert_no_symlinks_in_relpath(case_root, "inbox")
+    if st_dir.name == prof and st_dir.parent.name == "profiles" and st_dir.parent.parent.name == "state":
+        case_root = packs.assert_strict_dir_no_symlinks(st_dir.parents[2])
+        _, p_dir = profiles.resolve_profile(case_root, prof)
+        return profiles.assert_no_symlinks_in_relpath(p_dir, "inbox")
+    prof_root = packs.assert_strict_dir_no_symlinks(st_dir.parent)
+    return profiles.assert_no_symlinks_in_relpath(prof_root, "inbox")
 
 
 def segment_organs(
@@ -216,10 +264,10 @@ def segment_organs(
 
 
 def ocr_inbox_image(relpath: str, plugin_cfg: dict | None = None) -> dict:
-    pdir = sync.patient_root()
-    inbox = (pdir / "inbox").resolve()
-    target = (inbox / relpath).resolve(strict=True)
-    if not target.is_relative_to(inbox) or target.is_symlink() or not target.is_file():
+    st_dir = packs.validated_runtime_state_dir()
+    inbox = _resolve_inbox_dir(validated_state_dir=st_dir)
+    target = profiles.assert_no_symlinks_in_relpath(inbox, relpath)
+    if not target.is_file():
         raise ValueError("image must reside inside <patient_dir>/inbox/")
     raw = target.read_bytes()
     gcfg = resolve_gpu_config(plugin_cfg)
@@ -236,7 +284,7 @@ def ocr_inbox_image(relpath: str, plugin_cfg: dict | None = None) -> dict:
     if row_boxes:
         import hashlib
         sha16 = hashlib.sha256(raw).hexdigest()[:16]
-        verify_html = pdir / "state" / "drafts" / f"{sha16}-{target.stem}-verify.html"
+        verify_html = st_dir / "drafts" / f"{sha16}-{target.stem}-verify.html"
         verify_info = intake_local.build_visual_verification_html(raw, row_boxes, verify_html, source_relpath=relpath)
     return dict(
         plugin="gpu",
@@ -267,7 +315,8 @@ def run_specialist_model(
     mtype = model_type.strip().lower()
     gcfg = resolve_gpu_config(plugin_cfg)
     if mtype == "nnunet_panorama":
-        packs.require_state_noncommercial_opt_in(viewer.home(), "hepatobiliary-gpu")
+        st_dir = packs.validated_runtime_state_dir()
+        packs.require_state_noncommercial_opt_in(st_dir, "hepatobiliary-gpu")
         _require_worker_noncommercial_ready(gcfg, mtype)
     db = evidence.index(token)
     g = db["catalog"][series]
@@ -338,7 +387,7 @@ def run_specialist_model(
             ))
         lic_map = {
             "monai_pancreas_tumor": "Apache-2.0",
-            "nnunet_panorama": "CC-BY-NC-4.0 (research/personal non-commercial)",
+            "nnunet_panorama": "CC-BY-NC-SA-4.0 (research/personal non-commercial)",
             "nnunet_panther_mr": "CC-BY-4.0 (DKFZ PANTHER 1st-Place Winner)",
         }
         id_map = {
@@ -441,9 +490,11 @@ def vlm_dual_intake(relpath: str, plugin_cfg: dict | None = None) -> dict:
     """Dual-channel consensus document reader: reconciles Channel A (RapidOCR) against Channel B (Qwen2.5-VL-3B-Instruct Qwen Research License)."""
     from medcare_engine import clinical
     gcfg = resolve_gpu_config(plugin_cfg)
-    packs.require_state_noncommercial_opt_in(viewer.home(), "hepatobiliary-gpu")
+    st_dir = packs.validated_runtime_state_dir()
+    active_prof = packs.active_runtime_profile()
+    packs.require_state_noncommercial_opt_in(st_dir, "hepatobiliary-gpu", expected_profile=active_prof)
     _require_worker_noncommercial_ready(gcfg, "vlm_dual_ocr")
-    inbox = _resolve_inbox_dir()
+    inbox = _resolve_inbox_dir(active_profile=active_prof, validated_state_dir=st_dir)
     target = profiles.assert_no_symlinks_in_relpath(inbox, relpath)
     if not target.is_file():
         raise ValueError("image must reside inside <patient_dir>/inbox/")

@@ -63,7 +63,7 @@ MedCare 遵循“不重复造轮子、精选国际顶刊开源冠军组件并用
 | 开源模型 / 项目 | 学术出处与权重来源 | 许可证 | 模态与临床分工 |
 |---|---|---|---|
 | **1. `TotalSegmentator v2`** | Wasserthal et al., *Radiology: AI* | Apache-2.0 | CT 117 类全器官/大血管、MR 50 类器官、Couinaud 肝八段体积（残肝比 `FLR%`）、肝内血管树与双肺含气实质分割 |
-| **2. `DKFZ nnUNet_panorama`** | *The Lancet Oncology* 2026 (`ResEncUNet-L`) | CC-BY-NC-4.0 (科研/个人合规) | 薄层增强 CT 零人工种子一次推理同步分割 **6 类胰胆关键结构**（PDAC 实性病灶核、扩张胆总管、主胰管、胰腺实质、胰周动静脉网） |
+| **2. `MIC-DKFZ/nnUNet_panorama`** | *The Lancet Oncology* 2026 (`ResEncUNet-L`) | CC-BY-NC-SA-4.0 (科研/个人非商用合规) | 薄层增强 CT 零人工种子一次推理同步分割 **6 类胰胆关键结构**（PDAC 实性病灶核、扩张胆总管、主胰管、胰腺实质、胰周动静脉网） |
 | **3. `DKFZ PANTHER Task 1`** | PANTHER 国际挑战赛第一名, *MedIA* 2026 | CC-BY-4.0 | **T1 加权动态增强核磁（T1w CE MRI）** 专属零人工种子胰腺实质与胰腺肿瘤三维分割，支持与 CT 肿瘤掩膜跨模态融合互证 |
 | **4. `MONAI DiNTS`** | NVIDIA / MONAI Model Zoo (`pancreas_ct_dints`) | Apache-2.0 | 神经架构搜索（NAS）异构胰腺与胰头肿瘤分割，与 `PANORAMA` 及物理生长模型共同构成多模型体素投票与切缘不确定性环 |
 | **5. `Stanford Merlin`** | Blankemeier et al., *Nature* 2026 | MIT | 三维腹部 CT 视觉-语言基础大模型，对整套数百层薄层 CT 执行 20+ 项腹部征象零样本独立“二审防漏筛查” |

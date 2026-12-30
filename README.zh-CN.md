@@ -68,8 +68,8 @@ bash scripts/setup.sh && ./bin/medcare demo
 | `core-cpu` | CPU（内置） | `2.0 GiB` RAM · `0` GPU | `commercial_ok` | 36 项确定性临床公式、16-bit DICOM 物理值、`SimpleITK` 配准、MPR/CPR/WebGL、`DICOM-SEG` 与 `check1..check6` |
 | `voice-clinic-cpu` | CPU | `1.5 GiB` RAM · `0` GPU | `attribution_required` | 离线门诊/查房语音转写（`FunAudioLLM/SenseVoiceSmall` + `Systran/faster-whisper-small`） |
 | `research-rag-cpu` | CPU | `0.9 GiB` RAM · `0` GPU | `commercial_ok` | `ncbi/MedCPT` 双编码器（`CC0` 公有领域）+ 确定性临床检索与 `PyRadiomics / tableone / lifelines` 队列统计 |
-| `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | 肝胆胰腹盆 CT/MR + 胸片 + 双路离线单据对账（含 *`PANORAMA CC-BY-NC-4.0` 科研非商用边界提示） |
-| `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | 脊柱 MRI/CT（`neuropoly/totalspineseg` LGPL 子进程 + `vertebrae_body` Apache-2.0 + 可选非商用 *`SpineNet v2`） |
+| `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | 肝胆胰腹盆 CT/MR + 胸片 + 双路离线单据对账（含 *`PANORAMA CC-BY-NC-SA-4.0` 与 *`Qwen2.5-VL-3B` 科研许可门禁） |
+| `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | 脊柱 MRI/CT（`neuropoly/totalspineseg` LGPL 子进程 + `vertebrae_body` Apache-2.0 + 可选代码与权重均限非商用科研的 *`SpineNet v2`） |
 | `dental-cbct-gpu` | GPU | `12.0 GiB` VRAM / UMA | `attribution_required` | 口腔颌面 CBCT/全景片（`SlicerDentalSegmentator` + `TotalSegmentator` 77 类牙位/颅颌面骨 + 可选 `ToothFairy2`） |
 | `general-multimodal-gpu` | GPU | `3.6–58.5 GiB`（按实际容量缩放） | `gated_terms_required`* | 交互分割 `MedSAM` + `BiomedCLIP` + 可选科研权重 *`MedSAM2` + 可选受控条款 `MedSigLIP-448` / `MedGemma`（`4B` / `27B`） |
 
@@ -100,5 +100,5 @@ bash scripts/setup.sh && ./bin/medcare demo
 ## 四、深入文档、社区开源致谢与许可证
 
 - **[《系统总体结构与隐私安全设计方案（含高清架构与业务泳道图）》](docs/ARCHITECTURE.md)** · **[《5 分钟快速上手》](docs/QUICKSTART.md)** · **[《GPU 插件手册》](plugins/gpu/README.md)** · **[《双 VM 部署手册》](docs/DEPLOY-VM.md)**
-- **[《第三方开源组件与学术论文引用清单（THIRD_PARTY_NOTICES.md）》](THIRD_PARTY_NOTICES.md)**：完整引用致谢 `TotalSegmentator`、`nnU-Net v2`、`DKFZ PANORAMA`（*注：上游权重为 `CC-BY-NC-4.0` 科研/个人非商用许可*）、`DKFZ PANTHER`（`CC-BY-4.0`）、`Stanford Merlin`、`MONAI`、`TorchXRayVision`、`Qwen2.5-VL`、`RapidOCR`、`SimpleITK`、`pydicom`、`highdicom`、`OpenCV` 与 `mcp`。本仓不打包分发任何第三方模型权重。
+- **[《第三方开源组件与学术论文引用清单（THIRD_PARTY_NOTICES.md）》](THIRD_PARTY_NOTICES.md)**：完整引用致谢 `TotalSegmentator`、`nnU-Net v2`、`MIC-DKFZ/nnUNet_panorama`（*注：上游权重为 `CC-BY-NC-SA-4.0` 非商用科研许可*）、`DKFZ PANTHER`（`CC-BY-4.0`）、`Stanford Merlin`、`MONAI`、`TorchXRayVision`、`Qwen2.5-VL`（*代码 `Apache-2.0`、3B 权重 `Qwen Research License`*）、`RapidOCR`、`SimpleITK`、`pydicom`、`highdicom`、`OpenCV` 与 `mcp`。本仓不打包分发任何第三方模型权重。
 - **许可证**：**[Apache License 2.0](LICENSE)** · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
