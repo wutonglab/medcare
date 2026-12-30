@@ -1,5 +1,5 @@
 """Stateless, Zero-PHI GPU coprocessor worker (runs on NVIDIA DGX Spark or any CUDA node over restricted SSH stdio)."""
-import contextlib, hashlib, io, json, os, platform, shutil, statistics, struct, subprocess, sys, tarfile, tempfile
+import contextlib, hashlib, io, json, os, platform, re, shutil, stat, statistics, struct, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 ALLOWED_TASKS = {
@@ -8,27 +8,423 @@ ALLOWED_TASKS = {
     "tissue_types", "tissue_types_mr", "body", "body_mr", "vertebrae_mr",
     "vertebrae_body", "teeth", "craniofacial_structures",
 }
+FAST_ALLOWED_TASKS = {"total", "total_mr", "body", "body_mr", "lung_vessels", "vertebrae_mr"}
+ROI_SUBSET_ALLOWED_TASKS = {"total", "total_mr"}
+NONCOMMERCIAL_WORKER_ACTIONS = {"nnunet_panorama", "vlm_dual_ocr"}
+MODELS_MANIFEST_FILENAME = "medcare_models_manifest.json"
+MANIFEST_SCHEMA = "medcare-models-manifest.v1"
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+# Primary Dataset IDs per TotalSegmentator v2.18.0 map_tasks_config.py
+TOTALSEG_TASK_DATASETS: dict[tuple[str, bool], tuple[int, ...]] = {
+    ("total", False): (291, 292, 293, 294, 295),
+    ("total", True): (297,),
+    ("total_mr", False): (850, 851),
+    ("total_mr", True): (852,),
+    ("body", False): (299,),
+    ("body", True): (300,),
+    ("body_mr", False): (597,),
+    ("body_mr", True): (598,),
+    ("liver_vessels", False): (8,),
+    ("liver_segments", False): (570,),
+    ("liver_segments_mr", False): (576,),
+    ("lung_nodules", False): (913,),
+    ("lung_vessels", False): (117,),
+    ("lung_vessels", True): (117,),
+    ("pleural_pericardial_effusion", False): (315,),
+    ("tissue_types", False): (481,),
+    ("tissue_types_mr", False): (925,),
+    ("vertebrae_mr", False): (756,),
+    ("vertebrae_mr", True): (756,),
+    ("vertebrae_body", False): (305,),
+    ("teeth", False): (113, 115),
+    ("craniofacial_structures", False): (115,),
+}
+
+
+def validate_totalseg_options(
+    task: str,
+    fast: bool = False,
+    roi_subset: list[str] | None = None,
+) -> list[str]:
+    if task not in ALLOWED_TASKS:
+        raise ValueError(f"unsupported segmentation task: {task}")
+    if fast and task not in FAST_ALLOWED_TASKS:
+        raise ValueError(f"TotalSegmentator v2.18.0 task {task!r} does not support fast=True (--fast)")
+    if roi_subset is not None:
+        if not isinstance(roi_subset, list):
+            raise ValueError("roi_subset must be a list of structure names")
+        if roi_subset and task not in ROI_SUBSET_ALLOWED_TASKS:
+            raise ValueError(
+                f"TotalSegmentator v2.18.0 task {task!r} does not support roi_subset "
+                f"(supported only on {sorted(ROI_SUBSET_ALLOWED_TASKS)})"
+            )
+        clean: list[str] = []
+        for r in roi_subset:
+            if not isinstance(r, str) or not r.strip() or not r.replace("_", "").isalnum():
+                raise ValueError(f"invalid roi_subset structure name: {r!r}")
+            clean.append(r)
+        return clean
+    return []
+
+
+def is_worker_noncommercial_enabled() -> bool:
+    return os.environ.get("MEDCARE_ALLOW_NONCOMMERCIAL", "").strip().lower() in ("1", "true", "yes")
+
+
+def require_worker_noncommercial_opt_in(action: str, caller_acknowledged: bool = False) -> None:
+    if not caller_acknowledged:
+        raise PermissionError(
+            f"Non-commercial action {action!r} blocked: request missing explicit allow_noncommercial=True opt-in"
+        )
+    if not is_worker_noncommercial_enabled():
+        raise PermissionError(
+            f"Non-commercial action {action!r} blocked on GPU worker: set MEDCARE_ALLOW_NONCOMMERCIAL=1 to permit non-commercial research weights"
+        )
+
+
+def _assert_strict_dir_no_symlinks(raw_path: str | Path) -> Path:
+    raw_s = str(raw_path or "")
+    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
+        raise ValueError(f"invalid directory path: {raw_path!r}")
+    p = Path(raw_s).expanduser()
+    if ".." in p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_path!r}")
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    if ".." in p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_path!r}")
+    cur = Path(p.anchor)
+    for idx, part in enumerate(p.parts[1:]):
+        cur = cur / part
+        if cur.is_symlink():
+            if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc"):
+                cur = cur.resolve(strict=False)
+                continue
+            raise ValueError(f"symlink component forbidden in path: {cur}")
+    if not cur.exists() or not cur.is_dir():
+        raise ValueError(f"directory does not exist: {raw_path!r}")
+    resolved = cur.resolve(strict=True)
+    if resolved == Path("/") or any(resolved == Path(sp) or resolved.is_relative_to(Path(sp)) for sp in ("/proc", "/sys", "/dev")):
+        raise ValueError(f"unsafe system directory forbidden: {resolved}")
+    if not os.access(resolved, os.R_OK | os.X_OK):
+        raise ValueError(f"directory is not readable: {resolved}")
+    return resolved
+
+
+def _assert_no_symlinks_rel(base_root: Path, rel_path: str | Path) -> Path:
+    if base_root.is_symlink():
+        raise ValueError(f"symlink forbidden: {base_root}")
+    root_res = base_root.resolve(strict=False)
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative path: {rel_path!r}")
+    cur = root_res
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink forbidden in model path: {cur}")
+    resolved = cur.resolve(strict=False)
+    if resolved != root_res and not resolved.is_relative_to(root_res):
+        raise ValueError(f"model path escapes root {root_res}: {rel_path!r}")
+    return resolved
+
+
+def _read_regular_bytes_nofollow(path: Path, max_bytes: int = 8_000_000) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"file exceeds size cap ({st.st_size} > {max_bytes}): {path}")
+        chunks = []
+        rem = st.st_size
+        while rem > 0:
+            buf = os.read(fd, min(65536, rem))
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _sha256_regular_nofollow(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise ValueError(f"model artifact must be a non-empty regular file: {path}")
+        h = hashlib.sha256()
+        while True:
+            buf = os.read(fd, 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _load_manifest_map(root: Path, *, required: bool) -> dict[str, str] | None:
+    mf_path = _assert_no_symlinks_rel(root, MODELS_MANIFEST_FILENAME)
+    if not mf_path.exists():
+        if required:
+            raise ValueError(f"MEDCARE_MODEL_ROOT {root} missing verified {MODELS_MANIFEST_FILENAME}")
+        return None
+    data = json.loads(_read_regular_bytes_nofollow(mf_path).decode("utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != MANIFEST_SCHEMA:
+        raise ValueError(f"invalid {MODELS_MANIFEST_FILENAME} schema in {root}")
+    files = data.get("files")
+    if not isinstance(files, dict) or not files:
+        raise ValueError(f"{MODELS_MANIFEST_FILENAME} in {root} must declare non-empty 'files' map")
+    out: dict[str, str] = {}
+    for rel_k, sha_v in files.items():
+        if not isinstance(rel_k, str) or not isinstance(sha_v, str) or not SHA256_RE.fullmatch(sha_v.lower()):
+            raise ValueError(f"invalid manifest entry {rel_k!r} in {mf_path}")
+        _assert_no_symlinks_rel(root, rel_k)
+        out[Path(rel_k).as_posix()] = sha_v.lower()
+    return out
 
 
 def _default_weights_root() -> Path:
     return Path(os.environ.get("HOME", "/opt/medcare-gpu/weights"))
 
 
-def _weights_root() -> Path:
+def _shared_model_root_and_manifest() -> tuple[Path | None, dict[str, str] | None]:
     raw = os.environ.get("MEDCARE_MODEL_ROOT", "").strip()
-    if raw and "\0" not in raw and "\\" not in raw:
-        p = Path(raw).expanduser()
-        if ".." not in p.parts and not p.is_symlink() and p.is_dir():
-            return p.resolve()
-    return _default_weights_root()
+    if not raw:
+        return None, None
+    mroot = _assert_strict_dir_no_symlinks(raw)
+    allowed_env = os.environ.get("MEDCARE_ALLOWED_MODEL_ROOTS", "").strip()
+    if allowed_env:
+        allowed_roots = [_assert_strict_dir_no_symlinks(x.strip()) for x in allowed_env.split(":") if x.strip()]
+        if not allowed_roots or not any(mroot == ar or mroot.is_relative_to(ar) for ar in allowed_roots):
+            raise ValueError(f"MEDCARE_MODEL_ROOT {mroot} is outside MEDCARE_ALLOWED_MODEL_ROOTS")
+    mf = _load_manifest_map(mroot, required=True)
+    return mroot, mf
 
 
-def _resolve_weight_path(rel_path: str) -> Path:
-    mroot = _weights_root()
-    for cand in (mroot / rel_path, mroot / "weights" / rel_path, _default_weights_root() / rel_path):
-        if cand.exists():
-            return cand
-    return mroot / rel_path
+def _weights_root() -> Path:
+    mroot, _ = _shared_model_root_and_manifest()
+    return mroot if mroot is not None else _default_weights_root()
+
+
+def _candidate_roots() -> list[tuple[Path, str, dict[str, str] | None, bool]]:
+    """Return ordered (base_root, rel_prefix, manifest_map, require_manifest) search roots."""
+    out: list[tuple[Path, str, dict[str, str] | None, bool]] = []
+    mroot, mf = _shared_model_root_and_manifest()
+    if mroot is not None:
+        out.append((mroot, "", mf, True))
+        if _assert_no_symlinks_rel(mroot, "weights").is_dir():
+            out.append((mroot, "weights/", mf, True))
+    def_raw = _default_weights_root()
+    if not def_raw.is_symlink() and def_raw.is_dir():
+        try:
+            def_clean = _assert_strict_dir_no_symlinks(def_raw)
+            def_mf = _load_manifest_map(def_clean, required=False)
+            out.append((def_clean, "", def_mf, False))
+        except Exception:
+            pass
+    return out
+
+
+def _verify_file_in_root(
+    base_root: Path,
+    rel_from_base: str,
+    mf: dict[str, str] | None,
+    require_manifest: bool,
+) -> Path | None:
+    target = _assert_no_symlinks_rel(base_root, rel_from_base)
+    if not target.exists():
+        return None
+    actual_sha = _sha256_regular_nofollow(target)
+    norm_rel = Path(rel_from_base).as_posix()
+    if mf is not None and norm_rel in mf:
+        if actual_sha != mf[norm_rel]:
+            raise ValueError(f"SHA-256 mismatch for model artifact {norm_rel!r} in {base_root}")
+    elif require_manifest:
+        raise ValueError(f"unverified artifact {norm_rel!r} in {base_root} missing from {MODELS_MANIFEST_FILENAME}")
+    return target
+
+
+def resolve_qwen25vl_dir() -> Path | None:
+    for base_root, prefix, mf, req_mf in _candidate_roots():
+        rel_dir = f"{prefix}qwen25vl"
+        cdir = _assert_no_symlinks_rel(base_root, rel_dir)
+        if not cdir.is_dir():
+            continue
+        req_cfgs = ("config.json", "preprocessor_config.json", "tokenizer_config.json")
+        if any(_verify_file_in_root(base_root, f"{rel_dir}/{fn}", mf, req_mf) is None for fn in req_cfgs):
+            continue
+        has_tok = (
+            _verify_file_in_root(base_root, f"{rel_dir}/tokenizer.json", mf, req_mf) is not None
+            or _verify_file_in_root(base_root, f"{rel_dir}/vocab.json", mf, req_mf) is not None
+        )
+        if not has_tok:
+            continue
+        single_st = _verify_file_in_root(base_root, f"{rel_dir}/model.safetensors", mf, req_mf)
+        if single_st is not None:
+            return cdir
+        idx_f = _verify_file_in_root(base_root, f"{rel_dir}/model.safetensors.index.json", mf, req_mf)
+        if idx_f is not None:
+            idx_obj = json.loads(_read_regular_bytes_nofollow(idx_f).decode("utf-8"))
+            wmap = idx_obj.get("weight_map") if isinstance(idx_obj, dict) else None
+            if isinstance(wmap, dict) and wmap:
+                shards = sorted(set(wmap.values()))
+                if all(
+                    isinstance(sh, str)
+                    and sh.endswith(".safetensors")
+                    and "/" not in sh
+                    and ".." not in sh
+                    and _verify_file_in_root(base_root, f"{rel_dir}/{sh}", mf, req_mf) is not None
+                    for sh in shards
+                ):
+                    return cdir
+    return None
+
+
+def resolve_panorama_dir() -> Path | None:
+    sub = "panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres"
+    req = ("dataset.json", "plans.json", "fold_all/checkpoint_final.safetensors")
+    for base_root, prefix, mf, req_mf in _candidate_roots():
+        rel_dir = f"{prefix}{sub}"
+        cdir = _assert_no_symlinks_rel(base_root, rel_dir)
+        if not cdir.is_dir():
+            continue
+        if all(_verify_file_in_root(base_root, f"{rel_dir}/{fn}", mf, req_mf) is not None for fn in req):
+            return cdir
+    return None
+
+
+def resolve_panther_dir() -> tuple[Path, str] | None:
+    for base_root, prefix, mf, req_mf in _candidate_roots():
+        rel_dir = f"{prefix}panther_mr"
+        cdir = _assert_no_symlinks_rel(base_root, rel_dir)
+        if not cdir.is_dir():
+            continue
+        if any(_verify_file_in_root(base_root, f"{rel_dir}/{fn}", mf, req_mf) is None for fn in ("dataset.json", "plans.json")):
+            continue
+        if _verify_file_in_root(base_root, f"{rel_dir}/fold_0/checkpoint_best.safetensors", mf, req_mf) is not None:
+            return cdir, "checkpoint_best.safetensors"
+        # Pickle .pth requires verified manifest SHA-256 entry even on local root when manifest is present, and always on shared root
+        if mf is not None and f"{rel_dir}/fold_0/checkpoint_best.pth" in mf:
+            if _verify_file_in_root(base_root, f"{rel_dir}/fold_0/checkpoint_best.pth", mf, True) is not None:
+                return cdir, "checkpoint_best.pth"
+        elif not req_mf and _verify_file_in_root(base_root, f"{rel_dir}/fold_0/checkpoint_best.pth", mf, False) is not None:
+            return cdir, "checkpoint_best.pth"
+    return None
+
+
+def resolve_monai_bundle_dir() -> tuple[Path, Path, Path] | None:
+    sub = "monai_bundles/pancreas_ct_dints_segmentation"
+    for base_root, prefix, mf, req_mf in _candidate_roots():
+        rel_dir = f"{prefix}{sub}"
+        cdir = _assert_no_symlinks_rel(base_root, rel_dir)
+        if not cdir.is_dir():
+            continue
+        arch_f = (
+            _verify_file_in_root(base_root, f"{rel_dir}/models/search_code_18590.json", mf, req_mf)
+            or _verify_file_in_root(base_root, f"{rel_dir}/models/search_code_18590.pt", mf, req_mf)
+        )
+        wt_f = (
+            _verify_file_in_root(base_root, f"{rel_dir}/models/model.safetensors", mf, req_mf)
+            or _verify_file_in_root(base_root, f"{rel_dir}/models/model.pt", mf, req_mf)
+        )
+        if arch_f is not None and wt_f is not None:
+            return cdir, arch_f, wt_f
+    return None
+
+
+def _writable_totalseg_home(tmp_dir: Path) -> Path:
+    env_home = os.environ.get("TOTALSEG_HOME_DIR", "").strip()
+    mroot, _ = _shared_model_root_and_manifest()
+    for raw_cand in ([env_home] if env_home else []) + [str(_default_weights_root() / ".totalsegmentator")]:
+        try:
+            p = Path(raw_cand).expanduser()
+            if ".." in p.parts or p.is_symlink():
+                continue
+            if mroot is not None and (p.resolve(strict=False) == mroot or p.resolve(strict=False).is_relative_to(mroot)):
+                # Never point writable TOTALSEG_HOME_DIR into shared read-only MEDCARE_MODEL_ROOT
+                continue
+            if p.is_dir() and os.access(p, os.W_OK | os.X_OK):
+                return p.resolve(strict=True)
+            if not p.exists() and p.parent.is_dir() and not p.parent.is_symlink() and os.access(p.parent, os.W_OK | os.X_OK):
+                p.mkdir(mode=0o700, exist_ok=True)
+                return p.resolve(strict=True)
+        except Exception:
+            continue
+    shm_home = tmp_dir / ".totalseg_home"
+    shm_home.mkdir(mode=0o700, exist_ok=True)
+    cfg_f = shm_home / "config.json"
+    if not cfg_f.exists():
+        cfg_f.write_text(
+            json.dumps({"totalseg_id": "totalseg_MEDCARE0", "send_usage_stats": False, "prediction_counter": 0}),
+            encoding="utf-8",
+        )
+    return shm_home
+
+
+def _dataset_present_in_results_dir(
+    base_root: Path,
+    rel_results: str,
+    ds_ids: tuple[int, ...],
+    mf: dict[str, str] | None,
+    req_mf: bool,
+) -> bool:
+    rdir = _assert_no_symlinks_rel(base_root, rel_results)
+    if not rdir.is_dir():
+        return False
+    entries: list[str] = []
+    with os.scandir(rdir) as it:
+        for e in it:
+            if e.is_symlink():
+                raise ValueError(f"symlink forbidden in TotalSegmentator weights: {e.path}")
+            if e.is_dir(follow_symlinks=False):
+                entries.append(e.name)
+    for did in ds_ids:
+        pref = f"Dataset{did:03d}_"
+        matches = [n for n in sorted(entries) if n.startswith(pref)]
+        if not matches:
+            return False
+        ds_rel = f"{rel_results}/{matches[0]}" if rel_results else matches[0]
+        if any(_verify_file_in_root(base_root, f"{ds_rel}/{fn}", mf, req_mf) is None for fn in ("dataset.json", "plans.json")):
+            return False
+    return True
+
+
+def resolve_totalseg_env(tmp_dir: Path, task: str, fast: bool = False) -> dict[str, str]:
+    validate_totalseg_options(task, fast=fast)
+    sub_env = dict(os.environ)
+    writable_home = _writable_totalseg_home(tmp_dir)
+    sub_env["TOTALSEG_HOME_DIR"] = str(writable_home)
+
+    explicit_wp = os.environ.get("TOTALSEG_WEIGHTS_PATH", "").strip()
+    if explicit_wp:
+        wp_clean = _assert_strict_dir_no_symlinks(explicit_wp)
+        sub_env["TOTALSEG_WEIGHTS_PATH"] = str(wp_clean)
+        return sub_env
+
+    ds_ids = TOTALSEG_TASK_DATASETS.get((task, fast), ())
+    mroot, mf = _shared_model_root_and_manifest()
+    if mroot is not None and ds_ids:
+        for rel_cand in (
+            "totalsegmentator/nnunet/results",
+            ".totalsegmentator/nnunet/results",
+            "totalsegmentator",
+            "weights/totalsegmentator/nnunet/results",
+            "weights/.totalsegmentator/nnunet/results",
+        ):
+            if _dataset_present_in_results_dir(mroot, rel_cand, ds_ids, mf, True):
+                sub_env["TOTALSEG_WEIGHTS_PATH"] = str(_assert_no_symlinks_rel(mroot, rel_cand))
+                return sub_env
+    return sub_env
 
 
 def read_packet(stream) -> tuple[dict, bytes]:
@@ -102,9 +498,10 @@ def probe_gpu() -> dict:
     except Exception:
         pass
     w_root = _weights_root()
-    has_panorama = (_resolve_weight_path("panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres/fold_all/checkpoint_final.safetensors")).is_file()
-    has_panther_mr = (_resolve_weight_path("panther_mr/fold_0/checkpoint_best.pth")).is_file()
-    has_qwen_vl = (_resolve_weight_path("qwen25vl/config.json")).is_file()
+    has_panorama = resolve_panorama_dir() is not None
+    has_panther_mr = resolve_panther_dir() is not None
+    has_qwen_vl = resolve_qwen25vl_dir() is not None
+    has_monai_bundle = resolve_monai_bundle_dir() is not None
     return dict(
         ok=True,
         arch=platform.machine(),
@@ -113,8 +510,10 @@ def probe_gpu() -> dict:
         gpu_device=dev_name,
         unified_or_vram_gb=vram_gb,
         model_root=str(w_root),
+        noncommercial_runtime_enabled=is_worker_noncommercial_enabled(),
         totalsegmentator_installed=has_totalseg,
         monai_installed=has_monai,
+        monai_pancreas_bundle_ready=has_monai_bundle,
         torchxrayvision_installed=has_xray,
         merlin_3d_vlm_installed=has_merlin,
         panorama_resenc_ready=has_panorama,
@@ -131,8 +530,7 @@ def _shm_dir() -> Path | None:
 
 
 def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subset: list[str] | None = None, device: str = "gpu") -> tuple[dict, bytes]:
-    if task not in ALLOWED_TASKS:
-        raise ValueError(f"unsupported segmentation task: {task}")
+    safe_rois = validate_totalseg_options(task, fast=fast, roi_subset=roi_subset)
     with tempfile.TemporaryDirectory(dir=_shm_dir(), prefix="mcgpu_") as tmp:
         d = Path(tmp)
         os.chmod(d, 0o700)
@@ -148,22 +546,10 @@ def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subs
             cmd = [sys.executable, "-m", "totalsegmentator.bin.TotalSegmentator", "-i", str(in_nii), "-o", str(out_dir), "--task", task, "--device", device]
         if fast:
             cmd.append("--fast")
-        if roi_subset:
-            safe_rois = [r for r in roi_subset if r.replace("_", "").isalnum()]
-            if safe_rois:
-                cmd.extend(["--roi_subset", *safe_rois])
+        if safe_rois:
+            cmd.extend(["--roi_subset", *safe_rois])
 
-        sub_env = None
-        if not os.environ.get("TOTALSEG_HOME_DIR"):
-            for ts_cand in (
-                _weights_root() / ".totalsegmentator",
-                _weights_root() / "totalsegmentator",
-                _weights_root() / "weights/.totalsegmentator",
-            ):
-                if ts_cand.is_dir():
-                    sub_env = dict(os.environ, TOTALSEG_HOME_DIR=str(ts_cand))
-                    break
-
+        sub_env = resolve_totalseg_env(d, task=task, fast=fast)
         proc = subprocess.run(cmd, capture_output=True, timeout=600, check=False, env=sub_env)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")[-600:]
@@ -220,8 +606,19 @@ def run_ocr_local(img_bytes: bytes, suffix: str = ".png") -> tuple[dict, bytes]:
         return dict(ok=True, lines_count=len(lines), text=text, row_boxes=row_boxes), b""
 
 
+def _load_safe_checkpoint(path: Path, map_location):
+    import torch
+    if path.suffix.lower() == ".json":
+        return json.loads(_read_regular_bytes_nofollow(path).decode("utf-8"))
+    if path.suffix.lower() == ".safetensors":
+        from safetensors.torch import load_file
+        dev_str = str(map_location) if map_location is not None else "cpu"
+        return load_file(str(path), device=dev_str)
+    return torch.load(str(path), map_location=map_location, weights_only=True)
+
+
 def run_monai_pancreas_tumor_local(nii_bytes: bytes, device: str = "gpu") -> tuple[dict, bytes]:
-    """Run Apache-2.0 MONAI `pancreas_ct_dints_segmentation` 3D bundle in /dev/shm (Label 1 = pancreas_parenchyma, Label 2 = pancreatic_tumor)."""
+    """Run Apache-2.0 MONAI `pancreas_ct_dints_segmentation` 3D bundle in /dev/shm using verified local bundle files only."""
     import numpy as np
     import SimpleITK as sitk
     import torch
@@ -229,16 +626,14 @@ def run_monai_pancreas_tumor_local(nii_bytes: bytes, device: str = "gpu") -> tup
     from monai.inferers import sliding_window_inference
     from monai.transforms import Compose, EnsureChannelFirstd, Invertd, LoadImaged, Orientationd, ScaleIntensityRanged, Spacingd
 
-    bundle_root = _resolve_weight_path("monai_bundles/pancreas_ct_dints_segmentation")
-    if not (bundle_root / "models/model.pt").is_file():
-        from monai.bundle import download
-        dl_base = bundle_root.parent if os.access(bundle_root.parent, os.W_OK) else (_default_weights_root() / "monai_bundles")
-        dl_base.mkdir(parents=True, exist_ok=True)
-        download(name="pancreas_ct_dints_segmentation", bundle_dir=str(dl_base), progress=False)
-        bundle_root = dl_base / "pancreas_ct_dints_segmentation"
-
+    resolved = resolve_monai_bundle_dir()
+    if resolved is None:
+        raise RuntimeError(
+            "MONAI pancreas_ct_dints_segmentation bundle not found or unverified; pre-stage verified bundle files (runtime unpinned download is disabled)"
+        )
+    _bundle_root, arch_path, wt_path = resolved
     dev = torch.device("cuda:0" if (device == "gpu" and torch.cuda.is_available()) else "cpu")
-    arch_ckpt = torch.load(str(bundle_root / "models/search_code_18590.pt"), map_location=dev, weights_only=False)
+    arch_ckpt = _load_safe_checkpoint(arch_path, map_location=dev)
     dints_space = monai.networks.nets.TopologyInstance(
         channel_mul=1, num_blocks=12, num_depths=4, use_downsample=True,
         arch_code=[arch_ckpt["arch_code_a"], arch_ckpt["arch_code_c"]], device=dev,
@@ -247,8 +642,8 @@ def run_monai_pancreas_tumor_local(nii_bytes: bytes, device: str = "gpu") -> tup
         dints_space=dints_space, in_channels=1, num_classes=3,
         use_downsample=True, node_a=torch.as_tensor(arch_ckpt["node_a"]),
     ).to(dev)
-    ckpt = torch.load(str(bundle_root / "models/model.pt"), map_location=dev, weights_only=False)
-    net.load_state_dict(ckpt.get("model", ckpt))
+    ckpt = _load_safe_checkpoint(wt_path, map_location=dev)
+    net.load_state_dict(ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt)
     net.eval()
 
     with tempfile.TemporaryDirectory(dir=_shm_dir(), prefix="mcmonai_") as tmp_s:
@@ -350,16 +745,17 @@ DEFAULT_MERLIN_FINDINGS = [
 ]
 
 
-def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu") -> tuple[dict, bytes]:
-    """Run DKFZ PANORAMA ResEncUNet-L (Lancet Oncology 2026) 6-class 3D segmentation in /dev/shm."""
+def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu", allow_noncommercial: bool = False) -> tuple[dict, bytes]:
+    """Run DKFZ PANORAMA ResEncUNet-L (Lancet Oncology 2026, CC-BY-NC-4.0) 6-class 3D segmentation in /dev/shm."""
+    require_worker_noncommercial_opt_in("nnunet_panorama", caller_acknowledged=allow_noncommercial)
     import numpy as np
     import SimpleITK as sitk
     import torch
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
-    m_folder = _resolve_weight_path("panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres")
-    if not (m_folder / "fold_all/checkpoint_final.safetensors").is_file():
-        raise RuntimeError(f"PANORAMA ResEncUNet-L checkpoint not found at {m_folder}")
+    m_folder = resolve_panorama_dir()
+    if m_folder is None:
+        raise RuntimeError("PANORAMA ResEncUNet-L complete verified checkpoint directory not found")
 
     dev = torch.device("cuda:0" if (device == "gpu" and torch.cuda.is_available()) else "cpu")
     with tempfile.TemporaryDirectory(dir=_shm_dir(), prefix="mcpan_") as tmp_s:
@@ -417,9 +813,10 @@ def run_nnunet_panther_mr_local(nii_bytes: bytes, device: str = "gpu") -> tuple[
     import torch
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
-    w_root = _resolve_weight_path("panther_mr")
-    if not (w_root / "fold_0/checkpoint_best.pth").is_file():
-        raise RuntimeError(f"PANTHER MRI checkpoint not found at {w_root}")
+    resolved = resolve_panther_dir()
+    if resolved is None:
+        raise RuntimeError("PANTHER MRI complete verified checkpoint directory not found")
+    w_root, ckpt_name = resolved
 
     dev = torch.device("cuda:0" if (device == "gpu" and torch.cuda.is_available()) else "cpu")
     with tempfile.TemporaryDirectory(dir=_shm_dir(), prefix="mcpanther_") as tmp_s:
@@ -451,7 +848,7 @@ def run_nnunet_panther_mr_local(nii_bytes: bytes, device: str = "gpu") -> tuple[
             allow_tqdm=False,
         )
         predictor.initialize_from_trained_model_folder(
-            str(w_root), use_folds=(0,), checkpoint_name="checkpoint_best.pth",
+            str(w_root), use_folds=(0,), checkpoint_name=ckpt_name,
         )
         predictor.predict_from_files(
             [[str(in_f)]], [str(out_dir / "case.nii.gz")],
@@ -531,24 +928,26 @@ def run_merlin_3d_local(nii_bytes: bytes, custom_findings: list[str] | None = No
         return {"ok": True, "model": "stanford_merlin_3d_vlm_nature2026", "license": "MIT", "findings": ranked}, b""
 
 
-def run_vlm_dual_ocr_local(img_bytes: bytes, suffix: str = ".png") -> tuple[dict, bytes]:
-    """Run offline Dual-Channel Consensus Extraction: Channel A (RapidOCR) + Channel B (Qwen2.5-VL-3B-Instruct Apache-2.0) in /dev/shm."""
-    import re
+def run_vlm_dual_ocr_local(img_bytes: bytes, suffix: str = ".png", allow_noncommercial: bool = False) -> tuple[dict, bytes]:
+    """Run offline Dual-Channel Consensus Extraction: Channel A (RapidOCR) + Channel B (Qwen2.5-VL-3B-Instruct Qwen Research License) in /dev/shm."""
+    require_worker_noncommercial_opt_in("vlm_dual_ocr", caller_acknowledged=allow_noncommercial)
     import torch
     from PIL import Image
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
     ocr_meta, _ = run_ocr_local(img_bytes, suffix=suffix)
-    w_root = _resolve_weight_path("qwen25vl")
-    if not (w_root / "config.json").is_file():
-        raise RuntimeError(f"Qwen2.5-VL-3B-Instruct weights not found at {w_root}")
+    w_root = resolve_qwen25vl_dir()
+    if w_root is None:
+        raise RuntimeError("Qwen2.5-VL-3B-Instruct complete verified weights directory not found")
 
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
     os.environ.setdefault("TRITON_CACHE_DIR", "/dev/shm/mc_triton")
-    processor = AutoProcessor.from_pretrained(str(w_root), min_pixels=256 * 28 * 28, max_pixels=1280 * 28 * 28)
+    processor = AutoProcessor.from_pretrained(
+        str(w_root), min_pixels=256 * 28 * 28, max_pixels=1280 * 28 * 28, local_files_only=True,
+    )
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        str(w_root), torch_dtype=dtype, attn_implementation="sdpa",
+        str(w_root), torch_dtype=dtype, attn_implementation="sdpa", local_files_only=True, use_safetensors=True,
     ).to(dev)
     model.eval()
 
@@ -579,7 +978,7 @@ def run_vlm_dual_ocr_local(img_bytes: bytes, suffix: str = ".png") -> tuple[dict
     return {
         "ok": True,
         "channel_a_rapidocr": ocr_meta,
-        "channel_b_vlm": {"model": "Qwen2.5-VL-3B-Instruct", "license": "Apache-2.0", "parsed": vlm_json, "raw": raw_vlm},
+        "channel_b_vlm": {"model": "Qwen2.5-VL-3B-Instruct", "license": "LicenseRef-Qwen-Research", "parsed": vlm_json, "raw": raw_vlm},
     }, b""
 
 
@@ -588,15 +987,19 @@ def handle_one(header: dict, payload: bytes) -> tuple[dict, bytes]:
     if action == "ping":
         return probe_gpu(), b""
     if action == "totalseg":
+        task = str(header.get("task", "total"))
+        fast = bool(header.get("fast", False))
+        roi_subset = header.get("roi_subset")
+        validate_totalseg_options(task, fast=fast, roi_subset=roi_subset)
         dev = str(header.get("device", "gpu")).strip().lower()
         info = probe_gpu()
         if dev == "gpu" and not info["cuda_available"]:
             raise RuntimeError("Zero-Fallback gate: GPU execution requested (device='gpu'), but CUDA is unavailable on worker")
         return run_totalseg_local(
             payload,
-            task=str(header.get("task", "total")),
-            fast=bool(header.get("fast", False)),
-            roi_subset=header.get("roi_subset"),
+            task=task,
+            fast=fast,
+            roi_subset=roi_subset,
             device=dev,
         )
     if action == "monai_pancreas_tumor":
@@ -606,11 +1009,13 @@ def handle_one(header: dict, payload: bytes) -> tuple[dict, bytes]:
             raise RuntimeError("Zero-Fallback gate: GPU execution requested (device='gpu'), but CUDA is unavailable on worker")
         return run_monai_pancreas_tumor_local(payload, device=dev)
     if action == "nnunet_panorama":
+        caller_nc = header.get("allow_noncommercial") is True
+        require_worker_noncommercial_opt_in("nnunet_panorama", caller_acknowledged=caller_nc)
         dev = str(header.get("device", "gpu")).strip().lower()
         info = probe_gpu()
         if dev == "gpu" and not info["cuda_available"]:
             raise RuntimeError("Zero-Fallback gate: GPU execution requested (device='gpu'), but CUDA is unavailable on worker")
-        return run_nnunet_panorama_local(payload, device=dev)
+        return run_nnunet_panorama_local(payload, device=dev, allow_noncommercial=True)
     if action == "nnunet_panther_mr":
         dev = str(header.get("device", "gpu")).strip().lower()
         info = probe_gpu()
@@ -623,7 +1028,9 @@ def handle_one(header: dict, payload: bytes) -> tuple[dict, bytes]:
             raise RuntimeError("Zero-Fallback gate: Merlin 3D VLM requires CUDA on GPU worker")
         return run_merlin_3d_local(payload, custom_findings=header.get("custom_findings"))
     if action == "vlm_dual_ocr":
-        return run_vlm_dual_ocr_local(payload, suffix=str(header.get("suffix", ".png")))
+        caller_nc = header.get("allow_noncommercial") is True
+        require_worker_noncommercial_opt_in("vlm_dual_ocr", caller_acknowledged=caller_nc)
+        return run_vlm_dual_ocr_local(payload, suffix=str(header.get("suffix", ".png")), allow_noncommercial=True)
     if action == "xray_18":
         return run_xray_18_local(payload)
     if action == "ocr":

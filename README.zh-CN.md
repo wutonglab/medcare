@@ -71,9 +71,9 @@ bash scripts/setup.sh && ./bin/medcare demo
 | `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | 肝胆胰腹盆 CT/MR + 胸片 + 双路离线单据对账（含 *`PANORAMA CC-BY-NC-4.0` 科研非商用边界提示） |
 | `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | 脊柱 MRI/CT（`neuropoly/totalspineseg` LGPL 子进程 + `vertebrae_body` Apache-2.0 + 可选非商用 *`SpineNet v2`） |
 | `dental-cbct-gpu` | GPU | `12.0 GiB` VRAM / UMA | `attribution_required` | 口腔颌面 CBCT/全景片（`SlicerDentalSegmentator` + `TotalSegmentator` 77 类牙位/颅颌面骨 + 可选 `ToothFairy2`） |
-| `general-multimodal-gpu` | GPU | `3.6–58.5 GiB`（按显存自适应） | `gated_terms_required` | 交互分割 `MedSAM` / `MedSAM2` + `BiomedCLIP` + 可选受控条款 `MedSigLIP-448` / `MedGemma`（16G/24G 装 `4B`，128G UMA 装 `27B`） |
+| `general-multimodal-gpu` | GPU | `3.6–58.5 GiB`（按实际容量缩放） | `gated_terms_required`* | 交互分割 `MedSAM` + `BiomedCLIP` + 可选科研权重 *`MedSAM2` + 可选受控条款 `MedSigLIP-448` / `MedGemma`（`4B` / `27B`） |
 
-*\*含非商用科研权重的模型包默认硬拦截，须显式传入 `--allow-noncommercial` 方可启用；多工作区共享只读权重盘可传 `--model-root /mnt/models/medcare`。*
+*\*含非商用科研权重的模型包默认硬拦截，须显式传入 `--allow-noncommercial`（且 GPU Worker 显式开启 `MEDCARE_ALLOW_NONCOMMERCIAL=1`）；共享只读权重盘须含校验清单 `medcare_models_manifest.json` 并传 `--model-root /mnt/models/medcare`。*
 
 ---
 

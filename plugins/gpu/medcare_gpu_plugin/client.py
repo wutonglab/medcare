@@ -3,7 +3,7 @@ import io, os, subprocess, tarfile, tempfile
 from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
-from medcare_engine import compute3d, evidence, intake_local, sync, viewer
+from medcare_engine import compute3d, evidence, intake_local, packs, profiles, sync, viewer
 from . import worker
 
 
@@ -65,6 +65,7 @@ def segment_organs(
 ) -> dict:
     if task not in worker.ALLOWED_TASKS:
         raise ValueError(f"task must be one of {sorted(worker.ALLOWED_TASKS)}")
+    worker.validate_totalseg_options(task, fast=fast, roi_subset=roi_subset)
     db = evidence.index(token)
     g = db["catalog"][series]
     if g["order"] != "spatial" or g["spacing_review"] or len(g["rows"]) < 3:
@@ -243,6 +244,9 @@ def run_specialist_model(
     gcfg = resolve_gpu_config(plugin_cfg)
 
     if mtype in ("monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr"):
+        is_nc = mtype == "nnunet_panorama"
+        if is_nc:
+            packs.require_state_noncommercial_opt_in(viewer.home(), "hepatobiliary-gpu")
         req_mod = "MR" if mtype == "nnunet_panther_mr" else "CT"
         if g["modality"] != req_mod or g["order"] != "spatial" or len(g["rows"]) < 16:
             raise ValueError(f"{mtype} requires a 3D spatial {req_mod} series (>=16 slices)")
@@ -259,17 +263,20 @@ def run_specialist_model(
                 sitk.WriteImage(full_img, str(anon_nii), useCompression=True)
                 nii_bytes = anon_nii.read_bytes()
             if gcfg["ssh"]:
-                meta, tar_bytes = _ssh_call(gcfg, {"action": mtype, "device": "gpu"}, nii_bytes, timeout=600)
+                req_hdr = {"action": mtype, "device": "gpu"}
+                if is_nc:
+                    req_hdr["allow_noncommercial"] = True
+                meta, tar_bytes = _ssh_call(gcfg, req_hdr, nii_bytes, timeout=600)
                 backend = "remote_dgx_spark_gpu"
             else:
                 local_info = worker.probe_gpu()
                 dev = "gpu" if local_info["cuda_available"] else "cpu"
-                fn_map = {
-                    "monai_pancreas_tumor": worker.run_monai_pancreas_tumor_local,
-                    "nnunet_panorama": worker.run_nnunet_panorama_local,
-                    "nnunet_panther_mr": worker.run_nnunet_panther_mr_local,
-                }
-                meta, tar_bytes = fn_map[mtype](nii_bytes, device=dev)
+                if mtype == "nnunet_panorama":
+                    meta, tar_bytes = worker.run_nnunet_panorama_local(nii_bytes, device=dev, allow_noncommercial=True)
+                elif mtype == "monai_pancreas_tumor":
+                    meta, tar_bytes = worker.run_monai_pancreas_tumor_local(nii_bytes, device=dev)
+                else:
+                    meta, tar_bytes = worker.run_nnunet_panther_mr_local(nii_bytes, device=dev)
                 backend = f"local_{dev}"
             with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
                 for member in tf.getmembers():
@@ -404,20 +411,28 @@ def merlin_3d_findings(
 
 
 def vlm_dual_intake(relpath: str, plugin_cfg: dict | None = None) -> dict:
-    """Dual-channel consensus document reader: reconciles Channel A (RapidOCR) against Channel B (Qwen2.5-VL-3B-Instruct Apache-2.0)."""
+    """Dual-channel consensus document reader: reconciles Channel A (RapidOCR) against Channel B (Qwen2.5-VL-3B-Instruct Qwen Research License)."""
     from medcare_engine import clinical
-    pdir = sync.patient_root()
-    inbox = (pdir / "inbox").resolve()
-    target = (inbox / relpath).resolve(strict=True)
-    if not target.is_relative_to(inbox) or target.is_symlink() or not target.is_file():
+    repo_dir = sync.patient_root()
+    eff_prof, prof_dir = profiles.resolve_profile(repo_dir, None)
+    st_dir = profiles.default_state_dir(repo_dir, eff_prof, prof_dir)
+    packs.require_state_noncommercial_opt_in(st_dir, "hepatobiliary-gpu")
+    inbox = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox")
+    target = profiles.assert_no_symlinks_in_relpath(inbox, relpath)
+    if not target.is_file():
         raise ValueError("image must reside inside <patient_dir>/inbox/")
     raw = target.read_bytes()
     gcfg = resolve_gpu_config(plugin_cfg)
     if gcfg["ssh"]:
-        meta, _ = _ssh_call(gcfg, {"action": "vlm_dual_ocr", "suffix": target.suffix.lower()}, raw, timeout=180)
+        meta, _ = _ssh_call(
+            gcfg,
+            {"action": "vlm_dual_ocr", "suffix": target.suffix.lower(), "allow_noncommercial": True},
+            raw,
+            timeout=180,
+        )
         backend = "remote_dgx_spark_gpu"
     else:
-        meta, _ = worker.run_vlm_dual_ocr_local(raw, suffix=target.suffix.lower())
+        meta, _ = worker.run_vlm_dual_ocr_local(raw, suffix=target.suffix.lower(), allow_noncommercial=True)
         backend = "local"
 
     ch_a_text = (meta.get("channel_a_rapidocr") or {}).get("text", "")

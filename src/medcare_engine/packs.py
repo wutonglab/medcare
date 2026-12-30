@@ -1,5 +1,5 @@
 """Declarative CPU-first & optional GPU specialty model pack registry, case inspector, and hardware-fit recommender."""
-import csv, datetime, io, json, os, platform, re, shutil, subprocess, tempfile
+import csv, datetime, hashlib, io, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 import pydicom
 from . import profiles, sync
@@ -7,7 +7,11 @@ from .viewer import ENGINE_ROOT
 
 CATALOG_SCHEMA = "medcare-packs-catalog.v1"
 STATE_SCHEMA = "medcare-packs-state.v1"
+MANIFEST_SCHEMA = "medcare-models-manifest.v1"
+LEDGER_SCHEMA = "medcare-models-ledger.v1"
 PACKS_STATE_FILENAME = "packs.json"
+MODELS_MANIFEST_FILENAME = "medcare_models_manifest.json"
+MODELS_LEDGER_FILENAME = "LEDGER.json"
 REQUIRED_PACK_IDS = (
     "core-cpu",
     "voice-clinic-cpu",
@@ -18,9 +22,16 @@ REQUIRED_PACK_IDS = (
     "general-multimodal-gpu",
 )
 PACK_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
+SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 VALID_TIERS = ("cpu", "gpu")
 VALID_HARDWARE_TIERS = ("auto", "cpu", "gpu-16g", "gpu-24g", "uma-128g")
 HARDWARE_RANK = {"cpu": 0, "gpu-16g": 1, "gpu-24g": 2, "uma-128g": 3}
+EXPLICIT_HARDWARE_PROFILES = {
+    "cpu": {"detected_tier": "cpu", "memory_architecture": "cpu", "host_ram_gib": 16.0, "vram_gib": 0.0, "uma_gib": 0.0, "source": "explicit"},
+    "gpu-16g": {"detected_tier": "gpu-16g", "memory_architecture": "discrete_vram", "host_ram_gib": 32.0, "vram_gib": 16.0, "uma_gib": 0.0, "source": "explicit"},
+    "gpu-24g": {"detected_tier": "gpu-24g", "memory_architecture": "discrete_vram", "host_ram_gib": 32.0, "vram_gib": 24.0, "uma_gib": 0.0, "source": "explicit"},
+    "uma-128g": {"detected_tier": "uma-128g", "memory_architecture": "unified_uma", "host_ram_gib": 128.0, "vram_gib": 0.0, "uma_gib": 128.0, "source": "explicit"},
+}
 VALID_LICENSE_CLASSES = (
     "commercial_ok",
     "attribution_required",
@@ -43,26 +54,32 @@ _SPECIALTY_ALIASES = {
     "research": "research", "rag": "research", "literature": "research", "biostatistics": "research", "radiomics": "research",
     "general": "general", "multimodal": "general",
 }
-_SPECIALTY_KEYWORDS = {
-    "hepatobiliary": (
-        "hepat", "liver", "biliary", "bile", "cholang", "gallbladder", "pancrea", "pdac", "ipmn",
-        "mrcp", "portal vein", "couinaud", "abdomen", "abdominal", "whipple", "pivka", "ca19-9",
-        "肝", "胆", "胰", "门静脉", "胆管", "胆囊", "壶腹", "黄疸", "上腹", "全腹", "腹部",
+_SPECIALTY_REGEXES = {
+    "hepatobiliary": re.compile(
+        r"(?:\b(?:hepat(?:ic|obiliary|ocellular|oma)?|liver|biliary|bile\s+duct|cholang(?:io\w*)?|gallbladder|"
+        r"pancrea(?:s|tic|titis|toduodenectomy)?|pdac|ipmn|mrcp|portal\s+vein|couinaud|abdom(?:en|inal)|whipple|"
+        r"pivka(?:-ii)?|ca19-9)\b|肝|胆囊|胆管|胆道|胰腺|胰管|门静脉|壶腹|黄疸|上腹|全腹|腹部)",
+        re.IGNORECASE,
     ),
-    "spine": (
-        "spine", "spinal", "cervical", "thoracic", "lumbar", "sacral", "vertebr", "intervertebral",
-        "disc", "pfirrmann", "modic", "stenosis", "listhesis", "spondyl", "c-spine", "t-spine", "l-spine",
-        "l4-l5", "l5-s1", "脊柱", "颈椎", "胸椎", "腰椎", "骶椎", "椎间盘", "椎体", "椎管", "髓核", "脊髓", "滑脱",
+    "spine": re.compile(
+        r"(?:\b(?:spine|spinal|vertebra(?:e|l)?|intervertebral|\bdiscs?\b|herniated\s+disk|lumbar|sacral|"
+        r"(?:cervical|thoracic)\s+(?:spine|vertebra\w*|discs?|mri|ct|myelopathy|radiculopathy|spondyl\w*|stenosis)|"
+        r"(?:spinal|canal|foraminal|lumbar)\s+stenosis|pfirrmann|modic|listhesis|spondyl(?:osis|olisthesis|olysis)?|"
+        r"[ctl]-spine|c[1-7]-c[2-7]|t\d{1,2}-t\d{1,2}|l[1-5]-(?:l[2-5]|s1))\b|"
+        r"脊柱|颈椎|胸椎|腰椎|骶椎|椎间盘|椎体|椎管|髓核|黄韧带|脊髓|滑脱)",
+        re.IGNORECASE,
     ),
-    "dental": (
-        "cbct", "dental", "tooth", "teeth", "mandib", "maxill", "orthopantomogram", "panoramic", "opg",
-        "periapical", "periodont", "implant", "alveolar", "craniofacial", "toothfairy",
-        "口腔", "牙", "颌", "下颌", "上颌", "全景", "曲面断层", "根尖", "种植", "智齿", "阻生",
+    "dental": re.compile(
+        r"(?:\b(?:cbct|dental|dentition|tooth|teeth|mandib(?:le|ular)|maxill(?:a|ary|ofacial)|"
+        r"orthopantomogram|panoramic\s+(?:x-ray|radiograph|dental)|opg|periapical|periodont\w*|"
+        r"dental\s+implants?|alveolar\s+(?:bone|nerve|canal)|inferior\s+alveolar|craniofacial|toothfairy\w*)\b|"
+        r"口腔|牙齿|牙位|牙槽|颌面|下颌|上颌|全景片|曲面断层|根尖|种植牙|智齿|阻生齿|阻生牙)",
+        re.IGNORECASE,
     ),
-    "research": (
-        "pubmed", "pmid", "medcpt", "clinicaltrials", "nct0", "kaplan-meier", "lifelines",
-        "tableone", "pyradiomics", "cohort", "meta-analysis", "systematic review",
-        "文献", "队列", "生存分析", "临床研究",
+    "research": re.compile(
+        r"(?:\b(?:pubmed|pmid|medcpt|clinicaltrials|nct\d{6,8}|kaplan-meier|lifelines|tableone|pyradiomics|"
+        r"cohort\s+(?:study|analysis)|meta-analysis|systematic\s+review)\b|文献检索|队列研究|生存分析|临床研究)",
+        re.IGNORECASE,
     ),
 }
 
@@ -76,6 +93,179 @@ def _catalog_path() -> Path:
 
 def _pack_noncommercial_models(pack: dict) -> list[dict]:
     return [m for m in pack.get("models", []) if m.get("license_classification") == "non_commercial_research_only"]
+
+
+def _read_regular_bytes_nofollow(path: Path, max_bytes: int = 2_000_000) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"file exceeds size cap ({st.st_size} > {max_bytes}): {path}")
+        chunks = []
+        rem = st.st_size
+        while rem > 0:
+            buf = os.read(fd, min(65536, rem))
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _sha256_file_nofollow(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise ValueError(f"artifact must be a non-empty regular file: {path}")
+        h = hashlib.sha256()
+        while True:
+            buf = os.read(fd, 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def assert_strict_dir_no_symlinks(raw_path: str | Path) -> Path:
+    raw_s = str(raw_path or "")
+    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
+        raise ValueError(f"invalid directory path: {raw_path!r}")
+    p = Path(raw_s).expanduser()
+    if ".." in p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_path!r}")
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    if ".." in p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_path!r}")
+    cur = Path(p.anchor)
+    for idx, part in enumerate(p.parts[1:]):
+        cur = cur / part
+        if cur.is_symlink():
+            if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc"):
+                cur = cur.resolve(strict=False)
+                continue
+            raise ValueError(f"symlink component forbidden in path: {cur}")
+    if not cur.exists() or not cur.is_dir():
+        raise ValueError(f"directory does not exist: {raw_path!r}")
+    resolved = cur.resolve(strict=True)
+    if resolved == Path("/") or any(resolved == Path(sp) or resolved.is_relative_to(Path(sp)) for sp in ("/proc", "/sys", "/dev")):
+        raise ValueError(f"unsafe system directory forbidden: {resolved}")
+    if not os.access(resolved, os.R_OK | os.X_OK):
+        raise ValueError(f"directory is not readable: {resolved}")
+    return resolved
+
+
+def write_models_manifest(
+    model_root: str | Path,
+    pack_ids: list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    root = assert_strict_dir_no_symlinks(model_root)
+    if root == ENGINE_ROOT or root.is_relative_to(ENGINE_ROOT):
+        raise ValueError("model_root must reside outside the medcare engine repository")
+    cat_ids = {p["id"] for p in load_catalog()["packs"]}
+    v_packs = list(pack_ids or sorted(cat_ids - {"core-cpu"}))
+    for pid in v_packs:
+        if pid not in cat_ids:
+            raise ValueError(f"unknown pack_id {pid!r} for models manifest")
+    files_map: dict[str, str] = {}
+
+    def _scan(cur_d: Path) -> None:
+        with os.scandir(cur_d) as it:
+            for entry in sorted(it, key=lambda e: e.name):
+                if entry.is_symlink():
+                    raise ValueError(f"symlink forbidden inside model_root: {entry.path}")
+                ep = Path(entry.path)
+                if entry.name in (MODELS_MANIFEST_FILENAME, MODELS_LEDGER_FILENAME) and cur_d == root:
+                    continue
+                if entry.name.startswith(".") and entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    _scan(ep)
+                elif entry.is_file(follow_symlinks=False):
+                    rel = ep.relative_to(root).as_posix()
+                    files_map[rel] = _sha256_file_nofollow(ep)
+
+    _scan(root)
+    if not files_map:
+        raise ValueError(f"cannot build {MODELS_MANIFEST_FILENAME}: no model artifact files found in {root}")
+    payload = {
+        "schema": MANIFEST_SCHEMA,
+        "verified_packs": v_packs,
+        "files": files_map,
+    }
+    dst = root / MODELS_MANIFEST_FILENAME
+    if dst.is_symlink():
+        raise ValueError(f"symlink forbidden: {dst}")
+    with tempfile.NamedTemporaryFile(dir=root, mode="w", encoding="utf-8", delete=False) as tf:
+        json.dump(payload, tf, ensure_ascii=False, indent=2)
+        tf.write("\n")
+    os.chmod(tf.name, 0o644)
+    os.replace(tf.name, dst)
+    return payload
+
+
+def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
+    mf_path = profiles.assert_no_symlinks_in_relpath(root, MODELS_MANIFEST_FILENAME)
+    lg_path = profiles.assert_no_symlinks_in_relpath(root, MODELS_LEDGER_FILENAME)
+    if mf_path.exists():
+        data = json.loads(_read_regular_bytes_nofollow(mf_path).decode("utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != MANIFEST_SCHEMA:
+            raise ValueError(f"invalid {MODELS_MANIFEST_FILENAME} schema in {root}")
+        files = data.get("files")
+        if not isinstance(files, dict) or not files:
+            raise ValueError(f"{MODELS_MANIFEST_FILENAME} in {root} must declare non-empty 'files' SHA-256 map")
+        v_packs = data.get("verified_packs")
+        if v_packs is not None:
+            if not isinstance(v_packs, list) or any(not isinstance(x, str) for x in v_packs):
+                raise ValueError(f"invalid verified_packs in {mf_path}")
+            if pack_id and pack_id != "core-cpu" and pack_id not in v_packs:
+                raise ValueError(f"--model-root manifest at {root} does not cover pack {pack_id!r}")
+        for rel_p, exp_sha in files.items():
+            if not isinstance(rel_p, str) or not isinstance(exp_sha, str) or not SHA256_RE.fullmatch(exp_sha.lower()):
+                raise ValueError(f"invalid artifact entry in {mf_path}: {rel_p!r}")
+            target = profiles.assert_no_symlinks_in_relpath(root, rel_p)
+            if not target.exists():
+                raise ValueError(f"missing artifact {rel_p!r} declared in {mf_path}")
+            actual_sha = _sha256_file_nofollow(target)
+            if actual_sha != exp_sha.lower():
+                raise ValueError(f"SHA-256 mismatch for model artifact {rel_p!r} in {root}")
+        return {"format": MANIFEST_SCHEMA, "verified_files": len(files)}
+
+    if lg_path.exists():
+        data = json.loads(_read_regular_bytes_nofollow(lg_path, max_bytes=8_000_000).decode("utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != LEDGER_SCHEMA:
+            raise ValueError(f"invalid {MODELS_LEDGER_FILENAME} schema in {root}")
+        checked = 0
+        for m in data.get("downloaded_models") or []:
+            slug = str(m.get("local_slug") or "").strip()
+            for f_ent in m.get("files") or []:
+                rel_f = str(f_ent.get("path") or "").strip()
+                exp_sha = str(f_ent.get("sha256") or "").strip().lower()
+                if not slug or not rel_f or not SHA256_RE.fullmatch(exp_sha):
+                    raise ValueError(f"malformed file entry in {lg_path}")
+                cand_rel = f"weights/{slug}/{rel_f}"
+                target = profiles.assert_no_symlinks_in_relpath(root, cand_rel)
+                if not target.exists():
+                    raise ValueError(f"missing ledger artifact {cand_rel!r} in {root}")
+                if _sha256_file_nofollow(target) != exp_sha:
+                    raise ValueError(f"SHA-256 mismatch for ledger artifact {cand_rel!r} in {root}")
+                checked += 1
+        if checked == 0:
+            raise ValueError(f"{MODELS_LEDGER_FILENAME} in {root} contains zero verified model files")
+        return {"format": LEDGER_SCHEMA, "verified_files": checked}
+
+    raise ValueError(
+        f"--model-root {root} lacks a verified {MODELS_MANIFEST_FILENAME} (or {MODELS_LEDGER_FILENAME}) checksum manifest"
+    )
 
 
 def validate_catalog_data(data: dict) -> dict:
@@ -158,29 +348,18 @@ def normalize_specialty(specialty: str | None) -> str | None:
     return _SPECIALTY_ALIASES[key]
 
 
-def validate_model_root(model_root: str | Path | None) -> str | None:
+def validate_model_root(model_root: str | Path | None, *, pack_id: str | None = None) -> str | None:
     if model_root is None or model_root == "":
         return None
-    raw_s = str(model_root)
-    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
-        raise ValueError(f"invalid --model-root path: {model_root!r}")
-    p = Path(raw_s).expanduser()
-    if ".." in p.parts:
-        raise ValueError(f"unsafe parent traversal '..' forbidden in --model-root: {model_root!r}")
-    if p.is_symlink():
-        raise ValueError(f"symlink forbidden for --model-root: {model_root!r}")
-    for anc in list(p.parents)[:-2]:
-        if anc.is_symlink():
-            raise ValueError(f"symlink component forbidden in --model-root: {anc}")
-    resolved = p.resolve(strict=False)
-    if not resolved.exists() or not resolved.is_dir():
-        raise ValueError(f"--model-root directory does not exist: {model_root!r}")
-    if resolved == Path("/") or any(resolved == Path(sys_p) or resolved.is_relative_to(Path(sys_p)) for sys_p in ("/proc", "/sys", "/dev")):
-        raise ValueError(f"unsafe system directory for --model-root: {resolved}")
+    resolved = assert_strict_dir_no_symlinks(model_root)
     if resolved == ENGINE_ROOT or resolved.is_relative_to(ENGINE_ROOT):
         raise ValueError("--model-root must reside outside the medcare engine repository")
-    if not os.access(resolved, os.R_OK | os.X_OK):
-        raise ValueError(f"--model-root directory is not readable: {resolved}")
+    allowed_env = os.environ.get("MEDCARE_ALLOWED_MODEL_ROOTS", "").strip()
+    if allowed_env:
+        allowed_roots = [assert_strict_dir_no_symlinks(x.strip()) for x in allowed_env.split(":") if x.strip()]
+        if not allowed_roots or not any(resolved == ar or resolved.is_relative_to(ar) for ar in allowed_roots):
+            raise ValueError(f"--model-root {resolved} is outside approved MEDCARE_ALLOWED_MODEL_ROOTS")
+    verify_model_root_manifest(resolved, pack_id=pack_id)
     return str(resolved)
 
 
@@ -193,21 +372,44 @@ def _resolve_case_state_dir(case_dir: str | Path, profile: str | None = None) ->
     return repo_dir, eff_prof, pdir, state_dir
 
 
+def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | None, check_profile: bool = True) -> tuple[list[str], dict[str, dict]]:
+    if not isinstance(st, dict) or st.get("schema") != STATE_SCHEMA:
+        raise ValueError(f"invalid packs state schema in {sf} (expected {STATE_SCHEMA!r})")
+    if check_profile and st.get("profile") != expected_profile:
+        raise ValueError(f"packs state profile mismatch in {sf}: expected {expected_profile!r}, got {st.get('profile')!r}")
+    by_id = {p["id"]: p for p in load_catalog()["packs"]}
+    raw_en = st.get("enabled_packs")
+    raw_cfgs = st.get("pack_configs") or {}
+    if not isinstance(raw_en, list) or not isinstance(raw_cfgs, dict):
+        raise ValueError(f"malformed enabled_packs or pack_configs in {sf}")
+    configs: dict[str, dict] = {}
+    for k, v in raw_cfgs.items():
+        if not isinstance(k, str) or k not in by_id or not isinstance(v, dict):
+            raise ValueError(f"invalid pack_configs entry {k!r} in {sf}")
+        configs[k] = dict(v)
+    enabled = ["core-cpu"]
+    for pid in raw_en:
+        if not isinstance(pid, str) or pid not in by_id:
+            raise ValueError(f"unknown pack {pid!r} in {sf}")
+        if by_id[pid]["contains_noncommercial"]:
+            pcfg = configs.get(pid)
+            if not isinstance(pcfg, dict) or pcfg.get("allow_noncommercial") is not True:
+                raise ValueError(
+                    f"non-commercial pack {pid!r} in {sf} lacks explicit allow_noncommercial=true acknowledgment"
+                )
+        if pid not in enabled:
+            enabled.append(pid)
+    return enabled, configs
+
+
 def read_packs_state(case_dir: str | Path, profile: str | None = None) -> dict:
     _, eff_prof, _, state_dir = _resolve_case_state_dir(case_dir, profile)
-    sf = state_dir / PACKS_STATE_FILENAME
-    if sf.is_symlink():
-        raise ValueError(f"symlink forbidden: {sf}")
+    sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
     enabled = ["core-cpu"]
     configs: dict[str, dict] = {}
-    if sf.is_file():
-        st = json.loads(sf.read_text(encoding="utf-8"))
-        for pid in st.get("enabled_packs", []):
-            if isinstance(pid, str) and PACK_ID_RE.fullmatch(pid) and pid not in enabled:
-                enabled.append(pid)
-        for k, v in (st.get("pack_configs") or {}).items():
-            if isinstance(v, dict):
-                configs[str(k)] = dict(v)
+    if sf.exists():
+        st = json.loads(_read_regular_bytes_nofollow(sf).decode("utf-8"))
+        enabled, configs = _validate_packs_state_payload(st, sf, eff_prof, check_profile=True)
     return {
         "schema": STATE_SCHEMA,
         "profile": eff_prof,
@@ -215,6 +417,24 @@ def read_packs_state(case_dir: str | Path, profile: str | None = None) -> dict:
         "enabled_packs": enabled,
         "pack_configs": configs,
     }
+
+
+def require_state_noncommercial_opt_in(state_dir: str | Path, pack_id: str) -> dict:
+    st_root = assert_strict_dir_no_symlinks(state_dir)
+    if st_root == ENGINE_ROOT or st_root.is_relative_to(ENGINE_ROOT):
+        raise ValueError("patient state directory must reside outside engine repository")
+    sf = profiles.assert_no_symlinks_in_relpath(st_root, PACKS_STATE_FILENAME)
+    if not sf.exists():
+        raise PermissionError(
+            f"non-commercial model blocked: pack {pack_id!r} is not enabled with --allow-noncommercial in {sf}"
+        )
+    st = json.loads(_read_regular_bytes_nofollow(sf).decode("utf-8"))
+    enabled, configs = _validate_packs_state_payload(st, sf, st.get("profile"), check_profile=False)
+    if pack_id not in enabled or configs.get(pack_id, {}).get("allow_noncommercial") is not True:
+        raise PermissionError(
+            f"non-commercial model blocked: pack {pack_id!r} requires explicit `medcare pack enable <case_dir> {pack_id} --allow-noncommercial`"
+        )
+    return configs[pack_id]
 
 
 def list_packs(tier: str = "all", case_dir: str | Path | None = None, profile: str | None = None) -> dict:
@@ -254,42 +474,183 @@ def inspect_pack(pack_id: str) -> dict:
     raise ValueError(f"unknown pack {pack_id!r}; available packs: {valid}")
 
 
-def detect_hardware_tier() -> dict:
-    env_hw = os.environ.get("MEDCARE_HARDWARE_TIER", "").strip().lower()
-    if env_hw and env_hw in HARDWARE_RANK:
-        return {"detected_tier": env_hw, "source": "MEDCARE_HARDWARE_TIER"}
-    ram_gib = None
+def _verified_uma_from_sysfs(host_ram_gib: float | None) -> float | None:
+    proc_gpus = Path("/proc/driver/nvidia/gpus")
+    if not proc_gpus.is_dir():
+        return None
+    for info_f in sorted(proc_gpus.glob("*/information")):
+        try:
+            txt = info_f.read_text(encoding="utf-8", errors="ignore").lower()
+            if ("gb10" in txt or "grace blackwell" in txt or "integrated" in txt) and host_ram_gib and host_ram_gib >= 32.0:
+                return round(host_ram_gib * 0.95, 2)
+        except Exception:
+            continue
+    return None
+
+
+def _read_host_ram_gib() -> float | None:
     meminfo = Path("/proc/meminfo")
     if meminfo.is_file():
         for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
             if line.startswith("MemTotal:"):
                 parts = line.split()
                 if len(parts) >= 2 and parts[1].isdigit():
-                    ram_gib = round(int(parts[1]) / (1024 * 1024), 2)
+                    return round(int(parts[1]) / (1024 * 1024), 2)
                 break
+    return None
+
+
+def detect_hardware_tier() -> dict:
+    prof_json = os.environ.get("MEDCARE_HARDWARE_PROFILE_JSON", "").strip()
+    if prof_json:
+        raw_p = json.loads(prof_json)
+        arch = str(raw_p.get("memory_architecture") or "cpu")
+        if arch not in ("cpu", "discrete_vram", "unified_uma"):
+            raise ValueError(f"invalid memory_architecture in MEDCARE_HARDWARE_PROFILE_JSON: {arch!r}")
+        vram = float(raw_p.get("vram_gib", 0.0))
+        uma = float(raw_p.get("uma_gib", 0.0))
+        hram = float(raw_p.get("host_ram_gib", 16.0))
+        if arch == "unified_uma":
+            tier = "uma-128g" if uma >= 64.0 else ("gpu-24g" if uma >= 32.0 else "cpu")
+        elif arch == "discrete_vram":
+            tier = "gpu-24g" if vram >= 24.0 else ("gpu-16g" if vram >= 16.0 else ("gpu-sub16g" if vram > 0 else "cpu"))
+        else:
+            tier = "cpu"
+        return {
+            "detected_tier": tier,
+            "memory_architecture": arch,
+            "host_ram_gib": hram,
+            "vram_gib": vram,
+            "uma_gib": uma,
+            "source": "MEDCARE_HARDWARE_PROFILE_JSON",
+        }
+
+    env_hw = os.environ.get("MEDCARE_HARDWARE_TIER", "").strip().lower()
+    if env_hw and env_hw in EXPLICIT_HARDWARE_PROFILES:
+        return dict(EXPLICIT_HARDWARE_PROFILES[env_hw], source="MEDCARE_HARDWARE_TIER")
+
+    ram_gib = _read_host_ram_gib()
+
     has_nv = Path("/dev/nvidiactl").exists() or Path("/proc/driver/nvidia/gpus").is_dir()
     if has_nv:
-        if platform.machine() == "aarch64" and (ram_gib or 0.0) >= 96.0:
-            return {"detected_tier": "uma-128g", "source": "aarch64_unified_memory", "host_ram_gib": ram_gib}
         nv_smi = shutil.which("nvidia-smi")
         if nv_smi:
             try:
                 out = subprocess.check_output(
-                    [nv_smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                    [nv_smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
                     timeout=3, stderr=subprocess.DEVNULL,
                 ).decode("utf-8", errors="ignore").strip()
-                vals = [float(x.strip()) for x in out.splitlines() if x.strip().replace(".", "", 1).isdigit()]
-                if vals:
-                    max_gib = max(vals) / 1024.0
-                    if max_gib >= 90.0:
-                        return {"detected_tier": "uma-128g", "source": "nvidia-smi", "gpu_mem_gib": round(max_gib, 2)}
-                    if max_gib >= 21.0:
-                        return {"detected_tier": "gpu-24g", "source": "nvidia-smi", "gpu_mem_gib": round(max_gib, 2)}
-                    if max_gib >= 14.0:
-                        return {"detected_tier": "gpu-16g", "source": "nvidia-smi", "gpu_mem_gib": round(max_gib, 2)}
+                discrete_mibs: list[float] = []
+                saw_na_mem = False
+                gpu_names: list[str] = []
+                for ln in out.splitlines():
+                    cols = [c.strip() for c in ln.split(",")]
+                    if cols:
+                        gpu_names.append(cols[0])
+                    mem_s = cols[1] if len(cols) >= 2 else cols[0]
+                    if mem_s.replace(".", "", 1).isdigit():
+                        discrete_mibs.append(float(mem_s))
+                    elif "n/a" in mem_s.lower() or "not supported" in mem_s.lower():
+                        saw_na_mem = True
+                if discrete_mibs:
+                    max_vram = round(max(discrete_mibs) / 1024.0, 2)
+                    tier = "gpu-24g" if max_vram >= 24.0 else ("gpu-16g" if max_vram >= 16.0 else "gpu-sub16g")
+                    return {
+                        "detected_tier": tier,
+                        "memory_architecture": "discrete_vram",
+                        "host_ram_gib": ram_gib,
+                        "vram_gib": max_vram,
+                        "uma_gib": 0.0,
+                        "gpu_names": gpu_names,
+                        "source": "nvidia-smi",
+                    }
+                if saw_na_mem:
+                    uma_cap = _verified_uma_from_sysfs(ram_gib)
+                    if uma_cap is not None:
+                        return {
+                            "detected_tier": "uma-128g" if uma_cap >= 64.0 else "gpu-24g",
+                            "memory_architecture": "unified_uma",
+                            "host_ram_gib": ram_gib,
+                            "vram_gib": 0.0,
+                            "uma_gib": uma_cap,
+                            "gpu_names": gpu_names,
+                            "source": "sysfs_verified_uma",
+                        }
             except Exception:
                 pass
-    return {"detected_tier": "cpu", "source": "cpu_default", "host_ram_gib": ram_gib}
+        uma_sysfs = _verified_uma_from_sysfs(ram_gib)
+        if uma_sysfs is not None and platform.machine() == "aarch64":
+            return {
+                "detected_tier": "uma-128g" if uma_sysfs >= 64.0 else "gpu-24g",
+                "memory_architecture": "unified_uma",
+                "host_ram_gib": ram_gib,
+                "vram_gib": 0.0,
+                "uma_gib": uma_sysfs,
+                "source": "sysfs_verified_uma",
+            }
+    return {
+        "detected_tier": "cpu",
+        "memory_architecture": "cpu",
+        "host_ram_gib": ram_gib,
+        "vram_gib": 0.0,
+        "uma_gib": 0.0,
+        "source": "cpu_default",
+    }
+
+
+def _check_pack_hardware_fit(pack: dict, hw: dict) -> tuple[bool, str | None]:
+    hram = hw.get("host_ram_gib")
+    arch = hw["memory_architecture"]
+    if pack["tier"] == "cpu":
+        if hram is not None and hram < float(pack["ram_peak_gib"]):
+            return False, f"requires >= {pack['ram_peak_gib']} GiB host RAM (detected {hram} GiB)"
+        return True, None
+    if arch == "unified_uma":
+        uma = float(hw.get("uma_gib") or 0.0)
+        req_uma = max(float(pack["uma_peak_gib"]), float(pack["ram_peak_gib"])) if pack["id"] != "general-multimodal-gpu" else 12.0
+        if uma < req_uma:
+            return False, f"requires >= {req_uma} GiB unified memory (detected {uma} GiB UMA)"
+        return True, None
+    if arch == "discrete_vram":
+        vram = float(hw.get("vram_gib") or 0.0)
+        req_vram = float(pack["vram_peak_gib"])
+        if vram < req_vram:
+            return False, f"requires >= {req_vram} GiB discrete VRAM (detected {vram} GiB VRAM)"
+        if hram is not None and hram < float(pack["ram_peak_gib"]):
+            return False, f"requires >= {pack['ram_peak_gib']} GiB host RAM (detected {hram} GiB RAM)"
+        return True, None
+    return False, f"requires GPU ({pack['vram_peak_gib']} GiB VRAM or {pack['uma_peak_gib']} GiB UMA); current host is CPU-only"
+
+
+def _scaled_models_for_hardware(pack: dict, hw: dict) -> list[dict]:
+    arch = hw["memory_architecture"]
+    vram = float(hw.get("vram_gib") or 0.0)
+    uma = float(hw.get("uma_gib") or 0.0)
+    hram = hw.get("host_ram_gib")
+    out = []
+    for m in pack["models"]:
+        v_req = float(m.get("vram_req_gib", 0.0 if pack["tier"] == "cpu" else m["peak_mem_gib"]))
+        u_req = float(m.get("uma_req_gib", m["peak_mem_gib"]))
+        if v_req == 0.0 and m.get("min_hardware_tier", "cpu") == "cpu":
+            fits = True if hram is None else (hram >= float(m["peak_mem_gib"]))
+        elif arch == "unified_uma":
+            fits = uma >= u_req
+        elif arch == "discrete_vram":
+            fits = vram >= v_req
+        else:
+            fits = False
+        out.append({
+            "model_id": m["model_id"],
+            "pinned_revision": m["pinned_revision"],
+            "spdx_license": m["spdx_license"],
+            "license_classification": m["license_classification"],
+            "peak_mem_gib": m["peak_mem_gib"],
+            "vram_req_gib": v_req,
+            "uma_req_gib": u_req,
+            "optional": bool(m.get("optional", False)),
+            "hardware_fit": fits,
+        })
+    return out
 
 
 def _collect_index_signals(idx_data, modalities: set[str], text_blobs: list[str]) -> None:
@@ -318,6 +679,33 @@ def _collect_index_signals(idx_data, modalities: set[str], text_blobs: list[str]
             _collect_index_signals(item, modalities, text_blobs)
 
 
+def _walk_checked_tree(base_root: Path, rel_sub: str) -> tuple[list[str], list[Path]]:
+    sub_dir = profiles.assert_no_symlinks_in_relpath(base_root, rel_sub)
+    if not sub_dir.exists():
+        return [], []
+    if not sub_dir.is_dir():
+        raise ValueError(f"expected directory at {sub_dir}")
+    dir_names: list[str] = []
+    files: list[Path] = []
+
+    def _recurse(cur: Path) -> None:
+        with os.scandir(cur) as it:
+            for entry in sorted(it, key=lambda e: e.name):
+                if entry.is_symlink():
+                    raise ValueError(f"symlink forbidden in patient path: {entry.path}")
+                if entry.name.startswith("."):
+                    continue
+                ep = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    dir_names.append(entry.name)
+                    _recurse(ep)
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(ep)
+
+    _recurse(sub_dir)
+    return dir_names, files
+
+
 def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
     for sub in ("records", "imaging", "inbox", "raw"):
@@ -330,70 +718,66 @@ def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
     research_files = 0
     dicom_files = 0
 
-    # 1. Inspect state/imaging_index.json and state/catalog.json
+    # 1. Inspect state/imaging_index.json and state/catalog.json with strict symlink + O_NOFOLLOW checks
     for idx_name in ("imaging_index.json", "catalog.json"):
-        idx_p = state_dir / idx_name
-        if idx_p.is_symlink():
-            raise ValueError(f"symlink forbidden: {idx_p}")
-        if idx_p.is_file():
+        idx_p = profiles.assert_no_symlinks_in_relpath(state_dir, idx_name)
+        if idx_p.exists():
+            raw_idx = _read_regular_bytes_nofollow(idx_p, max_bytes=8_000_000)
             try:
-                _collect_index_signals(json.loads(idx_p.read_text(encoding="utf-8")), modalities, text_blobs)
+                _collect_index_signals(json.loads(raw_idx.decode("utf-8")), modalities, text_blobs)
             except Exception:
                 pass
 
-    # 2. Inspect raw/ studies, folder names, audio files, and sample DICOM headers
-    raw_dir = pdir / "raw"
+    # 2. Strictly walk raw/, inbox/, records/, imaging/, and state/drafts/ rejecting symlinks on every segment
+    raw_dirs, raw_files = _walk_checked_tree(pdir, "raw")
+    text_blobs.extend(raw_dirs)
     sampled_dcm = 0
-    if raw_dir.is_dir():
-        for entry in sorted(raw_dir.rglob("*")):
-            if entry.is_symlink():
-                raise ValueError(f"symlink forbidden in patient raw path: {entry}")
-            if entry.name.startswith("."):
-                continue
-            if entry.is_dir():
-                text_blobs.append(entry.name)
-                continue
-            ext = entry.suffix.lower()
-            text_blobs.append(entry.stem)
-            if ext in AUDIO_EXTS:
-                audio_files += 1
-            elif ext in (".dcm", ".dicom") or entry.name == "DICOMDIR":
-                dicom_files += 1
-                if ext in (".dcm", ".dicom") and sampled_dcm < 8:
-                    sampled_dcm += 1
-                    try:
-                        ds = pydicom.dcmread(str(entry), stop_before_pixels=True, force=False)
-                        mod = str(ds.get("Modality") or "").strip().upper()
-                        if mod:
-                            modalities.add(mod)
-                        for tag in ("BodyPartExamined", "StudyDescription", "SeriesDescription", "ProtocolName"):
-                            val = str(ds.get(tag) or "").strip()
-                            if val:
-                                text_blobs.append(val)
-                    except Exception:
-                        pass
+    for entry in raw_files:
+        ext = entry.suffix.lower()
+        text_blobs.append(entry.stem)
+        if ext in AUDIO_EXTS:
+            audio_files += 1
+        elif ext in (".dcm", ".dicom") or entry.name == "DICOMDIR":
+            dicom_files += 1
+            if ext in (".dcm", ".dicom") and sampled_dcm < 8:
+                sampled_dcm += 1
+                try:
+                    raw_hdr = _read_regular_bytes_nofollow(entry, max_bytes=4_000_000)
+                    ds = pydicom.dcmread(io.BytesIO(raw_hdr), stop_before_pixels=True, force=False)
+                    mod = str(ds.get("Modality") or "").strip().upper()
+                    if mod:
+                        modalities.add(mod)
+                    for tag in ("BodyPartExamined", "StudyDescription", "SeriesDescription", "ProtocolName"):
+                        val = str(ds.get(tag) or "").strip()
+                        if val:
+                            text_blobs.append(val)
+                except Exception:
+                    pass
 
-    # 3. Inspect inbox/ and state/drafts/ for clinic audio, research bibs, and note text
-    for scan_sub in (pdir / "inbox", state_dir / "drafts"):
-        if scan_sub.is_dir() and not scan_sub.is_symlink():
-            for f in sorted(scan_sub.rglob("*")):
-                if f.is_symlink():
-                    raise ValueError(f"symlink forbidden in patient workspace: {f}")
-                if not f.is_file() or f.name.startswith("."):
-                    continue
-                ext = f.suffix.lower()
-                text_blobs.append(f.stem)
-                if ext in AUDIO_EXTS:
-                    audio_files += 1
-                elif ext in RESEARCH_EXTS:
-                    research_files += 1
-                elif ext in (".txt", ".md", ".csv") and f.stat().st_size <= 256_000:
-                    text_blobs.append(f.read_text(encoding="utf-8", errors="ignore"))
+    _, inbox_files = _walk_checked_tree(pdir, "inbox")
+    _, draft_files = _walk_checked_tree(state_dir, "drafts") if state_dir.exists() else ([], [])
+    for f in [*inbox_files, *draft_files]:
+        ext = f.suffix.lower()
+        text_blobs.append(f.stem)
+        if ext in AUDIO_EXTS:
+            audio_files += 1
+        elif ext in RESEARCH_EXTS:
+            research_files += 1
+        elif ext in (".txt", ".md", ".csv") and f.stat().st_size <= 256_000:
+            text_blobs.append(_read_regular_bytes_nofollow(f, max_bytes=256_000).decode("utf-8", errors="ignore"))
 
-    # 4. Inspect records/ and imaging/ structured files (ignoring scaffold placeholders)
-    idx_csv = pdir / "imaging/index.csv"
-    if idx_csv.is_file():
-        raw_csv = idx_csv.read_text(encoding="utf-8", errors="ignore")
+    # 3. Walk records/ and imaging/ trees first so ANY symlink anywhere under them fails closed immediately
+    _, rec_all = _walk_checked_tree(pdir, "records")
+    _, img_all = _walk_checked_tree(pdir, "imaging")
+    for rf in [*rec_all, *img_all]:
+        if rf.suffix.lower() in AUDIO_EXTS:
+            audio_files += 1
+        elif rf.suffix.lower() in RESEARCH_EXTS:
+            research_files += 1
+
+    idx_csv = profiles.assert_no_symlinks_in_relpath(pdir, "imaging/index.csv")
+    if idx_csv.exists():
+        raw_csv = _read_regular_bytes_nofollow(idx_csv, max_bytes=512_000).decode("utf-8", errors="ignore")
         for row in csv.DictReader(io.StringIO(raw_csv)):
             line_join = " ".join(str(v or "") for v in row.values())
             if any(m in line_join for m in _TEMPLATE_MARKERS):
@@ -404,30 +788,31 @@ def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
             text_blobs.append(line_join)
 
     for rel_doc in ("records/timeline.md", "imaging/reports.md", "records/events.csv", "records/exams.csv", "records/labs/results.csv", "records/pathology.csv"):
-        doc_p = pdir / rel_doc
-        if doc_p.is_file() and doc_p.stat().st_size <= 512_000:
-            for ln in doc_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        doc_p = profiles.assert_no_symlinks_in_relpath(pdir, rel_doc)
+        if doc_p.exists() and doc_p.stat().st_size <= 512_000:
+            txt_doc = _read_regular_bytes_nofollow(doc_p, max_bytes=512_000).decode("utf-8", errors="ignore")
+            for ln in txt_doc.splitlines():
                 if any(m in ln for m in _TEMPLATE_MARKERS) or "待录入" in ln:
                     continue
                 if rel_doc.endswith(".csv") and ln.startswith(("date,", "drug_name,", "report_id,")):
                     continue
                 text_blobs.append(ln)
 
-    corpus = "\n".join(text_blobs).lower()
+    corpus = "\n".join(text_blobs)
     if audio_files > 0:
         modalities.add("AUDIO")
         specialties.add("voice")
     if research_files > 0:
         specialties.add("research")
-    if "cbct" in corpus:
+    if re.search(r"\bcbct\b", corpus, re.IGNORECASE):
         modalities.add("CBCT")
-    if "opg" in corpus or "orthopantomogram" in corpus or "曲面断层" in corpus or "全景片" in corpus:
+    if re.search(r"(?:\b(?:opg|orthopantomogram)\b|曲面断层|全景片)", corpus, re.IGNORECASE):
         modalities.add("OPG")
     if modalities & {"PX", "IO", "CBCT", "OPG"}:
         specialties.add("dental")
 
-    for spec_name, kw_list in _SPECIALTY_KEYWORDS.items():
-        if any(kw in corpus for kw in kw_list):
+    for spec_name, rx in _SPECIALTY_REGEXES.items():
+        if rx.search(corpus):
             specialties.add(spec_name)
 
     return {
@@ -443,32 +828,35 @@ def inspect_case(case_dir: str | Path, profile: str | None = None) -> dict:
     }
 
 
-def _scaled_models_for_hardware(pack: dict, eff_hw: str) -> list[dict]:
-    hw_r = HARDWARE_RANK[eff_hw]
-    out = []
-    for m in pack["models"]:
-        m_hw = m.get("min_hardware_tier", pack["min_hardware_tier"])
-        fits = hw_r >= HARDWARE_RANK[m_hw]
-        out.append({
-            "model_id": m["model_id"],
-            "pinned_revision": m["pinned_revision"],
-            "spdx_license": m["spdx_license"],
-            "license_classification": m["license_classification"],
-            "peak_mem_gib": m["peak_mem_gib"],
-            "min_hardware_tier": m_hw,
-            "optional": bool(m.get("optional", False)),
-            "hardware_fit": fits,
-        })
-    return out
-
-
-def _build_enable_cmd(case_placeholder: str, pack_id: str, profile: str | None, needs_nc: bool) -> str:
-    parts = ["./bin/medcare", "pack", "enable", case_placeholder, pack_id]
+def _build_enable_argv(
+    case_arg: str,
+    pack_id: str,
+    profile: str | None,
+    has_nc: bool,
+    allow_noncommercial: bool,
+    model_root: str | None = None,
+) -> list[str] | None:
+    if has_nc and not allow_noncommercial:
+        return None
+    argv = ["./bin/medcare", "pack", "enable", case_arg, pack_id]
     if profile:
-        parts.extend(["--profile", profile])
-    if needs_nc:
-        parts.append("--allow-noncommercial")
-    return " ".join(parts)
+        argv.extend(["--profile", profile])
+    if has_nc and allow_noncommercial:
+        argv.append("--allow-noncommercial")
+    if model_root:
+        argv.extend(["--model-root", model_root])
+    return argv
+
+
+def _quote_argv(argv: list[str] | None, has_placeholder_case: bool) -> str | None:
+    if argv is None:
+        return None
+    if not has_placeholder_case:
+        return shlex.join(argv)
+    out = []
+    for tok in argv:
+        out.append("<case_dir>" if tok == "<case_dir>" else shlex.quote(tok))
+    return " ".join(out)
 
 
 def recommend_packs(
@@ -482,13 +870,13 @@ def recommend_packs(
     if hardware not in VALID_HARDWARE_TIERS:
         raise ValueError(f"unsupported --hardware {hardware!r}; expected one of {VALID_HARDWARE_TIERS}")
     norm_spec = normalize_specialty(specialty)
-    hw_probe = detect_hardware_tier() if hardware == "auto" else {"detected_tier": hardware, "source": "explicit"}
+    hw_probe = detect_hardware_tier() if hardware == "auto" else dict(EXPLICIT_HARDWARE_PROFILES[hardware])
     eff_hw = hw_probe["detected_tier"]
-    hw_rank = HARDWARE_RANK[eff_hw]
 
     inspection = inspect_case(case_dir, profile=profile) if case_dir else None
     eff_prof = inspection["profile"] if inspection else (profiles.effective_selector(profile))
     enabled_now = set(read_packs_state(case_dir, profile=profile)["enabled_packs"]) if case_dir else {"core-cpu"}
+    has_placeholder_case = inspection is None
     case_arg = inspection["case_dir"] if inspection else "<case_dir>"
 
     active_specs = set(inspection["detected_specialties"]) if inspection else set()
@@ -513,29 +901,39 @@ def recommend_packs(
         matched.append(("dental-cbct-gpu", ["Dental/craniofacial 3D CBCT or OPG dentition & mandibular canal (IAN) workflow matched"]))
 
     has_imaging = bool(active_mods & {"CT", "MR", "US", "DX", "CR", "CBCT", "OPG", "PX", "IO"})
-    if "general" in active_specs or has_imaging or (not active_specs and hw_rank >= 1):
+    has_gpu_hw = hw_probe["memory_architecture"] in ("discrete_vram", "unified_uma")
+    if "general" in active_specs or has_imaging or (not active_specs and has_gpu_hw):
         matched.append((
             "general-multimodal-gpu",
-            [f"Universal promptable segmentation & multimodal triage scaled to {eff_hw}"],
+            [f"Universal promptable segmentation & multimodal triage scaled to {hw_probe['memory_architecture']} ({eff_hw})"],
         ))
 
     recommended: list[dict] = []
     optional_gpu_upgrades: list[dict] = []
     for pid, reasons in matched:
         pk = by_id[pid]
-        fits_hw = hw_rank >= HARDWARE_RANK[pk["min_hardware_tier"]]
+        fits_hw, hw_gap = _check_pack_hardware_fit(pk, hw_probe)
         has_nc = pk["contains_noncommercial"]
         lic_warn = None
+        lic_notice = None
         if has_nc:
+            nc_names = ", ".join(pk["noncommercial_models"])
             lic_warn = (
-                f"Contains non-commercial research weights ({', '.join(pk['noncommercial_models'])}); "
-                "pass --allow-noncommercial for research use or omit non-commercial weights in commercial deployments."
+                f"Contains non-commercial research weights ({nc_names}). "
+                "Commercial use is prohibited without separate upstream licensing."
             )
+            if not allow_noncommercial:
+                lic_notice = (
+                    f"Command withheld until non-commercial research eligibility is confirmed for {nc_names}; "
+                    "pass --allow-noncommercial (and set MEDCARE_ALLOW_NONCOMMERCIAL=1 on GPU worker) if eligible."
+                )
         elif pk["license_classification"] == "gated_terms_required":
             lic_warn = "Optional Google MedGemma / MedSigLIP models require accepting HAI-DEF terms on Hugging Face."
         elif pk["license_classification"] == "lgpl_subprocess":
             lic_warn = "LGPL-3.0 component runs via isolated CLI subprocess boundary."
 
+        en_argv = _build_enable_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial)
+        sh_argv = _build_enable_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial, model_root=SHARED_MODEL_ROOT_EXAMPLE)
         entry = {
             "id": pid,
             "title": pk["title"],
@@ -543,6 +941,7 @@ def recommend_packs(
             "built_in": pk["built_in"],
             "already_enabled": pid in enabled_now,
             "hardware_fit": fits_hw,
+            "hardware_gap_reason": hw_gap,
             "min_hardware_tier": pk["min_hardware_tier"],
             "disk_gb": pk["disk_gb"],
             "ram_peak_gib": pk["ram_peak_gib"],
@@ -551,19 +950,21 @@ def recommend_packs(
             "license_classification": pk["license_classification"],
             "contains_noncommercial": has_nc,
             "requires_allow_noncommercial": has_nc,
+            "required_opt_in_flag": "--allow-noncommercial" if (has_nc and not allow_noncommercial) else None,
             "activation_ready": fits_hw and (not has_nc or allow_noncommercial),
             "license_warning": lic_warn,
+            "license_notice": lic_notice,
             "matched_reasons": reasons,
-            "scaled_models": _scaled_models_for_hardware(pk, eff_hw),
-            "enable_command": _build_enable_cmd(case_arg, pid, eff_prof, has_nc),
-            "shared_model_root_command": f"{_build_enable_cmd(case_arg, pid, eff_prof, has_nc)} --model-root {SHARED_MODEL_ROOT_EXAMPLE}",
+            "scaled_models": _scaled_models_for_hardware(pk, hw_probe),
+            "enable_argv": en_argv,
+            "enable_command": _quote_argv(en_argv, has_placeholder_case),
+            "shared_model_root_command": _quote_argv(sh_argv, has_placeholder_case),
         }
         if fits_hw:
             recommended.append(entry)
         else:
             optional_gpu_upgrades.append(entry)
 
-    # Guarantee CPU-first ordering: all tier=="cpu" before tier=="gpu"
     recommended.sort(key=lambda x: (0 if x["tier"] == "cpu" else 1, 0 if x["built_in"] else 1))
     for idx, item in enumerate(recommended, start=1):
         item["priority"] = idx
@@ -579,9 +980,9 @@ def recommend_packs(
         "recommended_packs": recommended,
         "optional_gpu_upgrades": optional_gpu_upgrades,
         "shared_model_root_instructions": (
-            f"Mount a shared read-only model directory (e.g. {SHARED_MODEL_ROOT_EXAMPLE}) and pass "
-            f"--model-root {SHARED_MODEL_ROOT_EXAMPLE} on `medcare pack enable` (and set "
-            f"MEDCARE_MODEL_ROOT={SHARED_MODEL_ROOT_EXAMPLE} on GPU workers) to avoid duplicating weights across cases."
+            f"Mount a shared read-only model directory (e.g. {SHARED_MODEL_ROOT_EXAMPLE}) containing a verified "
+            f"{MODELS_MANIFEST_FILENAME} checksum manifest, pass --model-root {shlex.quote(SHARED_MODEL_ROOT_EXAMPLE)} "
+            f"on `medcare pack enable`, and set MEDCARE_MODEL_ROOT={shlex.quote(SHARED_MODEL_ROOT_EXAMPLE)} on GPU workers."
         ),
     }
     if eff_prof is not None:
@@ -604,7 +1005,7 @@ def enable_pack(
             f"pack {pk['id']!r} includes non-commercial research models ({nc_str}); "
             "re-run with --allow-noncommercial to acknowledge non-commercial terms"
         )
-    valid_mroot = validate_model_root(model_root)
+    valid_mroot = validate_model_root(model_root, pack_id=pk["id"])
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
     cur = read_packs_state(repo_dir, profile=eff_prof)
 
@@ -616,7 +1017,7 @@ def enable_pack(
         "enabled_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tier": pk["tier"],
         "license_classification": pk["license_classification"],
-        "allow_noncommercial": bool(allow_noncommercial),
+        "allow_noncommercial": bool(allow_noncommercial) if pk["contains_noncommercial"] else False,
     }
     if valid_mroot is not None:
         entry_cfg["model_root"] = valid_mroot
@@ -626,9 +1027,7 @@ def enable_pack(
 
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
-    sf = state_dir / PACKS_STATE_FILENAME
-    if sf.is_symlink():
-        raise ValueError(f"symlink forbidden: {sf}")
+    sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
     payload = {
         "schema": STATE_SCHEMA,
         "profile": eff_prof,
@@ -645,6 +1044,8 @@ def enable_pack(
         "action": "enabled",
         "pack_id": pk["id"],
         "tier": pk["tier"],
+        "execution_scope": "workspace_pack_state",
+        "worker_runtime_switch_required": "MEDCARE_ALLOW_NONCOMMERCIAL=1" if pk["contains_noncommercial"] else None,
         "case_dir": str(repo_dir),
         "resolved_profile_dir": str(pdir),
         "state_file": str(sf),
@@ -669,15 +1070,21 @@ def disable_pack(
     if pk["built_in"]:
         raise ValueError(f"cannot disable built-in base pack {pk['id']!r}")
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
-    cur = read_packs_state(repo_dir, profile=eff_prof)
-    enabled = [x for x in cur["enabled_packs"] if x != pk["id"]]
-    cfgs = {k: v for k, v in cur["pack_configs"].items() if k != pk["id"]}
+    sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
+    enabled = ["core-cpu"]
+    cfgs: dict[str, dict] = {}
+    if sf.exists():
+        raw_st = json.loads(_read_regular_bytes_nofollow(sf).decode("utf-8"))
+        # Allow disabling an invalid/unacknowledged non-commercial entry to remediate tampered state, while still checking remaining entries
+        rem_st = dict(
+            raw_st,
+            enabled_packs=[x for x in (raw_st.get("enabled_packs") or []) if x != pk["id"]],
+            pack_configs={k: v for k, v in (raw_st.get("pack_configs") or {}).items() if k != pk["id"]},
+        )
+        enabled, cfgs = _validate_packs_state_payload(rem_st, sf, eff_prof, check_profile=True)
 
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(state_dir, 0o700)
-    sf = state_dir / PACKS_STATE_FILENAME
-    if sf.is_symlink():
-        raise ValueError(f"symlink forbidden: {sf}")
     payload = {
         "schema": STATE_SCHEMA,
         "profile": eff_prof,
@@ -716,7 +1123,7 @@ def format_pack_list(res: dict) -> str:
             f"  - {pk['id']} [{pk['tier'].upper()} | {st}] ({pk['disk_gb']} GB disk, {mem}, license={pk['license_classification']})"
         )
         lines.append(f"    Specialties: {', '.join(pk['specialties'])} | Modalities: {', '.join(pk['modalities'])}")
-    lines.append(f"Shared read-only model root example: --model-root {res['shared_model_root_example']}")
+    lines.append(f"Shared read-only model root example: --model-root {shlex.quote(res['shared_model_root_example'])}")
     return "\n".join(lines)
 
 
@@ -740,7 +1147,10 @@ def format_pack_inspect(pk: dict) -> str:
 
 
 def format_recommendations(res: dict) -> str:
-    lines = [f"MedCare Pack Recommendations (hardware={res['effective_hardware_tier']}):"]
+    hw = res["hardware_probe"]
+    lines = [
+        f"MedCare Pack Recommendations (tier={res['effective_hardware_tier']}, arch={hw['memory_architecture']}, vram={hw['vram_gib']} GiB, uma={hw['uma_gib']} GiB):"
+    ]
     insp = res.get("case_inspection")
     if insp:
         prof_s = f" [profile={insp['profile']}]" if insp.get("profile") else ""
@@ -751,13 +1161,18 @@ def format_recommendations(res: dict) -> str:
         lines.append(
             f"  {item['priority']}. {item['id']} [{item['tier'].upper()}] — {item['title']} (license={item['license_classification']})"
         )
-        lines.append(f"     Enable: {item['enable_command']}")
+        if item["enable_command"]:
+            lines.append(f"     Enable: {item['enable_command']}")
+        else:
+            lines.append(f"     License gate: {item['license_notice']}")
         if item.get("license_warning"):
             lines.append(f"     License warning: {item['license_warning']}")
     if res["optional_gpu_upgrades"]:
-        lines.append("Optional GPU Pack Upgrades (when CUDA GPU >=16G or DGX Spark UMA is attached):")
+        lines.append("Deferred GPU Pack Upgrades (insufficient local GPU/UMA capacity):")
         for item in res["optional_gpu_upgrades"]:
-            lines.append(f"  - {item['id']} (min_hardware={item['min_hardware_tier']}): {item['enable_command']}")
+            gap = f" [{item['hardware_gap_reason']}]" if item.get("hardware_gap_reason") else ""
+            cmd_or_gate = item["enable_command"] or f"requires {item['required_opt_in_flag']} after confirming research eligibility"
+            lines.append(f"  - {item['id']}{gap}: {cmd_or_gate}")
             if item.get("license_warning"):
                 lines.append(f"    License warning: {item['license_warning']}")
     lines.append(f"Shared Model Library: {res['shared_model_root_instructions']}")
@@ -774,6 +1189,11 @@ def format_pack_mutation(res: dict) -> str:
     cfg = res.get("pack_config") or {}
     if cfg.get("model_root"):
         lines.append(f"Model root: {cfg['model_root']}")
+    if res.get("worker_runtime_switch_required"):
+        lines.append(
+            f"Runtime gate: workspace pack state recorded; non-commercial GPU inference also requires {res['worker_runtime_switch_required']} on the GPU worker."
+        )
     if res.get("requires_plugin"):
-        lines.append(f"Note: requires plugin '{res['requires_plugin']}' (`./bin/medcare plugin enable {res['case_dir']} {res['requires_plugin']} ...`).")
+        plg_cmd = shlex.join(["./bin/medcare", "plugin", "enable", res["case_dir"], res["requires_plugin"]])
+        lines.append(f"Note: requires plugin '{res['requires_plugin']}' (`{plg_cmd}`).")
     return "\n".join(lines)

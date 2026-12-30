@@ -73,9 +73,9 @@ bash scripts/setup.sh && ./bin/medcare demo
 | `hepatobiliary-gpu` | GPU | `16+ GiB` VRAM / `32+ GiB` UMA | `non_commercial_research_only`* | Hepatobiliary/PDAC CT/MR (`TotalSegmentator`, `MONAI DiNTS`, `PANTHER`, `Merlin`, `Qwen2.5-VL`, *`PANORAMA CC-BY-NC-4.0`) |
 | `spine-mri-gpu` | GPU | `4.0 GiB` VRAM / UMA | `lgpl_subprocess`* | Spine MRI/CT (`neuropoly/totalspineseg` LGPL-3.0 subprocess + `vertebrae_body` Apache-2.0 + optional *`SpineNet` non-commercial) |
 | `dental-cbct-gpu` | GPU | `12.0 GiB` VRAM / UMA | `attribution_required` | Dental/craniofacial CBCT & OPG (`SlicerDentalSegmentator` + `TotalSegmentator` 77-class `teeth` & `craniofacial_structures` + optional `ToothFairy2`) |
-| `general-multimodal-gpu` | GPU | `3.6–58.5 GiB` *(hardware-scaled)* | `gated_terms_required` | Promptable `MedSAM` / `MedSAM2` + `BiomedCLIP` + optional gated `MedSigLIP-448` & `MedGemma` (`4B` on 16G/24G, `27B` on 128G UMA) |
+| `general-multimodal-gpu` | GPU | `3.6–58.5 GiB` *(capacity-scaled)* | `gated_terms_required`* | Promptable `MedSAM` + `BiomedCLIP` + optional *`MedSAM2` (research/education weights) + optional gated `MedSigLIP-448` & `MedGemma` (`4B` / `27B`) |
 
-*\*Packs containing non-commercial research weights are hard-blocked unless `--allow-noncommercial` is passed. Pass `--model-root /mnt/models/medcare` to mount a shared read-only weight library across workspaces.*
+*\*Packs containing non-commercial research weights are hard-blocked unless `--allow-noncommercial` is passed (and `MEDCARE_ALLOW_NONCOMMERCIAL=1` on the GPU worker). Pass `--model-root /mnt/models/medcare` (with a verified `medcare_models_manifest.json`) to mount a shared read-only weight library.*
 
 ---
 

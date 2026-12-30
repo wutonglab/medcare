@@ -55,7 +55,7 @@ set -eu
 [ -z "\${SSH_ORIGINAL_COMMAND:-}" ] || exit 126
 umask 077
 export HOME="$DEST_DIR/weights"
-export TOTALSEG_HOME_DIR="$DEST_DIR/weights/.totalsegmentator"
+export TOTALSEG_HOME_DIR="${TOTALSEG_HOME_DIR:-$DEST_DIR/weights/.totalsegmentator}"
 export PYTHONPATH="$DEST_DIR"
 exec "$DEST_DIR/venv/bin/python" -B -s -m medcare_gpu_plugin.worker
 EOF

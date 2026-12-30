@@ -36,7 +36,7 @@ Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `v
 ./bin/medcare pack recommend ~/medcare-cases/case-01
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu --model-root /mnt/models/medcare
 ```
-- **License & Shared Model Library Guardrails**: Packs containing non-commercial research weights (`hepatobiliary-gpu` `PANORAMA CC-BY-NC-4.0`, `spine-mri-gpu` `SpineNet`) hard-block unless `--allow-noncommercial` is passed. Multi-profile workspaces accept `--profile <slug>`.
+- **License & Shared Model Library Guardrails**: Packs containing non-commercial research weights (`hepatobiliary-gpu` `PANORAMA`/`Qwen2.5-VL-3B`, `spine-mri-gpu` `SpineNet`, `general-multimodal-gpu` `MedSAM2`) hard-block unless `--allow-noncommercial` is passed (and GPU worker sets `MEDCARE_ALLOW_NONCOMMERCIAL=1`). Shared `--model-root` requires a verified `medcare_models_manifest.json`. Multi-profile workspaces accept `--profile <slug>`.
 - **High-Isolation Dual-VM Deployment** (`MedCare VM` + read-only NFSv4.1 `Storage VM` + `OpenSSH ForceCommand`): follow [`docs/DEPLOY-VM.md`](docs/DEPLOY-VM.md).
 - **Optional Stateless GPU Plugin (`plugins/gpu` · unlocks 6 deep-learning tools -> 42 MCP tools total)**:
   - **Minimum GPU Memory**: `16 GiB` discrete VRAM (`24 GiB` recommended, + `32 GiB` host RAM with `/dev/shm >= 8 GiB`) OR `32 GiB` Unified Memory (`64–128 GB` recommended, e.g., NVIDIA DGX Spark GB10). Set `MEDCARE_MODEL_ROOT=/mnt/models/medcare` on the GPU worker for shared read-only weights.

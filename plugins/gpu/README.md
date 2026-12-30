@@ -12,7 +12,7 @@
 | 工具名 | 能力说明 |
 |---|---|
 | `gpu_status` | 探测本机 CUDA 或远端 DGX Spark 协处理节点的架构（`aarch64`/`x86_64`）、GPU 型号、统一内存容量、`worker_sha256` 及 8 大开源模型就绪状态 |
-| `gpu_segment_organs` | **3D `TotalSegmentator v2` 深度学习分割**：自动将 DICOM 剥离全部患者身份标签转为匿名三维矩阵流式送入 GPU `/dev/shm` 内存盘，支持开放 `Apache-2.0` 任务：`total`（117 类 CT 全器官血管）、`total_mr`（50 类 MR 器官）、`liver_segments`（Couinaud 肝八段体积与残肝比 `FLR%`）、`liver_vessels`、`lung_nodules`、`tissue_types`、`vertebrae_body` / `vertebrae_mr`（脊柱椎体）及 `teeth`（77 类牙位/牙髓/修复体）与 `craniofacial_structures`（颅颌面骨） |
+| `gpu_segment_organs` | **3D `TotalSegmentator v2` 深度学习分割**：自动将 DICOM 剥离全部患者身份标签转为匿名三维矩阵流式送入 GPU `/dev/shm` 内存盘，支持开放 `Apache-2.0` 任务：`total`（117 类 CT 全器官血管）、`total_mr`（50 类 MR 器官）、`liver_segments`（Couinaud 肝八段体积与残肝比 `FLR%`）、`liver_vessels`、`lung_nodules`、`tissue_types`、`vertebrae_body` / `vertebrae_mr`（脊柱椎体）及 `teeth`（77 类牙位/牙髓/修复体）与 `craniofacial_structures`（颅颌面骨；按 `v2.18.0` 契约后三项仅全分辨率运行，拒绝 `--fast` 与 `roi_subset`） |
 | `gpu_specialist_models` | **专科冠军分割与胸片模型簇**：支持 `nnunet_panorama`（*Lancet Oncol* 2026 6类 CT 胰胆管与肿瘤分割）、`nnunet_panther_mr`（*MedIA* 2026 PANTHER 第一名 T1w CE MRI 胰腺肿瘤分割）、`monai_pancreas_tumor`（MONAI DiNTS）与 `cxr_torchxrayvision`（18类胸片征象筛查） |
 | `gpu_merlin_3d_findings` | **斯坦福 `Merlin`（*Nature* 2026）全卷 3D CT 基础模型独立二审**：对整套薄层腹部 CT 执行 20+ 项关键征象零样本视觉-语言对比防漏筛查 |
 | `gpu_vlm_dual_intake` | **`Qwen2.5-VL-3B` + `RapidOCR` 本地离线双通道病历单据对账**：双路独立提取复杂化验单/报告数值并逐项交叉校验，不一致项自动拦截 |
@@ -72,6 +72,5 @@ sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <MEDCARE_VM_IP> /path/to/gpu_cl
 
 - **高隔离生产服务模式（`/etc/medcare.json`）**：
   在 `/etc/medcare.json` 中按需加入 `"plugins": ["gpu"]` 与 `"plugin_configs": {"gpu": {"ssh": "...", "ssh_key": "...", "known_hosts": "..."}}` 即可动态挂载；移除 `"plugins"` 字段即恢复纯 VM 模式。
-- **共享只读模型库（`MEDCARE_MODEL_ROOT`）**：
-  当多台虚机或科室床位共享同一只读模型盘（如 `/mnt/models/medcare`）时，在 GPU Worker 环境设置 `MEDCARE_MODEL_ROOT=/mnt/models/medcare`（并在病例侧使用 `./bin/medcare pack enable <case_dir> <pack_id> --model-root /mnt/models/medcare`），Worker 将优先从该只读目录解析 `TotalSegmentator`、`MONAI`、`PANORAMA`、`PANTHER` 与 `Qwen2.5-VL` 权重，缺失时平滑回退至默认 `/opt/medcare-gpu/weights`。
-
+- **共享只读模型库（`MEDCARE_MODEL_ROOT`）与非商用双层门禁**：
+  共享只读模型盘（如 `/mnt/models/medcare`）须包含经 SHA-256 校验的 `medcare_models_manifest.json`；GPU Worker 自动分离可写配置目录 `TOTALSEG_HOME_DIR` 与只读权重目录 `TOTALSEG_WEIGHTS_PATH`，并对全部模型执行完整文件集校验后平滑回退至 `/opt/medcare-gpu/weights`。非商用科研模型（`nnunet_panorama`、`vlm_dual_ocr`）同时要求病例侧 `medcare pack enable ... --allow-noncommercial` 与 Worker 侧显式环境变量 `MEDCARE_ALLOW_NONCOMMERCIAL=1`（默认关闭）。
