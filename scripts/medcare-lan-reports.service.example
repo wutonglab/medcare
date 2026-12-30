@@ -1,0 +1,25 @@
+[Unit]
+Description=MedCare Read-Only LAN Report HTTP Server
+After=network.target
+
+[Service]
+Type=simple
+User=medcare-reports
+Group=medcare-reports
+Environment=MEDCARE_LAN_REPORTS_DIR=/var/lib/medcare/reports
+Environment=MEDCARE_LAN_REPORTS_BIND=0.0.0.0
+Environment=MEDCARE_LAN_REPORTS_PORT=8088
+EnvironmentFile=-/etc/default/medcare-lan-reports
+# Optional external JSON alias map via MEDCARE_LAN_REPORTS_ALIASES in EnvironmentFile
+# or CLI flag: --aliases-file /etc/medcare/lan-report-aliases.json
+ExecStart=/usr/bin/python3 /opt/medcare/scripts/medcare-lan-reports.py --reports-dir "${MEDCARE_LAN_REPORTS_DIR}" --bind "${MEDCARE_LAN_REPORTS_BIND}" --port "${MEDCARE_LAN_REPORTS_PORT}"
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/var/lib/medcare/reports
+
+[Install]
+WantedBy=multi-user.target
