@@ -1,0 +1,536 @@
+{
+  "schema": "medcare-packs-catalog.v1",
+  "shared_model_root_example": "/mnt/models/medcare",
+  "packs": [
+    {
+      "id": "core-cpu",
+      "title": "MedCare Pure-CPU Clinical & 3D DICOM Core",
+      "tier": "cpu",
+      "built_in": true,
+      "requires_plugin": null,
+      "disk_gb": 0.3,
+      "ram_peak_gib": 2.0,
+      "vram_peak_gib": 0.0,
+      "uma_peak_gib": 0.0,
+      "min_hardware_tier": "cpu",
+      "license_classification": "commercial_ok",
+      "license_note": "Apache-2.0 pure-CPU deterministic clinical calculators, 16-bit Modality-LUT DICOM physics, SimpleITK 3D registration, MPR/CPR/WebGL, DICOM-SEG export, and check1..check6 cryptographic reconciliation.",
+      "specialties": [
+        "general",
+        "hepatobiliary",
+        "spine",
+        "dental",
+        "oncology",
+        "perioperative",
+        "family-care"
+      ],
+      "modalities": [
+        "CT",
+        "MR",
+        "US",
+        "DX",
+        "CR",
+        "XA",
+        "SR",
+        "PT",
+        "LABS",
+        "EHR"
+      ],
+      "models": [
+        {
+          "model_id": "wutonglab/medcare-core-36-tools",
+          "upstream": "https://github.com/wutonglab/medcare",
+          "pinned_revision": "builtin",
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.3,
+          "peak_mem_gib": 2.0,
+          "optional": false,
+          "min_hardware_tier": "cpu",
+          "role": "36 deterministic clinical, 3D DICOM registration/quantification, WebGL/DICOM-SEG, and Six-Principles reconciliation MCP tools"
+        }
+      ]
+    },
+    {
+      "id": "voice-clinic-cpu",
+      "title": "Offline Clinic Consultation & Ward-Round ASR Pack",
+      "tier": "cpu",
+      "built_in": false,
+      "requires_plugin": null,
+      "disk_gb": 1.43,
+      "ram_peak_gib": 1.5,
+      "vram_peak_gib": 0.0,
+      "uma_peak_gib": 1.8,
+      "min_hardware_tier": "cpu",
+      "license_classification": "attribution_required",
+      "license_note": "SenseVoiceSmall permits commercial & private deployment with attribution under FunASR Model License v1.1; faster-whisper-small is MIT.",
+      "specialties": [
+        "voice",
+        "outpatient",
+        "ward-round",
+        "consultation-asr"
+      ],
+      "modalities": [
+        "AUDIO"
+      ],
+      "models": [
+        {
+          "model_id": "FunAudioLLM/SenseVoiceSmall",
+          "upstream": "https://huggingface.co/FunAudioLLM/SenseVoiceSmall",
+          "pinned_revision": "e8033a3ec0ea17f96bff0a25158cd6853014c70e",
+          "spdx_license": "LicenseRef-FunASR-Model-1.1",
+          "license_classification": "attribution_required",
+          "disk_gb": 0.94,
+          "peak_mem_gib": 1.5,
+          "optional": false,
+          "min_hardware_tier": "cpu",
+          "role": "Offline multilingual ZH/EN/YUE/JA/KO outpatient & ward-round consultation ASR"
+        },
+        {
+          "model_id": "Systran/faster-whisper-small",
+          "upstream": "https://huggingface.co/Systran/faster-whisper-small",
+          "pinned_revision": "536b0662742c02347bc0e980a01041f333bce120",
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.49,
+          "peak_mem_gib": 1.0,
+          "optional": false,
+          "min_hardware_tier": "cpu",
+          "role": "CPU INT8 / FP16 CTranslate2 multilingual clinical speech-to-text fallback"
+        },
+        {
+          "model_id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+          "upstream": "https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+          "pinned_revision": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok",
+          "disk_gb": 1.62,
+          "peak_mem_gib": 2.4,
+          "optional": true,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Optional GPU high-accuracy accented speech transcription upgrade"
+        }
+      ]
+    },
+    {
+      "id": "research-rag-cpu",
+      "title": "Clinical Literature RAG & Cohort Biostatistics Pack",
+      "tier": "cpu",
+      "built_in": false,
+      "requires_plugin": null,
+      "disk_gb": 1.76,
+      "ram_peak_gib": 0.9,
+      "vram_peak_gib": 0.0,
+      "uma_peak_gib": 1.2,
+      "min_hardware_tier": "cpu",
+      "license_classification": "commercial_ok",
+      "license_note": "NIH/NCBI MedCPT Query & Article encoders are US Government Public Domain (CC0-1.0); deterministic clinical APIs & PyRadiomics/tableone/lifelines stack.",
+      "specialties": [
+        "research",
+        "literature-rag",
+        "cohort-biostatistics",
+        "radiomics"
+      ],
+      "modalities": [
+        "TEXT",
+        "EHR",
+        "LABS",
+        "CT",
+        "MR"
+      ],
+      "workflow_stack": [
+        "ncbi-eutils-pubmed",
+        "clinicaltrials-gov-v2",
+        "openfda",
+        "pyradiomics",
+        "tableone",
+        "lifelines"
+      ],
+      "models": [
+        {
+          "model_id": "ncbi/MedCPT-Query-Encoder",
+          "upstream": "https://huggingface.co/ncbi/MedCPT-Query-Encoder",
+          "pinned_revision": "d83a36cc6b8e3a5c5e9d9d6ba156808c1643dcbc",
+          "spdx_license": "CC0-1.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.88,
+          "peak_mem_gib": 0.8,
+          "optional": false,
+          "min_hardware_tier": "cpu",
+          "role": "PubMed 255M click-log clinical query encoder (768-d CPU inference)"
+        },
+        {
+          "model_id": "ncbi/MedCPT-Article-Encoder",
+          "upstream": "https://huggingface.co/ncbi/MedCPT-Article-Encoder",
+          "pinned_revision": "d05a736da4bb84ee4057b7f7999485be6ed85465",
+          "spdx_license": "CC0-1.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.88,
+          "peak_mem_gib": 0.9,
+          "optional": false,
+          "min_hardware_tier": "cpu",
+          "role": "Paired PubMed abstract, guideline, and de-identified cohort summary encoder"
+        },
+        {
+          "model_id": "BAAI/bge-m3",
+          "upstream": "https://huggingface.co/BAAI/bge-m3",
+          "pinned_revision": "5617a9f61b028005a4858fdac845db406aefb181",
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok",
+          "disk_gb": 4.59,
+          "peak_mem_gib": 2.8,
+          "optional": true,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Optional multilingual Chinese+English clinical guideline retriever"
+        }
+      ]
+    },
+    {
+      "id": "hepatobiliary-gpu",
+      "title": "Hepatobiliary-Pancreatic 3D CT/MR Surgical & OCR GPU Pack",
+      "tier": "gpu",
+      "built_in": false,
+      "requires_plugin": "gpu",
+      "disk_gb": 13.2,
+      "ram_peak_gib": 16.0,
+      "vram_peak_gib": 16.0,
+      "uma_peak_gib": 32.0,
+      "min_hardware_tier": "gpu-16g",
+      "license_classification": "non_commercial_research_only",
+      "license_note": "Includes DKFZ PANORAMA ResEncUNet-L weights under CC-BY-NC-4.0 (non-commercial research/personal use; requires --allow-noncommercial). Commercial deployments must omit nnunet_panorama and rely on Apache-2.0/MIT/CC-BY-4.0 models (TotalSegmentator, MONAI DiNTS, PANTHER, Merlin, TorchXRayVision, Qwen2.5-VL, RapidOCR).",
+      "specialties": [
+        "hepatobiliary",
+        "pancreas",
+        "biliary",
+        "abdomen",
+        "thoracoabdominal"
+      ],
+      "modalities": [
+        "CT",
+        "MR",
+        "DX",
+        "CR",
+        "IMAGE_OCR"
+      ],
+      "models": [
+        {
+          "model_id": "wasserth/TotalSegmentator",
+          "upstream": "https://github.com/wasserth/TotalSegmentator",
+          "pinned_revision": "v2.18.0",
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 2.4,
+          "peak_mem_gib": 10.5,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "3D 117-class CT, 50-class MR, Couinaud liver segments FLR%, and hepatic vessels"
+        },
+        {
+          "model_id": "Project-MONAI/pancreas_ct_dints_segmentation",
+          "upstream": "https://github.com/Project-MONAI/model-zoo",
+          "pinned_revision": "v0.5.2",
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.25,
+          "peak_mem_gib": 6.8,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "3D CT pancreatic parenchyma and tumor DiNTS segmentation"
+        },
+        {
+          "model_id": "MIC-DKFZ/PANTHER_Task1_T1CE_MRI",
+          "upstream": "https://zenodo.org/records/15192302",
+          "pinned_revision": "doi:10.5281/zenodo.15192302",
+          "spdx_license": "CC-BY-4.0",
+          "license_classification": "attribution_required",
+          "disk_gb": 1.1,
+          "peak_mem_gib": 7.5,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Diagnostic T1w contrast-enhanced MRI pancreatic tumor ResEncUNet-L"
+        },
+        {
+          "model_id": "DIAGNijmegen/PANORAMA_baseline",
+          "upstream": "https://zenodo.org/records/13715924",
+          "pinned_revision": "doi:10.5281/zenodo.13715924",
+          "spdx_license": "CC-BY-NC-4.0",
+          "license_classification": "non_commercial_research_only",
+          "disk_gb": 1.6,
+          "peak_mem_gib": 12.5,
+          "optional": true,
+          "min_hardware_tier": "gpu-16g",
+          "role": "6-class CT PDAC lesion, pancreatic/common bile ducts, and peripancreatic arteries/veins (non-commercial)"
+        },
+        {
+          "model_id": "StanfordMIMI/Merlin",
+          "upstream": "https://github.com/StanfordMIMI/Merlin",
+          "pinned_revision": "v0.1.0",
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok",
+          "disk_gb": 1.2,
+          "peak_mem_gib": 5.2,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Whole-volume 3D abdominal CT zero-shot second-reader checklist VLM"
+        },
+        {
+          "model_id": "mlmed/torchxrayvision",
+          "upstream": "https://github.com/mlmed/torchxrayvision",
+          "pinned_revision": "v1.2.4",
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.15,
+          "peak_mem_gib": 1.3,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "18-pathology chest radiograph screening (densenet121-res224-all)"
+        },
+        {
+          "model_id": "Qwen/Qwen2.5-VL-3B-Instruct",
+          "upstream": "https://github.com/QwenLM/Qwen2.5-VL",
+          "pinned_revision": "v2.5-3b-instruct",
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 6.5,
+          "peak_mem_gib": 10.2,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Offline dual-channel consensus lab slip & medical document reader (with RapidOCR)"
+        }
+      ]
+    },
+    {
+      "id": "spine-mri-gpu",
+      "title": "Spine MRI/CT Multi-Structure Segmentation & Grading Pack",
+      "tier": "gpu",
+      "built_in": false,
+      "requires_plugin": "gpu",
+      "disk_gb": 3.22,
+      "ram_peak_gib": 8.0,
+      "vram_peak_gib": 4.0,
+      "uma_peak_gib": 4.0,
+      "min_hardware_tier": "gpu-16g",
+      "license_classification": "lgpl_subprocess",
+      "license_note": "TotalSpineSeg is invoked across a clean LGPL-3.0 CLI subprocess boundary and vertebrae_body is Apache-2.0; optional Oxford VGG SpineNet v2 degenerative grading weights are strictly non-commercial research only (--allow-noncommercial required).",
+      "specialties": [
+        "spine",
+        "orthopedics",
+        "neurosurgery"
+      ],
+      "modalities": [
+        "MR",
+        "CT"
+      ],
+      "models": [
+        {
+          "model_id": "neuropoly/totalspineseg",
+          "upstream": "https://github.com/neuropoly/totalspineseg",
+          "pinned_revision": "b062b10ef3a3f3afed06cd555c1b12dd24a0805b",
+          "spdx_license": "LGPL-3.0-only",
+          "license_classification": "lgpl_subprocess",
+          "disk_gb": 2.1,
+          "peak_mem_gib": 3.5,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Spine MRI/CT vertebrae, intervertebral discs, spinal cord, and canal segmentation via subprocess"
+        },
+        {
+          "model_id": "wasserth/TotalSegmentator:vertebrae_body",
+          "upstream": "https://github.com/wasserth/TotalSegmentator",
+          "pinned_revision": "v2.18.0",
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.3,
+          "peak_mem_gib": 4.0,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Open Apache-2.0 vertebral body & MRI vertebrae segmentation task"
+        },
+        {
+          "model_id": "spinetools/SpineNet",
+          "upstream": "https://github.com/spinetools/SpineNet",
+          "pinned_revision": "c8e7d84cd74ed97e12942a25b06711b30ca5b15e",
+          "spdx_license": "LicenseRef-SpineNet-Non-Commercial",
+          "license_classification": "non_commercial_research_only",
+          "disk_gb": 0.82,
+          "peak_mem_gib": 2.2,
+          "optional": true,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Optional sagittal T2 Pfirrmann, central/foraminal stenosis, spondylolisthesis, and Modic grading (non-commercial)"
+        }
+      ]
+    },
+    {
+      "id": "dental-cbct-gpu",
+      "title": "Dental & Craniofacial 3D CBCT / OPG Segmentation Pack",
+      "tier": "gpu",
+      "built_in": false,
+      "requires_plugin": "gpu",
+      "disk_gb": 2.45,
+      "ram_peak_gib": 12.0,
+      "vram_peak_gib": 12.0,
+      "uma_peak_gib": 12.0,
+      "min_hardware_tier": "gpu-16g",
+      "license_classification": "attribution_required",
+      "license_note": "DentalSegmentator code is Apache-2.0 with CC-BY-4.0 weights; TotalSegmentator teeth (77-class) & craniofacial_structures are Apache-2.0; optional ToothFairy2 weights are CC-BY-SA-4.0.",
+      "specialties": [
+        "dental",
+        "oral-maxillofacial",
+        "craniofacial",
+        "implantology"
+      ],
+      "modalities": [
+        "CBCT",
+        "CT",
+        "OPG",
+        "PX",
+        "IO"
+      ],
+      "models": [
+        {
+          "model_id": "gaudot/SlicerDentalSegmentator",
+          "upstream": "https://github.com/gaudot/SlicerDentalSegmentator",
+          "pinned_revision": "1e9cdb8e7d82616c7a3e9a9da3ab4493d6522d29",
+          "spdx_license": "Apache-2.0 AND CC-BY-4.0",
+          "license_classification": "attribution_required",
+          "disk_gb": 0.23,
+          "peak_mem_gib": 4.2,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "3D CBCT/CT maxilla, mandible, upper/lower dentition, and mandibular canal (IAN) clearance"
+        },
+        {
+          "model_id": "wasserth/TotalSegmentator:teeth+craniofacial_structures",
+          "upstream": "https://github.com/wasserth/TotalSegmentator",
+          "pinned_revision": "v2.18.0",
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.55,
+          "peak_mem_gib": 11.5,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Open Apache-2.0 77-class FDI teeth, pulp/crown/restorations, and craniofacial structures segmentation"
+        },
+        {
+          "model_id": "MIC-DKFZ/nnUNet_toothfairy2",
+          "upstream": "https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy2",
+          "pinned_revision": "226b649cce81c3c1d3c85f17b0fae379e86f1f80",
+          "spdx_license": "CC-BY-SA-4.0",
+          "license_classification": "attribution_required",
+          "disk_gb": 1.67,
+          "peak_mem_gib": 8.5,
+          "optional": true,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Optional 42-class CBCT FDI teeth, inferior alveolar nerve, maxillary sinus, implants, crowns, and bridges"
+        }
+      ]
+    },
+    {
+      "id": "general-multimodal-gpu",
+      "title": "Universal Promptable Segmentation & Multimodal Triage Pack",
+      "tier": "gpu",
+      "built_in": false,
+      "requires_plugin": "gpu",
+      "disk_gb": 2.31,
+      "full_optional_disk_gb": 69.37,
+      "ram_peak_gib": 8.0,
+      "vram_peak_gib": 10.0,
+      "uma_peak_gib": 58.5,
+      "min_hardware_tier": "gpu-16g",
+      "license_classification": "gated_terms_required",
+      "license_note": "Base MedSAM (Apache-2.0/CC-BY-4.0), MedSAM2 (Apache-2.0/CC-BY-SA-4.0), and BiomedCLIP (MIT) are ungated; optional Google MedGemma (4B/27B) and MedSigLIP-448 require accepting Google Health AI Developer Foundations (HAI-DEF) terms on Hugging Face and scale automatically by VRAM/UMA.",
+      "specialties": [
+        "general",
+        "multimodal",
+        "radiology",
+        "pathology",
+        "triage"
+      ],
+      "modalities": [
+        "CT",
+        "MR",
+        "US",
+        "DX",
+        "CR",
+        "OPG",
+        "CBCT",
+        "PATHOLOGY",
+        "EHR"
+      ],
+      "models": [
+        {
+          "model_id": "bowang-lab/MedSAM",
+          "upstream": "https://github.com/bowang-lab/MedSAM",
+          "pinned_revision": "doi:10.5281/zenodo.10689643",
+          "spdx_license": "Apache-2.0 AND CC-BY-4.0",
+          "license_classification": "attribution_required",
+          "disk_gb": 0.38,
+          "peak_mem_gib": 2.4,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Promptable 2D/slice-wise medical segmentation across CT, MRI, US, X-ray, and dental OPG"
+        },
+        {
+          "model_id": "wanglab/MedSAM2",
+          "upstream": "https://huggingface.co/wanglab/MedSAM2",
+          "pinned_revision": "e4a6f35edd7e091619cbc0750f462f1574e23955",
+          "spdx_license": "Apache-2.0 AND CC-BY-SA-4.0",
+          "license_classification": "attribution_required",
+          "disk_gb": 1.14,
+          "peak_mem_gib": 3.6,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Interactive 3D memory-attention medical volume & lesion propagation"
+        },
+        {
+          "model_id": "microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224",
+          "upstream": "https://huggingface.co/microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224",
+          "pinned_revision": "9f341de24bfb00180f1b847274256e9b65a3a32e",
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok",
+          "disk_gb": 0.79,
+          "peak_mem_gib": 1.9,
+          "optional": false,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Zero-shot biomedical plane/modality triage and cross-modal retrieval"
+        },
+        {
+          "model_id": "google/medsiglip-448",
+          "upstream": "https://huggingface.co/google/medsiglip-448",
+          "pinned_revision": "9cea28a1a1195f665105faa6e8544c112fd960a4",
+          "spdx_license": "LicenseRef-Google-HAI-DEF",
+          "license_classification": "gated_terms_required",
+          "disk_gb": 3.52,
+          "peak_mem_gib": 4.2,
+          "optional": true,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Optional gated 448px high-resolution medical vision-language encoder"
+        },
+        {
+          "model_id": "google/medgemma-1.5-4b-it",
+          "upstream": "https://huggingface.co/google/medgemma-1.5-4b-it",
+          "pinned_revision": "91850547d9f0b2fdd21aa7c5f4f3d1a8a52c243b",
+          "spdx_license": "LicenseRef-Google-HAI-DEF",
+          "license_classification": "gated_terms_required",
+          "disk_gb": 8.64,
+          "peak_mem_gib": 9.8,
+          "optional": true,
+          "min_hardware_tier": "gpu-16g",
+          "role": "Optional gated compact multimodal clinical VLM for 16G/24G GPUs"
+        },
+        {
+          "model_id": "google/medgemma-27b-it",
+          "upstream": "https://huggingface.co/google/medgemma-27b-it",
+          "pinned_revision": "2d3e00ea38b50018bf5dd3aa1009457cd2d5a48f",
+          "spdx_license": "LicenseRef-Google-HAI-DEF",
+          "license_classification": "gated_terms_required",
+          "disk_gb": 54.9,
+          "peak_mem_gib": 58.5,
+          "optional": true,
+          "min_hardware_tier": "uma-128g",
+          "role": "Optional gated 27B multimodal EHR + imaging reasoning VLM scaled for 128 GB UMA (DGX Spark)"
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,7 @@
 """Unified CLI for MedCare: initialize a patient workspace, ingest/audit reports & DICOMs, wire up Orca/Devin/Codex/Claude."""
 import argparse, asyncio, json, os, shutil, sys
 from pathlib import Path
-from . import clinical, intake_local, plugin_loader, probe, profiles, site_config, sync, viewer
+from . import clinical, intake_local, packs, plugin_loader, probe, profiles, site_config, sync, viewer
 from .viewer import ENGINE_ROOT
 
 
@@ -391,6 +391,36 @@ def main(argv=None):
     p_dis.add_argument("name")
     p_dis.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
+    s_pck = sub.add_parser("pack", help="Discover, recommend, and enable CPU-first & optional GPU specialty model packs")
+    pck_sub = s_pck.add_subparsers(dest="pack_action", required=True)
+    pk_ls = pck_sub.add_parser("list", help="List verified CPU and optional GPU model packs")
+    pk_ls.add_argument("--tier", choices=["cpu", "gpu", "all"], default="all", help="Filter packs by compute tier")
+    pk_ls.add_argument("--case-dir", default="", help="Optional patient workspace to include active enablement status")
+    pk_ls.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pk_ls.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pk_in = pck_sub.add_parser("inspect", help="Inspect pinned upstream models, memory footprint, and license rules for a pack")
+    pk_in.add_argument("pack_id")
+    pk_in.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pk_rc = pck_sub.add_parser("recommend", help="Inspect a case workspace & hardware tier to recommend CPU-first + specialty GPU packs")
+    pk_rc.add_argument("case_dir", nargs="?", default="", help="Optional patient case workspace directory to inspect")
+    pk_rc.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pk_rc.add_argument("--hardware", choices=["auto", "cpu", "gpu-16g", "gpu-24g", "uma-128g"], default="auto", help="Target hardware tier")
+    pk_rc.add_argument("--specialty", default="", help="Optional explicit clinical specialty hint (hepatobiliary|spine|dental|voice|research|general)")
+    pk_rc.add_argument("--allow-noncommercial", action="store_true", help="Mark non-commercial research packs ready for research activation")
+    pk_rc.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pk_en = pck_sub.add_parser("enable", help="Enable a model pack for a patient workspace (<case_dir>/state/packs.json)")
+    pk_en.add_argument("case_dir")
+    pk_en.add_argument("pack_id")
+    pk_en.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pk_en.add_argument("--allow-noncommercial", action="store_true", help="Explicitly acknowledge non-commercial research model terms")
+    pk_en.add_argument("--model-root", default="", help="Optional shared read-only model root directory (e.g. /mnt/models/medcare)")
+    pk_en.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pk_di = pck_sub.add_parser("disable", help="Disable an optional model pack for a patient workspace")
+    pk_di.add_argument("case_dir")
+    pk_di.add_argument("pack_id")
+    pk_di.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pk_di.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
     s_prof = sub.add_parser("profile", help="Manage backward-compatible multi-profile manifest (profiles.json)")
     prof_sub = s_prof.add_subparsers(dest="profile_action", required=True)
     pf_ls = prof_sub.add_parser("list", help="List registered profiles, resolved roots, and file status")
@@ -625,6 +655,39 @@ def main(argv=None):
             st_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
             st = plugin_loader.set_workspace_plugin(st_dir, args.name, False)
             res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"]}
+    elif args.cmd == "pack":
+        if args.pack_action == "list":
+            data = packs.list_packs(tier=args.tier, case_dir=args.case_dir or None, profile=args.profile)
+            fmt_fn = packs.format_pack_list
+        elif args.pack_action == "inspect":
+            data = packs.inspect_pack(args.pack_id)
+            fmt_fn = packs.format_pack_inspect
+        elif args.pack_action == "recommend":
+            data = packs.recommend_packs(
+                args.case_dir or None,
+                profile=args.profile,
+                hardware=args.hardware,
+                specialty=args.specialty or None,
+                allow_noncommercial=args.allow_noncommercial,
+            )
+            fmt_fn = packs.format_recommendations
+        elif args.pack_action == "enable":
+            data = packs.enable_pack(
+                args.case_dir,
+                args.pack_id,
+                profile=args.profile,
+                allow_noncommercial=args.allow_noncommercial,
+                model_root=args.model_root or None,
+            )
+            fmt_fn = packs.format_pack_mutation
+        else:
+            data = packs.disable_pack(args.case_dir, args.pack_id, profile=args.profile)
+            fmt_fn = packs.format_pack_mutation
+        if args.json:
+            res = data
+        else:
+            print(fmt_fn(data))
+            res = None
     elif args.cmd == "profile":
         if args.profile_action == "list":
             res = profiles.list_profiles(args.patient_dir)

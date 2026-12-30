@@ -6,7 +6,29 @@ ALLOWED_TASKS = {
     "total", "total_mr", "liver_vessels", "liver_segments", "liver_segments_mr",
     "lung_nodules", "lung_vessels", "pleural_pericardial_effusion",
     "tissue_types", "tissue_types_mr", "body", "body_mr", "vertebrae_mr",
+    "vertebrae_body", "teeth", "craniofacial_structures",
 }
+
+
+def _default_weights_root() -> Path:
+    return Path(os.environ.get("HOME", "/opt/medcare-gpu/weights"))
+
+
+def _weights_root() -> Path:
+    raw = os.environ.get("MEDCARE_MODEL_ROOT", "").strip()
+    if raw and "\0" not in raw and "\\" not in raw:
+        p = Path(raw).expanduser()
+        if ".." not in p.parts and not p.is_symlink() and p.is_dir():
+            return p.resolve()
+    return _default_weights_root()
+
+
+def _resolve_weight_path(rel_path: str) -> Path:
+    mroot = _weights_root()
+    for cand in (mroot / rel_path, mroot / "weights" / rel_path, _default_weights_root() / rel_path):
+        if cand.exists():
+            return cand
+    return mroot / rel_path
 
 
 def read_packet(stream) -> tuple[dict, bytes]:
@@ -79,10 +101,10 @@ def probe_gpu() -> dict:
         has_merlin = True
     except Exception:
         pass
-    w_root = Path(os.environ.get("HOME", "/opt/medcare-gpu/weights"))
-    has_panorama = (w_root / "panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres/fold_all/checkpoint_final.safetensors").is_file()
-    has_panther_mr = (w_root / "panther_mr/fold_0/checkpoint_best.pth").is_file()
-    has_qwen_vl = (w_root / "qwen25vl/config.json").is_file()
+    w_root = _weights_root()
+    has_panorama = (_resolve_weight_path("panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres/fold_all/checkpoint_final.safetensors")).is_file()
+    has_panther_mr = (_resolve_weight_path("panther_mr/fold_0/checkpoint_best.pth")).is_file()
+    has_qwen_vl = (_resolve_weight_path("qwen25vl/config.json")).is_file()
     return dict(
         ok=True,
         arch=platform.machine(),
@@ -90,6 +112,7 @@ def probe_gpu() -> dict:
         cuda_available=cuda_ok,
         gpu_device=dev_name,
         unified_or_vram_gb=vram_gb,
+        model_root=str(w_root),
         totalsegmentator_installed=has_totalseg,
         monai_installed=has_monai,
         torchxrayvision_installed=has_xray,
@@ -130,7 +153,18 @@ def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subs
             if safe_rois:
                 cmd.extend(["--roi_subset", *safe_rois])
 
-        proc = subprocess.run(cmd, capture_output=True, timeout=600, check=False)
+        sub_env = None
+        if not os.environ.get("TOTALSEG_HOME_DIR"):
+            for ts_cand in (
+                _weights_root() / ".totalsegmentator",
+                _weights_root() / "totalsegmentator",
+                _weights_root() / "weights/.totalsegmentator",
+            ):
+                if ts_cand.is_dir():
+                    sub_env = dict(os.environ, TOTALSEG_HOME_DIR=str(ts_cand))
+                    break
+
+        proc = subprocess.run(cmd, capture_output=True, timeout=600, check=False, env=sub_env)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")[-600:]
             raise RuntimeError(f"TotalSegmentator failed (exit {proc.returncode}): {err}")
@@ -195,11 +229,13 @@ def run_monai_pancreas_tumor_local(nii_bytes: bytes, device: str = "gpu") -> tup
     from monai.inferers import sliding_window_inference
     from monai.transforms import Compose, EnsureChannelFirstd, Invertd, LoadImaged, Orientationd, ScaleIntensityRanged, Spacingd
 
-    bundle_root = Path(os.environ.get("HOME", "/opt/medcare-gpu/weights")) / "monai_bundles" / "pancreas_ct_dints_segmentation"
+    bundle_root = _resolve_weight_path("monai_bundles/pancreas_ct_dints_segmentation")
     if not (bundle_root / "models/model.pt").is_file():
         from monai.bundle import download
-        bundle_root.parent.mkdir(parents=True, exist_ok=True)
-        download(name="pancreas_ct_dints_segmentation", bundle_dir=str(bundle_root.parent), progress=False)
+        dl_base = bundle_root.parent if os.access(bundle_root.parent, os.W_OK) else (_default_weights_root() / "monai_bundles")
+        dl_base.mkdir(parents=True, exist_ok=True)
+        download(name="pancreas_ct_dints_segmentation", bundle_dir=str(dl_base), progress=False)
+        bundle_root = dl_base / "pancreas_ct_dints_segmentation"
 
     dev = torch.device("cuda:0" if (device == "gpu" and torch.cuda.is_available()) else "cpu")
     arch_ckpt = torch.load(str(bundle_root / "models/search_code_18590.pt"), map_location=dev, weights_only=False)
@@ -321,8 +357,7 @@ def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu") -> tuple[di
     import torch
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
-    w_root = Path(os.environ.get("HOME", "/opt/medcare-gpu/weights"))
-    m_folder = w_root / "panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres"
+    m_folder = _resolve_weight_path("panorama/Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres")
     if not (m_folder / "fold_all/checkpoint_final.safetensors").is_file():
         raise RuntimeError(f"PANORAMA ResEncUNet-L checkpoint not found at {m_folder}")
 
@@ -382,7 +417,7 @@ def run_nnunet_panther_mr_local(nii_bytes: bytes, device: str = "gpu") -> tuple[
     import torch
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
-    w_root = Path(os.environ.get("HOME", "/opt/medcare-gpu/weights")) / "panther_mr"
+    w_root = _resolve_weight_path("panther_mr")
     if not (w_root / "fold_0/checkpoint_best.pth").is_file():
         raise RuntimeError(f"PANTHER MRI checkpoint not found at {w_root}")
 
@@ -504,7 +539,7 @@ def run_vlm_dual_ocr_local(img_bytes: bytes, suffix: str = ".png") -> tuple[dict
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
     ocr_meta, _ = run_ocr_local(img_bytes, suffix=suffix)
-    w_root = Path(os.environ.get("HOME", "/opt/medcare-gpu/weights")) / "qwen25vl"
+    w_root = _resolve_weight_path("qwen25vl")
     if not (w_root / "config.json").is_file():
         raise RuntimeError(f"Qwen2.5-VL-3B-Instruct weights not found at {w_root}")
 

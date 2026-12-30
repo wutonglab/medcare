@@ -53,7 +53,7 @@ umask 022
 python3 -I -m venv "$DEST_DIR/venv"
 "$DEST_DIR/venv/bin/python" -I -m pip --isolated install --only-binary=:all: --no-index --find-links "$4" -r requirements.txt
 "$DEST_DIR/venv/bin/python" -I -m pip check
-install -m 0640 -g mcview src/medcare_engine/*.py "$DEST_DIR/src/medcare_engine/"
+install -m 0640 -g mcview src/medcare_engine/*.py src/medcare_engine/*.json "$DEST_DIR/src/medcare_engine/"
 if [[ -d plugins ]]; then
   cp -r plugins "$DEST_DIR/"
   chown -R root:mcview "$DEST_DIR/plugins"

@@ -29,13 +29,21 @@ Place (or ask the user to place) raw materials into the generated folders inside
 ```
 `medcare up` automatically extracts `inbox/` drafts, detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, writes the MCP config, and runs `probe` end-to-end health verification.
 
-### 3. Optional Production Hardening & Optional Stateless GPU Plugin
+### 3. Specialty- & Hardware-Aware Model Packs & Optional Stateless GPU Plugin
+Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `voice-clinic-cpu`, `research-rag-cpu`) and optional GPU (`hepatobiliary-gpu`, `spine-mri-gpu`, `dental-cbct-gpu`, `general-multimodal-gpu`) packs matched to present case files and hardware (`auto | cpu | gpu-16g | gpu-24g | uma-128g`):
+```bash
+./bin/medcare pack list --tier all
+./bin/medcare pack recommend ~/medcare-cases/case-01
+./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu --model-root /mnt/models/medcare
+```
+- **License & Shared Model Library Guardrails**: Packs containing non-commercial research weights (`hepatobiliary-gpu` `PANORAMA CC-BY-NC-4.0`, `spine-mri-gpu` `SpineNet`) hard-block unless `--allow-noncommercial` is passed. Multi-profile workspaces accept `--profile <slug>`.
 - **High-Isolation Dual-VM Deployment** (`MedCare VM` + read-only NFSv4.1 `Storage VM` + `OpenSSH ForceCommand`): follow [`docs/DEPLOY-VM.md`](docs/DEPLOY-VM.md).
 - **Optional Stateless GPU Plugin (`plugins/gpu` · unlocks 6 deep-learning tools -> 42 MCP tools total)**:
-  - **Minimum GPU Memory**: `16 GiB` discrete VRAM (`24 GiB` recommended, + `32 GiB` host RAM with `/dev/shm >= 8 GiB`) OR `32 GiB` Unified Memory (`64–128 GB` recommended, e.g., NVIDIA DGX Spark GB10).
+  - **Minimum GPU Memory**: `16 GiB` discrete VRAM (`24 GiB` recommended, + `32 GiB` host RAM with `/dev/shm >= 8 GiB`) OR `32 GiB` Unified Memory (`64–128 GB` recommended, e.g., NVIDIA DGX Spark GB10). Set `MEDCARE_MODEL_ROOT=/mnt/models/medcare` on the GPU worker for shared read-only weights.
   - Setup & hot-plug instructions: [`plugins/gpu/README.md`](plugins/gpu/README.md).
 
-### 4. Clinical Review & Zero-Layer Report Typesetting Skills
+### 4. Standardized Cross-Specialty Review & Dual-Track Reporting Skills
+- Follow the 4-step end-to-end journey: **(1) Digital hospital records/cloud-film/CD intake → (2) Agent-driven pure-CPU base setup (`medcare up`) → (3) `medcare pack recommend` specialty- & hardware-aware pack activation → (4) Standardized dual-track Clinician MDT Reference & Patient/Family Communication Reports** (`medcare build-papers` + `medcare verify-all`), bridging IT/AI engineers and clinical teams.
 - Invoke [`clinical-review`](templates/skills/clinical-review/SKILL.md) for the 6-step multi-disciplinary clinical & quantitative DICOM review SOP (strict 4-way separation of hospital text, family notes, non-diagnostic DICOM measurements, and physician questions).
 - Invoke [`medical-report-typesetting`](templates/skills/medical-report-typesetting/SKILL.md) and run `./bin/medcare check-layout <html_or_dir> --zero-layer` whenever generating HTML reports.
 
