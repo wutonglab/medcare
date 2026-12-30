@@ -677,9 +677,9 @@ def ensure_totalseg_runtime_config(
     target_home_dir: str | Path,
     legacy_weights_root: str | Path | None = None,
 ) -> Path:
-    """Idempotently prepare $TOTALSEG_HOME_DIR/config.json (per TotalSegmentator v2.18.0 config.py).
+    """Idempotently prepare $TOTALSEG_HOME_DIR/config.json via atomic create-only os.link publish.
 
-    - Never overwrites an already-existing target config.json.
+    - Never overwrites or truncates any already-existing target config.json (even if 0 bytes or concurrently written).
     - On upgrade, migrates legacy weights/.totalsegmentator/config.json (or weights/config.json) via O_NOFOLLOW,
       preserving send_usage_stats, prediction_counter, license_number, and custom keys.
     - On fresh install, initializes send_usage_stats=false so telemetry is never silently enabled.
@@ -696,8 +696,7 @@ def ensure_totalseg_runtime_config(
     if dst_st is not None:
         if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode):
             raise ValueError(f"invalid TotalSegmentator config file: {dst_cfg}")
-        if dst_st.st_size > 0:
-            return dst_cfg
+        return dst_cfg
 
     cfg_out: dict | None = None
     if legacy_weights_root is not None:
@@ -728,22 +727,25 @@ def ensure_totalseg_runtime_config(
     cfg_out.setdefault("prediction_counter", 0)
     cfg_out.setdefault("statistics_disclaimer_shown", True)
 
-    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    if dst_st is None:
-        flags |= os.O_EXCL
-    else:
-        flags |= os.O_TRUNC
+    payload_bytes = (json.dumps(cfg_out, indent=4) + "\n").encode("utf-8")
+    tmp_cfg = dst_dir / f".config.json.tmp.{os.getpid()}.{id(cfg_out)}"
+    fd = os.open(tmp_cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        fd = os.open(dst_cfg, flags, 0o600)
-    except FileExistsError:
-        check_st = dst_cfg.lstat()
-        if stat.S_ISLNK(check_st.st_mode) or not stat.S_ISREG(check_st.st_mode):
-            raise ValueError(f"invalid TotalSegmentator config file: {dst_cfg}")
-        return dst_cfg
-    try:
-        os.write(fd, (json.dumps(cfg_out, indent=4) + "\n").encode("utf-8"))
+        try:
+            os.write(fd, payload_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp_cfg, dst_cfg)
+        except FileExistsError:
+            check_st = dst_cfg.lstat()
+            if stat.S_ISLNK(check_st.st_mode) or not stat.S_ISREG(check_st.st_mode):
+                raise ValueError(f"invalid TotalSegmentator config file: {dst_cfg}")
+            return dst_cfg
     finally:
-        os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            tmp_cfg.unlink()
     return dst_cfg
 
 

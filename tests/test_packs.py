@@ -653,6 +653,73 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         gpu_worker.ensure_totalseg_runtime_config(fresh_home, self.base / "nonexistent_weights")
         self.assertIs(json.loads((fresh_home / "config.json").read_text(encoding="utf-8"))["send_usage_stats"], False)
 
+        # (a) Existing 0-byte target config.json MUST keep its exact inode and 0-byte content untouched (no O_TRUNC)!
+        empty_home = self.base / "empty_target_home"
+        empty_home.mkdir()
+        empty_cfg = empty_home / "config.json"
+        empty_cfg.write_bytes(b"")
+        ino_before = empty_cfg.lstat().st_ino
+        gpu_worker.ensure_totalseg_runtime_config(empty_home, upg_weights)
+        self.assertEqual(empty_cfg.lstat().st_ino, ino_before)
+        self.assertEqual(empty_cfg.read_bytes(), b"")
+        self.assertEqual(list(empty_home.glob(".config.json.tmp.*")), [])
+
+        # (b) Concurrent writer creating target config.json (prediction_counter=21) before os.link MUST NOT be rolled back!
+        race_home = self.base / "race_target_home"
+        race_home.mkdir()
+        real_link = os.link
+
+        def _concurrent_writer_before_link(src, dst, *a, **kw):
+            Path(dst).write_text('{"totalseg_id":"totalseg_CONC","send_usage_stats":false,"prediction_counter":21}', encoding="utf-8")
+            return real_link(src, dst, *a, **kw)
+
+        with patch("os.link", side_effect=_concurrent_writer_before_link):
+            gpu_worker.ensure_totalseg_runtime_config(race_home, upg_weights)
+        self.assertEqual(json.loads((race_home / "config.json").read_text(encoding="utf-8"))["prediction_counter"], 21)
+        self.assertEqual(list(race_home.glob(".config.json.tmp.*")), [])
+
+        # (c) Installer TOTALSEG_HOME_TARGET logic MUST migrate to BOTH default ($DEST_DIR/totalseg-home) and explicit TOTALSEG_HOME_DIR,
+        # and write the exact same target into the generated run-worker entrypoint!
+        self.assertIn('TOTALSEG_HOME_TARGET="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"', setup_sh)
+        inst_snippet = (
+            'set -euo pipefail; DEST_DIR="$1"; PY_BIN="$2"; WORKER_SRC="$3"; '
+            'TOTALSEG_HOME_TARGET="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"; '
+            'mkdir -p -m 0750 "$DEST_DIR/medcare_gpu_plugin"; '
+            'mkdir -p -m 0700 "$DEST_DIR/weights" "$TOTALSEG_HOME_TARGET"; '
+            'printf \'"""Worker package."""\\n\' > "$DEST_DIR/medcare_gpu_plugin/__init__.py"; '
+            'cp "$WORKER_SRC" "$DEST_DIR/medcare_gpu_plugin/worker.py"; '
+            'PYTHONPATH="$DEST_DIR" "$PY_BIN" -c \'import sys; '
+            'from medcare_gpu_plugin.worker import ensure_totalseg_runtime_config; '
+            'ensure_totalseg_runtime_config(sys.argv[1], sys.argv[2])\' '
+            '"$TOTALSEG_HOME_TARGET" "$DEST_DIR/weights"; '
+            'printf \'export TOTALSEG_HOME_DIR="${TOTALSEG_HOME_DIR:-%s}"\\n\' "$TOTALSEG_HOME_TARGET" > "$DEST_DIR/run-worker"'
+        )
+        worker_py_src = str(ENGINE_ROOT / "plugins/gpu/medcare_gpu_plugin/worker.py")
+        for mode_tag, custom_env_dir in [("default", None), ("explicit", self.base / "custom_totalseg_home")]:
+            dest_d = self.base / f"inst_{mode_tag}"
+            (dest_d / "weights/.totalsegmentator").mkdir(parents=True)
+            (dest_d / "weights/.totalsegmentator/config.json").write_text(
+                '{"totalseg_id":"totalseg_INST","send_usage_stats":false,"prediction_counter":17,"license_number":"aca_INST1234567890"}',
+                encoding="utf-8",
+            )
+            sub_env = dict(os.environ)
+            if custom_env_dir is None:
+                sub_env.pop("TOTALSEG_HOME_DIR", None)
+                exp_target = dest_d / "totalseg-home"
+            else:
+                sub_env["TOTALSEG_HOME_DIR"] = str(custom_env_dir)
+                exp_target = custom_env_dir
+            r_inst = subprocess.run(
+                ["bash", "-c", inst_snippet, "--", str(dest_d), sys.executable, worker_py_src],
+                env=sub_env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(r_inst.returncode, 0)
+            self.assertIn(f"${{TOTALSEG_HOME_DIR:-{exp_target}}}", (dest_d / "run-worker").read_text(encoding="utf-8"))
+            inst_cfg = json.loads((exp_target / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(inst_cfg["prediction_counter"], 17)
+            self.assertEqual(inst_cfg["license_number"], "aca_INST1234567890")
+            self.assertIs(inst_cfg["send_usage_stats"], False)
+
         # Verify pre-publish snapshot stability: if a scanned checkpoint disappears (directory still present) or mutates
         # after single-fd scan and before task check / atomic publish, prewarm MUST fail closed and leave existing manifest untouched!
         ckpt_117 = next(pw_res.glob("Dataset117_*/**/checkpoint_final.pth"))

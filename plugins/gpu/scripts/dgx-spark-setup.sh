@@ -14,6 +14,7 @@ CALLER_IP="$1"
 PUBKEY_FILE="$2"
 PREWARM="${3:-}"
 DEST_DIR="${MEDCARE_GPU_DEST:-/opt/medcare-gpu}"
+TOTALSEG_HOME_TARGET="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"
 PLUGIN_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 [[ -f "$PUBKEY_FILE" ]] || { echo "Public key file not found: $PUBKEY_FILE"; exit 2; }
@@ -29,7 +30,7 @@ if ! id medcare-gpu >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home -d /var/lib/medcare-gpu-login -s /bin/sh medcare-gpu
 fi
 install -d -o root -g medcare-gpu -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin" /var/lib/medcare-gpu-login /var/lib/medcare-gpu-login/.ssh
-install -d -o medcare-gpu -g medcare-gpu -m 0700 "$DEST_DIR/weights" "$DEST_DIR/totalseg-home"
+install -d -o medcare-gpu -g medcare-gpu -m 0700 "$DEST_DIR/weights" "$TOTALSEG_HOME_TARGET"
 
 echo "[3/5] Building isolated Python environment with CUDA PyTorch, SimpleITK 2.5.8, TotalSegmentator 2.18.0 & RapidOCR..."
 umask 022
@@ -48,10 +49,11 @@ printf '"""Worker package."""\n' > "$DEST_DIR/medcare_gpu_plugin/__init__.py"
 chmod 0640 "$DEST_DIR/medcare_gpu_plugin/__init__.py"
 chgrp medcare-gpu "$DEST_DIR/medcare_gpu_plugin/__init__.py"
 install -m 0640 -g medcare-gpu "$PLUGIN_ROOT/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
-sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c "
+sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c '
+import sys
 from medcare_gpu_plugin.worker import ensure_totalseg_runtime_config
-ensure_totalseg_runtime_config('$DEST_DIR/totalseg-home', '$DEST_DIR/weights')
-"
+ensure_totalseg_runtime_config(sys.argv[1], sys.argv[2])
+' "$TOTALSEG_HOME_TARGET" "$DEST_DIR/weights"
 
 cat > "$DEST_DIR/run-worker" <<EOF
 #!/bin/sh
@@ -59,7 +61,7 @@ set -eu
 [ -z "\${SSH_ORIGINAL_COMMAND:-}" ] || exit 126
 umask 077
 export HOME="$DEST_DIR/weights"
-export TOTALSEG_HOME_DIR="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"
+export TOTALSEG_HOME_DIR="\${TOTALSEG_HOME_DIR:-$TOTALSEG_HOME_TARGET}"
 export PYTHONPATH="$DEST_DIR"
 exec "$DEST_DIR/venv/bin/python" -B -s -m medcare_gpu_plugin.worker
 EOF
@@ -74,23 +76,25 @@ chmod 0640 /var/lib/medcare-gpu-login/.ssh/authorized_keys
 
 if [[ "$PREWARM" == "--prewarm-weights" ]]; then
   echo "[5/5] Pre-downloading all open Apache-2.0 TotalSegmentator v2.18.0 task weights (fail-fast) and verifying SHA-256 manifest..."
-  PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c "
+  PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c '
+import sys
 from medcare_gpu_plugin.worker import verify_existing_models_manifest
-verify_existing_models_manifest('$DEST_DIR/weights')
-"
-  sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$DEST_DIR/totalseg-home" TOTALSEG_WEIGHTS_PATH="$DEST_DIR/weights/.totalsegmentator/nnunet/results" "$DEST_DIR/venv/bin/python" -c '
+verify_existing_models_manifest(sys.argv[1])
+' "$DEST_DIR/weights"
+  sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$TOTALSEG_HOME_TARGET" TOTALSEG_WEIGHTS_PATH="$DEST_DIR/weights/.totalsegmentator/nnunet/results" "$DEST_DIR/venv/bin/python" -c '
 from totalsegmentator.libs import download_pretrained_weights
 from medcare_gpu_plugin.worker import OPEN_PREWARM_TASK_IDS
 for tid in OPEN_PREWARM_TASK_IDS:
     download_pretrained_weights(tid)
 '
-  PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c "
+  PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c '
+import sys
 from medcare_gpu_plugin.worker import verify_open_totalseg_prewarm
-res = verify_open_totalseg_prewarm('$DEST_DIR/weights')
-print('Verified open TotalSegmentator tasks (' + str(res['manifest_files']) + ' SHA-256 files):', ', '.join(res['verified_open_tasks']))
-print('NOTE — NOT prewarmed (upstream TotalSegmentator license required):', ', '.join(res['not_prewarmed_licensed_tasks']))
-print('NOTE — NOT prewarmed (provision separately via MEDCARE_MODEL_ROOT + medcare_models_manifest.json): nnunet_panorama, nnunet_panther_mr, monai_pancreas_tumor, merlin_3d, qwen25vl, torchxrayvision')
-"
+res = verify_open_totalseg_prewarm(sys.argv[1])
+print("Verified open TotalSegmentator tasks (" + str(res["manifest_files"]) + " SHA-256 files):", ", ".join(res["verified_open_tasks"]))
+print("NOTE — NOT prewarmed (upstream TotalSegmentator license required):", ", ".join(res["not_prewarmed_licensed_tasks"]))
+print("NOTE — NOT prewarmed (provision separately via MEDCARE_MODEL_ROOT + medcare_models_manifest.json): nnunet_panorama, nnunet_panther_mr, monai_pancreas_tumor, merlin_3d, qwen25vl, torchxrayvision")
+' "$DEST_DIR/weights"
   chown root:medcare-gpu "$DEST_DIR/weights/medcare_models_manifest.json"
   chmod 0640 "$DEST_DIR/weights/medcare_models_manifest.json"
 else
