@@ -15,6 +15,9 @@ def build_family_care_pack(
     height_cm: float | None = None,
     imaging_token: str = "not_applicable",
     clinic_date: str = "",
+    profile: str | None = None,
+    profile_root: str | None = None,
+    workspace_id: str | None = None,
 ) -> dict:
     cov = clinical.clinical_overview(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
     prc = periop.perioperative_risk_card(files, commit, age=age, sex=sex, weight_kg=weight_kg, height_cm=height_cm)
@@ -228,8 +231,12 @@ renderLogs();
 
     # Stamp both HTMLs with check6 cryptographic manifest if commit is immutable
     if commit and commit != "working-tree":
-        reconcile.stamp_html_report_manifest(f_card, report_id=f_card.stem, records_commit=commit, imaging_token=imaging_token)
-        reconcile.stamp_html_report_manifest(f_tracker, report_id=f_tracker.stem, records_commit=commit, imaging_token=imaging_token)
+        for fh in (f_card, f_tracker):
+            reconcile.stamp_html_report_manifest(
+                fh, report_id=fh.stem, records_commit=commit, imaging_token=imaging_token,
+                files=files, age=age, sex=sex,
+                profile=profile, profile_root=profile_root, workspace_id=workspace_id,
+            )
 
     # 3. 07-围术期停药拔管与随访复查日历.ics (RFC 5545)
     base_dt = datetime.date.fromisoformat(clinic_date) if (clinic_date and len(clinic_date) == 10) else datetime.date.today()
@@ -284,6 +291,9 @@ def build_zero_layer_papers(
     imaging_token: str = "not_applicable",
     clinic_date: str = "",
     state_dir: str | Path | None = None,
+    profile: str | None = None,
+    profile_root: str | None = None,
+    workspace_id: str | None = None,
 ) -> dict:
     """Generate reusable Zero-Layer Flat Academic Paper templates (`01` Family Outpatient Guide
     & `02` Clinician MDT Quantitative Brief) with `data-mc-claim` / `data-mc-src` provenance anchors."""
@@ -465,6 +475,7 @@ def build_zero_layer_papers(
             mf = reconcile.stamp_html_report_manifest(
                 hp, report_id=hp.stem, records_commit=commit, imaging_token=imaging_token,
                 files=files, age=age, sex=sex, state_dir=state_dir,
+                profile=profile, profile_root=profile_root, workspace_id=workspace_id,
             )
             stamped.append(dict(file=hp.name, claims_verified=mf["claims_verified_count"], manifest_sha256=mf["manifest_sha256"][:16]))
 

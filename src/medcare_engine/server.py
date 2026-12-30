@@ -4,8 +4,38 @@ Default runtime is 100% VM/CPU self-contained (36 core tools).
 Optional plugins (e.g. `plugins/gpu`) are dynamically registered ONLY when enabled.
 """
 import json, os, re
+from pathlib import Path
 from mcp.server.fastmcp import FastMCP, Image
 from . import clinical, compute3d, dicom_seg, evidence, family, multimodal, oncology_icu, periop, plugin_loader, radiomics, reconcile, rounds, sync, viewer
+
+
+def _configured_server_profile() -> str | None:
+    from . import profiles as prof_mod
+    inst_dest = os.getenv("MEDCARE_INSTALL_DEST", "").strip() or None
+    vm_cfg = os.getenv("MEDCARE_VM_CONFIG", "").strip() or None
+    if inst_dest or vm_cfg:
+        prof, _, _ = prof_mod.resolve_vm_runtime(inst_dest, vm_config=vm_cfg)
+        return prof
+    raw_env = prof_mod.effective_selector(None, use_env=True)
+    if raw_env is not None:
+        return raw_env
+    pdir_env = os.getenv("MEDCARE_PATIENT_DIR", "").strip()
+    if pdir_env:
+        repo_root = sync.patient_root(pdir_env)
+        if (repo_root / ".git").exists():
+            try:
+                if not sync.git(repo_root, "status", "--porcelain", "-z"):
+                    eff_prof, _ = prof_mod.resolve_profile_in_git(
+                        repo_root, sync.head(repo_root), None, reject_untracked_disk_manifest=True
+                    )
+                    return eff_prof
+            except ValueError:
+                raise
+            except Exception:
+                pass
+        eff_prof, _ = prof_mod.resolve_profile(repo_root, None)
+        return eff_prof
+    return None
 
 
 def build_mcp_server() -> FastMCP:
@@ -17,17 +47,42 @@ def build_mcp_server() -> FastMCP:
         return [json.dumps(info), Image(data=data, format="png")]
 
     def snapshot():
+        from . import profiles as prof_mod, ward
+        expected_prof = _configured_server_profile()
         source = os.getenv("MEDCARE_RECORDS")
+        pdir_env = os.getenv("MEDCARE_PATIENT_DIR", "").strip()
         if source:
-            with open(source, encoding="utf8") as f:
+            src_p = Path(source)
+            if src_p.is_symlink():
+                raise ValueError(f"symlink forbidden for MEDCARE_RECORDS: {source}")
+            if pdir_env:
+                repo_root = sync.patient_root(pdir_env)
+                commit, files, eff_prof, _, _, _ = ward._load_case_context(
+                    repo_root, records_json=str(src_p), profile=expected_prof
+                )
+                if eff_prof != expected_prof:
+                    raise ValueError(f"snapshot profile {eff_prof!r} != configured server profile {expected_prof!r}")
+                return commit, files
+            with open(src_p, encoding="utf8") as f:
                 data = json.load(f)
+            inst_dest = os.getenv("MEDCARE_INSTALL_DEST", "").strip() or None
+            prof_mod.verify_vm_snapshot_provenance(data, inst_dest, expected_prof, str(src_p))
             return data["commit"], data["files"]
-        pdir = sync.patient_root()
-        if (pdir / ".git").exists():
-            commit = sync.head(pdir)
-            return commit, {p: sync.git(pdir, "show", commit + ":" + p).decode() for p in sync.docs_in_git(pdir, commit)}
+        repo_root = sync.patient_root()
+        raw_env = os.getenv("MEDCARE_PROFILE") or None
+        if (repo_root / ".git").exists():
+            commit = sync.head(repo_root)
+            _, rel_root = prof_mod.resolve_profile_in_git(
+                repo_root, commit, raw_env, reject_untracked_disk_manifest=True
+            )
+            rel_prefix = "" if rel_root == "." else (rel_root + "/")
+            return commit, {
+                p: sync.git(repo_root, "show", commit + ":" + rel_prefix + p).decode()
+                for p in sync.docs_in_git(repo_root, commit, prefix=rel_prefix)
+            }
+        _, pdir = prof_mod.resolve_profile(repo_root, raw_env)
         paths = sync.docs_on_disk(pdir)
-        files = {p: (pdir / p).read_text(encoding="utf-8") for p in paths}
+        files = {p: prof_mod.assert_no_symlinks_in_relpath(pdir, p).read_text(encoding="utf-8") for p in paths}
         return "working-tree", files
 
     @srv.tool(structured_output=False)

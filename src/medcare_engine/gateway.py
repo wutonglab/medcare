@@ -1,12 +1,16 @@
 """Storage VM gate and dedicated local operator actions. No model-accessible shell."""
-import argparse, json, os, re, subprocess, tempfile
+import argparse, json, os, re, stat, subprocess, tempfile
 from math import ceil
 from pathlib import Path
-from . import viewer, sync
+from . import profiles, site_config, sync, viewer
 
 MOUNT = Path(os.environ.get("MEDCARE_MOUNT", "/mnt/medcare"))
 RAW = MOUNT / "raw"
 CONFIG = Path(os.environ.get("MEDCARE_VM_CONFIG") or "/etc/medcare.json")
+
+
+def _config_path() -> Path:
+    return site_config.resolve_vm_config_path()
 
 
 def inspect_mount(source, entry, mount_target=None):
@@ -19,17 +23,52 @@ def inspect_mount(source, entry, mount_target=None):
         raise ValueError("unsafe mount flags")
 
 
+def _active_vm_profile(cfg: dict) -> str | None:
+    prof, _, _ = profiles.resolve_vm_runtime(
+        os.environ.get("MEDCARE_INSTALL_DEST") or None,
+        vm_config_dict=cfg,
+    )
+    return prof
+
+
 def storage():
-    cfg = json.loads(CONFIG.read_text())
-    mount = Path(cfg.get("mount", str(MOUNT)))
-    raw = mount / "raw"
+    cfg_p = _config_path()
+    cfg = site_config.load_vm_config(cfg_p)
+    if cfg is None:
+        raise FileNotFoundError(f"VM config not found: {cfg_p}")
+    prof = _active_vm_profile(cfg)
+    mount = Path(cfg.get("mount", os.environ.get("MEDCARE_MOUNT", str(MOUNT))))
+    prof_marker = mount / "PROFILE"
+    try:
+        pm_st = prof_marker.lstat()
+    except FileNotFoundError:
+        pm_st = None
+    if pm_st is not None:
+        if stat.S_ISLNK(pm_st.st_mode) or not stat.S_ISREG(pm_st.st_mode) or pm_st.st_size > 64:
+            raise ValueError("invalid profile marker")
+        export_prof = profiles.validate_slug(prof_marker.read_text(encoding="utf-8").strip())
+    else:
+        export_prof = None
+
+    if prof is None:
+        if export_prof is not None:
+            raise ValueError(f"storage export bound to profile {export_prof!r}, cannot use in unprofiled mode")
+        raw = mount / "raw"
+    elif export_prof is not None:
+        if export_prof != prof:
+            raise ValueError(f"storage export bound to {export_prof!r} != active profile {prof!r}")
+        raw = mount / "raw"
+    else:
+        if (mount / "profiles").is_symlink() or (mount / "profiles" / prof).is_symlink():
+            raise ValueError("invalid raw directory")
+        raw = mount / "profiles" / prof / "raw"
     data = subprocess.check_output(["findmnt", "--json", "--mountpoint", str(mount),
         "--output", "TARGET,SOURCE,FSTYPE,OPTIONS"], timeout=10)
     rows = json.loads(data)["filesystems"]
     if len(rows) != 1:
         raise ValueError("ambiguous mount")
     inspect_mount(cfg["source"], rows[0], mount_target=mount)
-    if rows[0].get("children") or not raw.is_dir() or raw.resolve() != raw:
+    if rows[0].get("children") or raw.is_symlink() or not raw.is_dir() or raw.resolve() != raw:
         raise ValueError("invalid raw directory")
     marker = mount / "GENERATION"
     if marker.is_symlink() or marker.stat().st_size > 100:
@@ -37,7 +76,10 @@ def storage():
     generation = marker.read_text().strip()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", generation):
         raise ValueError("generation required")
-    return {"source": cfg["source"], "generation": generation, "raw": str(raw)}
+    res = {"source": cfg["source"], "generation": generation, "raw": str(raw)}
+    if prof is not None:
+        res["profile"] = prof
+    return res
 
 
 def write_private(path, data):
@@ -48,13 +90,19 @@ def write_private(path, data):
 
 
 def verify(path):
-    binding = json.loads((path.parent / "approved.json").read_text())
+    binding = json.loads((path.parent / "approved.json").read_text(encoding="utf-8"))
+    cat_meta = json.loads(path.read_text(encoding="utf-8"))
     st_info = storage()
+    prof = st_info.get("profile")
     expected = {"source": st_info["source"], "generation": st_info["generation"]}
-    if expected != binding["storage"]:
+    if expected != binding.get("storage"):
         raise ValueError("new or wrong dataset, re-audit")
+    if binding.get("profile") != prof or cat_meta.get("profile") != prof:
+        raise ValueError("catalog profile mismatch, re-audit")
+    if Path(cat_meta.get("root", "")) != Path(st_info["raw"]):
+        raise ValueError("catalog source path mismatch, re-audit")
     st = path.stat()
-    if binding["id"] != [st.st_ino, st.st_mtime_ns, st.st_size]:
+    if binding.get("id") != [st.st_ino, st.st_mtime_ns, st.st_size]:
         raise ValueError("catalog changed, approve again")
 
 
@@ -65,22 +113,30 @@ def audit(allow_unindexed=False):
     after = storage()
     if after != before:
         raise ValueError("storage changed during audit")
-    write_private(viewer.home() / "pending.json", dict(
+    pend = dict(
         token=result["token"],
         storage={"source": before["source"], "generation": before["generation"]},
-    ))
+    )
+    if before.get("profile") is not None:
+        pend["profile"] = before["profile"]
+    write_private(viewer.home() / "pending.json", pend)
     return result
 
 
 def approve(token):
-    pending = json.loads((viewer.home() / "pending.json").read_text())
+    pending = json.loads((viewer.home() / "pending.json").read_text(encoding="utf-8"))
     st_info = storage()
+    prof = st_info.get("profile")
     cur_storage = {"source": st_info["source"], "generation": st_info["generation"]}
-    if pending != {"token": token, "storage": cur_storage}:
+    expected_pending = {"token": token, "storage": cur_storage}
+    if prof is not None:
+        expected_pending["profile"] = prof
+    if pending != expected_pending:
         raise ValueError("audit mismatch")
-    result = viewer.build(token)
+    result = viewer.build(token, profile=prof)
     path = viewer.home() / "catalog.json"
-    if Path(json.loads(path.read_text())["root"]) != Path(st_info["raw"]) or pending["storage"] != storage_pair():
+    cat_meta = json.loads(path.read_text(encoding="utf-8"))
+    if Path(cat_meta["root"]) != Path(st_info["raw"]) or cat_meta.get("profile") != prof or pending["storage"] != storage_pair():
         raise ValueError("source mismatch")
     st = path.stat()
     write_private(path.parent / "approved.json", dict(**pending, id=[st.st_ino, st.st_mtime_ns, st.st_size]))
@@ -93,8 +149,11 @@ def storage_pair():
     return {"source": s["source"], "generation": s["generation"]}
 
 
-def publish(dest, patient_dir=None, expected_repo=None, strict_git=True):
-    return sync.publish_snapshot(patient_dir, dest, strict_git=strict_git, expected_repo=expected_repo)
+def publish(dest, patient_dir=None, expected_repo=None, strict_git=True, profile=None):
+    eff_profile = profiles.effective_selector(profile)
+    return sync.publish_snapshot(
+        patient_dir, dest, strict_git=strict_git, expected_repo=expected_repo, profile=eff_profile
+    )
 
 
 def capacity(gib, monthly, months):
@@ -115,6 +174,7 @@ def main(argv=None):
     p_pub.add_argument("file", type=Path)
     p_pub.add_argument("--patient-dir", default=os.environ.get("MEDCARE_PATIENT_DIR"))
     p_pub.add_argument("--repo", default=os.environ.get("MEDCARE_EXPECTED_REMOTE"))
+    p_pub.add_argument("--profile", default=os.environ.get("MEDCARE_PROFILE"))
     size = sub.add_parser("size")
     size.add_argument("current_gib", type=float)
     size.add_argument("monthly_growth_gib", type=float)
@@ -123,7 +183,7 @@ def main(argv=None):
     if a.action == "size":
         result = capacity(a.current_gib, a.monthly_growth_gib, a.months)
     elif a.action == "publish":
-        result = publish(a.file, patient_dir=a.patient_dir, expected_repo=a.repo, strict_git=True)
+        result = publish(a.file, patient_dir=a.patient_dir, expected_repo=a.repo, strict_git=True, profile=a.profile)
     elif a.action == "audit":
         result = audit(allow_unindexed=a.allow_folder_dicom)
     else:

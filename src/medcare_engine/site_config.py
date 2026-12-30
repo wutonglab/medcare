@@ -1,7 +1,160 @@
 """Generate MCP configurations for local single-machine mode or restricted-SSH VM mode."""
-import ipaddress, json, os, re, subprocess, sys
+import ipaddress, json, os, re, stat, subprocess, sys
 from pathlib import Path
 from .viewer import ENGINE_ROOT
+
+
+_MCVIEW_READ_PY = (
+    "import os, stat, sys\n"
+    "p = sys.argv[1]\n"
+    "try:\n"
+    "    st = os.lstat(p)\n"
+    "except FileNotFoundError:\n"
+    "    sys.exit(40)\n"
+    "except PermissionError:\n"
+    "    sys.exit(43)\n"
+    "if stat.S_ISLNK(st.st_mode):\n"
+    "    sys.exit(41)\n"
+    "if not stat.S_ISREG(st.st_mode):\n"
+    "    sys.exit(42)\n"
+    "try:\n"
+    "    with open(p, 'rb') as f:\n"
+    "        sys.stdout.buffer.write(f.read())\n"
+    "except PermissionError:\n"
+    "    sys.exit(43)\n"
+)
+
+_MCVIEW_DIR_PY = (
+    "import os, stat, sys\n"
+    "p = sys.argv[1]\n"
+    "try:\n"
+    "    st = os.lstat(p)\n"
+    "except FileNotFoundError:\n"
+    "    sys.exit(40)\n"
+    "except PermissionError:\n"
+    "    sys.exit(43)\n"
+    "if stat.S_ISLNK(st.st_mode):\n"
+    "    sys.exit(41)\n"
+    "sys.exit(0 if stat.S_ISDIR(st.st_mode) else 42)\n"
+)
+
+
+def _system_python3() -> str:
+    return "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else "python3"
+
+
+def read_service_file(
+    path: str | Path,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> bytes | None:
+    p = Path(path)
+    need_sudo = False
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        if not allow_privilege_escalation:
+            raise
+        need_sudo = True
+    if not need_sudo:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink forbidden: {p}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"expected regular file: {p}")
+        try:
+            return p.read_bytes()
+        except PermissionError:
+            if not allow_privilege_escalation:
+                raise
+            need_sudo = True
+    cmd = [
+        "sudo", *([] if interactive_sudo else ["-n"]), "-u", "mcview", "--",
+        _system_python3(), "-I", "-c", _MCVIEW_READ_PY, str(p),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=15)
+    if proc.returncode == 0:
+        return proc.stdout
+    if proc.returncode == 40:
+        return None
+    if proc.returncode == 41:
+        raise ValueError(f"symlink forbidden: {p}")
+    if proc.returncode == 42:
+        raise ValueError(f"expected regular file: {p}")
+    raise PermissionError(f"unable to read protected file {p} via mcview service boundary: {proc.stderr.decode('utf-8', errors='replace').strip()}")
+
+
+def service_dir_exists(
+    path: str | Path,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> bool:
+    p = Path(path)
+    try:
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink forbidden: {p}")
+        return stat.S_ISDIR(st.st_mode)
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        if not allow_privilege_escalation:
+            raise
+    cmd = [
+        "sudo", *([] if interactive_sudo else ["-n"]), "-u", "mcview", "--",
+        _system_python3(), "-I", "-c", _MCVIEW_DIR_PY, str(p),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=15)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode in (40, 42):
+        return False
+    if proc.returncode == 41:
+        raise ValueError(f"symlink forbidden: {p}")
+    raise PermissionError(f"unable to inspect protected directory {p} via mcview service boundary")
+
+
+def resolve_vm_config_path(
+    install_dest: str | Path | None = None,
+    vm_config: str | Path | None = None,
+) -> Path:
+    if vm_config is not None and str(vm_config).strip() != "":
+        return Path(vm_config)
+    env_cfg = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg)
+    dest_str = str(install_dest).strip() if install_dest else os.environ.get("MEDCARE_INSTALL_DEST", "").strip()
+    inst_name = Path(dest_str).name if dest_str else "medcare"
+    return Path(f"/etc/{inst_name}.json")
+
+
+def load_vm_config(
+    vm_config: str | Path | None,
+    *,
+    allow_privilege_escalation: bool = False,
+    interactive_sudo: bool = False,
+) -> dict | None:
+    if vm_config is None or str(vm_config).strip() == "":
+        return None
+    p = Path(vm_config)
+    raw = read_service_file(
+        p,
+        allow_privilege_escalation=allow_privilege_escalation,
+        interactive_sudo=interactive_sudo,
+    )
+    if raw is None:
+        return None
+    cfg = json.loads(raw.decode("utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"malformed VM config: {p}")
+    raw_prof = cfg.get("profile")
+    if raw_prof is not None and raw_prof != "":
+        from . import profiles as prof_mod
+        prof_mod.validate_slug(str(raw_prof))
+    return cfg
 
 
 def address(host):
@@ -18,7 +171,7 @@ def source(value):
     return value
 
 
-def server_vm_files(export, bot_ip, pub, mount_where="/mnt/medcare", serve_cmd="/opt/medcare/serve"):
+def server_vm_files(export, bot_ip, pub, mount_where="/mnt/medcare", serve_cmd="/opt/medcare/serve", profile=None):
     source(export)
     ip = ipaddress.IPv4Address(bot_ip)
     if ip.is_unspecified or ip.is_multicast:
@@ -45,10 +198,14 @@ TimeoutSec=45
 WantedBy=multi-user.target
 """
     auth = f'restrict,from="{ip}",command="{serve_cmd}" {key}\n'
+    vm_cfg = {"source": export, "mount": mount_where}
+    if profile:
+        from . import profiles as prof_mod
+        vm_cfg["profile"] = prof_mod.validate_slug(profile)
     return {
         unit_name: mount,
         "authorized_keys": auth,
-        "medcare.json": json.dumps({"source": export, "mount": mount_where}),
+        "medcare.json": json.dumps(vm_cfg),
     }
 
 
@@ -68,24 +225,32 @@ def ssh_client(host, key, known, user="mcview", port=22, server_name="medcare"):
     return {"mcpServers": {server_name: {"command": "/usr/bin/ssh", "args": args + [user + "@" + host]}}}
 
 
-def local_client(patient_dir, python_executable=None, server_name="medcare"):
-    pdir = Path(patient_dir).resolve(strict=True)
-    state_dir = pdir / "state"
+def local_client(patient_dir, python_executable=None, server_name="medcare", profile=None):
+    raw_p = Path(patient_dir)
+    if raw_p.is_symlink():
+        raise ValueError(f"symlink forbidden: {patient_dir}")
+    repo_root = raw_p.resolve(strict=True)
+    from . import profiles as prof_mod
+    eff_prof, pdir = prof_mod.resolve_profile(repo_root, profile)
+    state_dir = prof_mod.default_state_dir(repo_root, eff_prof, pdir)
     records_file = state_dir / "records.json"
     py = os.path.abspath(python_executable or sys.executable)
     src_dir = str((ENGINE_ROOT / "src").resolve())
+    env = {
+        "PYTHONPATH": src_dir,
+        "MEDCARE_PATIENT_DIR": str(repo_root),
+        "MEDCARE_HOME": str(state_dir),
+        "MEDCARE_RECORDS": str(records_file),
+        "MEDCARE_SERVER_NAME": server_name,
+    }
+    if eff_prof is not None:
+        env["MEDCARE_PROFILE"] = eff_prof
     return {
         "mcpServers": {
             server_name: {
                 "command": py,
                 "args": ["-B", "-s", "-m", "medcare_engine.server"],
-                "env": {
-                    "PYTHONPATH": src_dir,
-                    "MEDCARE_PATIENT_DIR": str(pdir),
-                    "MEDCARE_HOME": str(state_dir),
-                    "MEDCARE_RECORDS": str(records_file),
-                    "MEDCARE_SERVER_NAME": server_name,
-                },
+                "env": env,
             }
         }
     }

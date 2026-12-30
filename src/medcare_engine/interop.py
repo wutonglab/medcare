@@ -9,6 +9,8 @@ from . import clinical, sync
 
 
 def _read_or_init_csv(path: Path, header: list[str]) -> list[list[str]]:
+    if path.is_symlink():
+        raise ValueError(f"symlink forbidden in patient records: {path}")
     if not path.exists():
         return []
     with path.open(encoding="utf-8") as fh:
@@ -17,13 +19,14 @@ def _read_or_init_csv(path: Path, header: list[str]) -> list[list[str]]:
 
 
 def _write_validated_csv(pdir: Path, rel: str, header: list[str], rows: list[list[str]]) -> None:
+    from . import profiles as prof_mod
     buf = io.StringIO()
     w = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
     w.writerow(header)
     w.writerows(rows)
     raw = buf.getvalue().encode("utf-8")
     sync.validate(rel, raw)
-    dest = pdir / rel
+    dest = prof_mod.assert_no_symlinks_in_relpath(pdir, rel)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(raw)
 
@@ -50,9 +53,32 @@ def _split_iso_dt(iso_str: str) -> tuple[str, str]:
     return "", ""
 
 
-def import_fhir_bundle(patient_dir: str | Path, bundle_or_path: dict | str | Path, source_label: str = "fhir-r4") -> dict:
+def _safe_study_name(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or len(name) > 128
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        or Path(name).parts != (name,)
+    ):
+        raise ValueError(f"invalid study_name {name!r}: must be a single safe directory basename")
+    return name
+
+
+def import_fhir_bundle(
+    patient_dir: str | Path,
+    bundle_or_path: dict | str | Path,
+    source_label: str = "fhir-r4",
+    profile: str | None = None,
+) -> dict:
     """Deterministically import an HL7 FHIR R4 Bundle into a single-patient MedCare workspace."""
-    pdir = Path(patient_dir).resolve(strict=True)
+    from . import profiles as prof_mod
+    repo_root = sync.patient_root(patient_dir)
+    eff_prof, pdir = prof_mod.resolve_profile(repo_root, profile)
+    sync.docs_on_disk(pdir)
     if isinstance(bundle_or_path, (str, Path)):
         bundle = json.loads(Path(bundle_or_path).read_text(encoding="utf-8"))
     else:
@@ -74,13 +100,13 @@ def import_fhir_bundle(patient_dir: str | Path, bundle_or_path: dict | str | Pat
         raise ValueError("multi-patient or mismatched subject references rejected by single-patient gate")
 
     lab_hdr = ["date", "sample_time", "specimen", "panel", "test", "unit", "result_as_recorded", "ref_range", "review", "source", "locator"]
-    lab_rows = _read_or_init_csv(pdir / "records/labs/results.csv", lab_hdr)
+    lab_rows = _read_or_init_csv(prof_mod.assert_no_symlinks_in_relpath(pdir, "records/labs/results.csv"), lab_hdr)
     seen_labs = {(r[0], r[1], r[2], clinical.canonical_test(r[4]) or r[4], r[6]) for r in lab_rows if len(r) >= 7}
 
-    vitals_rows = _read_or_init_csv(pdir / "records/vitals_io.csv", sync.VITALS_HEADER)
-    meds_rows = _read_or_init_csv(pdir / "records/medications.csv", sync.MED_HEADER)
-    events_rows = _read_or_init_csv(pdir / "records/events.csv", sync.EVENTS_HEADER)
-    exams_rows = _read_or_init_csv(pdir / "records/exams.csv", sync.EXAMS_HEADER)
+    vitals_rows = _read_or_init_csv(prof_mod.assert_no_symlinks_in_relpath(pdir, "records/vitals_io.csv"), sync.VITALS_HEADER)
+    meds_rows = _read_or_init_csv(prof_mod.assert_no_symlinks_in_relpath(pdir, "records/medications.csv"), sync.MED_HEADER)
+    events_rows = _read_or_init_csv(prof_mod.assert_no_symlinks_in_relpath(pdir, "records/events.csv"), sync.EVENTS_HEADER)
+    exams_rows = _read_or_init_csv(prof_mod.assert_no_symlinks_in_relpath(pdir, "records/exams.csv"), sync.EXAMS_HEADER)
 
     counts = {"labs": 0, "vitals": 0, "medications": 0, "events": 0, "exams": 0}
 
@@ -179,7 +205,10 @@ def import_fhir_bundle(patient_dir: str | Path, bundle_or_path: dict | str | Pat
     if counts["exams"]:
         _write_validated_csv(pdir, "records/exams.csv", sync.EXAMS_HEADER, exams_rows)
 
-    return {"patient_dir": str(pdir), "imported": counts}
+    out = {"patient_dir": str(pdir), "imported": counts}
+    if eff_prof is not None:
+        out["profile"] = eff_prof
+    return out
 
 
 def unpack_dicomweb_multipart(raw_bytes: bytes, content_type: str, out_study_dir: str | Path) -> dict:
@@ -192,7 +221,10 @@ def unpack_dicomweb_multipart(raw_bytes: bytes, content_type: str, out_study_dir
     if not parts:
         raise ValueError("no binary DICOM parts found in multipart payload")
 
-    dest = Path(out_study_dir).resolve()
+    raw_dest = Path(out_study_dir)
+    if raw_dest.is_symlink() or raw_dest.parent.is_symlink():
+        raise ValueError(f"symlink forbidden for DICOMweb output: {out_study_dir}")
+    dest = raw_dest.resolve()
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     identities = set()
     saved = 0
@@ -204,6 +236,8 @@ def unpack_dicomweb_multipart(raw_bytes: bytes, content_type: str, out_study_dir
         if len(identities) > 1:
             raise ValueError("mixed PatientID/PatientName inside DICOMweb stream rejected")
         out_f = dest / f"wado_{idx:05d}.dcm"
+        if out_f.is_symlink():
+            raise ValueError(f"symlink forbidden: {out_f}")
         out_f.write_bytes(payload)
         os.chmod(out_f, 0o600)
         saved += 1
@@ -218,14 +252,18 @@ def import_nifti_volume(
     patient_id: str = "LOCAL_CASE_01",
     study_date: str = "20260101",
     series_description: str = "Imported NIfTI 3D Stack",
+    profile: str | None = None,
 ) -> dict:
     """Convert an external 3D `.nii` / `.nii.gz` scientific volume into physical-LPS-aligned Part-10 DICOM slices."""
     import numpy as np
     import SimpleITK as sitk
     from pydicom.dataset import FileDataset, FileMetaDataset
     from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, MRImageStorage, generate_uid
+    from . import profiles as prof_mod
 
-    pdir = Path(patient_dir).resolve(strict=True)
+    repo_root = sync.patient_root(patient_dir)
+    eff_prof, pdir = prof_mod.resolve_profile(repo_root, profile)
+    safe_study = _safe_study_name(study_name)
     src = Path(nifti_path).resolve(strict=True)
     img = sitk.ReadImage(str(src))
     arr = sitk.GetArrayFromImage(img)  # [Z, Y, X]
@@ -238,7 +276,7 @@ def import_nifti_volume(
     col_cos = direction[:, 1].tolist()
     orient = [round(float(v), 6) for v in (row_cos + col_cos)]
 
-    dest = pdir / "raw" / study_name
+    dest = prof_mod.assert_no_symlinks_in_relpath(pdir, Path("raw") / safe_study)
     dest.mkdir(mode=0o700, parents=True, exist_ok=True)
     study_uid = generate_uid()
     series_uid = generate_uid()
@@ -290,4 +328,7 @@ def import_nifti_volume(
         ds.save_as(str(out_f), enforce_file_format=True)
         os.chmod(out_f, 0o600)
 
-    return {"study_dir": str(dest), "slices_written": int(arr.shape[0]), "modality": modality.upper(), "spacing_mm": list(sp)}
+    out = {"study_dir": str(dest), "slices_written": int(arr.shape[0]), "modality": modality.upper(), "spacing_mm": list(sp)}
+    if eff_prof is not None:
+        out["profile"] = eff_prof
+    return out

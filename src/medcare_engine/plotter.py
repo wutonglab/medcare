@@ -10,6 +10,21 @@ def parse_numeric(raw: str, unit: str = ""):
 
 
 def plot_labs(patient_dir: Path, test_names: list[str], out_path: Path, title: str = "纵向检验指标趋势图（去标识复核）") -> Path:
+    from . import profiles as prof_mod, sync
+    pdir = sync.patient_root(patient_dir)
+    sync.docs_on_disk(pdir)
+    raw_out = Path(out_path)
+    if raw_out.is_symlink() or raw_out.parent.is_symlink():
+        raise ValueError(f"symlink forbidden for plot output: {out_path}")
+    files = {}
+    for rel in ("records/labs/results.csv", "records/labs/supplement.csv"):
+        f = prof_mod.assert_no_symlinks_in_relpath(pdir, rel)
+        if f.is_file():
+            raw_b = f.read_bytes()
+            sync.validate(rel, raw_b)
+            files[rel] = raw_b.decode("utf-8")
+    all_rows = clinical.load_all_labs(files)
+
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -24,14 +39,6 @@ def plot_labs(patient_dir: Path, test_names: list[str], out_path: Path, title: s
             fm.fontManager.addfont(fp)
     plt.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "PingFang SC", "Noto Sans CJK JP", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
-
-    pdir = Path(patient_dir).resolve(strict=True)
-    files = {}
-    for rel in ("records/labs/results.csv", "records/labs/supplement.csv"):
-        f = pdir / rel
-        if f.exists():
-            files[rel] = f.read_text(encoding="utf-8")
-    all_rows = clinical.load_all_labs(files)
 
     series_map = {t: [] for t in test_names}
     units = {}
@@ -63,7 +70,11 @@ def plot_labs(patient_dir: Path, test_names: list[str], out_path: Path, title: s
     ax.grid(True, linestyle="--", alpha=0.35)
     ax.legend(loc="best", fontsize=9)
     plt.tight_layout()
-    out = Path(out_path).resolve()
+    raw_out = Path(out_path)
+    if raw_out.is_symlink() or raw_out.parent.is_symlink():
+        plt.close(fig)
+        raise ValueError(f"symlink forbidden for plot output: {out_path}")
+    out = raw_out.resolve()
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fig.savefig(out, dpi=200)
     plt.close(fig)
