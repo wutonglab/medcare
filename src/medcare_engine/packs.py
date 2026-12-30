@@ -427,7 +427,8 @@ def _shared_model_root_lock_if_present(root: Path):
         os.close(r_dfd)
 
 
-_IGNORED_MODEL_META_FILES = frozenset({".gitattributes", ".DS_Store", ".sha256", ".verified"})
+_IGNORED_MODEL_META_FILES = frozenset({".gitattributes", ".DS_Store"})
+_IGNORED_SOURCE_META_FILES = _IGNORED_MODEL_META_FILES | frozenset({".sha256", ".verified"})
 
 
 def _scan_model_root_regular_files_nofollow(root: Path, *, sub_rel: str = "") -> list[str]:
@@ -2185,7 +2186,7 @@ def _parse_sha256sums_nofollow(base_dir: Path, rel_sums: str = SHA256SUMS_FILENA
             raise ValueError(f"malformed {SHA256SUMS_FILENAME} entry at line {lineno} in {base_dir / rel_sums}")
         sha_hex = m.group(1).lower()
         norm_rel = _normalize_safe_relpath(m.group(2))
-        if Path(norm_rel).name in _IGNORED_MODEL_META_FILES:
+        if Path(norm_rel).name in _IGNORED_SOURCE_META_FILES:
             continue
         if norm_rel in out and out[norm_rel] != sha_hex:
             raise ValueError(f"conflicting {SHA256SUMS_FILENAME} digests for {norm_rel!r}")
@@ -2226,7 +2227,12 @@ def _model_candidate_relpaths(m: dict) -> tuple[str, list[str]]:
     return preferred_dst, dedup
 
 
-def _scan_rel_subtree_files_nofollow(base_dir: Path, rel_sub: str) -> list[str]:
+def _scan_rel_subtree_files_nofollow(
+    base_dir: Path,
+    rel_sub: str,
+    *,
+    ignored_meta: frozenset[str] = _IGNORED_MODEL_META_FILES,
+) -> list[str]:
     norm_sub = _normalize_safe_relpath(rel_sub)
     sub_path = profiles.assert_no_symlinks_in_relpath(base_dir, norm_sub)
     if not sub_path.exists():
@@ -2241,7 +2247,7 @@ def _scan_rel_subtree_files_nofollow(base_dir: Path, rel_sub: str) -> list[str]:
                 if ent.is_symlink():
                     raise ValueError(f"symlink forbidden in model source tree: {ent.path}")
                 ep = Path(ent.path)
-                if ent.name in _IGNORED_MODEL_META_FILES and ent.is_file(follow_symlinks=False):
+                if ent.name in ignored_meta and ent.is_file(follow_symlinks=False):
                     continue
                 if ent.is_dir(follow_symlinks=False):
                     _walk(ep)
@@ -2300,19 +2306,37 @@ def _locate_model_in_root_nofollow(
     m: dict,
     *,
     verified_inventory: set[str] | frozenset[str] | None = None,
+    ignored_meta: frozenset[str] = _IGNORED_MODEL_META_FILES,
+    top_sums: dict[str, str] | None = None,
+    match_checksum_dir: bool = False,
+    allow_absent_optional: bool = False,
 ) -> tuple[str, str, list[str]] | None:
     preferred_dst, cands = _model_candidate_relpaths(m)
-    for cand in cands:
-        files = _scan_rel_subtree_files_nofollow(root_dir, cand)
+    norm_cands = [_normalize_safe_relpath(c) for c in cands]
+    if allow_absent_optional and not any(
+        profiles.assert_no_symlinks_in_relpath(root_dir, nc).exists() for nc in norm_cands
+    ):
+        return None
+    for norm_cand in norm_cands:
+        files = _scan_rel_subtree_files_nofollow(root_dir, norm_cand, ignored_meta=ignored_meta)
         data_files = [f for f in files if Path(f).name != SHA256SUMS_FILENAME]
-        if data_files:
+        has_local_sums = match_checksum_dir and f"{norm_cand}/{SHA256SUMS_FILENAME}" in files
+        has_top_sums = (
+            match_checksum_dir
+            and top_sums is not None
+            and any(
+                (k == norm_cand or k.startswith(f"{norm_cand}/")) and Path(k).name != SHA256SUMS_FILENAME
+                for k in top_sums
+            )
+        )
+        if data_files or has_local_sums or has_top_sums:
             if verified_inventory is not None:
                 outside = sorted(set(data_files) - set(verified_inventory))
                 if outside:
                     raise ValueError(
-                        f"model directory {root_dir / cand} contains file(s) outside verified manifest/ledger inventory: {outside[:3]}"
+                        f"model directory {root_dir / norm_cand} contains file(s) outside verified manifest/ledger inventory: {outside[:3]}"
                     )
-            return cand, preferred_dst, data_files
+            return norm_cand, preferred_dst, data_files
     return None
 
 
@@ -2703,16 +2727,24 @@ def install_pack(
             if src_dir is not None:
                 top_sums = _parse_sha256sums_nofollow(src_dir)
                 for m in cand_models:
-                    located = _locate_model_in_root_nofollow(src_dir, m)
+                    opt_skippable = bool(m.get("optional") and not include_optional and not model_filter)
+                    located = _locate_model_in_root_nofollow(
+                        src_dir,
+                        m,
+                        ignored_meta=_IGNORED_SOURCE_META_FILES,
+                        top_sums=top_sums,
+                        match_checksum_dir=True,
+                        allow_absent_optional=opt_skippable,
+                    )
                     if located is None:
-                        if m.get("optional") and not include_optional and not model_filter:
+                        if opt_skippable:
                             skipped_optional.append(m["model_id"])
                             continue
                         raise ValueError(
                             f"required model {m['model_id']!r} (rev {m['pinned_revision']}) not found in --source-root {src_dir}"
                         )
                     src_sub, dst_sub, src_rel_files = located
-                    local_sums = _parse_sha256sums_nofollow(src_dir, f"{src_sub}/{SHA256SUMS_FILENAME}") if top_sums is None else None
+                    local_sums = _parse_sha256sums_nofollow(src_dir, f"{src_sub}/{SHA256SUMS_FILENAME}")
                     if top_sums is not None:
                         sums_verified = True
                         expected_under_sub = {
@@ -2722,7 +2754,7 @@ def install_pack(
                         missing_from_disk = sorted(expected_under_sub - set(src_rel_files))
                         if missing_from_disk:
                             raise ValueError(f"missing source files declared in {SHA256SUMS_FILENAME}: {missing_from_disk[:3]}")
-                    elif local_sums is not None:
+                    if local_sums is not None:
                         sums_verified = True
                         rel_set = {Path(srel).relative_to(src_sub).as_posix() for srel in src_rel_files}
                         missing_local = sorted({k for k in local_sums if Path(k).name != SHA256SUMS_FILENAME} - rel_set)
@@ -2738,9 +2770,11 @@ def install_pack(
                             if srel not in top_sums:
                                 raise ValueError(f"unlisted source file {srel!r} missing from {src_dir / SHA256SUMS_FILENAME}")
                             exp_sha = top_sums[srel]
-                        elif local_sums is not None:
+                        if local_sums is not None:
                             if inner_rel not in local_sums:
                                 raise ValueError(f"unlisted source file {inner_rel!r} missing from {src_sub}/{SHA256SUMS_FILENAME}")
+                            if exp_sha is not None and exp_sha != local_sums[inner_rel]:
+                                raise ValueError(f"conflicting {SHA256SUMS_FILENAME} digests for {srel!r}")
                             exp_sha = local_sums[inner_rel]
                         copied_sha = _stage_rel_file_nofollow(src_dir, srel, in_stage_dfd, drel, expected_sha256=exp_sha)
                         if drel in incoming_map and incoming_map[drel] != copied_sha:

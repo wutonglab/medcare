@@ -1998,6 +1998,33 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         (it_src / q_sub / "rogue.bin").write_bytes(b"UNLISTED")
         with self.assertRaises(ValueError):
             packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=it_src, target_root=self.base / "bad_rogue")
+        (it_src / q_sub / "rogue.bin").unlink()
+
+        # Legacy verified destination containing .verified/.sha256 manifest entries MUST reinstall & merge cleanly
+        (dst_models / q_sub / ".verified").write_text("legacy-verified\n", encoding="utf-8")
+        (dst_models / q_sub / ".sha256").write_text("legacy-sha\n", encoding="utf-8")
+        legacy_mf = packs.write_models_manifest(dst_models, pack_ids=["research-rag-cpu"])
+        self.assertIn(f"{q_sub}/.verified", legacy_mf["files"])
+        reinst = packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=it_src, target_root=dst_models, enable=True)
+        self.assertEqual(reinst["status"], "INSTALLED")
+        self.assertEqual(packs.validate_model_root(dst_models, pack_id="research-rag-cpu"), str(dst_models.resolve()))
+        post_mf_files = json.loads((dst_models / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"))["files"]
+        self.assertIn(f"{q_sub}/.verified", post_mf_files)
+        self.assertIn(f"{q_sub}/.sha256", post_mf_files)
+
+        # Candidate with local SHA256SUMS + markers but missing payload MUST fail immediately without alias fallback
+        local_src = self.base / "local_sums_no_fallback"
+        (local_src / q_sub).mkdir(parents=True)
+        (local_src / q_sub / ".gitattributes").write_text("*.safetensors filter=lfs\n", encoding="utf-8")
+        (local_src / q_sub / ".verified").write_text("verified\n", encoding="utf-8")
+        (local_src / q_sub / "SHA256SUMS").write_text(f"{'a' * 64}  model.safetensors\n", encoding="utf-8")
+        fb_alias = local_src / "weights/ncbi--medcpt-query-encoder"
+        fb_alias.mkdir(parents=True)
+        (fb_alias / "model.safetensors").write_bytes(b"UNPINNED_FALLBACK_WEIGHTS")
+        no_fb_dst = self.base / "no_fb_dst"
+        with self.assertRaisesRegex(ValueError, "missing source files declared"):
+            packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=local_src, target_root=no_fb_dst)
+        self.assertFalse(no_fb_dst.exists())
 
         # (b) Mixed-pack Apache-2.0 models succeed without MEDCARE_ALLOW_NONCOMMERCIAL while non-commercial models stay blocked
         with self.assertRaises(ValueError):
