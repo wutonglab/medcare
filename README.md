@@ -67,7 +67,9 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack recommend ~/medcare-cases/case-01
 ./bin/medcare pack list --tier all
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu
-./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial   # also required for spine-mri-gpu & general-multimodal-gpu; optional --model-root <dir>
+./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial      # optional: --model-root <dir>
+./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # full examples: docs/ARCHITECTURE.md
+./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial
 
 # 5. Auto-generate standardized dual-track Zero-Layer Family & Clinician Reference Papers + full verification:
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
@@ -113,8 +115,8 @@ Because remote SSH GPU invocations run in short-lived worker processes whose CUD
 |---|---|---|---|
 | **Tier 0: `cpu`** | **`0 GiB` VRAM** | Host `8–16 GiB` RAM | All 36 Core MCP Tools + cached mask overlays + CPU-tier packs (`voice-clinic-cpu`, `research-rag-cpu`, local `RapidOCR`; `0 MiB` CUDA). |
 | **Tier 1: `gpu-16g`** | **`16 GiB` VRAM** + **`32 GiB` Host RAM** (writable `/dev/shm >= 8 GiB` advised) | **`32 GiB` Unified Memory** | Covers all **17 non-27B measured models** sequentially (measured max `MedGemma 4B` `8.18 GiB`) and targets catalog-rated `#2–#7` (max `PANORAMA` `12.5G` VRAM / `16.5G` UMA; full-volume receipts pending). |
-| **Tier 2: `gpu-24g` / `uma-128g`** | **`24 GiB` VRAM** + `32–64 GiB` Host RAM | **`64–128 GB` UMA** *(e.g., **DGX Spark GB10**, `121.69 GiB` total / `~118 GiB` available)* | `24 GiB` discrete GPUs add thin-slice 3D sliding-window headroom; **`uma-128g` verified on `MedGemma 27B` BF16 (`51.59 GiB` alloc) plus 17 synthetic Zero-PHI models**. |
-| **Tier 3: Department Headroom** | **`>= 48 GiB` VRAM** (`>= 80 GiB` for 27B BF16) | **`>= 64–128 GB` UMA** | Headroom for external services (*caveat: `48 GiB` discrete VRAM cannot fit the measured `51.59 GiB` BF16 `MedGemma 27B`, which needs `>= 64 GiB` UMA, `>= 80 GiB` VRAM, or quantization; `medcare ward` provides `0700` multi-bed isolation boards, not a resident GPU scheduler*). |
+| **Tier 2: `gpu-24g` / `uma-128g`** | **`24 GiB` VRAM** + `32–64 GiB` Host RAM | **`64–128 GB` UMA** *(verified on **DGX Spark GB10** `121.69 GiB` total / `~118 GiB` avail)* | `24 GiB` discrete GPUs add thin-slice 3D sliding-window headroom; **GB10 (`uma-128g`) verified on `MedGemma 27B` BF16 (`52,833.14 MiB` / `51.59 GiB` alloc) plus 17 synthetic Zero-PHI models**. |
+| **Tier 3: Department Headroom** *(planning)* | **`>= 48 GiB` VRAM** (`>= 80 GiB` planning rec. for 27B BF16) | **`>= 64–128 GB` UMA** *(planning rec.)* | Planning guidance only (*`48 GiB` VRAM cannot hold the GB10-measured `52,833.14 MiB` / `51.59 GiB` BF16 `MedGemma 27B` run; `>= 64 GiB` UMA and `>= 80 GiB` discrete VRAM are planning recommendations—not empirically verified minimums—and require runtime headroom plus target-hardware validation, or quantization; `medcare ward` provides `0700` multi-bed isolation boards, not a resident GPU scheduler*). |
 
 ### (c) Execution-Path Security, Manifest & Redaction Boundaries
 1. **Physical Repo Isolation**: Patient folders live outside this repo; CI & `.githooks/pre-commit` (`check2`) block `.dcm` binaries, private keys, and RFC1918 LAN IPs.

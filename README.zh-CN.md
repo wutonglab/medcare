@@ -67,7 +67,9 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack recommend ~/medcare-cases/case-01
 ./bin/medcare pack list --tier all
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu
-./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial   # spine-mri-gpu 与 general-multimodal-gpu 亦必传；可选 --model-root <dir>
+./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial      # 可选：--model-root <dir>
+./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # 完整命令见 docs/ARCHITECTURE.md
+./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial
 
 # 5. 一键生成跨专科双轨零层平铺《家属门诊沟通单》与《临床医生 MDT 参考简报》并全栈对账：
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
@@ -103,7 +105,7 @@ bash scripts/setup.sh && ./bin/medcare demo
 远端 SSH GPU 调用采用按次短生命周期进程并在退出时交由内核回收 CUDA 显存（本机直连客户端路径在当前进程执行、不逐次新建 SSH Worker，且双路单据对账 `gpu_vlm_dual_intake` 在同一流程并用 `RapidOCR` + `Qwen2.5-VL-3B`，约 `80–120 MiB` `.nii.gz` 掩膜缓存在 CPU 控制面复用），因此**串行 GPU 容量由单次串行任务峰值决定，而非 `N=24` 款简单累加**：
 - **`18/24` 款（`75.0%`，基线 `N=24`）已完成 DGX Spark GB10 断网合成零 PHI 基准实测**（总统一内存 `121.69 GiB` / 首轮可用约 `118 GiB`，`HF_HUB_OFFLINE=1`，受测运行后 `/dev/shm` 均 `0` 残留）：含 **`15` 款 GB10 CUDA 13.0**（其中 `#19+#20` `MedCPT` Query+Article 为双塔联合实测 `851.52 MiB` / `0.83 GiB`）与 **`3` 款 `0 GiB` CUDA 的 Armv9 Grace CPU 模型**（独立 RSS：`RapidOCR` `1,089.42 MiB`、`faster-whisper-large-v3-turbo` `2,194.82 MiB`；`faster-whisper-small` 首轮与 `SenseVoiceSmall` 合跑无独立 RSS），最高峰为 **`MedGemma 27B` `51.59 GiB`（`52,833.14 MiB`）CUDA allocated（`3.78 tok/s`）**与 **`MedGemma 1.5 4B` `8.18 GiB`（`18.30 tok/s`）**，**其余 `16` 款实测均 `<= 4.15 GiB`**（`TotalSpineSeg` `4.15 GiB`）。
 - **`6/24` 款（`25.0%`，基线 `N=24`，`#2–#7`：`PANORAMA`、`PANTHER`、`MONAI DiNTS`、`Merlin`、`TorchXRayVision`、`Qwen2.5-VL-3B`）**：代码已接入 `worker.py` 并通过单测，按 **`packs_catalog.json` 目录额定 VRAM/UMA**（`1.3–12.5 GiB` VRAM / `2.0–16.5 GiB` UMA）纳管，共享库入库与合成零 PHI 基准收据待补。
-- **四档硬件容量规划**：**档位 0（`cpu`）** `0 GiB` 显存运行 36 核心工具与 CPU 级模型包（`voice-clinic-cpu`、`research-rag-cpu` 及本地 `RapidOCR`）；**档位 1（`gpu-16g`）** 独显 `16 GiB VRAM` + 主机 `32 GiB RAM`（建议可写 `/dev/shm >= 8 GiB`）或 `32 GiB UMA`，满足已实测 17 款非 27B 模型串行峰值（最高 `8.18 GiB`）并按目录额定覆盖 `#2–#7`（大卷实测待补）；**档位 2（`gpu-24g` / `uma-128g`）** 独显 `24 GiB VRAM` 或 `64–128 GB UMA`（如 DGX Spark GB10，已实测承载 `MedGemma 27B` `51.59 GiB` 及 17 款合成基准）；**档位 3（科室扩展 `>=48 GiB` VRAM / `>=64–128 GB` UMA）** 供外挂服务扩展（*注意：`48 GiB` 独显无法容纳实测 `51.59 GiB` 的 BF16 `MedGemma 27B`，该配置须 `>=64 GiB` UMA、`>=80 GiB` 独显或量化部署；现行 `medcare ward` 仅提供 `0700` 多床位隔离与哈希交班看板，不内置常驻 GPU 调度器*）。
+- **四档硬件容量规划（严格区分实测值与规划建议）**：**档位 0（`cpu`）** `0 GiB` 显存运行 36 核心工具与 CPU 级模型包（`voice-clinic-cpu`、`research-rag-cpu` 及本地 `RapidOCR`）；**档位 1（`gpu-16g`）** 独显 `16 GiB VRAM` + 主机 `32 GiB RAM`（建议可写 `/dev/shm >= 8 GiB`）或 `32 GiB UMA`，满足已实测 17 款非 27B 模型串行峰值（最高 `8.18 GiB`）并按目录额定覆盖 `#2–#7`（大卷实测待补）；**档位 2（`gpu-24g` / `uma-128g`）** 独显 `24 GiB VRAM` 预留薄层滑窗余量，**DGX Spark GB10（总 UMA `121.69 GiB` / 可用约 `118 GiB`）已实测承载 `MedGemma 27B` BF16（`52,833.14 MiB` / 约 `51.59 GiB` allocated）及 17 款合成基准**；**档位 3（科室扩展规划档：`>=48 GiB` VRAM / `>=64–128 GB` UMA）** 为规划建议（*`48 GiB` 独显无法容纳实测 `52,833.14 MiB`（`51.59 GiB`）的 BF16 `MedGemma 27B`；若跑 BF16 `27B`，`>=64 GiB` UMA 或 `>=80 GiB` 独显属容量规划建议而非已实测最低门槛，须保留运行时余量并在目标硬件实测验证，或改用量化部署；现行 `medcare ward` 仅提供 `0700` 多床位隔离看板，不内置常驻 GPU 调度器*）。
 
 ### （c）按执行路径界定的临时目录、调用方 OCR 脱敏与哈希清单校验边界
 - **条件化 `/dev/shm` 临时目录（`_shm_dir()`）**：`worker.py` 在 `/dev/shm` 存在且可写时优先创建 `0700` 临时目录并在 `finally` 清理；**若目标机无 `/dev/shm` 或不可写，会回退系统默认 `tempdir`（可能落盘）**，生产部署须巡检 `/dev/shm` 权限。

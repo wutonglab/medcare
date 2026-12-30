@@ -2,7 +2,7 @@
 
 MedCare stands on the shoulders of the open-source medical imaging, scientific Python, and clinical AI research communities. **This repository distributes only MedCare's own source code under the Apache-2.0 License; it does NOT bundle or redistribute any third-party pre-trained model weights.**
 
-When users optionally enable specialty model packs (`medcare pack`) or the GPU plugin (`plugins/gpu`), weights are fetched directly from their official upstream repositories (or mounted read-only from a checksum-verified `--model-root`) under each upstream author's license terms. If you publish academic work or clinical research assisted by MedCare, please cite the relevant upstream foundational references listed below alongside MedCare.
+Weight provisioning is separate from pack enablement: `medcare pack enable` writes workspace state only (and optional `--model-root` checksum-verifies files already present on disk), while external weights are fetched or staged separately from their official upstream repositories under each upstream author's license terms. If you publish academic work or clinical research assisted by MedCare, please cite the relevant upstream foundational references listed below alongside MedCare.
 
 ---
 
