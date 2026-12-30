@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" role="img" aria-label="MedCare v2.0 三层解耦与7包按需架构图">
+  <style>
+  :root {
+    --bg: #f8fafc; --bg-grid: #e2e8f0; --mask: #f8fafc; --text: #0f172a; --text-muted: #475569; --arrow: #475569;
+    --color-primary-fill: rgba(6,182,212,0.12); --color-primary-stroke: #0891b2;
+    --color-secondary-fill: rgba(5,150,105,0.12); --color-secondary-stroke: #059669;
+    --color-tertiary-fill: rgba(124,58,237,0.12); --color-tertiary-stroke: #7c3aed;
+    --color-accent-fill: rgba(217,119,6,0.12); --color-accent-stroke: #d97706;
+    --color-alert-fill: rgba(225,29,72,0.12); --color-alert-stroke: #e11d48;
+    --color-connector-fill: rgba(234,88,12,0.12); --color-connector-stroke: #ea580c;
+    --color-neutral-fill: rgba(100,116,139,0.12); --color-neutral-stroke: #64748b;
+    --color-highlight-fill: rgba(59,130,246,0.12); --color-highlight-stroke: #2563eb;
+  }
+  text { font-family: 'JetBrains Mono', 'Noto Sans CJK SC', 'PingFang SC', sans-serif; fill: var(--text); }
+  .t-h1 { font-size: 16px; font-weight: 700; } .t-sub { font-size: 11px; fill: var(--text-muted); }
+  .t-dom { font-size: 11.5px; font-weight: 700; } .t-box { font-size: 11.5px; font-weight: 700; }
+  .t-note { font-size: 9.5px; fill: var(--text-muted); } .t-edge { font-size: 9.5px; font-weight: 700; fill: var(--text-muted); }
+  </style>
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="var(--bg-grid)" stroke-width="0.7"/></pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--arrow)"/></marker>
+  </defs>
+  <rect width="100%" height="100%" fill="var(--bg)"/><rect width="100%" height="100%" fill="url(#grid)"/>
+  <rect x="28" y="76" width="272" height="270" rx="8" fill="none" stroke="var(--color-tertiary-stroke)" stroke-width="1.5" stroke-dasharray="8,4"/>
+  <rect x="356" y="76" width="388" height="270" rx="8" fill="none" stroke="var(--color-secondary-stroke)" stroke-width="1.8" stroke-dasharray="12,4"/>
+  <rect x="800" y="76" width="292" height="270" rx="8" fill="none" stroke="var(--color-primary-stroke)" stroke-width="1.5" stroke-dasharray="8,4"/>
+  <rect x="28" y="376" width="496" height="128" rx="8" fill="none" stroke="var(--color-highlight-stroke)" stroke-width="1.5" stroke-dasharray="8,4"/>
+  <rect x="564" y="376" width="528" height="128" rx="8" fill="none" stroke="var(--color-accent-stroke)" stroke-width="1.8" stroke-dasharray="4,4"/>
+  <path d="M 300 170 L 354 170" fill="none" stroke="var(--arrow)" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 300 264 L 354 264" fill="none" stroke="var(--arrow)" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 744 212 L 798 212" fill="none" stroke="var(--arrow)" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 440 376 L 440 348" fill="none" stroke="var(--arrow)" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 650 346 L 650 374" fill="none" stroke="var(--color-connector-stroke)" stroke-width="2" marker-end="url(#arrow)"/>
+  <g fill="var(--mask)">
+    <rect x="44" y="106" width="240" height="54" rx="6"/><rect x="44" y="172" width="240" height="54" rx="6"/><rect x="44" y="238" width="240" height="54" rx="6"/><rect x="44" y="300" width="240" height="34" rx="5"/>
+    <rect x="372" y="106" width="356" height="54" rx="6"/><rect x="372" y="172" width="356" height="54" rx="6"/><rect x="372" y="238" width="356" height="54" rx="6"/><rect x="372" y="300" width="356" height="34" rx="5"/>
+    <rect x="816" y="106" width="260" height="68" rx="6"/><rect x="816" y="188" width="260" height="68" rx="6"/><rect x="816" y="270" width="260" height="64" rx="6"/>
+    <rect x="44" y="408" width="464" height="44" rx="6"/><rect x="44" y="458" width="464" height="34" rx="5"/>
+    <rect x="580" y="408" width="242" height="84" rx="6"/><rect x="834" y="408" width="242" height="84" rx="6"/>
+  </g>
+  <rect x="44" y="106" width="240" height="54" rx="6" fill="var(--color-tertiary-fill)" stroke="var(--color-tertiary-stroke)" stroke-width="1.5"/>
+  <rect x="44" y="172" width="240" height="54" rx="6" fill="var(--color-tertiary-fill)" stroke="var(--color-tertiary-stroke)" stroke-width="1.5"/>
+  <rect x="44" y="238" width="240" height="54" rx="6" fill="var(--color-neutral-fill)" stroke="var(--color-neutral-stroke)" stroke-width="1.5"/>
+  <rect x="44" y="300" width="240" height="34" rx="5" fill="var(--color-accent-fill)" stroke="var(--color-accent-stroke)" stroke-width="1.2"/>
+  <rect x="372" y="106" width="356" height="54" rx="6" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
+  <rect x="372" y="172" width="356" height="54" rx="6" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
+  <rect x="372" y="238" width="356" height="54" rx="6" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
+  <rect x="372" y="300" width="356" height="34" rx="5" fill="var(--color-alert-fill)" stroke="var(--color-alert-stroke)" stroke-width="1.2"/>
+  <rect x="816" y="106" width="260" height="68" rx="6" fill="var(--color-primary-fill)" stroke="var(--color-primary-stroke)" stroke-width="1.5"/>
+  <rect x="816" y="188" width="260" height="68" rx="6" fill="var(--color-highlight-fill)" stroke="var(--color-highlight-stroke)" stroke-width="1.5"/>
+  <rect x="816" y="270" width="260" height="64" rx="6" fill="var(--color-secondary-fill)" stroke="var(--color-secondary-stroke)" stroke-width="1.5"/>
+  <rect x="44" y="408" width="464" height="44" rx="6" fill="var(--color-highlight-fill)" stroke="var(--color-highlight-stroke)" stroke-width="1.5"/>
+  <rect x="44" y="458" width="464" height="34" rx="5" fill="var(--color-alert-fill)" stroke="var(--color-alert-stroke)" stroke-width="1.2"/>
+  <rect x="580" y="408" width="242" height="84" rx="6" fill="var(--color-accent-fill)" stroke="var(--color-accent-stroke)" stroke-width="1.5"/>
+  <rect x="834" y="408" width="242" height="84" rx="6" fill="var(--color-connector-fill)" stroke="var(--color-connector-stroke)" stroke-width="1.5"/>
+  <text class="t-h1" x="28" y="34">MedCare v2.0 三层解耦与 7 包按需架构：纯 CPU 常驻 36 工具，无状态 GPU 内存盘零残留</text>
+  <text class="t-sub" x="28" y="56">确定性计算归本地 CPU 控制面 · 原始 DICOM 与 17 套模型正本归只读存储 · 深度学习推理归 /dev/shm 瞬时子进程 (N=7 包, N=24 模型)</text>
+  <text class="t-dom" x="44" y="96">Tier 2｜只读模型与 DICOM 存储域</text>
+  <text class="t-box" x="56" y="127">16-bit 原始 DICOM 只读专卷</text><text class="t-note" x="56" y="147">NFSv4.1 ro,root_squash · SHA-256 匿名 token</text>
+  <text class="t-box" x="56" y="193">共享只读模型正本库 (17/17 已验签)</text><text class="t-note" x="56" y="213">O_NOFOLLOW 禁软链 · 1,688 文件 SHA-256 清单</text>
+  <text class="t-box" x="56" y="259">患者私有纯文本病历 Git 仓</text><text class="t-note" x="56" y="279">11 列化验 / 用药 / 引流 CSV · 不可变 Commit</text>
+  <text class="t-note" x="56" y="321">inbox/ 拍单、PDF 与诊间录音 100% 本地离线提取</text>
+  <text class="t-edge" x="306" y="158">只读去标识</text><text class="t-edge" x="748" y="198">只读MCP</text><text class="t-edge" x="660" y="365">/dev/shm 匿名流</text>
+  <text class="t-dom" x="372" y="96">Tier 1｜纯 CPU 控制面 (36 MCP 工具 · 0 GPU 依赖)</text>
+  <text class="t-box" x="386" y="127">f(x) 确定性临床公式与 12 组内生恒等式守恒</text><text class="t-note" x="386" y="147">ALBI · MELD-Na · CKD-EPI eGFR · ARISCAT · Caprini · 药检冲突</text>
+  <text class="t-box" x="386" y="193">16-bit 物理体素测绘与 SimpleITK 三维弹性配准</text><text class="t-note" x="386" y="213">HU/ADC/PDFF · 呼吸 B 样条配准 · 360° 血管接触角 · MPR/CPR</text>
+  <text class="t-box" x="386" y="259">三维掩膜缓存 (~100 MiB) + 六原则对账 (check1..check6)</text><text class="t-note" x="386" y="279">多模型切缘不确定性警戒环 · 离线 3D WebGL · 标准 DICOM-SEG</text>
+  <text class="t-note" x="386" y="321">check2 严禁 import torch · ForceCommand 越权命令返回 exit 126</text>
+  <text class="t-dom" x="816" y="96">编排大脑与医患双受众零层交付域</text>
+  <text class="t-box" x="828" y="129">Agent + 在线前沿大模型</text><text class="t-note" x="828" y="149">严禁心算公式 · 严禁直触未脱敏原盘</text><text class="t-note" x="828" y="166">严格四分：院方/家属/模型定量/待医终审</text>
+  <text class="t-box" x="828" y="211">《临床医生 MDT 参考简报》</text><text class="t-note" x="828" y="231">精确医院 PACS 层号 + 血管净距矩阵</text><text class="t-note" x="828" y="248">全单元格溯源化验表 + 切缘警戒环</text>
+  <text class="t-box" x="828" y="293">《患者及家属白话沟通长卷》</text><text class="t-note" x="828" y="313">15px 大字提问卡 + 慢病药停换红线</text><text class="t-note" x="828" y="329">零页签 · 零弹窗 · 零折叠 Paper 版</text>
+  <text class="t-dom" x="44" y="397">Agent 按需装包决策流 (up → recommend → inspect → enable)</text>
+  <text class="t-box" x="56" y="427">3 个纯 CPU 包优先：core-cpu · voice-clinic · research-rag</text><text class="t-note" x="56" y="445">4 个按需 GPU 包：hepatobiliary · spine-mri · dental-cbct · general-multimodal</text>
+  <text class="t-note" x="56" y="479">非商用双端门禁：病例侧 --allow-noncommercial + Worker 端 MEDCARE_ALLOW_NONCOMMERCIAL=1</text>
+  <text class="t-dom" x="580" y="397">Tier 3｜瞬时无状态 GPU 节点 (如 DGX Spark GB10 · 121.69 GiB UMA)</text>
+  <text class="t-box" x="592" y="429">6 个在线 GPU MCP 工具 (#1–#8)</text><text class="t-note" x="592" y="449">TotalSeg (全器官/牙列/椎体) · PANORAMA</text><text class="t-note" x="592" y="467">PANTHER · DiNTS · Merlin · XRay · QwenVL</text><text class="t-note" x="592" y="485">内存剥离 100% 标签 · 磁盘残留恒为 0B</text>
+  <text class="t-box" x="846" y="429">隔离 Pack CLI / 脚本 (#9–#24)</text><text class="t-note" x="846" y="449">TotalSpineSeg (LGPL子进程) · DentalSeg</text><text class="t-note" x="846" y="467">MedSAM/2 · BiomedCLIP · SenseVoice/Whisper</text><text class="t-note" x="846" y="485">MedCPT/bge-m3 · MedSigLIP/MedGemma</text>
+  <text class="t-sub" x="28" y="538">图例：紫框=只读存储域 ｜ 绿框=纯CPU确定性控制面 ｜ 蓝框=按需包与双轨报告 ｜ 橙框=无状态GPU内存盘(/dev/shm) ｜ 红框=安全与合规硬门禁</text>
+</svg>
