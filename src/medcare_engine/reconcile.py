@@ -572,7 +572,37 @@ def check4_deployment_parity(
         if mismatched:
             violations.append(f"installed runtime SHA-256 drift at {dest}: {mismatched}")
 
-        # Verify published records.json commit, profile identity & launcher serve target == patient_dir Git HEAD
+        # 2b. Always verify launcher-served snapshot & routing provenance on install_dest (even without patient_dir)
+        served_prof = None
+        served_rec = None
+        served_obj = None
+        if not cfg_load_failed:
+            try:
+                served_prof, served_rec, _ = prof_mod.resolve_vm_runtime(
+                    dest,
+                    vm_config_dict=(cfg_dict or {}),
+                    explicit_profile=profile,
+                    allow_privilege_escalation=True,
+                    interactive_sudo=False,
+                )
+                checks_done["served_records_path"] = str(served_rec)
+                rec_raw = _read_bytes_cli(served_rec)
+                served_obj = json.loads(rec_raw.decode("utf-8"))
+                prof_mod.verify_vm_snapshot_provenance(
+                    served_obj,
+                    dest,
+                    served_prof,
+                    str(served_rec),
+                    allow_privilege_escalation=True,
+                    interactive_sudo=False,
+                )
+                checks_done["published_records_commit"] = served_obj.get("commit")
+                if served_prof is not None:
+                    checks_done["published_records_profile"] = served_prof
+            except Exception as exc:
+                violations.append(f"served snapshot provenance check failed at {dest}: {exc}")
+
+        # 2c. When patient_dir Git checkout is also provided, verify parity against patient Git HEAD & workspace
         if patient_dir and (Path(patient_dir) / ".git").exists() and not cfg_load_failed:
             try:
                 repo_root = sync.patient_root(patient_dir)
@@ -590,43 +620,27 @@ def check4_deployment_parity(
                 rel_root = "."
                 git_head = None
             if git_head is not None:
-                rec_path = (dest / "profiles" / eff_prof / "records.json") if eff_prof else (dest / "records.json")
-                try:
-                    served_prof, served_rec, _ = prof_mod.resolve_vm_runtime(
-                        dest,
-                        vm_config_dict=(cfg_dict or {}),
-                        explicit_profile=profile,
-                        allow_privilege_escalation=True,
-                        interactive_sudo=False,
+                rec_path = ((dest / "profiles" / eff_prof / "records.json") if eff_prof else (dest / "records.json")).resolve(strict=False)
+                if served_prof != eff_prof or served_rec != rec_path:
+                    violations.append(
+                        f"launcher serve target ({served_prof!r} -> {served_rec}) disagrees with refreshed target ({eff_prof!r} -> {rec_path})"
                     )
-                    checks_done["served_records_path"] = str(served_rec)
-                    if served_prof != eff_prof or served_rec != rec_path.resolve(strict=False):
-                        violations.append(
-                            f"launcher serve target ({served_prof!r} -> {served_rec}) disagrees with refreshed target ({eff_prof!r} -> {rec_path})"
+                elif served_obj is not None:
+                    try:
+                        prof_mod.verify_vm_snapshot_provenance(
+                            served_obj,
+                            dest,
+                            eff_prof,
+                            str(rec_path),
+                            expected_profile_root=rel_root,
+                            expected_workspace_id=(prof_mod.workspace_id_for(repo_root) if eff_prof else None),
+                            allow_privilege_escalation=True,
+                            interactive_sudo=False,
                         )
-                except Exception as exc:
-                    violations.append(f"launcher serve target validation failed: {exc}")
-                try:
-                    rec_raw = _read_bytes_cli(rec_path)
-                    rec_obj = json.loads(rec_raw.decode("utf-8"))
-                    prof_mod.verify_vm_snapshot_provenance(
-                        rec_obj,
-                        dest,
-                        eff_prof,
-                        str(rec_path),
-                        expected_profile_root=rel_root,
-                        expected_workspace_id=(prof_mod.workspace_id_for(repo_root) if eff_prof else None),
-                        allow_privilege_escalation=True,
-                        interactive_sudo=False,
-                    )
-                    pub_commit = rec_obj.get("commit")
-                    checks_done["published_records_commit"] = pub_commit
-                    if eff_prof is not None:
-                        checks_done["published_records_profile"] = eff_prof
-                    if pub_commit != git_head:
-                        violations.append(f"published {rec_path} commit ({pub_commit}) != patient Git HEAD ({git_head})")
-                except Exception as exc:
-                    violations.append(f"unable to verify {rec_path} against patient Git HEAD: {exc}")
+                        if served_obj.get("commit") != git_head:
+                            violations.append(f"published {rec_path} commit ({served_obj.get('commit')}) != patient Git HEAD ({git_head})")
+                    except Exception as exc:
+                        violations.append(f"unable to verify {rec_path} against patient Git HEAD: {exc}")
 
     # 3. Remote GPU Worker SHA-256 parity (when vm_config has gpu ssh enabled)
     if cfg_dict and "gpu" in (cfg_dict.get("plugins") or []):

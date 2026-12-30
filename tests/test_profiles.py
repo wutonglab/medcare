@@ -365,7 +365,8 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         sha_c2 = _git_init_and_commit(repo, "register alpha alongside beta")
         subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # Round-4 #2: Interrupted refresh (records.json at sha_c2 while active_profile.json still at sha_beta) MUST fail BOTH MCP & check4
+        # Round-4 #2 & Round-5: Interrupted refresh (records.json at sha_c2 while active_profile.json still at sha_beta)
+        # MUST fail MCP, check4 with patient_dir, AND VM-only check4 WITHOUT patient_dir!
         sync.publish_snapshot(repo, dest_dir / "profiles/case-beta/records.json", profile="case-beta")
         srv_vm = server.build_mcp_server()
         pf_vm = srv_vm._tool_manager._tools["patient_files"].fn
@@ -380,6 +381,11 @@ class MultiProfileAndTriageTests(unittest.TestCase):
                 pf_vm()
         c4_interrupted = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir, vm_config=vm_cfg)
         self.assertEqual(c4_interrupted["verdict"], "FAIL")
+        c4_vm_only_interrupted = reconcile.check4_deployment_parity(install_dest=dest_dir, vm_config=vm_cfg)
+        self.assertEqual(c4_vm_only_interrupted["verdict"], "FAIL")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm_c4:
+            cli.main(["reconcile", "check4", "--install-dest", str(dest_dir), "--vm-config", str(vm_cfg)])
+        self.assertEqual(cm_c4.exception.code, 1)
 
         ref_run2 = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
@@ -388,6 +394,10 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertEqual(ref_run2.returncode, 0)
         self.assertEqual(
             reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir, vm_config=vm_cfg)["verdict"],
+            "PASS",
+        )
+        self.assertEqual(
+            reconcile.check4_deployment_parity(install_dest=dest_dir, vm_config=vm_cfg)["verdict"],
             "PASS",
         )
         cfg_alpha_vm = self.base / "medcare_alpha_vm.json"
@@ -488,6 +498,8 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             os.environ.pop("MEDCARE_PROFILE", None)
             c4_op = reconcile.check4_deployment_parity(patient_dir=repo, install_dest=dest_dir)
             self.assertEqual(c4_op["verdict"], "PASS", c4_op["violations"])
+            c4_op_vm_only = reconcile.check4_deployment_parity(install_dest=dest_dir)
+            self.assertEqual(c4_op_vm_only["verdict"], "PASS", c4_op_vm_only["violations"])
 
         # Truly unreadable 0000 config (NOT readable even by mcview!) MUST still fail closed across load_vm_config, refresh.sh, serve.sh & check4
         unreadable_cfg = self.base / "medcare_unreadable.json"
