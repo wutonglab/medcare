@@ -1,4 +1,4 @@
-import contextlib, io, json, os, shlex, struct, sys, tarfile, tempfile, types, unittest
+import contextlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, types, unittest, zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -39,12 +39,21 @@ def _write_ct_16(study_dir: Path) -> None:
         d.save_as(study_dir / f"im_{idx + 1:02d}.dcm", enforce_file_format=True)
 
 
+def _write_valid_pth_zip(out_path: Path, payload: bytes = b"VERIFIED_NNUNET_CKPT") -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/version", "3\n")
+        zf.writestr("archive/data.pkl", payload)
+    out_path.write_bytes(buf.getvalue())
+
+
 def _populate_totalseg_spec(results_dir: Path, did: int, slug: str, trainer: str, plans: str, model: str, fold: int = 0) -> None:
     tr = results_dir / f"Dataset{did:03d}_{slug}" / f"{trainer}__{plans}__{model}"
     (tr / f"fold_{fold}").mkdir(parents=True, exist_ok=True)
     (tr / "dataset.json").write_text('{"labels":{}}', encoding="utf-8")
     (tr / "plans.json").write_text(json.dumps({"plans_name": plans}), encoding="utf-8")
-    (tr / f"fold_{fold}/checkpoint_final.pth").write_bytes(b"VERIFIED_NNUNET_CKPT")
+    _write_valid_pth_zip(tr / f"fold_{fold}/checkpoint_final.pth")
 
 
 def _write_nnunet_safetensors(out_path: Path) -> None:
@@ -403,7 +412,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         (ptr_d / "fold_0").mkdir(parents=True)
         (ptr_d / "dataset.json").write_text("{}", encoding="utf-8")
         (ptr_d / "plans.json").write_text("{}", encoding="utf-8")
-        (ptr_d / "fold_0/checkpoint_best.pth").write_bytes(b"PANTHER_PTH")
+        _write_valid_pth_zip(ptr_d / "fold_0/checkpoint_best.pth", b"PANTHER_PTH")
 
         # Shared Qwen has whitespace-only chat_template.jinja coexisting with valid chat_template.json:
         # Per Transformers v4.51.3 file-existence precedence, MUST reject sq (NEVER fall back to sq/chat_template.json)!
@@ -460,7 +469,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
                 mock_safets_only.assert_not_called()
 
             # Add real checkpoint_final.pth + local qwen25vl with chat_template.json and regenerate worker manifest via build_worker_models_manifest!
-            (safets_fold / "checkpoint_final.pth").write_bytes(b"FAKE_PTH")
+            _write_valid_pth_zip(safets_fold / "checkpoint_final.pth", b"FAKE_PTH")
             dq = def_home / "qwen25vl"
             dq.mkdir()
             valid_qwen_tmpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
@@ -570,19 +579,56 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertIn("verify_open_totalseg_prewarm", setup_sh)
         self.assertNotIn("skip weight", setup_sh)
 
-        # Partial prewarm MUST fail closed and remove incomplete manifest; complete subset succeeds
+        # Partial prewarm MUST fail closed without writing manifest; full 24-dataset prewarm succeeds,
+        # and re-running on a truncated/corrupted cached 117/checkpoint_final.pth MUST fail non-zero,
+        # preserve the existing trusted manifest untouched, and NEVER print Ready!
         pw_root = self.base / "prewarm_check"
         pw_res = pw_root / ".totalsegmentator/nnunet/results"
         _populate_totalseg_spec(pw_res, 117, "lung_airways_arteries_veins_282subj", "nnUNetTrainerSkeletonRecall", "nnUNetPlans", "3d_fullres")
         with self.assertRaises(RuntimeError):
-            gpu_worker.verify_open_totalseg_prewarm(pw_root, tasks=("lung_vessels",))
+            gpu_worker.verify_open_totalseg_prewarm(pw_root)
         self.assertFalse((pw_root / gpu_worker.MODELS_MANIFEST_FILENAME).exists())
 
-        _populate_totalseg_spec(pw_res, 297, "TotalSegmentator_total_3mm_1559subj", "nnUNetTrainer_4000epochs_NoMirroring", "nnUNetPlans", "3d_fullres")
-        pw_ok = gpu_worker.verify_open_totalseg_prewarm(pw_root, tasks=("lung_vessels",))
-        self.assertEqual(pw_ok["verified_open_tasks"], ["lung_vessels"])
+        seen_dids = {117}
+        for specs in gpu_worker.TOTALSEG_TASK_SPECS.values():
+            for did, tr_name, pl_name, mod_name, _folds in specs:
+                if did in gpu_worker.OPEN_PREWARM_TASK_IDS and did not in seen_dids:
+                    _populate_totalseg_spec(pw_res, did, f"syn_{did}", tr_name, pl_name, mod_name)
+                    seen_dids.add(did)
+        self.assertEqual(seen_dids, set(gpu_worker.OPEN_PREWARM_TASK_IDS))
+
+        pw_ok = gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(len(pw_ok["verified_open_tasks"]), len(gpu_worker.OPEN_PREWARM_TOTALSEG_TASKS))
         self.assertEqual(pw_ok["not_prewarmed_licensed_tasks"], ["tissue_types", "tissue_types_mr"])
-        self.assertTrue((pw_root / gpu_worker.MODELS_MANIFEST_FILENAME).is_file())
+        mf_file = pw_root / gpu_worker.MODELS_MANIFEST_FILENAME
+        orig_mf_bytes = mf_file.read_bytes()
+
+        ckpt_117 = next(pw_res.glob("Dataset117_*/**/checkpoint_final.pth"))
+        ckpt_117.write_bytes(ckpt_117.read_bytes()[:20])  # non-empty truncated invalid ZIP!
+        with self.assertRaises(ValueError):
+            gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)  # trusted manifest NOT overwritten!
+
+        prewarm_sim = subprocess.run(
+            [
+                "bash", "-c",
+                'set -euo pipefail; "$1" -c "import sys; sys.path.insert(0, sys.argv[1]); '
+                'from medcare_gpu_plugin.worker import verify_existing_models_manifest, verify_open_totalseg_prewarm; '
+                'verify_existing_models_manifest(sys.argv[2]); verify_open_totalseg_prewarm(sys.argv[2])" '
+                '"$2" "$3"; echo "MedCare GPU Plugin Worker Ready"',
+                "--", sys.executable, GPU_PLUGIN_DIR, str(pw_root),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(prewarm_sim.returncode, 0)
+        self.assertNotIn("Ready", prewarm_sim.stdout + prewarm_sim.stderr)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)
+
+        # Even on first run (no manifest yet), a non-empty truncated .pth MUST fail ZIP structural verification!
+        mf_file.unlink()
+        with self.assertRaises(ValueError):
+            gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertFalse(mf_file.exists())
 
 
 if __name__ == "__main__":

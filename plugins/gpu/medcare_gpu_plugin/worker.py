@@ -8,7 +8,7 @@ Checkpoint Integrity Contract:
     MUST pass cryptographic SHA-256 verification against a non-world-writable `medcare_models_manifest.json`
     inside a symlink-free validated model root before downstream loading is permitted.
 """
-import contextlib, errno, hashlib, io, json, os, platform, re, shutil, stat, statistics, struct, subprocess, sys, tarfile, tempfile
+import contextlib, errno, hashlib, io, json, os, platform, re, shutil, stat, statistics, struct, subprocess, sys, tarfile, tempfile, zipfile
 from pathlib import Path
 
 ALLOWED_TASKS = {
@@ -277,9 +277,57 @@ def _load_manifest_map(root: Path, *, required: bool) -> dict[str, str] | None:
     return out
 
 
-def build_worker_models_manifest(root_dir: str | Path) -> dict:
-    """Compute SHA-256 checksums for all regular files under root_dir and write medcare_models_manifest.json (0640)."""
+def _verify_pytorch_zip_checkpoint(base_dir: Path, rel_path: str | Path) -> None:
+    """Verify via O_NOFOLLOW fd that a .pth checkpoint is a structurally intact, CRC-clean PyTorch ZIP archive."""
+    _assert_no_symlinks_rel(base_dir, rel_path)
+    fd = _open_rel_nofollow_fd(base_dir, rel_path)
+    with os.fdopen(fd, "rb") as fobj:
+        st = os.fstat(fobj.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise ValueError(f"checkpoint must be a non-empty regular file: {base_dir / rel_path}")
+        if not zipfile.is_zipfile(fobj):
+            raise ValueError(f"corrupted or truncated PyTorch ZIP checkpoint: {base_dir / rel_path}")
+        fobj.seek(0)
+        try:
+            with zipfile.ZipFile(fobj, "r") as zf:
+                names = zf.namelist()
+                if not names or not any(n == "data.pkl" or n.endswith("/data.pkl") for n in names):
+                    raise ValueError(f"invalid PyTorch archive layout (missing data.pkl): {base_dir / rel_path}")
+                bad = zf.testzip()
+                if bad is not None:
+                    raise ValueError(f"CRC mismatch on member {bad!r} in PyTorch checkpoint: {base_dir / rel_path}")
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"corrupted PyTorch ZIP checkpoint {base_dir / rel_path}: {exc}") from exc
+
+
+def verify_existing_models_manifest(root_dir: str | Path) -> dict[str, str] | None:
+    """If medcare_models_manifest.json exists, verify every registered file matches its trusted digest before any update."""
     root = _assert_strict_dir_no_symlinks(root_dir)
+    mf_cand = _assert_no_symlinks_rel(root, MODELS_MANIFEST_FILENAME)
+    try:
+        mf_cand.lstat()
+    except FileNotFoundError:
+        return None
+    existing_mf = _load_manifest_map(root, required=True)
+    assert existing_mf is not None
+    for rel_k, expected_sha in sorted(existing_mf.items()):
+        actual_sha = _sha256_rel_nofollow(root, rel_k)
+        if actual_sha is None:
+            raise ValueError(
+                f"registered model artifact {rel_k!r} missing from {root}; refusing to overwrite {MODELS_MANIFEST_FILENAME}"
+            )
+        if actual_sha.lower() != expected_sha.lower():
+            raise ValueError(
+                f"SHA-256 mismatch on registered model artifact {rel_k!r} in {root} "
+                f"(expected {expected_sha}, got {actual_sha}); refusing to overwrite {MODELS_MANIFEST_FILENAME}"
+            )
+        if rel_k.endswith(".pth"):
+            _verify_pytorch_zip_checkpoint(root, rel_k)
+    return existing_mf
+
+
+def _scan_worker_models_map(root: Path) -> dict[str, str]:
+    verify_existing_models_manifest(root)
     files_map: dict[str, str] = {}
 
     def _walk(rel_dir: str):
@@ -290,19 +338,26 @@ def build_worker_models_manifest(root_dir: str | Path) -> dict:
             if ent.is_symlink():
                 raise ValueError(f"symlink forbidden in model root: {ent.path}")
             child_rel = f"{rel_dir}/{ent.name}" if rel_dir else ent.name
-            if child_rel == MODELS_MANIFEST_FILENAME:
+            if child_rel == MODELS_MANIFEST_FILENAME or ent.name.startswith(f".{MODELS_MANIFEST_FILENAME}.tmp."):
                 continue
             if ent.is_dir(follow_symlinks=False):
                 _walk(child_rel)
             elif ent.is_file(follow_symlinks=False):
-                if ent.stat(follow_symlinks=False).st_size > 0:
-                    sha = _sha256_rel_nofollow(root, child_rel)
-                    if sha:
-                        files_map[child_rel] = sha
+                if ent.stat(follow_symlinks=False).st_size <= 0:
+                    raise ValueError(f"empty model file forbidden: {root / child_rel}")
+                if child_rel.endswith(".pth"):
+                    _verify_pytorch_zip_checkpoint(root, child_rel)
+                sha = _sha256_rel_nofollow(root, child_rel)
+                if sha:
+                    files_map[child_rel] = sha
 
     _walk("")
     if not files_map:
         raise ValueError(f"no non-empty model files found in {root}")
+    return files_map
+
+
+def _atomic_write_models_manifest(root: Path, files_map: dict[str, str]) -> dict:
     payload = {
         "schema": MANIFEST_SCHEMA,
         "files": files_map,
@@ -316,6 +371,13 @@ def build_worker_models_manifest(root_dir: str | Path) -> dict:
         os.close(fd)
     os.replace(tmp_path, mf_path)
     return payload
+
+
+def build_worker_models_manifest(root_dir: str | Path) -> dict:
+    """Verify existing manifest digests + .pth ZIP integrity, then atomically write medcare_models_manifest.json (0640)."""
+    root = _assert_strict_dir_no_symlinks(root_dir)
+    files_map = _scan_worker_models_map(root)
+    return _atomic_write_models_manifest(root, files_map)
 
 
 def _enforce_allowed_roots(mroot: Path) -> None:
@@ -605,29 +667,25 @@ def verify_open_totalseg_prewarm(
     rel_results: str = ".totalsegmentator/nnunet/results",
     tasks: tuple[str, ...] = OPEN_PREWARM_TOTALSEG_TASKS,
 ) -> dict:
-    """Write medcare_models_manifest.json and strictly verify every open TotalSegmentator v2.18.0 task checkpoint_final.pth."""
+    """Verify existing manifest digests, PyTorch ZIP structure, and every open TotalSegmentator task BEFORE writing manifest."""
     root = _assert_strict_dir_no_symlinks(weights_root)
-    mf_path = root / MODELS_MANIFEST_FILENAME
-    build_worker_models_manifest(root)
-    mf = _load_manifest_map(root, required=True)
-    assert mf is not None
+    candidate_mf = _scan_worker_models_map(root)
     missing: list[str] = []
     for tname in tasks:
         modes = (False, True) if tname in FAST_ALLOWED_TASKS else (False,)
         for fast_flag in modes:
             specs = _required_specs_for_totalseg(tname, fast_flag, ["spleen"] if tname in ROI_SUBSET_ALLOWED_TASKS else None)
-            if not _dataset_specs_present_in_results_dir(root, rel_results, specs, mf):
+            if not _dataset_specs_present_in_results_dir(root, rel_results, specs, candidate_mf):
                 missing.append(f"{tname}(fast={fast_flag})")
     if missing:
-        with contextlib.suppress(FileNotFoundError):
-            mf_path.unlink()
         raise RuntimeError(
             f"Prewarm incomplete: missing verified TotalSegmentator v2.18.0 checkpoint_final.pth for {', '.join(missing)}"
         )
+    _atomic_write_models_manifest(root, candidate_mf)
     return {
         "verified_open_tasks": list(tasks),
         "not_prewarmed_licensed_tasks": sorted(LICENSED_TOTALSEG_TASKS),
-        "manifest_files": len(mf),
+        "manifest_files": len(candidate_mf),
     }
 
 

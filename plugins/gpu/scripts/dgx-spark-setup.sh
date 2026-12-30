@@ -70,6 +70,10 @@ chmod 0640 /var/lib/medcare-gpu-login/.ssh/authorized_keys
 
 if [[ "$PREWARM" == "--prewarm-weights" ]]; then
   echo "[5/5] Pre-downloading all open Apache-2.0 TotalSegmentator v2.18.0 task weights (fail-fast) and verifying SHA-256 manifest..."
+  PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c "
+from medcare_gpu_plugin.worker import verify_existing_models_manifest
+verify_existing_models_manifest('$DEST_DIR/weights')
+"
   sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$DEST_DIR/weights/.totalsegmentator" "$DEST_DIR/venv/bin/python" -c '
 from totalsegmentator.libs import download_pretrained_weights
 from medcare_gpu_plugin.worker import OPEN_PREWARM_TASK_IDS
