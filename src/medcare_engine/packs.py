@@ -257,6 +257,114 @@ def _sha256_rel_nofollow(base_dir: Path, rel_path: str | Path) -> str:
         os.close(fd)
 
 
+def _write_all_and_fsync_fd(fd: int, data: bytes | memoryview) -> None:
+    mv = memoryview(data)
+    off = 0
+    total = len(mv)
+    while off < total:
+        n = os.write(fd, mv[off:])
+        if n <= 0:
+            raise OSError(errno.EIO, f"short write ({off}/{total} bytes written)")
+        off += n
+    os.fsync(fd)
+
+
+def _open_dir_fd_strict_nofollow(abs_dir: Path, *, create: bool = False, mode: int = 0o755) -> int:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    dfd = os.open(str(Path(abs_dir.anchor)), os.O_RDONLY | o_dir)
+    try:
+        for idx, seg in enumerate(abs_dir.parts[1:]):
+            try:
+                next_dfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dfd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(seg, mode, dir_fd=dfd)
+                next_dfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP and sys.platform == "darwin" and idx == 0 and seg in ("var", "tmp", "etc"):
+                    next_dfd = os.open(str((Path(abs_dir.anchor) / seg).resolve(strict=True)), os.O_RDONLY | o_dir | o_nofollow)
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory component forbidden in path: {abs_dir}") from exc
+                else:
+                    raise
+            os.close(dfd)
+            dfd = next_dfd
+        return dfd
+    except Exception:
+        os.close(dfd)
+        raise
+
+
+def _atomic_write_in_dir_fd(dir_fd: int, filename: str, raw_bytes: bytes, *, mode: int = 0o644) -> None:
+    if not filename or "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise ValueError(f"invalid atomic filename: {filename!r}")
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        ex_st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(ex_st.st_mode) or not stat.S_ISREG(ex_st.st_mode):
+            raise ValueError(f"refusing to overwrite symlink or non-regular file: {filename}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{filename}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, mode, dir_fd=dir_fd)
+    try:
+        os.fchmod(tfd, mode)
+        _write_all_and_fsync_fd(tfd, raw_bytes)
+        os.close(tfd)
+        tfd = -1
+        try:
+            post_st = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(post_st.st_mode) or not stat.S_ISREG(post_st.st_mode):
+                raise ValueError(f"symlink or non-regular file appeared at destination: {filename}")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except Exception:
+        if tfd >= 0:
+            os.close(tfd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        raise
+
+
+_IGNORED_MODEL_META_FILES = frozenset({".gitattributes", ".DS_Store"})
+
+
+def _scan_model_root_regular_files_nofollow(root: Path, *, sub_rel: str = "") -> list[str]:
+    start = profiles.assert_no_symlinks_in_relpath(root, sub_rel) if sub_rel else root
+    if not start.exists():
+        return []
+    if not start.is_dir():
+        raise ValueError(f"expected directory inside model_root: {start}")
+    found: list[str] = []
+
+    def _walk(cur_d: Path) -> None:
+        with os.scandir(cur_d) as it:
+            for entry in sorted(it, key=lambda e: e.name):
+                if entry.is_symlink():
+                    raise ValueError(f"symlink forbidden inside model_root: {entry.path}")
+                if entry.name.startswith(f".{MODELS_MANIFEST_FILENAME}.tmp."):
+                    continue
+                if cur_d == root and entry.name in (MODELS_MANIFEST_FILENAME, MODELS_LEDGER_FILENAME, SHA256SUMS_FILENAME):
+                    continue
+                if entry.name in _IGNORED_MODEL_META_FILES and entry.is_file(follow_symlinks=False):
+                    continue
+                ep = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    _walk(ep)
+                elif entry.is_file(follow_symlinks=False):
+                    found.append(ep.relative_to(root).as_posix())
+                else:
+                    raise ValueError(f"non-regular special file forbidden inside model_root: {entry.path}")
+
+    _walk(start)
+    return found
+
+
 def write_models_manifest(
     model_root: str | Path,
     pack_ids: list[str] | tuple[str, ...] | None = None,
@@ -264,30 +372,18 @@ def write_models_manifest(
     root = assert_strict_dir_no_symlinks(model_root)
     if root == ENGINE_ROOT or root.is_relative_to(ENGINE_ROOT):
         raise ValueError("model_root must reside outside the medcare engine repository")
+    allowed_env = os.environ.get("MEDCARE_ALLOWED_MODEL_ROOTS", "").strip()
+    if allowed_env:
+        allowed_roots = [assert_strict_dir_no_symlinks(x.strip()) for x in allowed_env.split(":") if x.strip()]
+        if not allowed_roots or not any(root == ar or root.is_relative_to(ar) for ar in allowed_roots):
+            raise ValueError(f"model_root {root} is outside approved MEDCARE_ALLOWED_MODEL_ROOTS")
     cat_ids = {p["id"] for p in load_catalog()["packs"]}
     v_packs = list(pack_ids or sorted(cat_ids - {"core-cpu"}))
     for pid in v_packs:
         if pid not in cat_ids:
             raise ValueError(f"unknown pack_id {pid!r} for models manifest")
-    files_map: dict[str, str] = {}
-
-    def _scan(cur_d: Path) -> None:
-        with os.scandir(cur_d) as it:
-            for entry in sorted(it, key=lambda e: e.name):
-                if entry.is_symlink():
-                    raise ValueError(f"symlink forbidden inside model_root: {entry.path}")
-                ep = Path(entry.path)
-                if entry.name in (MODELS_MANIFEST_FILENAME, MODELS_LEDGER_FILENAME, SHA256SUMS_FILENAME) and cur_d == root:
-                    continue
-                if entry.name.startswith(".") and entry.is_file(follow_symlinks=False):
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    _scan(ep)
-                elif entry.is_file(follow_symlinks=False):
-                    rel = ep.relative_to(root).as_posix()
-                    files_map[rel] = _sha256_rel_nofollow(root, rel)
-
-    _scan(root)
+    rel_list = _scan_model_root_regular_files_nofollow(root)
+    files_map = {rel: _sha256_rel_nofollow(root, rel) for rel in rel_list}
     if not files_map:
         raise ValueError(f"cannot build {MODELS_MANIFEST_FILENAME}: no model artifact files found in {root}")
     payload = {
@@ -295,32 +391,46 @@ def write_models_manifest(
         "verified_packs": v_packs,
         "files": files_map,
     }
-    dst = root / MODELS_MANIFEST_FILENAME
-    if dst.is_symlink():
-        raise ValueError(f"symlink forbidden: {dst}")
     raw_mf = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    tmp_p = root / f".{MODELS_MANIFEST_FILENAME}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
-    fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    root_dfd = _open_dir_fd_strict_nofollow(root, create=False)
     try:
-        os.write(fd, raw_mf)
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        os.chmod(tmp_p, 0o644)
-        if dst.is_symlink():
-            raise ValueError(f"symlink forbidden: {dst}")
-        os.replace(tmp_p, dst)
-    except Exception:
-        if fd >= 0:
-            os.close(fd)
-        with contextlib.suppress(FileNotFoundError):
-            tmp_p.unlink()
-        raise
+        _atomic_write_in_dir_fd(root_dfd, MODELS_MANIFEST_FILENAME, raw_mf, mode=0o644)
+    finally:
+        os.close(root_dfd)
     return payload
 
 
+def _read_manifest_file_strict_perms(root: Path, filename: str, *, max_bytes: int = 8_000_000) -> bytes | None:
+    profiles.assert_no_symlinks_in_relpath(root, filename)
+    try:
+        fd = _open_rel_nofollow_fd(root, filename)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {root / filename}")
+        if st.st_uid not in (0, os.getuid()):
+            raise ValueError(f"untrusted manifest owner uid={st.st_uid} on {root / filename}")
+        if st.st_mode & 0o022:
+            raise ValueError(f"manifest must not be group/world writable: {root / filename}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"manifest exceeds size cap ({st.st_size} > {max_bytes}): {root / filename}")
+        chunks = []
+        rem = st.st_size
+        while rem > 0:
+            buf = os.read(fd, min(65536, rem))
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
-    mf_bytes = _read_rel_regular_bytes(root, MODELS_MANIFEST_FILENAME)
+    mf_bytes = _read_manifest_file_strict_perms(root, MODELS_MANIFEST_FILENAME)
     if mf_bytes is not None:
         data = json.loads(mf_bytes.decode("utf-8"))
         if not isinstance(data, dict) or data.get("schema") != MANIFEST_SCHEMA:
@@ -334,20 +444,29 @@ def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
                 raise ValueError(f"invalid verified_packs in {root / MODELS_MANIFEST_FILENAME}")
             if pack_id and pack_id != "core-cpu" and pack_id not in v_packs:
                 raise ValueError(f"--model-root manifest at {root} does not cover pack {pack_id!r}")
+        norm_manifest_keys: set[str] = set()
         for rel_p, exp_sha in files.items():
             if not isinstance(rel_p, str) or not isinstance(exp_sha, str) or not SHA256_RE.fullmatch(exp_sha.lower()):
                 raise ValueError(f"invalid artifact entry in {root / MODELS_MANIFEST_FILENAME}: {rel_p!r}")
             actual_sha = _sha256_rel_nofollow(root, rel_p)
             if actual_sha != exp_sha.lower():
                 raise ValueError(f"SHA-256 mismatch for model artifact {rel_p!r} in {root}")
+            norm_manifest_keys.add(Path(rel_p).as_posix())
+        disk_files = set(_scan_model_root_regular_files_nofollow(root))
+        unlisted = sorted(disk_files - norm_manifest_keys)
+        if unlisted:
+            raise ValueError(
+                f"unverified extra file(s) in {root} not listed in {MODELS_MANIFEST_FILENAME}: {unlisted[:3]}"
+            )
         return {"format": MANIFEST_SCHEMA, "verified_files": len(files)}
 
-    lg_bytes = _read_rel_regular_bytes(root, MODELS_LEDGER_FILENAME, max_bytes=8_000_000)
+    lg_bytes = _read_manifest_file_strict_perms(root, MODELS_LEDGER_FILENAME, max_bytes=8_000_000)
     if lg_bytes is not None:
         data = json.loads(lg_bytes.decode("utf-8"))
         if not isinstance(data, dict) or data.get("schema") != LEDGER_SCHEMA:
             raise ValueError(f"invalid {MODELS_LEDGER_FILENAME} schema in {root}")
         checked = 0
+        expected_ledger_rels: set[str] = set()
         for m in data.get("downloaded_models") or []:
             slug = str(m.get("local_slug") or "").strip()
             for f_ent in m.get("files") or []:
@@ -355,12 +474,17 @@ def verify_model_root_manifest(root: Path, pack_id: str | None = None) -> dict:
                 exp_sha = str(f_ent.get("sha256") or "").strip().lower()
                 if not slug or not rel_f or not SHA256_RE.fullmatch(exp_sha):
                     raise ValueError(f"malformed file entry in {root / MODELS_LEDGER_FILENAME}")
-                cand_rel = f"weights/{slug}/{rel_f}"
+                cand_rel = Path(f"weights/{slug}/{rel_f}").as_posix()
                 if _sha256_rel_nofollow(root, cand_rel) != exp_sha:
                     raise ValueError(f"SHA-256 mismatch for ledger artifact {cand_rel!r} in {root}")
+                expected_ledger_rels.add(cand_rel)
                 checked += 1
         if checked == 0:
             raise ValueError(f"{MODELS_LEDGER_FILENAME} in {root} contains zero verified model files")
+        disk_weights = set(_scan_model_root_regular_files_nofollow(root, sub_rel="weights"))
+        unlisted_lg = sorted(disk_weights - expected_ledger_rels)
+        if unlisted_lg:
+            raise ValueError(f"unverified extra file(s) in {root / 'weights'} not listed in {MODELS_LEDGER_FILENAME}: {unlisted_lg[:3]}")
         return {"format": LEDGER_SCHEMA, "verified_files": checked}
 
     raise ValueError(
@@ -423,6 +547,20 @@ def validate_catalog_data(data: dict) -> dict:
             if disp is not None:
                 if not isinstance(disp, dict) or disp.get("mode") not in VALID_DISPATCH_MODES or not str(disp.get("action") or "").strip():
                     raise ValueError(f"model {m.get('model_id')!r} has invalid dispatch metadata")
+            eff_up = str(m.get("weights_upstream") or m.get("upstream") or "").rstrip("/")
+            rev_s = str(m["pinned_revision"]).strip()
+            if eff_up.startswith("https://huggingface.co/"):
+                if not re.fullmatch(r"[0-9a-f]{40}", rev_s):
+                    raise ValueError(f"HuggingFace model {m['model_id']!r} must pin a 40-char lowercase commit SHA, got {rev_s!r}")
+            elif eff_up.startswith("https://zenodo.org/records/"):
+                z_id = eff_up.rsplit("/", 1)[-1]
+                if not z_id.isdigit() or rev_s != f"doi:10.5281/zenodo.{z_id}":
+                    raise ValueError(f"Zenodo model {m['model_id']!r} pin {rev_s!r} mismatches record {eff_up!r}")
+            elif eff_up.startswith("https://github.com/"):
+                if rev_s != "builtin" and not re.fullmatch(r"[0-9a-f]{40}", rev_s):
+                    raise ValueError(f"GitHub model {m['model_id']!r} requires a 40-char commit SHA or weights_upstream, got {rev_s!r}")
+            else:
+                raise ValueError(f"unsupported catalog upstream URL on {m['model_id']!r}: {eff_up!r}")
         nc_models = _pack_noncommercial_models(item)
         gt_models = _pack_gated_models(item)
         has_nc = (lic == "non_commercial_research_only") or bool(nc_models)
@@ -708,6 +846,12 @@ def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | No
                 raise ValueError(
                     f"non-commercial pack {pid!r} in {sf} lacks explicit allow_noncommercial=true acknowledgment"
                 )
+        if by_id[pid]["contains_gated_terms"]:
+            pcfg = configs.get(pid)
+            if not isinstance(pcfg, dict) or pcfg.get("accept_gated_terms") is not True:
+                raise ValueError(
+                    f"gated-terms pack {pid!r} in {sf} lacks explicit accept_gated_terms=true acknowledgment"
+                )
         if pid not in enabled:
             enabled.append(pid)
     return enabled, configs
@@ -759,6 +903,37 @@ def require_state_noncommercial_opt_in(
     if pack_id not in enabled or configs.get(pack_id, {}).get("allow_noncommercial") is not True:
         raise PermissionError(
             f"non-commercial model blocked: pack {pack_id!r} requires explicit `medcare pack enable <case_dir> {pack_id} --allow-noncommercial`"
+        )
+    return configs[pack_id]
+
+
+def require_state_gated_terms_opt_in(
+    state_dir: str | Path,
+    pack_id: str,
+    *,
+    expected_profile: str | None = None,
+    strict_profile: bool = False,
+) -> dict:
+    st_root = assert_strict_dir_no_symlinks(state_dir, expand_user=False)
+    if st_root == ENGINE_ROOT or st_root.is_relative_to(ENGINE_ROOT):
+        raise ValueError("patient state directory must reside outside engine repository")
+    sf = profiles.assert_no_symlinks_in_relpath(st_root, PACKS_STATE_FILENAME)
+    raw_b = _read_rel_regular_bytes(st_root, PACKS_STATE_FILENAME)
+    if raw_b is None:
+        raise PermissionError(
+            f"gated-terms model blocked: pack {pack_id!r} is not enabled with --accept-gated-terms in {sf}"
+        )
+    st = json.loads(raw_b.decode("utf-8"))
+    want_prof = (
+        profiles.validate_slug(expected_profile) if expected_profile is not None else None
+    ) if strict_profile else active_runtime_profile(expected_profile)
+    try:
+        enabled, configs = _validate_packs_state_payload(st, sf, want_prof, check_profile=True)
+    except ValueError as exc:
+        raise PermissionError(f"gated-terms state validation failed: {exc}") from exc
+    if pack_id not in enabled or configs.get(pack_id, {}).get("accept_gated_terms") is not True:
+        raise PermissionError(
+            f"gated-terms model blocked: pack {pack_id!r} requires explicit `medcare pack enable <case_dir> {pack_id} --accept-gated-terms`"
         )
     return configs[pack_id]
 
@@ -1195,14 +1370,19 @@ def _raw_pack_argv(
     has_nc: bool,
     allow_noncommercial: bool,
     model_root: str | None = None,
+    *,
+    has_gt: bool = False,
+    accept_gated_terms: bool = False,
 ) -> list[str] | None:
-    if has_nc and not allow_noncommercial:
+    if (has_nc and not allow_noncommercial) or (has_gt and not accept_gated_terms):
         return None
     argv = ["./bin/medcare", "pack", "enable", case_arg, pack_id]
     if profile:
         argv.extend(["--profile", profile])
     if has_nc and allow_noncommercial:
         argv.append("--allow-noncommercial")
+    if has_gt and accept_gated_terms:
+        argv.append("--accept-gated-terms")
     if model_root:
         argv.extend(["--model-root", model_root])
     return argv
@@ -1223,6 +1403,7 @@ def recommend_packs(
     hardware: str = "auto",
     specialty: str | None = None,
     allow_noncommercial: bool = False,
+    accept_gated_terms: bool = False,
 ) -> dict:
     if hardware not in VALID_HARDWARE_TIERS:
         raise ValueError(f"unsupported --hardware {hardware!r}; expected one of {VALID_HARDWARE_TIERS}")
@@ -1271,7 +1452,8 @@ def recommend_packs(
         pk = by_id[pid]
         fits_hw, hw_gap = _check_pack_hardware_fit(pk, hw_probe)
         has_nc = pk["contains_noncommercial"]
-        lic_ok = (not has_nc) or allow_noncommercial
+        has_gt = pk["contains_gated_terms"]
+        lic_ok = ((not has_nc) or allow_noncommercial) and ((not has_gt) or accept_gated_terms)
         act_ready = fits_hw and lic_ok
         lic_warn = None
         lic_notice = None
@@ -1286,17 +1468,29 @@ def recommend_packs(
                     f"Command withheld until non-commercial research eligibility is confirmed for {nc_names}; "
                     "pass --allow-noncommercial (and set MEDCARE_ALLOW_NONCOMMERCIAL=1 on GPU worker) if eligible."
                 )
-        elif pk["license_classification"] == "gated_terms_required":
-            lic_warn = "Optional Google MedGemma / MedSigLIP models require accepting HAI-DEF terms on Hugging Face."
+        if has_gt:
+            gt_names = ", ".join(pk["gated_terms_models"])
+            gt_msg = f"Contains gated-terms weights ({gt_names}) requiring upstream terms acceptance (--accept-gated-terms)."
+            lic_warn = f"{lic_warn} {gt_msg}" if lic_warn else gt_msg
+            if not accept_gated_terms and lic_notice is None:
+                lic_notice = f"Command withheld until upstream gated terms are accepted for {gt_names}; pass --accept-gated-terms."
         elif pk["license_classification"] == "lgpl_subprocess":
             lic_warn = "LGPL-3.0 component runs via isolated CLI subprocess boundary."
 
-        cand_argv = _raw_pack_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial)
-        cand_sh_argv = _raw_pack_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial, model_root=SHARED_MODEL_ROOT_EXAMPLE)
+        cand_argv = _raw_pack_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial, has_gt=has_gt, accept_gated_terms=accept_gated_terms)
+        cand_sh_argv = _raw_pack_argv(
+            case_arg, pid, eff_prof, has_nc, allow_noncommercial,
+            model_root=SHARED_MODEL_ROOT_EXAMPLE, has_gt=has_gt, accept_gated_terms=accept_gated_terms,
+        )
         # Emit executable enable_command ONLY when activation_ready is True; use preconfigure_command when license-consented but hardware-deferred
         en_argv = cand_argv if act_ready else None
         sh_argv = cand_sh_argv if act_ready else None
         precfg_cmd = _quote_argv(cand_argv, has_placeholder_case) if (not fits_hw and lic_ok) else None
+        req_opt_flags = []
+        if has_nc and not allow_noncommercial:
+            req_opt_flags.append("--allow-noncommercial")
+        if has_gt and not accept_gated_terms:
+            req_opt_flags.append("--accept-gated-terms")
 
         entry = {
             "id": pid,
@@ -1313,8 +1507,10 @@ def recommend_packs(
             "uma_peak_gib": pk["uma_peak_gib"],
             "license_classification": pk["license_classification"],
             "contains_noncommercial": has_nc,
+            "contains_gated_terms": has_gt,
             "requires_allow_noncommercial": has_nc,
-            "required_opt_in_flag": "--allow-noncommercial" if (has_nc and not allow_noncommercial) else None,
+            "requires_accept_gated_terms": has_gt,
+            "required_opt_in_flag": " ".join(req_opt_flags) if req_opt_flags else None,
             "activation_ready": act_ready,
             "license_warning": lic_warn,
             "license_notice": lic_notice,
@@ -1361,6 +1557,7 @@ def enable_pack(
     *,
     profile: str | None = None,
     allow_noncommercial: bool = False,
+    accept_gated_terms: bool = False,
     model_root: str | Path | None = None,
 ) -> dict:
     pk = inspect_pack(pack_id)
@@ -1369,6 +1566,12 @@ def enable_pack(
         raise ValueError(
             f"pack {pk['id']!r} includes non-commercial research models ({nc_str}); "
             "re-run with --allow-noncommercial to acknowledge non-commercial terms"
+        )
+    if pk["contains_gated_terms"] and not accept_gated_terms:
+        gt_str = ", ".join(pk["gated_terms_models"]) or pk["id"]
+        raise ValueError(
+            f"pack {pk['id']!r} includes gated-terms models ({gt_str}); "
+            "re-run with --accept-gated-terms after accepting upstream terms"
         )
     valid_mroot = validate_model_root(model_root, pack_id=pk["id"])
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
@@ -1383,6 +1586,7 @@ def enable_pack(
         "tier": pk["tier"],
         "license_classification": pk["license_classification"],
         "allow_noncommercial": bool(allow_noncommercial) if pk["contains_noncommercial"] else False,
+        "accept_gated_terms": bool(accept_gated_terms) if pk["contains_gated_terms"] else False,
     }
     if valid_mroot is not None:
         entry_cfg["model_root"] = valid_mroot
@@ -1390,20 +1594,19 @@ def enable_pack(
         entry_cfg["model_root"] = cfgs[pk["id"]]["model_root"]
     cfgs[pk["id"]] = entry_cfg
 
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(state_dir, 0o700)
-    sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
-    payload = {
-        "schema": STATE_SCHEMA,
-        "profile": eff_prof,
-        "enabled_packs": enabled,
-        "pack_configs": cfgs,
-    }
-    with tempfile.NamedTemporaryFile(dir=state_dir, mode="w", encoding="utf-8", delete=False) as tf:
-        json.dump(payload, tf, ensure_ascii=False, indent=2)
-        tf.write("\n")
-    os.chmod(tf.name, 0o600)
-    os.replace(tf.name, sf)
+    st_dfd = _open_dir_fd_strict_nofollow(state_dir, create=True, mode=0o700)
+    try:
+        os.fchmod(st_dfd, 0o700)
+        sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
+        payload = {
+            "schema": STATE_SCHEMA,
+            "profile": eff_prof,
+            "enabled_packs": enabled,
+            "pack_configs": cfgs,
+        }
+        _atomic_write_in_dir_fd(st_dfd, PACKS_STATE_FILENAME, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+    finally:
+        os.close(st_dfd)
 
     out = {
         "action": "enabled",
@@ -1571,11 +1774,21 @@ def format_pack_mutation(res: dict) -> str:
     return "\n".join(lines)
 
 
-_SECRET_ENV_KEYS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
+_SECRET_ENV_KEYS = (
+    "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+    "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GH_TOKEN",
+)
 _HF_TOK_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_GH_TOK_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[^\s\"'\],;]+")
+_URL_CRED_RE = re.compile(r"(?i)(https?://)[^/\s:@]+:[^/\s@]+@")
+_PEM_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _SHA256SUM_LINE_RE = re.compile(r"\A([0-9a-fA-F]{64})(?:  | \*|\t)(.+)\Z")
 _TOKEN_SERIES_RE = re.compile(r"\A([0-9a-f]{16,64}):([A-Za-z0-9_.-]{1,64})\Z")
+LOADABLE_WEIGHT_EXTS = frozenset({".safetensors", ".pth", ".pt", ".bin", ".onnx", ".gguf", ".ckpt"})
+IMAGE_FILE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
+TEXT_INPUT_EXTS = frozenset({".txt", ".md", ".json", ".csv"})
+MAX_UPSTREAM_REDIRECTS = 8
 
 
 def _scrub_secrets(text: str) -> str:
@@ -1584,9 +1797,32 @@ def _scrub_secrets(text: str) -> str:
         val = os.environ.get(k, "").strip()
         if val:
             out = out.replace(val, "[REDACTED]")
+    out = _PEM_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", out)
+    out = _URL_CRED_RE.sub(r"\1[REDACTED]@", out)
     out = _HF_TOK_RE.sub("[REDACTED]", out)
-    out = _BEARER_RE.sub("Bearer [REDACTED]", out)
+    out = _GH_TOK_RE.sub("[REDACTED]", out)
+    out = _BEARER_RE.sub(r"\1 [REDACTED]", out)
     return out
+
+
+def _sanitize_and_truncate(raw_text: str, limit: int = 400, *, tail: bool = True) -> str:
+    """Scrub all credentials and secrets on the FULL untruncated text BEFORE slicing."""
+    scrubbed = _scrub_secrets(str(raw_text or ""))
+    if len(scrubbed) <= limit:
+        return scrubbed
+    return ("..." + scrubbed[-(limit - 3):]) if tail else (scrubbed[: limit - 3] + "...")
+
+
+def _sanitize_obj(obj):
+    if isinstance(obj, str):
+        return _scrub_secrets(obj)
+    if isinstance(obj, dict):
+        return {_scrub_secrets(str(k)) if isinstance(k, str) else k: _sanitize_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_obj(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_obj(v) for v in obj)
+    return obj
 
 
 def _normalize_safe_relpath(raw_rel: str | Path) -> str:
@@ -1654,116 +1890,156 @@ def _enforce_allowed_model_roots_prospective(target: Path) -> None:
 
 def _ensure_dir_nofollow(target_dir: Path, mode: int = 0o755) -> Path:
     validated = _validate_prospective_path_no_symlinks(target_dir, allow_inside_engine=False)
-    cur = Path(validated.anchor)
-    for idx, part in enumerate(validated.parts[1:]):
-        nxt = cur / part
-        try:
-            st = nxt.lstat()
-            if stat.S_ISLNK(st.st_mode):
-                if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc"):
-                    cur = nxt.resolve(strict=False)
-                    continue
-                raise ValueError(f"symlink component forbidden in path: {nxt}")
-            if not stat.S_ISDIR(st.st_mode):
-                raise ValueError(f"non-directory component in path: {nxt}")
-        except FileNotFoundError:
-            os.mkdir(nxt, mode)
-        cur = nxt
-    return assert_strict_dir_no_symlinks(cur, expand_user=False)
+    dfd = _open_dir_fd_strict_nofollow(validated, create=True, mode=mode)
+    os.close(dfd)
+    return assert_strict_dir_no_symlinks(validated, expand_user=False)
 
 
-def _atomic_write_file_nofollow(dst_path: Path, raw_bytes: bytes, *, mode: int = 0o644) -> Path:
+def _atomic_write_file_nofollow(dst_path: Path, raw_bytes: bytes, *, mode: int = 0o600) -> Path:
     clean_dst = _validate_prospective_path_no_symlinks(dst_path, allow_inside_engine=False)
-    parent = _ensure_dir_nofollow(clean_dst.parent, mode=0o700 if mode == 0o600 else 0o755)
+    parent_mode = 0o700 if (mode & 0o077) == 0 else 0o755
+    parent_dfd = _open_dir_fd_strict_nofollow(clean_dst.parent, create=True, mode=parent_mode)
     try:
-        ex_st = clean_dst.lstat()
-        if stat.S_ISLNK(ex_st.st_mode) or not stat.S_ISREG(ex_st.st_mode):
-            raise ValueError(f"refusing to overwrite symlink or non-regular file: {clean_dst}")
-    except FileNotFoundError:
-        pass
-    tmp_p = parent / f".{clean_dst.name}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
-    fd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-    try:
-        mv = memoryview(raw_bytes)
-        off = 0
-        while off < len(mv):
-            n = os.write(fd, mv[off:])
-            if n <= 0:
-                raise OSError(errno.EIO, "short write")
-            off += n
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        os.chmod(tmp_p, mode)
-        if clean_dst.is_symlink():
-            raise ValueError(f"symlink forbidden at destination: {clean_dst}")
-        os.replace(tmp_p, clean_dst)
-    except Exception:
-        if fd >= 0:
-            os.close(fd)
-        with contextlib.suppress(FileNotFoundError):
-            tmp_p.unlink()
-        raise
+        _atomic_write_in_dir_fd(parent_dfd, clean_dst.name, raw_bytes, mode=mode)
+    finally:
+        os.close(parent_dfd)
     return clean_dst
 
 
-def _copy_rel_file_nofollow(src_root: Path, src_rel: str, dst_root: Path, dst_rel: str) -> str:
+def _open_rel_dir_fd_create_nofollow(root_dfd: int, rel_dir: str, *, mode: int = 0o755) -> int:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    cur_fd = os.dup(root_dfd)
+    if not rel_dir or rel_dir == ".":
+        return cur_fd
+    try:
+        for seg in _normalize_safe_relpath(rel_dir).split("/"):
+            try:
+                nxt_fd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(seg, mode, dir_fd=cur_fd)
+                nxt_fd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory component forbidden in target subtree: {rel_dir!r}") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _sha256_in_dir_fd_nofollow(dir_fd: int, filename: str) -> str | None:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        ffd = os.open(filename, os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink forbidden in target directory: {filename}") from exc
+        raise
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            raise ValueError(f"target artifact must be a non-empty regular file: {filename}")
+        h = hashlib.sha256()
+        while True:
+            buf = os.read(ffd, 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+        return h.hexdigest()
+    finally:
+        os.close(ffd)
+
+
+def _stage_rel_file_nofollow(
+    src_root: Path,
+    src_rel: str,
+    dst_root_fd: int,
+    dst_rel: str,
+    *,
+    expected_sha256: str | None = None,
+) -> str:
+    """Single-pass O_NOFOLLOW stream into a held target dir_fd temp file, verifying expected_sha256 BEFORE os.replace."""
     norm_src = _normalize_safe_relpath(src_rel)
     norm_dst = _normalize_safe_relpath(dst_rel)
     profiles.assert_no_symlinks_in_relpath(src_root, norm_src)
-    dst_full = dst_root / norm_dst
-    dst_parent = _ensure_dir_nofollow(dst_full.parent, mode=0o755)
-    try:
-        ex_st = dst_full.lstat()
-        if stat.S_ISLNK(ex_st.st_mode) or not stat.S_ISREG(ex_st.st_mode):
-            raise ValueError(f"symlink or non-regular file forbidden in target_root: {dst_full}")
-        existing_sha = _sha256_rel_nofollow(dst_root, norm_dst)
-    except FileNotFoundError:
-        existing_sha = None
+    dst_parts = norm_dst.split("/")
+    parent_rel = "/".join(dst_parts[:-1])
+    leaf_name = dst_parts[-1]
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 
     sfd = _open_rel_nofollow_fd(src_root, norm_src)
-    tmp_p = dst_parent / f".{dst_full.name}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
-    dfd = -1
+    leaf_dfd = -1
+    tfd = -1
+    tmp_name = f".{leaf_name}.tmp.{os.getpid()}.{os.urandom(4).hex()}"
     try:
-        st_in = os.fstat(sfd)
-        if not stat.S_ISREG(st_in.st_mode) or st_in.st_size <= 0:
+        st_before = os.fstat(sfd)
+        if not stat.S_ISREG(st_before.st_mode) or st_before.st_size <= 0:
             raise ValueError(f"source model artifact must be a non-empty regular file: {src_root / norm_src}")
-        dfd = os.open(tmp_p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        sig_before = (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns)
+
+        leaf_dfd = _open_rel_dir_fd_create_nofollow(dst_root_fd, parent_rel, mode=0o755)
+        existing_sha = _sha256_in_dir_fd_nofollow(leaf_dfd, leaf_name)
+
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o644, dir_fd=leaf_dfd)
+        os.fchmod(tfd, 0o644)
         h = hashlib.sha256()
         copied = 0
         while True:
             buf = os.read(sfd, 1024 * 1024)
             if not buf:
                 break
-            h.update(buf)
             mv = memoryview(buf)
             off = 0
             while off < len(mv):
-                n = os.write(dfd, mv[off:])
+                n = os.write(tfd, mv[off:])
                 if n <= 0:
-                    raise OSError(errno.EIO, "short write")
+                    raise OSError(errno.EIO, "short write while staging model artifact")
                 off += n
+            h.update(buf)
             copied += len(buf)
-        if copied != st_in.st_size:
-            raise ValueError(f"concurrent size change while staging {src_root / norm_src}")
+        st_after = os.fstat(sfd)
+        sig_after = (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns)
+        if copied != st_before.st_size or sig_after != sig_before:
+            raise ValueError(f"concurrent modification detected while reading source artifact {src_root / norm_src}")
+
         digest = h.hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256.lower():
+            raise ValueError(
+                f"SHA-256 mismatch for source artifact {norm_src!r} in {src_root}: "
+                f"expected {expected_sha256.lower()}, copied {digest}"
+            )
         if existing_sha is not None and existing_sha != digest:
-            raise ValueError(f"conflicting artifact digest at {dst_full} (refusing to clobber existing verified file)")
-        os.fsync(dfd)
-        os.close(dfd)
-        dfd = -1
-        os.chmod(tmp_p, 0o644)
-        if dst_full.is_symlink():
-            raise ValueError(f"symlink forbidden in target_root: {dst_full}")
-        os.replace(tmp_p, dst_full)
+            raise ValueError(f"conflicting existing artifact digest for {norm_dst!r} in target model root")
+
+        os.fsync(tfd)
+        os.close(tfd)
+        tfd = -1
+        try:
+            post_st = os.stat(leaf_name, dir_fd=leaf_dfd, follow_symlinks=False)
+            if stat.S_ISLNK(post_st.st_mode) or not stat.S_ISREG(post_st.st_mode):
+                raise ValueError(f"symlink or non-regular file appeared at destination: {norm_dst}")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, leaf_name, src_dir_fd=leaf_dfd, dst_dir_fd=leaf_dfd)
+        os.fsync(leaf_dfd)
         return digest
     except Exception:
-        if dfd >= 0:
-            os.close(dfd)
-        with contextlib.suppress(FileNotFoundError):
-            tmp_p.unlink()
+        if tfd >= 0:
+            os.close(tfd)
+        if leaf_dfd >= 0:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=leaf_dfd)
         raise
     finally:
+        if leaf_dfd >= 0:
+            os.close(leaf_dfd)
         os.close(sfd)
 
 
@@ -1789,30 +2065,35 @@ def _parse_sha256sums_nofollow(base_dir: Path, rel_sums: str = SHA256SUMS_FILENA
     return out
 
 
-def _model_candidate_relpaths(m: dict) -> tuple[str, list[str], set[str]]:
+def _preferred_target_subdir(m: dict) -> str:
+    native = m.get("native_target_subdir")
+    if native:
+        return _normalize_safe_relpath(native)
+    return f"{model_slug(m['model_id'])}/{model_rev_tag(m['pinned_revision'])}"
+
+
+def _model_candidate_relpaths(m: dict) -> tuple[str, list[str]]:
     slug = model_slug(m["model_id"])
     rev_tag = model_rev_tag(m["pinned_revision"])
     base_id = model_base_id(m["model_id"])
+    preferred_dst = _preferred_target_subdir(m)
     canonical = f"{slug}/{rev_tag}"
     raw_rev = str(m["pinned_revision"]).strip()
-    cands = [canonical]
+    cands = [preferred_dst, canonical]
     if re.fullmatch(r"[0-9a-fA-F]{12,64}", raw_rev):
         cands.append(f"{slug}/{raw_rev.lower()}")
     if "/" in base_id and ".." not in base_id:
         cands.extend([f"{base_id}/{rev_tag}", base_id])
     cands.extend([slug, f"weights/{slug}"])
-    preserve_native: set[str] = set()
     for al in m.get("archive_aliases") or []:
         norm_al = _normalize_safe_relpath(al)
         if norm_al not in cands:
             cands.append(norm_al)
-        if not norm_al.startswith("wasserth--"):
-            preserve_native.add(norm_al)
     dedup: list[str] = []
     for c in cands:
         if c not in dedup:
             dedup.append(c)
-    return canonical, dedup, preserve_native
+    return preferred_dst, dedup
 
 
 def _scan_rel_subtree_files_nofollow(base_dir: Path, rel_sub: str) -> list[str]:
@@ -1830,7 +2111,7 @@ def _scan_rel_subtree_files_nofollow(base_dir: Path, rel_sub: str) -> list[str]:
                 if ent.is_symlink():
                     raise ValueError(f"symlink forbidden in model source tree: {ent.path}")
                 ep = Path(ent.path)
-                if ent.name.startswith(".") and ent.is_file(follow_symlinks=False):
+                if ent.name in _IGNORED_MODEL_META_FILES and ent.is_file(follow_symlinks=False):
                     continue
                 if ent.is_dir(follow_symlinks=False):
                     _walk(ep)
@@ -1843,14 +2124,54 @@ def _scan_rel_subtree_files_nofollow(base_dir: Path, rel_sub: str) -> list[str]:
     return found
 
 
+def _verify_loadable_model_files(base_dir: Path, rel_sub: str, rel_files: list[str], m: dict) -> None:
+    """Verify the staged/resolved model directory contains real loadable weight artifacts (never a source tarball or archive-only stub)."""
+    inners = [Path(f).relative_to(rel_sub).as_posix() for f in rel_files]
+    weight_files = [
+        fn for fn in inners
+        if Path(fn).suffix.lower() in LOADABLE_WEIGHT_EXTS
+        and not fn.lower().endswith((".tar.gz", ".tgz", ".zip"))
+    ]
+    if not weight_files:
+        raise ValueError(
+            f"model {m['model_id']!r} directory {base_dir / rel_sub} contains no loadable weight files "
+            f"(expected one of {sorted(LOADABLE_WEIGHT_EXTS)}; source tarballs or unextracted archives are not loadable)"
+        )
+    act = (m.get("dispatch") or {}).get("action", "")
+    inner_set = set(inners)
+    if act == "monai_pancreas_tumor":
+        has_arch = "models/search_code_18590.json" in inner_set or "models/search_code_18590.pt" in inner_set
+        has_wt = "models/model.safetensors" in inner_set or "models/model.pt" in inner_set
+        if not (has_arch and has_wt):
+            raise ValueError(f"MONAI bundle at {base_dir / rel_sub} missing models/search_code_18590.(json|pt) or models/model.(safetensors|pt)")
+    elif act == "nnunet_panther_mr":
+        has_ck = "fold_0/checkpoint_best.safetensors" in inner_set or "fold_0/checkpoint_best.pth" in inner_set
+        if not ({"dataset.json", "plans.json"}.issubset(inner_set) and has_ck):
+            raise ValueError(f"PANTHER bundle at {base_dir / rel_sub} missing dataset.json, plans.json, or fold_0/checkpoint_best")
+    elif act == "nnunet_panorama":
+        pan_pref = "Dataset147_PANORAMA/nnUNetTrainer__nnUNetResEncUNetLPlans__3d_fullres"
+        has_ck = f"{pan_pref}/fold_all/checkpoint_final.safetensors" in inner_set or f"{pan_pref}/fold_all/checkpoint_final.pth" in inner_set
+        if not ({f"{pan_pref}/dataset.json", f"{pan_pref}/plans.json"}.issubset(inner_set) and has_ck):
+            raise ValueError(f"PANORAMA bundle at {base_dir / rel_sub} missing Dataset147_PANORAMA fold_all checkpoint or plans")
+    elif act == "vlm_dual_ocr":
+        if not {"config.json", "preprocessor_config.json", "tokenizer_config.json"}.issubset(inner_set):
+            raise ValueError(f"Qwen2.5-VL bundle at {base_dir / rel_sub} missing processor/model config JSON files")
+        if not ("tokenizer.json" in inner_set or "vocab.json" in inner_set):
+            raise ValueError(f"Qwen2.5-VL bundle at {base_dir / rel_sub} missing tokenizer.json/vocab.json")
+        if not any(fn.endswith(".safetensors") for fn in inner_set):
+            raise ValueError(f"Qwen2.5-VL bundle at {base_dir / rel_sub} requires .safetensors weights")
+    elif act == "totalseg":
+        if not any(fn.endswith("/checkpoint_final.pth") for fn in inner_set):
+            raise ValueError(f"3D organ segmentation weights at {base_dir / rel_sub} require unpacked Dataset*/.../checkpoint_final.pth")
+
+
 def _locate_model_in_root_nofollow(root_dir: Path, m: dict) -> tuple[str, str, list[str]] | None:
-    canonical, cands, preserve_native = _model_candidate_relpaths(m)
+    preferred_dst, cands = _model_candidate_relpaths(m)
     for cand in cands:
         files = _scan_rel_subtree_files_nofollow(root_dir, cand)
         data_files = [f for f in files if Path(f).name != SHA256SUMS_FILENAME]
         if data_files:
-            dst_sub = cand if cand in preserve_native else canonical
-            return cand, dst_sub, data_files
+            return cand, preferred_dst, data_files
     return None
 
 
@@ -1871,45 +2192,116 @@ def build_pack_manifest(
     }
 
 
-def _http_get_bytes(url: str, *, hf_token: str | None = None, max_bytes: int = 16_000_000) -> bytes:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https":
-        raise ValueError(f"upstream download requires https URL: {url!r}")
-    headers = {"User-Agent": "medcare-pack-installer/2.0"}
-    if hf_token and parsed.netloc.endswith("huggingface.co"):
-        headers["Authorization"] = f"Bearer {hf_token}"
-    req = urllib.request.Request(url, headers=headers)
+def _url_origin_tuple(url: str) -> tuple[str, str, int]:
+    p = urllib.parse.urlparse(url)
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").rstrip(".").lower()
+    port = p.port if p.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _is_trusted_hf_credential_origin(url: str) -> bool:
+    p = urllib.parse.urlparse(url)
+    if p.username or p.password:
+        return False
+    return _url_origin_tuple(url) == ("https", "huggingface.co", 443)
+
+
+def _assert_allowed_upstream_url(url: str, provider: str) -> urllib.parse.ParseResult:
+    p = urllib.parse.urlparse(str(url or ""))
+    if p.scheme.lower() != "https":
+        raise ValueError(f"upstream transport requires https URL (got scheme {p.scheme!r})")
+    if p.username or p.password:
+        raise ValueError("upstream URL must not embed userinfo credentials")
+    if p.port not in (None, 443):
+        raise ValueError(f"upstream URL must use default HTTPS port 443 (got port {p.port})")
+    host = (p.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError("upstream URL missing hostname")
+    if provider == "huggingface":
+        ok = host in ("huggingface.co", "hf.co") or host.endswith(".huggingface.co") or host.endswith(".hf.co")
+    elif provider == "zenodo":
+        ok = host == "zenodo.org" or host.endswith(".zenodo.org")
+    else:
+        raise ValueError(f"unknown upstream provider: {provider!r}")
+    if not ok:
+        raise ValueError(f"disallowed upstream host {host!r} for provider {provider!r}")
+    return p
+
+
+class _ValidatedUpstreamRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, provider: str):
+        super().__init__()
+        self.provider = provider
+        self.hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.hops += 1
+        if self.hops > MAX_UPSTREAM_REDIRECTS:
+            raise ValueError(f"exceeded max upstream redirects ({MAX_UPSTREAM_REDIRECTS})")
+        resolved_url = urllib.parse.urljoin(req.full_url, newurl)
+        _assert_allowed_upstream_url(resolved_url, self.provider)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        if new_req is None:
+            return None
+        same_trusted_hf = (
+            self.provider == "huggingface"
+            and _url_origin_tuple(req.full_url) == _url_origin_tuple(resolved_url)
+            and _is_trusted_hf_credential_origin(resolved_url)
+        )
+        if not same_trusted_hf:
+            for hdr_map in (new_req.headers, new_req.unredirected_hdrs):
+                for k in [hk for hk in list(hdr_map.keys()) if hk.lower() in ("authorization", "cookie", "proxy-authorization")]:
+                    del hdr_map[k]
+        return new_req
+
+
+def _build_upstream_opener(provider: str) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_ValidatedUpstreamRedirectHandler(provider))
+
+
+def _prepare_upstream_request(url: str, *, provider: str, hf_token: str | None = None) -> urllib.request.Request:
+    _assert_allowed_upstream_url(url, provider)
+    req = urllib.request.Request(url, headers={"User-Agent": "medcare-pack-installer/2.0"})
+    if hf_token and provider == "huggingface" and _is_trusted_hf_credential_origin(url):
+        req.add_unredirected_header("Authorization", f"Bearer {hf_token}")
+    return req
+
+
+def _http_get_bytes(url: str, *, provider: str, hf_token: str | None = None, max_bytes: int = 16_000_000) -> bytes:
+    req = _prepare_upstream_request(url, provider=provider, hf_token=hf_token)
+    opener = _build_upstream_opener(provider)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with opener.open(req, timeout=60) as resp:
+            _assert_allowed_upstream_url(resp.geturl(), provider)
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise ValueError(f"upstream metadata response exceeded {max_bytes} bytes")
             return data
+    except ValueError as exc:
+        raise ValueError(_sanitize_and_truncate(str(exc), limit=400, tail=False)) from None
     except Exception as exc:
-        raise RuntimeError(_scrub_secrets(f"upstream request failed for {url}: {exc}")) from None
+        raise RuntimeError(_sanitize_and_truncate(f"upstream request failed for {url}: {exc}", limit=400, tail=False)) from None
 
 
 def _stream_https_to_file(
     url: str,
     dst_file: Path,
     *,
+    provider: str,
     hf_token: str | None = None,
     expected_sha256: str | None = None,
     expected_md5: str | None = None,
 ) -> str:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https":
-        raise ValueError(f"upstream download requires https URL: {url!r}")
-    headers = {"User-Agent": "medcare-pack-installer/2.0"}
-    if hf_token and parsed.netloc.endswith("huggingface.co"):
-        headers["Authorization"] = f"Bearer {hf_token}"
-    req = urllib.request.Request(url, headers=headers)
+    req = _prepare_upstream_request(url, provider=provider, hf_token=hf_token)
+    opener = _build_upstream_opener(provider)
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     h_sha = hashlib.sha256()
     h_md5 = hashlib.md5() if expected_md5 else None
     total = 0
     try:
-        with urllib.request.urlopen(req, timeout=300) as resp, open(dst_file, "wb") as fh:
+        with opener.open(req, timeout=300) as resp, open(dst_file, "wb") as fh:
+            _assert_allowed_upstream_url(resp.geturl(), provider)
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
@@ -1919,8 +2311,10 @@ def _stream_https_to_file(
                 if h_md5 is not None:
                     h_md5.update(chunk)
                 total += len(chunk)
+    except ValueError as exc:
+        raise ValueError(_sanitize_and_truncate(str(exc), limit=400, tail=False)) from None
     except Exception as exc:
-        raise RuntimeError(_scrub_secrets(f"upstream download failed for {url}: {exc}")) from None
+        raise RuntimeError(_sanitize_and_truncate(f"upstream download failed for {url}: {exc}", limit=400, tail=False)) from None
     if total <= 0:
         raise RuntimeError(f"upstream returned empty artifact for {url}")
     got_sha = h_sha.hexdigest()
@@ -1931,22 +2325,45 @@ def _stream_https_to_file(
     return got_sha
 
 
-def _download_model_from_upstream(m: dict, stage_model_dir: Path, *, hf_token: str | None = None) -> int:
-    upstream = str(m["upstream"]).rstrip("/")
+def _model_upstream_download_info(m: dict) -> tuple[bool, str | None, str]:
+    eff_up = str(m.get("weights_upstream") or m["upstream"]).rstrip("/")
     rev = str(m["pinned_revision"]).strip()
-    if upstream.startswith("https://huggingface.co/"):
-        repo_id = upstream[len("https://huggingface.co/"):].strip("/")
+    if rev == "builtin":
+        return True, "builtin", eff_up
+    if eff_up.startswith("https://huggingface.co/") and re.fullmatch(r"[0-9a-f]{40}", rev):
+        return True, "huggingface", eff_up
+    if eff_up.startswith("https://zenodo.org/records/"):
+        rec_id = eff_up.rsplit("/", 1)[-1].strip()
+        if rec_id.isdigit() and rev == f"doi:10.5281/zenodo.{rec_id}":
+            return True, "zenodo", eff_up
+    return False, None, eff_up
+
+
+def _download_model_from_upstream(m: dict, stage_model_dir: Path, *, hf_token: str | None = None) -> int:
+    supported, provider, eff_up = _model_upstream_download_info(m)
+    rev = str(m["pinned_revision"]).strip()
+    if not supported or provider is None:
+        raise ValueError(
+            f"model {m['model_id']!r} ({m['upstream']} @ {rev}) pins an upstream code commit without a direct "
+            "HuggingFace/Zenodo weight bundle URL; pre-stage verified model weights and pass --source-root <dir>"
+        )
+    if provider == "huggingface":
+        repo_id = eff_up[len("https://huggingface.co/"):].strip("/")
         if importlib.util.find_spec("huggingface_hub") is not None:
-            import huggingface_hub
+            import huggingface_hub, inspect
+            dl_kw: dict = {
+                "repo_id": repo_id,
+                "revision": rev,
+                "local_dir": str(stage_model_dir),
+                "endpoint": "https://huggingface.co",
+                "token": hf_token or None,
+            }
+            if "local_dir_use_symlinks" in inspect.signature(huggingface_hub.snapshot_download).parameters:
+                dl_kw["local_dir_use_symlinks"] = False
             try:
-                huggingface_hub.snapshot_download(
-                    repo_id=repo_id,
-                    revision=rev,
-                    local_dir=str(stage_model_dir),
-                    token=hf_token or None,
-                )
+                huggingface_hub.snapshot_download(**dl_kw)
             except Exception as exc:
-                raise RuntimeError(_scrub_secrets(f"HuggingFace download failed for {repo_id}@{rev}: {exc}")) from None
+                raise RuntimeError(_sanitize_and_truncate(f"HuggingFace download failed for {repo_id}@{rev}: {exc}", limit=400, tail=False)) from None
             cache_sub = stage_model_dir / ".cache"
             if cache_sub.exists():
                 shutil.rmtree(cache_sub)
@@ -1956,7 +2373,7 @@ def _download_model_from_upstream(m: dict, stage_model_dir: Path, *, hf_token: s
             return cnt
 
         tree_url = f"https://huggingface.co/api/models/{repo_id}/tree/{urllib.parse.quote(rev, safe='')}?recursive=true"
-        entries = json.loads(_http_get_bytes(tree_url, hf_token=hf_token))
+        entries = json.loads(_http_get_bytes(tree_url, provider="huggingface", hf_token=hf_token))
         if not isinstance(entries, list) or not entries:
             raise RuntimeError(f"empty upstream file tree for {repo_id}@{rev}")
         downloaded = 0
@@ -1971,17 +2388,15 @@ def _download_model_from_upstream(m: dict, stage_model_dir: Path, *, hf_token: s
             if exp_sha and not SHA256_RE.fullmatch(exp_sha.lower()):
                 exp_sha = None
             f_url = f"https://huggingface.co/{repo_id}/resolve/{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(rpath, safe='/')}"
-            _stream_https_to_file(f_url, stage_model_dir / rpath, hf_token=hf_token, expected_sha256=exp_sha)
+            _stream_https_to_file(f_url, stage_model_dir / rpath, provider="huggingface", hf_token=hf_token, expected_sha256=exp_sha)
             downloaded += 1
         if downloaded <= 0:
             raise RuntimeError(f"zero regular files downloaded for {repo_id}@{rev}")
         return downloaded
 
-    if upstream.startswith("https://zenodo.org/records/"):
-        rec_id = upstream.rsplit("/", 1)[-1].strip()
-        if not rec_id.isdigit():
-            raise ValueError(f"invalid Zenodo record URL: {upstream!r}")
-        rec_doc = json.loads(_http_get_bytes(f"https://zenodo.org/api/records/{rec_id}"))
+    if provider == "zenodo":
+        rec_id = eff_up.rsplit("/", 1)[-1].strip()
+        rec_doc = json.loads(_http_get_bytes(f"https://zenodo.org/api/records/{rec_id}", provider="zenodo"))
         z_files = rec_doc.get("files") or []
         if not z_files:
             raise RuntimeError(f"Zenodo record {rec_id} contains no downloadable files")
@@ -1989,22 +2404,15 @@ def _download_model_from_upstream(m: dict, stage_model_dir: Path, *, hf_token: s
         for zf in z_files:
             key = _normalize_safe_relpath(str(zf.get("key") or ""))
             dl_url = str((zf.get("links") or {}).get("self") or "")
+            _assert_allowed_upstream_url(dl_url, "zenodo")
             chk = str(zf.get("checksum") or "")
             exp_sha = chk.split(":", 1)[1] if chk.startswith("sha256:") else None
             exp_md5 = chk.split(":", 1)[1] if chk.startswith("md5:") else None
-            _stream_https_to_file(dl_url, stage_model_dir / key, expected_sha256=exp_sha, expected_md5=exp_md5)
+            _stream_https_to_file(dl_url, stage_model_dir / key, provider="zenodo", expected_sha256=exp_sha, expected_md5=exp_md5)
             downloaded += 1
         return downloaded
 
-    if upstream.startswith("https://github.com/"):
-        gh_repo = upstream[len("https://github.com/"):].strip("/")
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", rev):
-            raise ValueError(f"GitHub upstream {gh_repo} requires 40-char pinned commit SHA, got {rev!r}")
-        tar_url = f"https://codeload.github.com/{gh_repo}/tar.gz/{rev}"
-        _stream_https_to_file(tar_url, stage_model_dir / f"source-{rev[:8]}.tar.gz")
-        return 1
-
-    raise ValueError(f"unsupported upstream endpoint for {m['model_id']!r}: {upstream!r}")
+    raise ValueError(f"unsupported upstream provider {provider!r} for {m['model_id']!r}")
 
 
 def _match_model_in_list(models: list[dict], selector: str) -> dict | None:
@@ -2071,17 +2479,21 @@ def install_pack(
 
     plan_models = []
     for m in cand_models:
-        canon_sub = "builtin" if pk["built_in"] else f"{model_slug(m['model_id'])}/{model_rev_tag(m['pinned_revision'])}"
+        dst_sub = "builtin" if pk["built_in"] else _preferred_target_subdir(m)
+        up_ok, up_prov, eff_up = _model_upstream_download_info(m)
         plan_models.append({
             "model_id": m["model_id"],
             "upstream": m["upstream"],
+            "weights_upstream": eff_up if up_ok else None,
+            "upstream_download_supported": up_ok,
+            "upstream_provider": up_prov,
             "pinned_revision": m["pinned_revision"],
             "spdx_license": m["spdx_license"],
             "license_classification": m["license_classification"],
             "optional": bool(m.get("optional", False)),
             "disk_gb": m["disk_gb"],
-            "target_subdir": canon_sub,
-            "target_path": "builtin" if pk["built_in"] else str(dst_dir / canon_sub),
+            "target_subdir": dst_sub,
+            "target_path": "builtin" if pk["built_in"] else str(dst_dir / dst_sub),
         })
 
     if dry_run:
@@ -2104,7 +2516,7 @@ def install_pack(
         }
         if eff_prof is not None:
             out_plan["profile"] = eff_prof
-        return out_plan
+        return _sanitize_obj(out_plan)
 
     # Hard-gates BEFORE any staging, network calls, or target directory creation
     if pk["contains_noncommercial"] and not allow_noncommercial:
@@ -2142,7 +2554,7 @@ def install_pack(
         }
         if eff_prof is not None:
             out_bi["profile"] = eff_prof
-        return out_bi
+        return _sanitize_obj(out_bi)
 
     if src_dir is None and not from_upstream:
         raise ValueError(f"pack {pk['id']!r} install requires --source-root <dir> or --from-upstream (or --dry-run)")
@@ -2150,10 +2562,9 @@ def install_pack(
     existing_packs: list[str] = []
     if dst_dir.exists():
         checked_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
-        existing_mf_b = _read_rel_regular_bytes(checked_dst, MODELS_MANIFEST_FILENAME)
-        if existing_mf_b is not None:
+        if _read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME) is not None:
             verify_model_root_manifest(checked_dst)
-            existing_doc = json.loads(existing_mf_b.decode("utf-8"))
+            existing_doc = json.loads(_read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME).decode("utf-8"))
             existing_packs = [x for x in (existing_doc.get("verified_packs") or []) if isinstance(x, str)]
 
     staged_models: list[str] = []
@@ -2161,89 +2572,104 @@ def install_pack(
     staged_files_count = 0
     sums_verified = False
 
-    if src_dir is not None:
-        top_sums = _parse_sha256sums_nofollow(src_dir)
-        copy_ops: list[tuple[str, str]] = []
-        for m in cand_models:
-            located = _locate_model_in_root_nofollow(src_dir, m)
-            if located is None:
-                if m.get("optional") and not include_optional and not model_filter:
-                    skipped_optional.append(m["model_id"])
-                    continue
-                raise ValueError(
-                    f"required model {m['model_id']!r} (rev {m['pinned_revision']}) not found in --source-root {src_dir}"
-                )
-            src_sub, dst_sub, src_rel_files = located
-            local_sums = None
-            if top_sums is None:
-                local_sums = _parse_sha256sums_nofollow(src_dir, f"{src_sub}/{SHA256SUMS_FILENAME}")
+    with tempfile.TemporaryDirectory(prefix="mcpack_stage_") as tmp_stage_s:
+        tmp_stage = Path(tmp_stage_s)
+        os.chmod(tmp_stage, 0o700)
+        stage_dfd = _open_dir_fd_strict_nofollow(tmp_stage, create=False)
+        staged_digests: list[tuple[str, str]] = []
+        try:
+            if src_dir is not None:
+                top_sums = _parse_sha256sums_nofollow(src_dir)
+                for m in cand_models:
+                    located = _locate_model_in_root_nofollow(src_dir, m)
+                    if located is None:
+                        if m.get("optional") and not include_optional and not model_filter:
+                            skipped_optional.append(m["model_id"])
+                            continue
+                        raise ValueError(
+                            f"required model {m['model_id']!r} (rev {m['pinned_revision']}) not found in --source-root {src_dir}"
+                        )
+                    src_sub, dst_sub, src_rel_files = located
+                    local_sums = _parse_sha256sums_nofollow(src_dir, f"{src_sub}/{SHA256SUMS_FILENAME}") if top_sums is None else None
+                    if top_sums is not None:
+                        sums_verified = True
+                        expected_under_sub = {k for k in top_sums if k == src_sub or k.startswith(f"{src_sub}/")}
+                        missing_from_disk = sorted(expected_under_sub - set(src_rel_files))
+                        if missing_from_disk:
+                            raise ValueError(f"missing source files declared in {SHA256SUMS_FILENAME}: {missing_from_disk[:3]}")
+                    elif local_sums is not None:
+                        sums_verified = True
+                        rel_set = {Path(srel).relative_to(src_sub).as_posix() for srel in src_rel_files}
+                        missing_local = sorted(set(local_sums) - rel_set)
+                        if missing_local:
+                            raise ValueError(f"missing source files declared in {src_sub}/{SHA256SUMS_FILENAME}: {missing_local[:3]}")
 
-            if top_sums is not None:
-                sums_verified = True
-                expected_under_sub = {k for k in top_sums if k == src_sub or k.startswith(f"{src_sub}/")}
-                missing_from_disk = sorted(expected_under_sub - set(src_rel_files))
-                if missing_from_disk:
-                    raise ValueError(f"missing source files declared in {SHA256SUMS_FILENAME}: {missing_from_disk[:3]}")
-                for srel in src_rel_files:
-                    if srel not in top_sums:
-                        raise ValueError(f"unlisted source file {srel!r} missing from {src_dir / SHA256SUMS_FILENAME}")
-                    actual_sha = _sha256_rel_nofollow(src_dir, srel)
-                    if actual_sha != top_sums[srel]:
-                        raise ValueError(f"SHA-256 mismatch for source artifact {srel!r} in {src_dir}")
-            elif local_sums is not None:
-                sums_verified = True
-                rel_set = {Path(srel).relative_to(src_sub).as_posix() for srel in src_rel_files}
-                missing_local = sorted(set(local_sums) - rel_set)
-                if missing_local:
-                    raise ValueError(f"missing source files declared in {src_sub}/{SHA256SUMS_FILENAME}: {missing_local[:3]}")
-                for srel in src_rel_files:
-                    inner = Path(srel).relative_to(src_sub).as_posix()
-                    if inner not in local_sums:
-                        raise ValueError(f"unlisted source file {inner!r} missing from {src_sub}/{SHA256SUMS_FILENAME}")
-                    if _sha256_rel_nofollow(src_dir, srel) != local_sums[inner]:
-                        raise ValueError(f"SHA-256 mismatch for source artifact {srel!r} in {src_dir}")
+                    staged_model_rels: list[str] = []
+                    for srel in src_rel_files:
+                        inner_rel = Path(srel).relative_to(src_sub).as_posix()
+                        drel = f"{dst_sub}/{inner_rel}"
+                        exp_sha: str | None = None
+                        if top_sums is not None:
+                            if srel not in top_sums:
+                                raise ValueError(f"unlisted source file {srel!r} missing from {src_dir / SHA256SUMS_FILENAME}")
+                            exp_sha = top_sums[srel]
+                        elif local_sums is not None:
+                            if inner_rel not in local_sums:
+                                raise ValueError(f"unlisted source file {inner_rel!r} missing from {src_sub}/{SHA256SUMS_FILENAME}")
+                            exp_sha = local_sums[inner_rel]
+                        copied_sha = _stage_rel_file_nofollow(src_dir, srel, stage_dfd, drel, expected_sha256=exp_sha)
+                        staged_digests.append((drel, copied_sha))
+                        staged_model_rels.append(drel)
+                    _verify_loadable_model_files(tmp_stage, dst_sub, staged_model_rels, m)
+                    staged_models.append(m["model_id"])
             else:
-                for srel in src_rel_files:
-                    _sha256_rel_nofollow(src_dir, srel)
+                if any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes") for k in ("HF_HUB_OFFLINE", "MEDCARE_OFFLINE")):
+                    raise RuntimeError("cannot run --from-upstream while HF_HUB_OFFLINE or MEDCARE_OFFLINE is enabled; pass --source-root")
+                models_to_dl = [m for m in cand_models if (not m.get("optional")) or include_optional or bool(model_filter)]
+                skipped_optional = [m["model_id"] for m in cand_models if m not in models_to_dl]
+                for m in models_to_dl:
+                    up_ok, _prov, _eff = _model_upstream_download_info(m)
+                    if not up_ok:
+                        raise ValueError(
+                            f"model {m['model_id']!r} ({m['upstream']} @ {m['pinned_revision']}) has no direct upstream weight "
+                            "bundle endpoint; pre-stage verified weights and pass --source-root <dir>"
+                        )
+                hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
+                with tempfile.TemporaryDirectory(prefix="mcpack_dl_") as tmp_dl_s:
+                    tmp_dl = Path(tmp_dl_s)
+                    os.chmod(tmp_dl, 0o700)
+                    for m in models_to_dl:
+                        dst_sub = _preferred_target_subdir(m)
+                        m_dl_dir = tmp_dl / dst_sub
+                        m_dl_dir.mkdir(parents=True, exist_ok=True)
+                        _download_model_from_upstream(m, m_dl_dir, hf_token=hf_tok)
+                        rel_files = _scan_rel_subtree_files_nofollow(tmp_dl, dst_sub)
+                        if not rel_files:
+                            raise RuntimeError(f"upstream download produced zero verifiable files for {m['model_id']}")
+                        staged_model_rels = []
+                        for r_f in rel_files:
+                            copied_sha = _stage_rel_file_nofollow(tmp_dl, r_f, stage_dfd, r_f)
+                            staged_digests.append((r_f, copied_sha))
+                            staged_model_rels.append(r_f)
+                        _verify_loadable_model_files(tmp_stage, dst_sub, staged_model_rels, m)
+                        staged_models.append(m["model_id"])
+                sums_verified = True
+        finally:
+            os.close(stage_dfd)
 
-            for srel in src_rel_files:
-                inner_rel = Path(srel).relative_to(src_sub).as_posix()
-                copy_ops.append((srel, f"{dst_sub}/{inner_rel}"))
-            staged_models.append(m["model_id"])
-
-        _ensure_dir_nofollow(dst_dir, mode=0o755)
-        for srel, drel in copy_ops:
-            _copy_rel_file_nofollow(src_dir, srel, dst_dir, drel)
-            staged_files_count += 1
-    else:
-        if any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes") for k in ("HF_HUB_OFFLINE", "MEDCARE_OFFLINE")):
-            raise RuntimeError("cannot run --from-upstream while HF_HUB_OFFLINE or MEDCARE_OFFLINE is enabled; pass --source-root")
-        hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
-        models_to_dl = [m for m in cand_models if (not m.get("optional")) or include_optional or bool(model_filter)]
-        skipped_optional = [m["model_id"] for m in cand_models if m not in models_to_dl]
-        with tempfile.TemporaryDirectory(prefix="mcpack_dl_") as tmp_dl_s:
-            tmp_dl = Path(tmp_dl_s)
-            os.chmod(tmp_dl, 0o700)
-            dl_ops: list[tuple[str, str]] = []
-            for m in models_to_dl:
-                canon_sub = f"{model_slug(m['model_id'])}/{model_rev_tag(m['pinned_revision'])}"
-                m_stage = tmp_dl / canon_sub
-                m_stage.mkdir(parents=True, exist_ok=True)
-                _download_model_from_upstream(m, m_stage, hf_token=hf_tok)
-                rel_files = _scan_rel_subtree_files_nofollow(tmp_dl, canon_sub)
-                if not rel_files:
-                    raise RuntimeError(f"upstream download produced zero verifiable files for {m['model_id']}")
-                for r_f in rel_files:
-                    dl_ops.append((r_f, r_f))
-                staged_models.append(m["model_id"])
-            _ensure_dir_nofollow(dst_dir, mode=0o755)
-            for srel, drel in dl_ops:
-                _copy_rel_file_nofollow(tmp_dl, srel, dst_dir, drel)
+        dst_root_dfd = _open_dir_fd_strict_nofollow(dst_dir, create=True, mode=0o755)
+        try:
+            for drel, exp_copied_sha in staged_digests:
+                _stage_rel_file_nofollow(tmp_stage, drel, dst_root_dfd, drel, expected_sha256=exp_copied_sha)
                 staged_files_count += 1
-        sums_verified = True
+        finally:
+            os.close(dst_root_dfd)
 
     merged_packs = list(dict.fromkeys([*existing_packs, pk["id"]]))
     mf_payload = write_models_manifest(dst_dir, pack_ids=merged_packs)
+    for drel, exp_copied_sha in staged_digests:
+        if mf_payload["files"].get(drel) != exp_copied_sha:
+            raise ValueError(f"published manifest digest mismatch on {drel!r}")
     verified_target = validate_model_root(dst_dir, pack_id=pk["id"])
     assert verified_target is not None
 
@@ -2253,6 +2679,7 @@ def install_pack(
             pk["id"],
             profile=eff_prof,
             allow_noncommercial=allow_noncommercial,
+            accept_gated_terms=accept_gated_terms,
             model_root=verified_target,
         )
         if enable
@@ -2283,12 +2710,25 @@ def install_pack(
     }
     if eff_prof is not None:
         out["profile"] = eff_prof
-    return out
+    return _sanitize_obj(out)
 
 
 _CPU_SUBPROCESS_ADAPTER_SCRIPT = r"""
-import importlib.util, json, os, sys
+import errno, importlib.util, json, math, os, socket, sys
 from pathlib import Path
+
+_orig_socket = socket.socket
+class _OfflineBlockedSocket(_orig_socket):
+    def connect(self, *a, **kw):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError(errno.ENETUNREACH, "MedCare offline pack adapter forbids network socket connect")
+        return super().connect(*a, **kw)
+    def connect_ex(self, *a, **kw):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            return errno.ENETUNREACH
+        return super().connect_ex(*a, **kw)
+socket.socket = _OfflineBlockedSocket
+socket.create_connection = lambda *a, **kw: (_ for _ in ()).throw(OSError(errno.ENETUNREACH, "offline adapter network disabled"))
 
 req = json.loads(sys.stdin.read())
 mods = req.get("runtime_modules") or []
@@ -2303,7 +2743,9 @@ if missing:
     sys.exit(3)
 
 action = req["action"]
-model_target = req.get("model_dir") or req["model_id"]
+model_target = req.get("model_dir")
+if not model_target or not os.path.isdir(model_target):
+    raise ValueError("verified local model_dir required for offline CPU subprocess adapter")
 in_path = req["input_path"]
 
 if action == "asr_faster_whisper":
@@ -2335,17 +2777,32 @@ elif action == "embed_transformers_cls":
     mdl = transformers.AutoModel.from_pretrained(model_target, local_files_only=True)
     enc = tok(texts, padding=True, truncation=True, return_tensors="pt")
     out = mdl(**enc)
-    last_h = getattr(out, "last_hidden_state", out[0])
+    last_h = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
     cls_vec = last_h[:, 0, :]
-    dim = int(cls_vec.shape[-1])
-    res = {"texts_encoded": len(texts), "embedding_dim": dim}
+    raw_rows = cls_vec.detach().cpu().tolist() if hasattr(cls_vec, "detach") else (cls_vec.tolist() if hasattr(cls_vec, "tolist") else [list(r) for r in cls_vec])
+    norm_vecs = []
+    for row in raw_rows:
+        f_row = [float(v) for v in row]
+        nrm = math.sqrt(sum(v * v for v in f_row)) or 1.0
+        norm_vecs.append([round(v / nrm, 6) for v in f_row])
+    dim = len(norm_vecs[0]) if norm_vecs else 0
+    sim_mat = [
+        [round(sum(a * b for a, b in zip(v_i, v_j)), 6) for v_j in norm_vecs]
+        for v_i in norm_vecs
+    ]
+    res = {
+        "texts_encoded": len(texts),
+        "embedding_dim": dim,
+        "embeddings": norm_vecs,
+        "cosine_similarity": sim_mat,
+    }
 else:
     raise ValueError(f"unsupported CPU adapter action: {action!r}")
 
 sys.stdout.write(json.dumps({
     "ok": True,
     "worker_pid": os.getpid(),
-    "offline_enforced": os.environ.get("HF_HUB_OFFLINE") == "1",
+    "offline_enforced": True,
     "action": action,
     "result": res,
 }))
@@ -2414,6 +2871,52 @@ def _resolve_input_spec_no_symlinks(raw_input: str, profile_dir: Path) -> tuple[
     return str(cand), cand
 
 
+def _is_nifti_filename(p: Path) -> bool:
+    low = p.name.lower()
+    return low.endswith(".nii.gz") or low.endswith(".nii")
+
+
+def _validate_input_for_kind(
+    input_kind: str,
+    in_spec: str | None,
+    in_file: Path | None,
+    profile_dir: Path,
+) -> None:
+    if input_kind == "workspace_records":
+        return
+    if in_spec is None:
+        raise ValueError(f"--input is required for input_kind={input_kind!r}")
+    is_tok_ser = in_file is None and bool(_TOKEN_SERIES_RE.match(in_spec))
+    if input_kind == "audio_file":
+        if in_file is None or in_file.suffix.lower() not in AUDIO_EXTS:
+            raise ValueError(f"audio action requires an audio file ({sorted(AUDIO_EXTS)}), got {in_spec!r}")
+    elif input_kind == "text_or_json":
+        if in_file is None or in_file.suffix.lower() not in TEXT_INPUT_EXTS:
+            raise ValueError(f"text/RAG action requires a text or JSON file ({sorted(TEXT_INPUT_EXTS)}), got {in_spec!r}")
+    elif input_kind == "inbox_image":
+        inbox_root = profiles.assert_no_symlinks_in_relpath(profile_dir, "inbox")
+        if in_file is None or not in_file.is_relative_to(inbox_root) or in_file.suffix.lower() not in IMAGE_FILE_EXTS:
+            raise ValueError(
+                f"inbox OCR/VLM action strictly requires an image ({sorted(IMAGE_FILE_EXTS)}) inside {inbox_root}, got {in_spec!r}"
+            )
+    elif input_kind == "image_file":
+        if in_file is None or in_file.suffix.lower() not in IMAGE_FILE_EXTS:
+            raise ValueError(f"image action requires a raster image file ({sorted(IMAGE_FILE_EXTS)}), got {in_spec!r}")
+    elif input_kind == "dicom_frame_or_image":
+        if not is_tok_ser and (in_file is None or in_file.suffix.lower() not in IMAGE_FILE_EXTS):
+            raise ValueError(f"2D radiograph action requires <token>:<series> or an image file ({sorted(IMAGE_FILE_EXTS)}), got {in_spec!r}")
+    elif input_kind in ("dicom_series_or_nifti", "nifti_volume", "dicom_or_nifti"):
+        if not is_tok_ser and (in_file is None or not _is_nifti_filename(in_file)):
+            raise ValueError(f"3D imaging action requires <token>:<series> or a .nii/.nii.gz volume, got {in_spec!r}")
+    elif input_kind == "image_or_nifti":
+        if not is_tok_ser and (in_file is None or (in_file.suffix.lower() not in IMAGE_FILE_EXTS and not _is_nifti_filename(in_file))):
+            raise ValueError(f"action requires <token>:<series>, image, or .nii/.nii.gz input, got {in_spec!r}")
+    elif input_kind == "image_or_text":
+        allowed = IMAGE_FILE_EXTS | TEXT_INPUT_EXTS
+        if in_file is None or in_file.suffix.lower() not in allowed:
+            raise ValueError(f"multimodal action requires an image or text/JSON file, got {in_spec!r}")
+
+
 def _resolve_adapter_python() -> str:
     raw_py = os.environ.get("MEDCARE_PACK_PYTHON", "").strip()
     if not raw_py:
@@ -2427,11 +2930,15 @@ def _resolve_adapter_python() -> str:
 
 
 def _clean_subprocess_env(*, allow_nc: bool, verified_mroot: str | None) -> dict[str, str]:
+    """Build scrubbed child environment; NEVER synthesize MEDCARE_ALLOW_NONCOMMERCIAL=1 when host env lacks it."""
     sub_env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV_KEYS}
     sub_env["HF_HUB_OFFLINE"] = "1"
     sub_env["TRANSFORMERS_OFFLINE"] = "1"
     sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    sub_env["MEDCARE_ALLOW_NONCOMMERCIAL"] = "1" if allow_nc else "0"
+    if allow_nc and is_noncommercial_env_enabled():
+        sub_env["MEDCARE_ALLOW_NONCOMMERCIAL"] = "1"
+    else:
+        sub_env["MEDCARE_ALLOW_NONCOMMERCIAL"] = "0"
     if verified_mroot:
         sub_env["MEDCARE_MODEL_ROOT"] = verified_mroot
     return sub_env
@@ -2450,6 +2957,7 @@ def run_pack(
     task: str | None = None,
     dry_run: bool = False,
     allow_noncommercial: bool = False,
+    accept_gated_terms: bool = False,
 ) -> dict:
     pk = inspect_pack(pack_id)
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
@@ -2484,13 +2992,14 @@ def run_pack(
             "case_dir": str(repo_dir),
             "pack_enabled": pk["id"] in st["enabled_packs"],
             "contains_noncommercial": pk["contains_noncommercial"],
+            "contains_gated_terms": pk["contains_gated_terms"],
             "python_packages": pk["python_packages"],
             "actions_count": len(act_items),
             "actions": act_items,
         }
         if eff_prof is not None:
             out_ls["profile"] = eff_prof
-        return out_ls
+        return _sanitize_obj(out_ls)
 
     if pk["id"] not in st["enabled_packs"]:
         raise PermissionError(
@@ -2510,6 +3019,14 @@ def run_pack(
                 f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --allow-noncommercial on `medcare pack run`"
             )
 
+    needs_gt = pk["contains_gated_terms"] or sel_model["license_classification"] == "gated_terms_required"
+    if needs_gt:
+        require_state_gated_terms_opt_in(state_dir, pk["id"], expected_profile=eff_prof, strict_profile=True)
+        if not accept_gated_terms:
+            raise PermissionError(
+                f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --accept-gated-terms on `medcare pack run`"
+            )
+
     raw_mroot = (
         str(model_root).strip()
         if (model_root is not None and str(model_root).strip() != "")
@@ -2520,13 +3037,21 @@ def run_pack(
     if verified_mroot and sel_model["pinned_revision"] != "builtin" and sel_model["model_id"] != "RapidAI/RapidOCR":
         loc = _locate_model_in_root_nofollow(Path(verified_mroot), sel_model)
         if loc is not None:
+            _verify_loadable_model_files(Path(verified_mroot), loc[0], loc[2], sel_model)
             resolved_model_dir = str(Path(verified_mroot) / loc[0])
 
     disp = sel_model["dispatch"]
+    input_kind = disp.get("input_kind", "file")
     eff_task = str(task or "").strip() or disp.get("default_task")
     in_spec, in_file = _resolve_input_spec_no_symlinks(input_path or "", pdir) if (input_path and str(input_path).strip()) else (None, None)
+    if in_spec is not None:
+        _validate_input_for_kind(input_kind, in_spec, in_file, pdir)
     out_file = _validate_prospective_path_no_symlinks(output_path, allow_inside_engine=False) if (output_path and str(output_path).strip()) else None
 
+    verified_rev: str | None = (
+        "builtin" if sel_model["pinned_revision"] == "builtin"
+        else (sel_model["pinned_revision"] if resolved_model_dir is not None else None)
+    )
     base_receipt = {
         "schema": RUN_RECEIPT_SCHEMA,
         "pack_id": pk["id"],
@@ -2534,11 +3059,14 @@ def run_pack(
         "case_dir": str(repo_dir),
         "resolved_profile_dir": str(pdir),
         "model_id": sel_model["model_id"],
+        "catalog_pinned_revision": sel_model["pinned_revision"],
         "pinned_revision": sel_model["pinned_revision"],
+        "verified_revision": verified_rev,
         "spdx_license": sel_model["spdx_license"],
         "license_classification": sel_model["license_classification"],
         "dispatch_mode": disp["mode"],
         "action": disp["action"],
+        "input_kind": input_kind,
         "task": eff_task,
         "verified_model_root": verified_mroot,
         "resolved_model_dir": resolved_model_dir,
@@ -2547,24 +3075,31 @@ def run_pack(
         "python_packages": pk["python_packages"],
         "license_gate": {
             "noncommercial_required": needs_nc,
-            "workspace_opt_in": needs_nc,
+            "workspace_noncommercial_opt_in": needs_nc,
             "cli_allow_noncommercial": bool(allow_noncommercial),
+            "gated_terms_required": needs_gt,
+            "workspace_gated_terms_opt_in": needs_gt,
+            "cli_accept_gated_terms": bool(accept_gated_terms),
             "worker_env_required": "MEDCARE_ALLOW_NONCOMMERCIAL=1" if needs_nc else None,
-            "worker_noncommercial_env_set": is_noncommercial_env_enabled(),
+            "local_host_noncommercial_env_set": is_noncommercial_env_enabled(),
         },
     }
     if eff_prof is not None:
         base_receipt["profile"] = eff_prof
 
     if dry_run:
-        return dict(base_receipt, status="DRY_RUN", exit_code=PACK_EXIT_OK)
+        return _sanitize_obj(dict(
+            base_receipt,
+            status="DRY_RUN",
+            exit_code=PACK_EXIT_OK,
+            remote_readiness="unchecked_in_dry_run",
+        ))
 
-    if disp["mode"] != "builtin_core" and in_spec is None:
-        raise ValueError(f"--input is required to execute {sel_model['model_id']!r} ({disp['action']})")
+    _validate_input_for_kind(input_kind, in_spec, in_file, pdir)
 
     if disp["mode"] == "builtin_core":
         if needs_nc and not is_noncommercial_env_enabled():
-            raise PermissionError("non-commercial run blocked: set MEDCARE_ALLOW_NONCOMMERCIAL=1")
+            raise PermissionError("non-commercial run blocked on local host: set MEDCARE_ALLOW_NONCOMMERCIAL=1")
         from . import clinical
         doc_paths = sync.docs_on_disk(pdir)
         files = {dp: profiles.assert_no_symlinks_in_relpath(pdir, dp).read_text(encoding="utf-8") for dp in doc_paths}
@@ -2574,18 +3109,19 @@ def run_pack(
             status="SUCCEEDED",
             exit_code=PACK_EXIT_OK,
             isolated_subprocess=False,
+            model_source="builtin_engine",
             result={"labs_total_rows": ov.get("labs_summary", {}).get("total_rows", 0), "documents_loaded": len(files)},
         )
     elif disp["mode"] == "builtin_cpu_ocr":
         assert in_file is not None
         if importlib.util.find_spec("rapidocr_onnxruntime") is None:
-            return dict(
+            return _sanitize_obj(dict(
                 base_receipt,
                 status="RUNTIME_UNAVAILABLE",
                 exit_code=PACK_EXIT_RUNTIME_UNAVAILABLE,
                 missing_runtime=["rapidocr_onnxruntime"],
                 diagnostic="Optional CPU OCR runtime `rapidocr-onnxruntime` is not installed; install via `pip install rapidocr-onnxruntime==1.4.4`.",
-            )
+            ))
         from . import intake_local
         txt = intake_local._ocr_image_bytes(in_file.read_bytes(), in_file.suffix.lower())
         cands = intake_local.extract_candidate_lab_rows(txt)
@@ -2594,15 +3130,18 @@ def run_pack(
             status="SUCCEEDED",
             exit_code=PACK_EXIT_OK,
             isolated_subprocess=False,
+            model_source="upstream_package_loader",
+            verified_revision=None,
             result={"extracted_chars": len(txt), "candidate_lab_rows_count": len(cands), "candidate_lab_rows": cands},
         )
     elif disp["mode"] == "subprocess_cpu":
         if needs_nc and not is_noncommercial_env_enabled():
-            raise PermissionError("non-commercial run blocked: set MEDCARE_ALLOW_NONCOMMERCIAL=1")
+            raise PermissionError("non-commercial run blocked on local host: set MEDCARE_ALLOW_NONCOMMERCIAL=1")
         assert in_file is not None
-        if verified_mroot and resolved_model_dir is None:
+        if resolved_model_dir is None:
             raise ValueError(
-                f"model {sel_model['model_id']!r} subtree not found under verified --model-root {verified_mroot}"
+                f"offline CPU execution of {sel_model['model_id']!r} requires a verified local model directory "
+                "(pass --model-root <verified_dir> or install with `medcare pack install ... --enable`)"
             )
         adapter_py = _resolve_adapter_python()
         req_obj = {
@@ -2615,18 +3154,26 @@ def run_pack(
             "model_dir": resolved_model_dir,
             "input_path": str(in_file),
         }
-        proc = subprocess.run(
-            [adapter_py, "-B", "-c", _CPU_SUBPROCESS_ADAPTER_SCRIPT],
-            input=json.dumps(req_obj).encode("utf-8"),
-            env=_clean_subprocess_env(allow_nc=(needs_nc and allow_noncommercial), verified_mroot=verified_mroot),
-            capture_output=True,
-            timeout=300,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [adapter_py, "-B", "-c", _CPU_SUBPROCESS_ADAPTER_SCRIPT],
+                input=json.dumps(req_obj).encode("utf-8"),
+                env=_clean_subprocess_env(allow_nc=(needs_nc and allow_noncommercial), verified_mroot=verified_mroot),
+                capture_output=True,
+                timeout=300,
+                check=False,
+            )
+        except Exception as exc:
+            return _sanitize_obj(dict(
+                base_receipt,
+                status="ADAPTER_FAILED",
+                exit_code=PACK_EXIT_ADAPTER_FAILED,
+                diagnostic=_sanitize_and_truncate(f"Failed to execute isolated CPU subprocess adapter: {exc}"),
+            ))
         if proc.returncode == PACK_EXIT_RUNTIME_UNAVAILABLE:
             err_doc = json.loads(proc.stdout.decode("utf-8")) if proc.stdout else {}
             miss = err_doc.get("missing_modules") or disp.get("runtime_modules") or []
-            return dict(
+            return _sanitize_obj(dict(
                 base_receipt,
                 status="RUNTIME_UNAVAILABLE",
                 exit_code=PACK_EXIT_RUNTIME_UNAVAILABLE,
@@ -2636,21 +3183,23 @@ def run_pack(
                     f"Optional CPU pack runtime {miss} is not installed in {adapter_py}. "
                     f"Install packages {pk['python_packages']} in an isolated venv and set MEDCARE_PACK_PYTHON."
                 ),
-            )
+            ))
         if proc.returncode != 0:
-            stderr_tail = _scrub_secrets((proc.stderr or proc.stdout).decode("utf-8", errors="replace")[-400:])
-            return dict(
+            raw_err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")
+            stderr_tail = _sanitize_and_truncate(raw_err, limit=400, tail=True)
+            return _sanitize_obj(dict(
                 base_receipt,
                 status="ADAPTER_FAILED",
                 exit_code=PACK_EXIT_ADAPTER_FAILED,
                 diagnostic=f"Isolated CPU subprocess adapter exited {proc.returncode}: {stderr_tail}",
-            )
+            ))
         child = json.loads(proc.stdout.decode("utf-8"))
         receipt = dict(
             base_receipt,
             status="SUCCEEDED",
             exit_code=PACK_EXIT_OK,
             isolated_subprocess=True,
+            model_source="verified_local_model_root",
             adapter_pid=child.get("worker_pid"),
             offline_enforced=bool(child.get("offline_enforced")),
             result=child.get("result") or {},
@@ -2659,13 +3208,13 @@ def run_pack(
         from . import plugin_loader
         avail = plugin_loader.discover_plugins()
         if "gpu" not in avail:
-            return dict(
+            return _sanitize_obj(dict(
                 base_receipt,
                 status="GPU_WORKER_UNAVAILABLE",
                 exit_code=PACK_EXIT_RUNTIME_UNAVAILABLE,
                 missing_runtime=["plugins/gpu"],
                 diagnostic="Optional GPU plugin directory (`plugins/gpu`) not found.",
-            )
+            ))
         gpu_pdir = str(Path(avail["gpu"]["path"]).resolve())
         if gpu_pdir not in sys.path:
             sys.path.insert(0, gpu_pdir)
@@ -2680,6 +3229,7 @@ def run_pack(
             task=eff_task,
             input_spec=in_spec,
             input_file=in_file,
+            output_file=out_file,
             verified_model_root=verified_mroot,
             resolved_model_dir=resolved_model_dir,
             needs_noncommercial=needs_nc,
@@ -2688,15 +3238,22 @@ def run_pack(
             sub_env=_clean_subprocess_env(allow_nc=(needs_nc and allow_noncommercial), verified_mroot=verified_mroot),
         )
         if int(gpu_res.get("exit_code", 0)) != PACK_EXIT_OK:
-            return dict(base_receipt, **gpu_res)
+            return _sanitize_obj(dict(base_receipt, **gpu_res))
         receipt = dict(base_receipt, **gpu_res)
 
-    if out_file is not None and receipt.get("exit_code") == PACK_EXIT_OK:
-        _atomic_write_file_nofollow(out_file, (json.dumps(receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
-    return receipt
+    clean_receipt = _sanitize_obj(receipt)
+    if out_file is not None and clean_receipt.get("exit_code") == PACK_EXIT_OK:
+        if not clean_receipt.get("output_written_binary"):
+            _atomic_write_file_nofollow(
+                out_file,
+                (json.dumps(clean_receipt, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+    return clean_receipt
 
 
 def format_pack_manifest(res: dict) -> str:
+    res = _sanitize_obj(res)
     return (
         f"Verified model root manifest written: {res['manifest_file']}\n"
         f"  Verified packs: {', '.join(res['verified_packs'])}\n"
@@ -2705,6 +3262,7 @@ def format_pack_manifest(res: dict) -> str:
 
 
 def format_pack_install(res: dict) -> str:
+    res = _sanitize_obj(res)
     if res["status"] == "DRY_RUN":
         lc = res["license_checks"]
         lines = [
@@ -2718,7 +3276,8 @@ def format_pack_install(res: dict) -> str:
         ]
         for m in res["models"]:
             opt = " [optional]" if m["optional"] else ""
-            lines.append(f"    - {m['model_id']}{opt} @ {m['pinned_revision']} ({m['spdx_license']}) -> {m['target_path']}")
+            up_tag = "" if m["upstream_download_supported"] else " [requires --source-root]"
+            lines.append(f"    - {m['model_id']}{opt}{up_tag} @ {m['pinned_revision']} ({m['spdx_license']}) -> {m['target_path']}")
         return "\n".join(lines)
     lines = [
         f"MedCare Pack Installed: {res['pack_id']} ({res['source_mode']})",
@@ -2733,6 +3292,7 @@ def format_pack_install(res: dict) -> str:
 
 
 def format_pack_run(res: dict) -> str:
+    res = _sanitize_obj(res)
     if res.get("schema") == ACTIONS_SCHEMA:
         lines = [
             f"MedCare Pack Actions: {res['pack_id']} (enabled={res['pack_enabled']}, count={res['actions_count']}):"
@@ -2749,6 +3309,10 @@ def format_pack_run(res: dict) -> str:
     ]
     if res.get("verified_model_root"):
         lines.append(f"  Verified model root: {res['verified_model_root']}")
+    if res.get("remote_readiness"):
+        lines.append(f"  Remote readiness: {res['remote_readiness']}")
+    if res.get("artifact_path"):
+        lines.append(f"  Segmentation artifact: {res['artifact_path']} (sha256={res.get('artifact_sha256', '')[:16]}...)")
     if res.get("diagnostic"):
         lines.append(f"  Diagnostic: {res['diagnostic']}")
     if res.get("output") and res["exit_code"] == PACK_EXIT_OK and res["status"] == "SUCCEEDED":

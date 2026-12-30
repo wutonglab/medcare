@@ -407,12 +407,14 @@ def main(argv=None):
     pk_rc.add_argument("--hardware", choices=["auto", "cpu", "gpu-16g", "gpu-24g", "uma-128g"], default="auto", help="Target hardware tier")
     pk_rc.add_argument("--specialty", default="", help="Optional explicit clinical specialty hint (hepatobiliary|spine|dental|voice|research|general)")
     pk_rc.add_argument("--allow-noncommercial", action="store_true", help="Mark non-commercial research packs ready for research activation")
+    pk_rc.add_argument("--accept-gated-terms", action="store_true", help="Mark gated-terms packs ready after accepting upstream terms")
     pk_rc.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pk_en = pck_sub.add_parser("enable", help="Enable a model pack for a patient workspace (<case_dir>/state/packs.json)")
     pk_en.add_argument("case_dir")
     pk_en.add_argument("pack_id")
     pk_en.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     pk_en.add_argument("--allow-noncommercial", action="store_true", help="Explicitly acknowledge non-commercial research model terms")
+    pk_en.add_argument("--accept-gated-terms", action="store_true", help="Explicitly confirm upstream gated-terms acceptance (e.g. HAI-DEF)")
     pk_en.add_argument("--model-root", default="", help="Optional shared read-only model root directory (e.g. /mnt/models/medcare)")
     pk_en.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pk_di = pck_sub.add_parser("disable", help="Disable an optional model pack for a patient workspace")
@@ -450,6 +452,7 @@ def main(argv=None):
     pk_rn.add_argument("--task", default="", help="Optional model task override (e.g. liver_segments, vertebrae_body, teeth)")
     pk_rn.add_argument("--dry-run", action="store_true", help="Validate gates and emit deterministic execution plan without running inference")
     pk_rn.add_argument("--allow-noncommercial", action="store_true", help="Explicitly confirm non-commercial research eligibility for this run")
+    pk_rn.add_argument("--accept-gated-terms", action="store_true", help="Explicitly confirm upstream gated-terms acceptance for this run")
     pk_rn.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     s_prof = sub.add_parser("profile", help="Manage backward-compatible multi-profile manifest (profiles.json)")
@@ -700,6 +703,7 @@ def main(argv=None):
                 hardware=args.hardware,
                 specialty=args.specialty or None,
                 allow_noncommercial=args.allow_noncommercial,
+                accept_gated_terms=args.accept_gated_terms,
             )
             fmt_fn = packs.format_recommendations
         elif args.pack_action == "enable":
@@ -708,6 +712,7 @@ def main(argv=None):
                 args.pack_id,
                 profile=args.profile,
                 allow_noncommercial=args.allow_noncommercial,
+                accept_gated_terms=args.accept_gated_terms,
                 model_root=args.model_root or None,
             )
             fmt_fn = packs.format_pack_mutation
@@ -746,8 +751,10 @@ def main(argv=None):
                 task=args.task or None,
                 dry_run=args.dry_run,
                 allow_noncommercial=args.allow_noncommercial,
+                accept_gated_terms=args.accept_gated_terms,
             )
             fmt_fn = packs.format_pack_run
+        data = packs._sanitize_obj(data)
         exit_rc = int(data.get("exit_code", 0)) if args.pack_action == "run" else 0
         if args.json:
             if exit_rc != 0:

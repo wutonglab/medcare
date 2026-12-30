@@ -315,6 +315,7 @@
           "optional": false,
           "min_hardware_tier": "gpu-16g",
           "role": "3D 117-class CT, 50-class MR, Couinaud liver segments FLR%, and hepatic vessels (v2.18.0)",
+          "native_target_subdir": "totalsegmentator/nnunet/results",
           "archive_aliases": [
             "totalsegmentator/nnunet/results",
             ".totalsegmentator/nnunet/results",
@@ -341,6 +342,7 @@
           "optional": false,
           "min_hardware_tier": "gpu-16g",
           "role": "3D CT pancreatic parenchyma and tumor DiNTS segmentation",
+          "native_target_subdir": "monai_bundles/pancreas_ct_dints_segmentation",
           "archive_aliases": [
             "monai_bundles/pancreas_ct_dints_segmentation"
           ],
@@ -364,6 +366,7 @@
           "optional": false,
           "min_hardware_tier": "gpu-16g",
           "role": "Diagnostic T1w contrast-enhanced MRI pancreatic tumor ResEncUNet-L (PANTHER Task 1 release)",
+          "native_target_subdir": "panther_mr",
           "archive_aliases": [
             "panther_mr"
           ],
@@ -387,6 +390,7 @@
           "optional": true,
           "min_hardware_tier": "gpu-16g",
           "role": "6-class CT PDAC lesion, pancreatic/common bile ducts, and peripancreatic arteries/veins (non-commercial)",
+          "native_target_subdir": "panorama",
           "archive_aliases": [
             "panorama"
           ],
@@ -450,6 +454,7 @@
           "optional": true,
           "min_hardware_tier": "gpu-16g",
           "role": "Optional offline dual-channel consensus lab slip VLM reader (research license; RapidOCR channel is Apache-2.0)",
+          "native_target_subdir": "qwen25vl",
           "archive_aliases": [
             "qwen25vl"
           ],
@@ -524,6 +529,7 @@
           "optional": false,
           "min_hardware_tier": "gpu-16g",
           "role": "Open Apache-2.0 vertebral body & MRI vertebrae segmentation task (v2.18.0)",
+          "native_target_subdir": "totalsegmentator/nnunet/results",
           "archive_aliases": [
             "wasserth--totalsegmentator.open-teeth-craniofacial-vertebrae/v2.5.0-weights",
             "totalsegmentator/nnunet/results",
@@ -626,6 +632,7 @@
           "optional": false,
           "min_hardware_tier": "gpu-16g",
           "role": "Open Apache-2.0 77-class FDI teeth, pulp/crown/restorations, and craniofacial structures segmentation (v2.18.0)",
+          "native_target_subdir": "totalsegmentator/nnunet/results",
           "archive_aliases": [
             "wasserth--totalsegmentator.open-teeth-craniofacial-vertebrae/v2.5.0-weights",
             "totalsegmentator/nnunet/results",
@@ -706,6 +713,7 @@
         {
           "model_id": "bowang-lab/MedSAM",
           "upstream": "https://github.com/bowang-lab/MedSAM",
+          "weights_upstream": "https://zenodo.org/records/10689643",
           "pinned_revision": "doi:10.5281/zenodo.10689643",
           "spdx_license": "Apache-2.0 AND CC-BY-4.0",
           "license_classification": "attribution_required",

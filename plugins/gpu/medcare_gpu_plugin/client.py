@@ -509,9 +509,39 @@ def vlm_dual_intake(relpath: str, plugin_cfg: dict | None = None) -> dict:
     )
 
 
+_IMPLEMENTED_GPU_SUBPROCESS_ACTIONS = frozenset({"cli_totalspineseg", "cli_nnunet_predict"})
+
+_OFFLINE_SITECUSTOMIZE = r"""
+import errno, socket
+_orig_sock = socket.socket
+class _BlockedInetSocket(_orig_sock):
+    def connect(self, *a, **kw):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError(errno.ENETUNREACH, "MedCare offline GPU subprocess forbids outbound network access")
+        return super().connect(*a, **kw)
+    def connect_ex(self, *a, **kw):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            return errno.ENETUNREACH
+        return super().connect_ex(*a, **kw)
+socket.socket = _BlockedInetSocket
+socket.create_connection = lambda *a, **kw: (_ for _ in ()).throw(OSError(errno.ENETUNREACH, "offline network disabled"))
+"""
+
 _GPU_SUBPROCESS_ADAPTER_SCRIPT = r"""
-import importlib.util, json, os, shutil, subprocess, sys, tempfile
+import base64, errno, importlib.util, io, json, os, shutil, socket, subprocess, sys, tarfile, tempfile
 from pathlib import Path
+
+_orig_sock = socket.socket
+class _BlockedInetSocket(_orig_sock):
+    def connect(self, *a, **kw):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            raise OSError(errno.ENETUNREACH, "MedCare offline GPU subprocess forbids outbound network access")
+        return super().connect(*a, **kw)
+    def connect_ex(self, *a, **kw):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            return errno.ENETUNREACH
+        return super().connect_ex(*a, **kw)
+socket.socket = _BlockedInetSocket
 
 req = json.loads(sys.stdin.read())
 cli_bin = req.get("cli_binary") or ""
@@ -545,43 +575,204 @@ if not torch.cuda.is_available():
 
 action = req["action"]
 in_path = req["input_path"]
-model_dir = req.get("model_dir") or ""
-shm = "/dev/shm" if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
+model_dir = Path(req.get("model_dir") or "")
+if not model_dir.is_dir():
+    raise ValueError("verified local model_dir is required for offline GPU CLI subprocess")
 
+shm = "/dev/shm" if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
 with tempfile.TemporaryDirectory(dir=shm, prefix="mcgpu_ext_") as tmp_s:
     tmp = Path(tmp_s)
     os.chmod(tmp, 0o700)
+    guard_dir = tmp / "netguard"
+    guard_dir.mkdir(mode=0o700)
+    (guard_dir / "sitecustomize.py").write_text(req["offline_sitecustomize"], encoding="utf-8")
     out_dir = tmp / "out"
     out_dir.mkdir(mode=0o700)
+
+    child_env = dict(os.environ)
+    old_pp = child_env.get("PYTHONPATH", "")
+    child_env["PYTHONPATH"] = f"{guard_dir}:{old_pp}" if old_pp else str(guard_dir)
+    child_env["HF_HUB_OFFLINE"] = "1"
+    child_env["TRANSFORMERS_OFFLINE"] = "1"
+    child_env["nnUNet_raw"] = str(tmp / "nn_raw")
+    child_env["nnUNet_preprocessed"] = str(tmp / "nn_prep")
+    (tmp / "nn_raw").mkdir(mode=0o700)
+    (tmp / "nn_prep").mkdir(mode=0o700)
+
     if action == "cli_totalspineseg":
-        proc = subprocess.run([shutil.which(cli_bin), in_path, str(out_dir)], capture_output=True, text=True, timeout=600, check=False)
+        child_env["TOTALSPINESEG_DATA"] = str(model_dir)
+        res_cand = model_dir / "nnUNet/results" if (model_dir / "nnUNet/results").is_dir() else model_dir
+        child_env["nnUNet_results"] = str(res_cand)
+        proc = subprocess.run(
+            [shutil.which(cli_bin), in_path, str(out_dir), "--data-dir", str(model_dir)],
+            env=child_env, capture_output=True, text=True, timeout=600, check=False,
+        )
         if proc.returncode != 0:
-            raise RuntimeError(f"totalspineseg exited {proc.returncode}: {proc.stderr[-300:]}")
-        masks = sorted(p.name for p in out_dir.rglob("*.nii.gz"))
-        result = {"masks_generated": masks, "masks_count": len(masks)}
+            raise RuntimeError(f"totalspineseg exited {proc.returncode}: {(proc.stderr or proc.stdout)}")
+        mask_paths = sorted(p for p in out_dir.rglob("*.nii.gz") if p.is_file() and p.stat().st_size > 0)
     elif action == "cli_nnunet_predict":
+        did = int(req.get("dataset_id") or 111)
+        res_root = model_dir.parent if model_dir.name.startswith(f"Dataset{did:03d}_") else model_dir
+        child_env["nnUNet_results"] = str(res_root)
         in_dir = tmp / "in"
         in_dir.mkdir(mode=0o700)
         shutil.copy2(in_path, in_dir / "case_0000.nii.gz")
-        did = str(req.get("dataset_id") or 111)
         proc = subprocess.run(
-            [shutil.which(cli_bin), "-i", str(in_dir), "-o", str(out_dir), "-d", did, "-c", "3d_fullres", "-f", "0"],
-            capture_output=True, text=True, timeout=600, check=False,
+            [shutil.which(cli_bin), "-i", str(in_dir), "-o", str(out_dir), "-d", str(did), "-c", "3d_fullres", "-f", "0"],
+            env=child_env, capture_output=True, text=True, timeout=600, check=False,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"nnUNetv2_predict exited {proc.returncode}: {proc.stderr[-300:]}")
-        masks = sorted(p.name for p in out_dir.glob("*.nii.gz"))
-        result = {"dataset_id": int(did), "masks_generated": masks, "masks_count": len(masks)}
+            raise RuntimeError(f"nnUNetv2_predict exited {proc.returncode}: {(proc.stderr or proc.stdout)}")
+        mask_paths = sorted(p for p in out_dir.glob("*.nii.gz") if p.is_file() and p.stat().st_size > 0)
     else:
-        result = {"adapter_action": action, "device": torch.cuda.get_device_name(0), "model_dir": model_dir, "input_verified": Path(in_path).name}
+        raise ValueError(f"unsupported GPU CLI action: {action!r}")
+
+    if not mask_paths:
+        raise RuntimeError(f"{action} produced zero non-empty .nii.gz segmentation masks")
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        for mp in mask_paths:
+            tf.add(str(mp), arcname=mp.name)
+    tar_b64 = base64.b64encode(tar_buf.getvalue()).decode("ascii")
+    result = {"masks_generated": [p.name for p in mask_paths], "masks_count": len(mask_paths)}
 
 sys.stdout.write(json.dumps({
     "ok": True,
     "worker_pid": os.getpid(),
-    "offline_enforced": os.environ.get("HF_HUB_OFFLINE") == "1",
+    "offline_enforced": True,
+    "tar_gz_b64": tar_b64,
     "result": result,
 }))
 """
+
+
+def _verify_gpu_cli_local_weights(action: str, resolved_model_dir: str | None, dataset_id: int | None) -> tuple[bool, str | None]:
+    if not resolved_model_dir:
+        return False, "requires verified local --model-root containing unpacked checkpoints"
+    mdir = Path(resolved_model_dir)
+    if not mdir.is_dir():
+        return False, f"verified model directory does not exist: {mdir}"
+    if action == "cli_totalspineseg":
+        ckpts = [p for p in mdir.rglob("checkpoint_*.pth")] + [p for p in mdir.rglob("checkpoint_*.safetensors")]
+        ds_names = {p.name for p in mdir.rglob("Dataset*") if p.is_dir()}
+        has_s1 = any(n.startswith("Dataset101_") for n in ds_names)
+        has_s2 = any(n.startswith("Dataset102_") for n in ds_names)
+        if not (has_s1 and has_s2 and ckpts):
+            return False, (
+                f"TotalSpineSeg requires unpacked Dataset101_* and Dataset102_* checkpoints under {mdir} "
+                "(offline mode blocks runtime weight downloads)"
+            )
+        return True, None
+    if action == "cli_nnunet_predict":
+        did = int(dataset_id or 111)
+        pref = f"Dataset{did:03d}_"
+        ds_dirs = [mdir] if mdir.name.startswith(pref) else [p for p in mdir.rglob(f"{pref}*") if p.is_dir()]
+        for dd in ds_dirs:
+            ckpts = list(dd.rglob("checkpoint_*.pth")) + list(dd.rglob("checkpoint_*.safetensors"))
+            if ckpts and list(dd.rglob("dataset.json")) and list(dd.rglob("plans.json")):
+                return True, None
+        return False, f"nnU-Net {pref}* unpacked plans.json, dataset.json, and fold checkpoint not found under {mdir}"
+    return False, f"unsupported CLI weight check for {action!r}"
+
+
+def _sanitize_nifti_file_to_anon_bytes(nifti_file: Path) -> bytes:
+    """Parse a 3D .nii/.nii.gz file via SimpleITK and re-serialize clean voxel + geometry-only NIfTI bytes (zero header extensions)."""
+    low = nifti_file.name.lower()
+    if not (low.endswith(".nii.gz") or low.endswith(".nii")):
+        raise ValueError(f"3D GPU action requires a .nii or .nii.gz volume, got {nifti_file.name!r}")
+    try:
+        src_img = sitk.ReadImage(str(nifti_file))
+    except Exception as exc:
+        raise ValueError(f"invalid or unreadable NIfTI volume {nifti_file.name!r}: {exc}") from exc
+    if src_img.GetDimension() < 3:
+        raise ValueError(f"3D GPU action requires a 3D NIfTI volume (>=3D), got {src_img.GetDimension()}D in {nifti_file.name!r}")
+    clean_img = sitk.GetImageFromArray(sitk.GetArrayFromImage(src_img))
+    clean_img.SetSpacing(src_img.GetSpacing())
+    clean_img.SetOrigin(src_img.GetOrigin())
+    clean_img.SetDirection(src_img.GetDirection())
+    with tempfile.TemporaryDirectory(dir=worker._shm_dir(), prefix="mc_clean_nii_") as tmp_s:
+        tmp_p = Path(tmp_s)
+        os.chmod(tmp_p, 0o700)
+        anon_f = tmp_p / "anon_clean.nii.gz"
+        sitk.WriteImage(clean_img, str(anon_f), useCompression=True)
+        return anon_f.read_bytes()
+
+
+def _sanitize_image_file_to_clean_png_bytes(img_file: Path) -> bytes:
+    """Decode raster image via PIL and re-encode clean pixel-only PNG bytes (stripping EXIF/text metadata chunks)."""
+    from PIL import Image
+    if img_file.suffix.lower() not in packs.IMAGE_FILE_EXTS:
+        raise ValueError(f"2D radiograph action requires an image file ({sorted(packs.IMAGE_FILE_EXTS)}), got {img_file.name!r}")
+    try:
+        with Image.open(img_file) as im:
+            rgb = im.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception as exc:
+        raise ValueError(f"invalid image file {img_file.name!r}: {exc}") from exc
+
+
+def _persist_segmentation_tar_bytes(
+    tar_bytes: bytes,
+    *,
+    state_dir: Path,
+    output_file: Path | None,
+) -> dict:
+    """Validate tar.gz segmentation masks and persist atomically via O_NOFOLLOW held dir_fd."""
+    if not tar_bytes:
+        raise RuntimeError("GPU segmentation worker returned empty mask payload")
+    extracted_masks: list[tuple[str, bytes]] = []
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                raise ValueError(f"non-regular tar member forbidden in segmentation payload: {member.name!r}")
+            if "/" in member.name or "\\" in member.name or ".." in member.name or member.name.startswith(".") or not member.name.endswith(".nii.gz"):
+                raise ValueError(f"unsafe mask member name in segmentation payload: {member.name!r}")
+            fobj = tf.extractfile(member)
+            data = fobj.read() if fobj is not None else b""
+            if not data:
+                raise ValueError(f"empty mask member {member.name!r} in segmentation payload")
+            extracted_masks.append((member.name, data))
+    if not extracted_masks:
+        raise RuntimeError("GPU segmentation worker returned archive with zero non-empty .nii.gz masks")
+
+    wrote_direct_binary = False
+    if output_file is not None:
+        low_out = output_file.name.lower()
+        if low_out.endswith((".tar.gz", ".tgz")):
+            saved_p = packs._atomic_write_file_nofollow(output_file, tar_bytes, mode=0o600)
+            art_sha = __import__("hashlib").sha256(tar_bytes).hexdigest()
+            art_len = len(tar_bytes)
+            wrote_direct_binary = True
+        elif low_out.endswith((".nii.gz", ".nii")):
+            primary_bytes = extracted_masks[0][1]
+            saved_p = packs._atomic_write_file_nofollow(output_file, primary_bytes, mode=0o600)
+            if len(extracted_masks) > 1:
+                packs._atomic_write_file_nofollow(output_file.parent / f"{output_file.name}.masks.tar.gz", tar_bytes, mode=0o600)
+            art_sha = __import__("hashlib").sha256(primary_bytes).hexdigest()
+            art_len = len(primary_bytes)
+            wrote_direct_binary = True
+        else:
+            sidecar = output_file.parent / f"{output_file.stem}.masks.tar.gz"
+            saved_p = packs._atomic_write_file_nofollow(sidecar, tar_bytes, mode=0o600)
+            art_sha = __import__("hashlib").sha256(tar_bytes).hexdigest()
+            art_len = len(tar_bytes)
+    else:
+        import hashlib
+        tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+        auto_dst = state_dir / "pack_runs" / f"masks-{tar_sha[:16]}.tar.gz"
+        saved_p = packs._atomic_write_file_nofollow(auto_dst, tar_bytes, mode=0o600)
+        art_sha = tar_sha
+        art_len = len(tar_bytes)
+
+    return {
+        "artifact_path": str(saved_p),
+        "artifact_sha256": art_sha,
+        "artifact_bytes": art_len,
+        "masks_persisted": [m[0] for m in extracted_masks],
+        "output_written_binary": wrote_direct_binary,
+    }
 
 
 def dispatch_pack_gpu_run(
@@ -595,6 +786,7 @@ def dispatch_pack_gpu_run(
     task: str | None,
     input_spec: str | None,
     input_file: Path | None,
+    output_file: Path | None,
     verified_model_root: str | None,
     resolved_model_dir: str | None,
     needs_noncommercial: bool,
@@ -602,6 +794,7 @@ def dispatch_pack_gpu_run(
     adapter_python: str,
     sub_env: dict[str, str],
 ) -> dict:
+    import base64
     from medcare_engine import plugin_loader
     old_home = os.environ.get("MEDCARE_HOME")
     old_prof = os.environ.get("MEDCARE_PROFILE")
@@ -617,12 +810,33 @@ def dispatch_pack_gpu_run(
         plg_state = plugin_loader.read_plugin_config()
         gcfg = resolve_gpu_config((plg_state.get("configs") or {}).get("gpu"))
 
-        if needs_noncommercial:
-            _require_worker_noncommercial_ready(gcfg, dispatch["action"])
-
         if dispatch["mode"] == "gpu_worker":
             act = dispatch["action"]
-            if not gcfg["ssh"]:
+            is_remote = bool(gcfg["ssh"])
+            upstream_loader_actions = {"merlin_3d", "xray_18", "ocr"}
+            remote_ping_meta: dict = {}
+
+            if is_remote:
+                try:
+                    remote_ping_meta, _ = _ssh_call(gcfg, {"action": "ping"}, b"", timeout=20)
+                except Exception as exc:
+                    return {
+                        "status": "ADAPTER_FAILED",
+                        "exit_code": packs.PACK_EXIT_ADAPTER_FAILED,
+                        "execution_host": "remote_ssh",
+                        "resolved_model_dir": None,
+                        "verified_revision": None,
+                        "diagnostic": packs._sanitize_and_truncate(f"Remote GPU SSH worker ping failed: {exc}"),
+                    }
+                if needs_noncommercial and not remote_ping_meta.get("noncommercial_runtime_enabled"):
+                    raise PermissionError(
+                        f"Non-commercial action {act!r} blocked: remote GPU worker has MEDCARE_ALLOW_NONCOMMERCIAL disabled"
+                    )
+            else:
+                if needs_noncommercial and not worker.is_worker_noncommercial_enabled():
+                    raise PermissionError(
+                        f"Non-commercial action {act!r} blocked on local host: set MEDCARE_ALLOW_NONCOMMERCIAL=1"
+                    )
                 local_probe = worker.probe_gpu()
                 req_mods = dispatch.get("runtime_modules") or []
                 missing = []
@@ -649,85 +863,199 @@ def dispatch_pack_gpu_run(
                             "or install plugins/gpu/requirements-gpu-node.txt on a CUDA host."
                         ),
                     }
+                if act not in upstream_loader_actions and verified_model_root and resolved_model_dir is None:
+                    raise ValueError(
+                        f"local GPU worker action {act!r} missing verified native model directory under --model-root {verified_model_root}"
+                    )
 
-            if input_file is None and input_spec and ":" in input_spec:
-                tok, ser = input_spec.split(":", 1)
-                if act == "totalseg":
-                    out = segment_organs(tok, ser, task=task or "total", plugin_cfg=gcfg)
-                elif act in ("monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr", "xray_18"):
-                    mtype = "xray_18_pathologies" if act == "xray_18" else act
-                    out = run_specialist_model(tok, ser, model_type=mtype, plugin_cfg=gcfg)
-                elif act == "merlin_3d":
-                    out = merlin_3d_findings(tok, ser, plugin_cfg=gcfg)
-                else:
-                    raise ValueError(f"action {act!r} expects an image file --input, got {input_spec!r}")
-                return {"status": "SUCCEEDED", "exit_code": packs.PACK_EXIT_OK, "isolated_subprocess": False, "result": out}
-
-            assert input_file is not None
-            inbox_root = profiles.assert_no_symlinks_in_relpath(profile_dir, "inbox")
-            if act in ("ocr", "vlm_dual_ocr") and input_file.is_relative_to(inbox_root):
-                rel_in = input_file.relative_to(inbox_root).as_posix()
-                out = ocr_inbox_image(rel_in, plugin_cfg=gcfg) if act == "ocr" else vlm_dual_intake(rel_in, plugin_cfg=gcfg)
-                return {"status": "SUCCEEDED", "exit_code": packs.PACK_EXIT_OK, "isolated_subprocess": False, "result": out}
-
-            raw_pay = input_file.read_bytes()
-            hdr = {"action": act, "device": "gpu", "suffix": input_file.suffix.lower()}
-            if task:
-                hdr["task"] = task
-            if needs_noncommercial and allow_noncommercial:
-                hdr["allow_noncommercial"] = True
-            if gcfg["ssh"]:
-                meta, out_bytes = _ssh_call(gcfg, hdr, raw_pay, timeout=600)
-                backend = "remote_dgx_spark_gpu"
-            else:
-                meta, out_bytes = worker.handle_one(hdr, raw_pay)
-                backend = "local_gpu_worker"
-            return {
-                "status": "SUCCEEDED",
-                "exit_code": packs.PACK_EXIT_OK,
-                "isolated_subprocess": False,
-                "backend": backend,
-                "result": dict(meta, returned_payload_bytes=len(out_bytes)),
-            }
-
-        with contextlib.ExitStack() as stack:
-            eff_in_file = input_file
-            if eff_in_file is None and input_spec and ":" in input_spec:
-                tok, ser = input_spec.split(":", 1)
-                db = evidence.index(tok)
-                g = db["catalog"][ser]
-                full_img, _ = compute3d.build_sitk_volume(db, g, 0, len(g["rows"]))
-                tmp_in_d = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=worker._shm_dir(), prefix="mcgpu_in_")))
-                os.chmod(tmp_in_d, 0o700)
-                eff_in_file = tmp_in_d / "anon_series.nii.gz"
-                sitk.WriteImage(full_img, str(eff_in_file), useCompression=True)
-            if eff_in_file is None:
-                raise ValueError("--input file path or <token>:<series> required for GPU extension adapter")
-            req_obj = {
-                "schema": "medcare-pack-adapter-request.v1",
-                "pack_id": pack["id"],
-                "model_id": model_entry["model_id"],
-                "action": dispatch["action"],
-                "cli_binary": dispatch.get("cli_binary"),
-                "dataset_id": dispatch.get("dataset_id"),
-                "runtime_modules": dispatch.get("runtime_modules") or [],
-                "model_dir": resolved_model_dir,
-                "input_path": str(eff_in_file),
-            }
-            proc = subprocess.run(
-                [adapter_python, "-B", "-c", _GPU_SUBPROCESS_ADAPTER_SCRIPT],
-                input=json.dumps(req_obj).encode("utf-8"),
-                env=sub_env,
-                capture_output=True,
-                timeout=600,
-                check=False,
+            provenance = (
+                {
+                    "execution_host": "remote_ssh",
+                    "model_source": "remote_worker_managed",
+                    "local_model_root_used_by_runtime": False,
+                    "remote_worker_model_root": remote_ping_meta.get("model_root"),
+                    "remote_worker_sha256": remote_ping_meta.get("worker_sha256"),
+                    "resolved_model_dir": None,
+                    "verified_revision": None,
+                }
+                if is_remote
+                else (
+                    {
+                        "execution_host": "local_gpu_worker",
+                        "model_source": "upstream_package_loader",
+                        "local_model_root_used_by_runtime": False,
+                        "resolved_model_dir": None,
+                        "verified_revision": None,
+                    }
+                    if act in upstream_loader_actions
+                    else {
+                        "execution_host": "local_gpu_worker",
+                        "model_source": "verified_local_model_root" if resolved_model_dir else "worker_default_weights",
+                        "local_model_root_used_by_runtime": bool(resolved_model_dir),
+                        "resolved_model_dir": resolved_model_dir,
+                        "verified_revision": model_entry["pinned_revision"] if resolved_model_dir else None,
+                    }
+                )
             )
+
+            try:
+                if input_file is None and input_spec and ":" in input_spec:
+                    tok, ser = input_spec.split(":", 1)
+                    if act == "totalseg":
+                        out = segment_organs(tok, ser, task=task or "total", plugin_cfg=gcfg)
+                    elif act in ("monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr", "xray_18"):
+                        mtype = "xray_18_pathologies" if act == "xray_18" else act
+                        out = run_specialist_model(tok, ser, model_type=mtype, plugin_cfg=gcfg)
+                    elif act == "merlin_3d":
+                        out = merlin_3d_findings(tok, ser, plugin_cfg=gcfg)
+                    else:
+                        raise ValueError(f"action {act!r} requires an inbox image file --input, got {input_spec!r}")
+                    return dict(provenance, status="SUCCEEDED", exit_code=packs.PACK_EXIT_OK, isolated_subprocess=False, result=out)
+
+                if input_file is None:
+                    raise ValueError(f"--input required for GPU worker action {act!r}")
+
+                if act in ("ocr", "vlm_dual_ocr"):
+                    inbox_root = profiles.assert_no_symlinks_in_relpath(profile_dir, "inbox")
+                    if not input_file.is_relative_to(inbox_root) or input_file.suffix.lower() not in packs.IMAGE_FILE_EXTS:
+                        raise ValueError(
+                            f"action {act!r} strictly requires a verified image inside {inbox_root}, got {input_file}"
+                        )
+                    rel_in = input_file.relative_to(inbox_root).as_posix()
+                    out = ocr_inbox_image(rel_in, plugin_cfg=gcfg) if act == "ocr" else vlm_dual_intake(rel_in, plugin_cfg=gcfg)
+                    return dict(provenance, status="SUCCEEDED", exit_code=packs.PACK_EXIT_OK, isolated_subprocess=False, result=out)
+
+                if act == "xray_18":
+                    raw_pay = _sanitize_image_file_to_clean_png_bytes(input_file)
+                    hdr = {"action": "xray_18", "suffix": ".png"}
+                elif act in ("totalseg", "monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr", "merlin_3d"):
+                    raw_pay = _sanitize_nifti_file_to_anon_bytes(input_file)
+                    hdr = {"action": act, "device": "gpu", "suffix": ".nii.gz"}
+                    if task:
+                        hdr["task"] = task
+                    if needs_noncommercial and allow_noncommercial:
+                        hdr["allow_noncommercial"] = True
+                else:
+                    raise ValueError(f"unsupported GPU worker action: {act!r}")
+
+                if is_remote:
+                    meta, out_bytes = _ssh_call(gcfg, hdr, raw_pay, timeout=600)
+                    backend = "remote_dgx_spark_gpu"
+                else:
+                    meta, out_bytes = worker.handle_one(hdr, raw_pay)
+                    backend = "local_gpu_worker"
+
+                seg_actions = {"totalseg", "monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr"}
+                art_meta: dict = {}
+                if act in seg_actions:
+                    art_meta = _persist_segmentation_tar_bytes(out_bytes, state_dir=state_dir, output_file=output_file)
+                return dict(
+                    provenance,
+                    **art_meta,
+                    status="SUCCEEDED",
+                    exit_code=packs.PACK_EXIT_OK,
+                    isolated_subprocess=False,
+                    backend=backend,
+                    result=dict(meta, returned_payload_bytes=len(out_bytes)),
+                )
+            except (ValueError, PermissionError):
+                raise
+            except Exception as exc:
+                return dict(
+                    provenance,
+                    status="ADAPTER_FAILED",
+                    exit_code=packs.PACK_EXIT_ADAPTER_FAILED,
+                    diagnostic=packs._sanitize_and_truncate(f"GPU worker execution failed for {act!r}: {exc}"),
+                )
+
+        # Local subprocess_gpu mode: non-commercial policy MUST be checked on THIS local execution host (never remote SSH)!
+        if needs_noncommercial and not worker.is_worker_noncommercial_enabled():
+            raise PermissionError(
+                f"Non-commercial GPU subprocess {dispatch['action']!r} blocked on local host: "
+                "set MEDCARE_ALLOW_NONCOMMERCIAL=1 on the host executing inference"
+            )
+
+        act_sub = dispatch["action"]
+        if act_sub not in _IMPLEMENTED_GPU_SUBPROCESS_ACTIONS:
+            return {
+                "status": "unavailable",
+                "exit_code": packs.PACK_EXIT_RUNTIME_UNAVAILABLE,
+                "execution_host": "local_subprocess",
+                "reason": "adapter_not_implemented_in_engine",
+                "diagnostic": (
+                    f"In-tree `pack run` inference adapter for {model_entry['model_id']!r} ({act_sub}) is unavailable; "
+                    f"run standalone inference against verified weights at {resolved_model_dir or '<--model-root>'} "
+                    "and import outputs via `medcare import-nifti` or `inbox/`."
+                ),
+            }
+
+        wt_ok, wt_err = _verify_gpu_cli_local_weights(act_sub, resolved_model_dir, dispatch.get("dataset_id"))
+        if not wt_ok:
+            return {
+                "status": "unavailable",
+                "exit_code": packs.PACK_EXIT_RUNTIME_UNAVAILABLE,
+                "execution_host": "local_subprocess",
+                "missing_runtime": ["verified_local_weights"],
+                "diagnostic": f"Offline local weights check failed for {model_entry['model_id']!r}: {wt_err}",
+            }
+
+        try:
+            with contextlib.ExitStack() as stack:
+                eff_in_file = input_file
+                if eff_in_file is None and input_spec and ":" in input_spec:
+                    tok, ser = input_spec.split(":", 1)
+                    db = evidence.index(tok)
+                    g = db["catalog"][ser]
+                    full_img, _ = compute3d.build_sitk_volume(db, g, 0, len(g["rows"]))
+                    tmp_in_d = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=worker._shm_dir(), prefix="mcgpu_in_")))
+                    os.chmod(tmp_in_d, 0o700)
+                    eff_in_file = tmp_in_d / "anon_series.nii.gz"
+                    sitk.WriteImage(full_img, str(eff_in_file), useCompression=True)
+                elif eff_in_file is not None:
+                    clean_nii = _sanitize_nifti_file_to_anon_bytes(eff_in_file)
+                    tmp_in_d = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=worker._shm_dir(), prefix="mcgpu_in_")))
+                    os.chmod(tmp_in_d, 0o700)
+                    eff_in_file = tmp_in_d / "anon_input.nii.gz"
+                    eff_in_file.write_bytes(clean_nii)
+                if eff_in_file is None:
+                    raise ValueError("--input .nii/.nii.gz file or <token>:<series> required for GPU CLI subprocess adapter")
+                req_obj = {
+                    "schema": "medcare-pack-adapter-request.v1",
+                    "pack_id": pack["id"],
+                    "model_id": model_entry["model_id"],
+                    "action": act_sub,
+                    "cli_binary": dispatch.get("cli_binary"),
+                    "dataset_id": dispatch.get("dataset_id"),
+                    "runtime_modules": dispatch.get("runtime_modules") or [],
+                    "model_dir": resolved_model_dir,
+                    "input_path": str(eff_in_file),
+                    "offline_sitecustomize": _OFFLINE_SITECUSTOMIZE,
+                }
+                proc = subprocess.run(
+                    [adapter_python, "-B", "-c", _GPU_SUBPROCESS_ADAPTER_SCRIPT],
+                    input=json.dumps(req_obj).encode("utf-8"),
+                    env=sub_env,
+                    capture_output=True,
+                    timeout=600,
+                    check=False,
+                )
+        except (ValueError, PermissionError):
+            raise
+        except Exception as exc:
+            return {
+                "status": "ADAPTER_FAILED",
+                "exit_code": packs.PACK_EXIT_ADAPTER_FAILED,
+                "execution_host": "local_subprocess",
+                "diagnostic": packs._sanitize_and_truncate(f"GPU subprocess execution failed: {exc}"),
+            }
+
         if proc.returncode == packs.PACK_EXIT_RUNTIME_UNAVAILABLE:
             err_doc = json.loads(proc.stdout.decode("utf-8")) if proc.stdout else {}
             miss = err_doc.get("missing_runtime") or dispatch.get("runtime_modules") or []
             return {
                 "status": "RUNTIME_UNAVAILABLE",
                 "exit_code": packs.PACK_EXIT_RUNTIME_UNAVAILABLE,
+                "execution_host": "local_subprocess",
                 "adapter_pid": err_doc.get("worker_pid"),
                 "missing_runtime": miss,
                 "diagnostic": (
@@ -736,21 +1064,28 @@ def dispatch_pack_gpu_run(
                 ),
             }
         if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")[-400:]
+            raw_err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")
+            err_tail = packs._sanitize_and_truncate(raw_err, limit=400, tail=True)
             return {
                 "status": "ADAPTER_FAILED",
                 "exit_code": packs.PACK_EXIT_ADAPTER_FAILED,
+                "execution_host": "local_subprocess",
                 "diagnostic": f"Isolated GPU subprocess adapter exited {proc.returncode}: {err_tail}",
             }
         child = json.loads(proc.stdout.decode("utf-8"))
-        return {
-            "status": "SUCCEEDED",
-            "exit_code": packs.PACK_EXIT_OK,
-            "isolated_subprocess": True,
-            "adapter_pid": child.get("worker_pid"),
-            "offline_enforced": bool(child.get("offline_enforced")),
-            "result": child.get("result") or {},
-        }
+        tar_bytes = base64.b64decode(child["tar_gz_b64"])
+        art_meta = _persist_segmentation_tar_bytes(tar_bytes, state_dir=state_dir, output_file=output_file)
+        return dict(
+            art_meta,
+            status="SUCCEEDED",
+            exit_code=packs.PACK_EXIT_OK,
+            execution_host="local_subprocess",
+            model_source="verified_local_model_root",
+            isolated_subprocess=True,
+            adapter_pid=child.get("worker_pid"),
+            offline_enforced=bool(child.get("offline_enforced")),
+            result=child.get("result") or {},
+        )
     finally:
         if old_home is None:
             os.environ.pop("MEDCARE_HOME", None)
