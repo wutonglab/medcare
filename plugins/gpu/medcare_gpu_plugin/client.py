@@ -715,6 +715,44 @@ def _find_nnunet_pth_trainer_specs(ds_dir: Path) -> list[tuple[str, str, str, st
     return found
 
 
+def _validate_totalspineseg_dataset_dir(ds_dir: Path) -> bool:
+    """Validate exact TotalSpineSeg dataset folder contract (totalspineseg/inference.py:249-268, 443-448, 727-734)."""
+    if ds_dir.is_symlink() or not ds_dir.is_dir():
+        return False
+    tr_dirs_with_folds: list[Path] = []
+    with os.scandir(ds_dir) as it:
+        entries = sorted(it, key=lambda e: e.name)
+    for ent in entries:
+        if ent.is_symlink():
+            return False
+        if not ent.is_dir(follow_symlinks=False):
+            continue
+        tr_dir = Path(ent.path)
+        with os.scandir(tr_dir) as fit:
+            fold_ents = [fe for fe in fit if fe.name.startswith("fold_")]
+        if not fold_ents:
+            continue
+        if any(fe.is_symlink() or not fe.is_dir(follow_symlinks=False) for fe in fold_ents):
+            return False
+        parts = tr_dir.name.split("__")
+        if len(parts) != 3 or not all(parts):
+            return False
+        dj = tr_dir / "dataset.json"
+        pj = tr_dir / "plans.json"
+        fold0_dir = tr_dir / "fold_0"
+        if dj.is_symlink() or pj.is_symlink() or fold0_dir.is_symlink():
+            return False
+        if not dj.is_file() or not pj.is_file() or dj.stat().st_size <= 0 or pj.stat().st_size <= 0 or not fold0_dir.is_dir():
+            return False
+        ckpt_best = fold0_dir / "checkpoint_best.pth"
+        ckpt_final = fold0_dir / "checkpoint_final.pth"
+        ckpt = ckpt_best if (ckpt_best.exists() or ckpt_best.is_symlink()) else ckpt_final
+        if ckpt.is_symlink() or not ckpt.is_file() or ckpt.stat().st_size <= 0:
+            return False
+        tr_dirs_with_folds.append(tr_dir)
+    return len(tr_dirs_with_folds) > 0
+
+
 def _resolve_gpu_cli_local_layout(
     action: str,
     resolved_model_dir: str | None,
@@ -738,15 +776,14 @@ def _resolve_gpu_cli_local_layout(
         for data_d, res_d in cand_pairs:
             if not _within_vroot(data_d) or data_d.is_symlink() or res_d.is_symlink() or not res_d.is_dir():
                 continue
-            with os.scandir(res_d) as it:
-                ds_dirs = [Path(e.path) for e in sorted(it, key=lambda x: x.name) if not e.is_symlink() and e.is_dir(follow_symlinks=False)]
-            s1_ok = any(d.name.startswith("Dataset101_") and _find_nnunet_pth_trainer_specs(d) for d in ds_dirs)
-            s2_ok = any(d.name.startswith("Dataset102_") and _find_nnunet_pth_trainer_specs(d) for d in ds_dirs)
+            s1_ok = _validate_totalspineseg_dataset_dir(res_d / "Dataset101_TotalSpineSeg_step1")
+            s2_ok = _validate_totalspineseg_dataset_dir(res_d / "Dataset102_TotalSpineSeg_step2")
             if s1_ok and s2_ok:
                 return {"data_dir": str(data_d), "results_dir": str(res_d)}, None
         return None, (
-            f"TotalSpineSeg requires <data_dir>/nnUNet/results under {mdir} containing both Dataset101_* and Dataset102_* "
-            "with <Trainer>__<Plans>__<Config>/fold_*/checkpoint_final.pth"
+            f"TotalSpineSeg requires <data_dir>/nnUNet/results under {mdir} containing exact "
+            "Dataset101_TotalSpineSeg_step1 and Dataset102_TotalSpineSeg_step2 with "
+            "<Trainer>__<Plans>__<Config>/fold_0/checkpoint_{best,final}.pth"
         )
 
     if action == "cli_nnunet_predict":

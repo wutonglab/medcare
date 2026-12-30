@@ -1,5 +1,5 @@
 """Declarative CPU-first & optional GPU specialty model pack registry, case inspector, installer, and runner."""
-import contextlib, csv, datetime, errno, hashlib, importlib.util, io, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
+import contextlib, csv, datetime, errno, fcntl, hashlib, importlib.util, io, json, os, platform, re, shlex, shutil, stat, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 import pydicom
 from . import profiles, sync
@@ -13,7 +13,9 @@ INSTALL_SCHEMA = "medcare-pack-install.v1"
 ACTIONS_SCHEMA = "medcare-pack-actions.v1"
 RUN_RECEIPT_SCHEMA = "medcare-pack-run-receipt.v1"
 PACKS_STATE_FILENAME = "packs.json"
+PACKS_LOCK_FILENAME = ".medcare_packs.lock"
 MODELS_MANIFEST_FILENAME = "medcare_models_manifest.json"
+MODELS_LOCK_FILENAME = ".medcare_models.lock"
 MODELS_LEDGER_FILENAME = "LEDGER.json"
 SHA256SUMS_FILENAME = "SHA256SUMS"
 PACK_EXIT_OK = 0
@@ -331,6 +333,35 @@ def _atomic_write_in_dir_fd(dir_fd: int, filename: str, raw_bytes: bytes, *, mod
         raise
 
 
+@contextlib.contextmanager
+def _flock_in_dir_fd(dir_fd: int, lock_filename: str):
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lfd = os.open(lock_filename, os.O_RDWR | os.O_CREAT | o_nofollow, 0o600, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink forbidden at lock file: {lock_filename}") from exc
+        raise
+    try:
+        st = os.fstat(lfd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular lock file forbidden: {lock_filename}")
+        if st.st_uid not in (0, os.getuid()):
+            raise ValueError(f"untrusted lock file owner uid={st.st_uid}: {lock_filename}")
+        if st.st_uid == os.getuid() and (st.st_mode & 0o777) != 0o600:
+            os.fchmod(lfd, 0o600)
+        elif st.st_mode & 0o022:
+            raise ValueError(f"lock file must not be group/world writable: {lock_filename}")
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
+
+
 _IGNORED_MODEL_META_FILES = frozenset({".gitattributes", ".DS_Store"})
 
 
@@ -349,7 +380,12 @@ def _scan_model_root_regular_files_nofollow(root: Path, *, sub_rel: str = "") ->
                     raise ValueError(f"symlink forbidden inside model_root: {entry.path}")
                 if entry.name.startswith(f".{MODELS_MANIFEST_FILENAME}.tmp."):
                     continue
-                if cur_d == root and entry.name in (MODELS_MANIFEST_FILENAME, MODELS_LEDGER_FILENAME, SHA256SUMS_FILENAME):
+                if cur_d == root and entry.name in (
+                    MODELS_MANIFEST_FILENAME,
+                    MODELS_LOCK_FILENAME,
+                    MODELS_LEDGER_FILENAME,
+                    SHA256SUMS_FILENAME,
+                ):
                     continue
                 if entry.name in _IGNORED_MODEL_META_FILES and entry.is_file(follow_symlinks=False):
                     continue
@@ -1583,36 +1619,41 @@ def enable_pack(
         )
     valid_mroot = validate_model_root(model_root, pack_id=pk["id"])
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
-    cur = read_packs_state(repo_dir, profile=eff_prof)
-
-    enabled = list(cur["enabled_packs"])
-    if pk["id"] not in enabled:
-        enabled.append(pk["id"])
-    cfgs = dict(cur["pack_configs"])
-    entry_cfg = {
-        "enabled_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "tier": pk["tier"],
-        "license_classification": pk["license_classification"],
-        "allow_noncommercial": bool(allow_noncommercial) if pk["contains_noncommercial"] else False,
-        "accept_gated_terms": bool(accept_gated_terms) if pk["contains_gated_terms"] else False,
-    }
-    if valid_mroot is not None:
-        entry_cfg["model_root"] = valid_mroot
-    elif pk["id"] in cfgs and "model_root" in cfgs[pk["id"]]:
-        entry_cfg["model_root"] = cfgs[pk["id"]]["model_root"]
-    cfgs[pk["id"]] = entry_cfg
 
     st_dfd = _open_dir_fd_strict_nofollow(state_dir, create=True, mode=0o700)
     try:
         os.fchmod(st_dfd, 0o700)
-        sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
-        payload = {
-            "schema": STATE_SCHEMA,
-            "profile": eff_prof,
-            "enabled_packs": enabled,
-            "pack_configs": cfgs,
-        }
-        _atomic_write_in_dir_fd(st_dfd, PACKS_STATE_FILENAME, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+        with _flock_in_dir_fd(st_dfd, PACKS_LOCK_FILENAME):
+            cur = read_packs_state(repo_dir, profile=eff_prof)
+            enabled = list(cur["enabled_packs"])
+            if pk["id"] not in enabled:
+                enabled.append(pk["id"])
+            cfgs = dict(cur["pack_configs"])
+            entry_cfg = {
+                "enabled_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "tier": pk["tier"],
+                "license_classification": pk["license_classification"],
+                "allow_noncommercial": bool(allow_noncommercial) if pk["contains_noncommercial"] else False,
+                "accept_gated_terms": bool(accept_gated_terms) if pk["contains_gated_terms"] else False,
+            }
+            if valid_mroot is not None:
+                entry_cfg["model_root"] = valid_mroot
+            elif pk["id"] in cfgs and "model_root" in cfgs[pk["id"]]:
+                entry_cfg["model_root"] = cfgs[pk["id"]]["model_root"]
+            cfgs[pk["id"]] = entry_cfg
+            sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
+            payload = {
+                "schema": STATE_SCHEMA,
+                "profile": eff_prof,
+                "enabled_packs": enabled,
+                "pack_configs": cfgs,
+            }
+            _atomic_write_in_dir_fd(
+                st_dfd,
+                PACKS_STATE_FILENAME,
+                (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
     finally:
         os.close(st_dfd)
 
@@ -2555,49 +2596,29 @@ def install_pack(
     if src_dir is None and not from_upstream:
         raise ValueError(f"pack {pk['id']!r} install requires --source-root <dir> or --from-upstream (or --dry-run)")
 
-    existing_packs: list[str] = []
-    existing_files_map: dict[str, str] = {}
-    checked_dst: Path | None = None
     if dst_dir.exists():
-        checked_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
-        existing_mf_raw = _read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME)
-        if existing_mf_raw is not None:
-            verify_model_root_manifest(checked_dst)
-            existing_doc = json.loads(existing_mf_raw.decode("utf-8"))
-            existing_packs = [x for x in (existing_doc.get("verified_packs") or []) if isinstance(x, str)]
-            existing_files_map = {Path(k).as_posix(): v.lower() for k, v in (existing_doc.get("files") or {}).items()}
-        elif _read_manifest_file_strict_perms(checked_dst, MODELS_LEDGER_FILENAME) is not None:
+        pre_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
+        if _read_manifest_file_strict_perms(pre_dst, MODELS_LEDGER_FILENAME) is not None:
             raise ValueError(
-                f"refusing to mutate {MODELS_LEDGER_FILENAME}-managed root {checked_dst}; "
+                f"refusing to mutate {MODELS_LEDGER_FILENAME}-managed root {pre_dst}; "
                 "specify a dedicated --target-root directory"
-            )
-        elif _scan_model_root_regular_files_nofollow(checked_dst):
-            raise ValueError(
-                f"target model root {checked_dst} contains unverified files without {MODELS_MANIFEST_FILENAME}; "
-                "refusing to install over unverified directory"
             )
 
     staged_models: list[str] = []
     skipped_optional: list[str] = []
     staged_files_count = 0
     sums_verified = False
-    merged_packs = list(dict.fromkeys([*existing_packs, pk["id"]]))
 
-    parent_dfd = _open_dir_fd_strict_nofollow(dst_dir.parent, create=True, mode=0o755)
-    nonce = f"{os.getpid()}.{os.urandom(4).hex()}"
-    tx_name = f".{dst_dir.name}.mc_tx.{nonce}"
-    bak_name = f".{dst_dir.name}.mc_bak.{nonce}"
-    tx_dir = dst_dir.parent / tx_name
-    bak_dir = dst_dir.parent / bak_name
-    try:
-        os.mkdir(tx_name, 0o700, dir_fd=parent_dfd)
-        tx_dfd = os.open(tx_name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_dfd)
+    # Phase 1: Stage and verify incoming model artifacts in a private temp dir (zero writes to target_root or its parent).
+    with tempfile.TemporaryDirectory(prefix="mcpack_in_") as tmp_in_s:
+        in_stage_dir = Path(tmp_in_s)
+        os.chmod(in_stage_dir, 0o700)
+        in_stage_dfd = os.open(
+            str(in_stage_dir),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        incoming_map: dict[str, str] = {}
         try:
-            if checked_dst is not None and existing_files_map:
-                for ex_rel, ex_sha in sorted(existing_files_map.items()):
-                    _stage_rel_file_nofollow(checked_dst, ex_rel, tx_dfd, ex_rel, expected_sha256=ex_sha)
-
-            staged_digests: list[tuple[str, str]] = []
             if src_dir is not None:
                 top_sums = _parse_sha256sums_nofollow(src_dir)
                 for m in cand_models:
@@ -2637,10 +2658,12 @@ def install_pack(
                             if inner_rel not in local_sums:
                                 raise ValueError(f"unlisted source file {inner_rel!r} missing from {src_sub}/{SHA256SUMS_FILENAME}")
                             exp_sha = local_sums[inner_rel]
-                        copied_sha = _stage_rel_file_nofollow(src_dir, srel, tx_dfd, drel, expected_sha256=exp_sha)
-                        staged_digests.append((drel, copied_sha))
+                        copied_sha = _stage_rel_file_nofollow(src_dir, srel, in_stage_dfd, drel, expected_sha256=exp_sha)
+                        if drel in incoming_map and incoming_map[drel] != copied_sha:
+                            raise ValueError(f"conflicting incoming artifact digest for {drel!r}")
+                        incoming_map[drel] = copied_sha
                         staged_model_rels.append(drel)
-                    _verify_loadable_model_files(tx_dir, dst_sub, staged_model_rels, m)
+                    _verify_loadable_model_files(in_stage_dir, dst_sub, staged_model_rels, m)
                     staged_models.append(m["model_id"])
             else:
                 if any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes") for k in ("HF_HUB_OFFLINE", "MEDCARE_OFFLINE")):
@@ -2654,6 +2677,20 @@ def install_pack(
                             f"model {m['model_id']!r} ({m['upstream']} @ {m['pinned_revision']}) has no direct upstream weight "
                             "bundle endpoint; pre-stage verified weights and pass --source-root <dir>"
                         )
+                if dst_dir.exists():
+                    pre_dfd = _open_dir_fd_strict_nofollow(dst_dir, create=False)
+                    try:
+                        with _flock_in_dir_fd(pre_dfd, MODELS_LOCK_FILENAME):
+                            cur_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
+                            if _read_manifest_file_strict_perms(cur_dst, MODELS_MANIFEST_FILENAME) is not None:
+                                verify_model_root_manifest(cur_dst)
+                            elif _scan_model_root_regular_files_nofollow(cur_dst):
+                                raise ValueError(
+                                    f"target model root {cur_dst} contains unverified files without {MODELS_MANIFEST_FILENAME}; "
+                                    "refusing to install over unverified directory"
+                                )
+                    finally:
+                        os.close(pre_dfd)
                 hf_tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip() or None
                 with tempfile.TemporaryDirectory(prefix="mcpack_dl_") as tmp_dl_s:
                     tmp_dl = Path(tmp_dl_s)
@@ -2668,52 +2705,92 @@ def install_pack(
                             raise RuntimeError(f"upstream download produced zero verifiable files for {m['model_id']}")
                         staged_model_rels = []
                         for r_f in rel_files:
-                            copied_sha = _stage_rel_file_nofollow(tmp_dl, r_f, tx_dfd, r_f)
-                            staged_digests.append((r_f, copied_sha))
+                            copied_sha = _stage_rel_file_nofollow(tmp_dl, r_f, in_stage_dfd, r_f)
+                            if r_f in incoming_map and incoming_map[r_f] != copied_sha:
+                                raise ValueError(f"conflicting incoming artifact digest for {r_f!r}")
+                            incoming_map[r_f] = copied_sha
                             staged_model_rels.append(r_f)
-                        _verify_loadable_model_files(tx_dir, dst_sub, staged_model_rels, m)
+                        _verify_loadable_model_files(in_stage_dir, dst_sub, staged_model_rels, m)
                         staged_models.append(m["model_id"])
                 sums_verified = True
-
-            staged_files_count = len(staged_digests)
-            os.fchmod(tx_dfd, 0o755)
         finally:
-            os.close(tx_dfd)
+            os.close(in_stage_dfd)
 
-        mf_payload = write_models_manifest(tx_dir, pack_ids=merged_packs)
-        for drel, exp_copied_sha in staged_digests:
-            if mf_payload["files"].get(drel) != exp_copied_sha:
-                raise ValueError(f"published manifest digest mismatch on {drel!r}")
-        validate_model_root(tx_dir, pack_id=pk["id"])
+        staged_files_count = len(incoming_map)
 
+        # Phase 2: Acquire exclusive persistent flock inside target_root, re-read live manifest, check conflicts, and publish atomically.
+        dst_root_dfd = _open_dir_fd_strict_nofollow(dst_dir, create=True, mode=0o755)
         try:
-            dst_st = os.stat(dst_dir.name, dir_fd=parent_dfd, follow_symlinks=False)
-            if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISDIR(dst_st.st_mode):
-                raise ValueError(f"symlink or non-directory forbidden at target_root: {dst_dir}")
-            had_existing_dst = True
-        except FileNotFoundError:
-            had_existing_dst = False
+            with _flock_in_dir_fd(dst_root_dfd, MODELS_LOCK_FILENAME):
+                checked_dst = assert_strict_dir_no_symlinks(dst_dir, expand_user=False)
+                dfd_st, path_st = os.fstat(dst_root_dfd), checked_dst.lstat()
+                if (dfd_st.st_dev, dfd_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+                    raise ValueError(f"concurrent directory replacement detected on {checked_dst}")
+                existing_packs: list[str] = []
+                existing_files_map: dict[str, str] = {}
+                existing_mf_raw = _read_manifest_file_strict_perms(checked_dst, MODELS_MANIFEST_FILENAME)
+                if existing_mf_raw is not None:
+                    verify_model_root_manifest(checked_dst)
+                    existing_doc = json.loads(existing_mf_raw.decode("utf-8"))
+                    existing_packs = [x for x in (existing_doc.get("verified_packs") or []) if isinstance(x, str)]
+                    existing_files_map = {Path(k).as_posix(): v.lower() for k, v in (existing_doc.get("files") or {}).items()}
+                elif _read_manifest_file_strict_perms(checked_dst, MODELS_LEDGER_FILENAME) is not None:
+                    raise ValueError(
+                        f"refusing to mutate {MODELS_LEDGER_FILENAME}-managed root {checked_dst}; "
+                        "specify a dedicated --target-root directory"
+                    )
+                elif _scan_model_root_regular_files_nofollow(checked_dst):
+                    raise ValueError(
+                        f"target model root {checked_dst} contains unverified files without {MODELS_MANIFEST_FILENAME}; "
+                        "refusing to install over unverified directory"
+                    )
 
-        if not had_existing_dst:
-            os.rename(tx_name, dst_dir.name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
-            os.fsync(parent_dfd)
-        else:
-            os.rename(dst_dir.name, bak_name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
-            try:
-                os.rename(tx_name, dst_dir.name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
-                os.fsync(parent_dfd)
-            except Exception:
-                with contextlib.suppress(Exception):
-                    os.rename(bak_name, dst_dir.name, src_dir_fd=parent_dfd, dst_dir_fd=parent_dfd)
-                raise
-            shutil.rmtree(bak_dir, ignore_errors=True)
-    finally:
-        os.close(parent_dfd)
-        if tx_dir.exists():
-            shutil.rmtree(tx_dir, ignore_errors=True)
+                for drel, new_sha in sorted(incoming_map.items()):
+                    if drel in existing_files_map and existing_files_map[drel] != new_sha:
+                        raise ValueError(f"conflicting existing artifact digest for {drel!r} in target model root")
 
-    verified_target = validate_model_root(dst_dir, pack_id=pk["id"])
-    assert verified_target is not None
+                merged_packs = list(dict.fromkeys([*existing_packs, pk["id"]]))
+                expected_merged_files = dict(sorted({**existing_files_map, **incoming_map}.items()))
+                pre_dirs = {
+                    p.relative_to(checked_dst).as_posix()
+                    for p in checked_dst.rglob("*")
+                    if not p.is_symlink() and p.is_dir()
+                }
+                written_rels: list[str] = []
+                manifest_written = False
+                try:
+                    for drel, new_sha in sorted(incoming_map.items()):
+                        if drel not in existing_files_map:
+                            _stage_rel_file_nofollow(in_stage_dir, drel, dst_root_dfd, drel, expected_sha256=new_sha)
+                            written_rels.append(drel)
+                    mf_payload = write_models_manifest(checked_dst, pack_ids=merged_packs)
+                    manifest_written = True
+                    if mf_payload["files"] != expected_merged_files:
+                        raise ValueError("published manifest file map mismatch after atomic merge")
+                    verified_target = validate_model_root(checked_dst, pack_id=pk["id"])
+                    assert verified_target is not None
+                except Exception:
+                    if manifest_written:
+                        if existing_mf_raw is not None:
+                            with contextlib.suppress(Exception):
+                                _atomic_write_in_dir_fd(dst_root_dfd, MODELS_MANIFEST_FILENAME, existing_mf_raw, mode=0o644)
+                        else:
+                            with contextlib.suppress(FileNotFoundError):
+                                os.unlink(MODELS_MANIFEST_FILENAME, dir_fd=dst_root_dfd)
+                    for wrel in reversed(written_rels):
+                        with contextlib.suppress(FileNotFoundError):
+                            (checked_dst / wrel).unlink()
+                    cur_dirs = {
+                        p.relative_to(checked_dst).as_posix()
+                        for p in checked_dst.rglob("*")
+                        if not p.is_symlink() and p.is_dir()
+                    }
+                    for drel in sorted(cur_dirs - pre_dirs, key=lambda r: (-r.count("/"), r)):
+                        with contextlib.suppress(OSError):
+                            (checked_dst / drel).rmdir()
+                    raise
+        finally:
+            os.close(dst_root_dfd)
 
     en_res = (
         enable_pack(

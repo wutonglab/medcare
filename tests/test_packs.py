@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, types, unittest, zipfile
+import contextlib, hashlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, threading, types, unittest, zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -1483,6 +1483,64 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         lg_ok = packs.run_pack(ws, "voice-clinic-cpu", model="Systran/faster-whisper-small", model_root=ledger_root, dry_run=True)
         self.assertEqual(lg_ok["resolved_model_dir"], str(fw_w.resolve()))
 
+        # 8) Concurrent installs on same target_root serialize via persistent flock(LOCK_EX) with zero lost updates;
+        #    and MEDCARE_ALLOWED_MODEL_ROOTS pointing directly to an existing empty target directory succeeds!
+        conc_src = self.base / "conc_src"
+        sv_sub = "funaudiollm--sensevoicesmall/e8033a3e"
+        fw_sub = "systran--faster-whisper-small/536b0662"
+        for sub, fn in [(sv_sub, "model.pt"), (fw_sub, "model.bin"), (q_sub, "model.safetensors"), (a_sub, "model.safetensors")]:
+            (conc_src / sub).mkdir(parents=True)
+            (conc_src / sub / fn).write_bytes(f"CONC_{sub}".encode("utf-8"))
+
+        approved_empty_dst = self.base / "approved_empty_dst"
+        approved_empty_dst.mkdir()
+        with patch.dict(os.environ, {"MEDCARE_ALLOWED_MODEL_ROOTS": str(approved_empty_dst)}):
+            dry_app = packs.install_pack(ws, "research-rag-cpu", source_root=conc_src, target_root=approved_empty_dst, dry_run=True)
+            self.assertEqual(dry_app["status"], "DRY_RUN")
+            real_app = packs.install_pack(ws, "research-rag-cpu", source_root=conc_src, target_root=approved_empty_dst, enable=True)
+            self.assertEqual(real_app["status"], "INSTALLED")
+            self.assertEqual(packs.validate_model_root(approved_empty_dst, pack_id="research-rag-cpu"), str(approved_empty_dst.resolve()))
+            with self.assertRaises(ValueError):
+                packs.install_pack(ws, "research-rag-cpu", source_root=conc_src, target_root=self.base / "unapproved_sibling")
+
+        conc_root = self.base / "conc_mroot"
+        packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=conc_root)
+        stage_barrier = threading.Barrier(2, timeout=10)
+        orig_verify_loadable = packs._verify_loadable_model_files
+
+        def _synced_verify_loadable(*args, **kwargs):
+            orig_verify_loadable(*args, **kwargs)
+            stage_barrier.wait()
+
+        conc_results: list[dict] = []
+        conc_errors: list[BaseException] = []
+
+        def _worker_install(pid: str, mid: str) -> None:
+            try:
+                conc_results.append(packs.install_pack(ws, pid, source_root=conc_src, model_filter=mid, target_root=conc_root, enable=True))
+            except BaseException as exc:  # pragma: no cover
+                conc_errors.append(exc)
+
+        with patch.object(packs, "_verify_loadable_model_files", side_effect=_synced_verify_loadable):
+            t1 = threading.Thread(target=_worker_install, args=("voice-clinic-cpu", "Systran/faster-whisper-small"))
+            t2 = threading.Thread(target=_worker_install, args=("research-rag-cpu", "ncbi/MedCPT-Query-Encoder"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+        self.assertEqual(conc_errors, [])
+        self.assertEqual([r["status"] for r in conc_results], ["INSTALLED", "INSTALLED"])
+        self.assertEqual(packs.validate_model_root(conc_root, pack_id="voice-clinic-cpu"), str(conc_root.resolve()))
+        self.assertEqual(packs.validate_model_root(conc_root, pack_id="research-rag-cpu"), str(conc_root.resolve()))
+        conc_mf = json.loads((conc_root / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted(conc_mf["files"].keys()),
+            sorted([f"{sv_sub}/model.pt", f"{fw_sub}/model.bin", f"{q_sub}/model.safetensors"]),
+        )
+        self.assertNotIn(packs.MODELS_LOCK_FILENAME, conc_mf["files"])
+        self.assertEqual(gpu_worker.build_worker_models_manifest(conc_root)["files"], conc_mf["files"])
+        self.assertTrue({"voice-clinic-cpu", "research-rag-cpu"}.issubset(set(packs.read_packs_state(ws)["enabled_packs"])))
+
     def test_pack_run_actions_gates_gpu_dispatch_and_isolated_cpu_subprocess(self):
         ws = self.base / "run_ws"
         cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
@@ -1707,8 +1765,11 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
 
         spine_mroot = self.base / "spine_mroot"
         tss_res = spine_mroot / "neuropoly--totalspineseg/b062b10e/nnUNet/results"
-        _populate_totalseg_spec(tss_res, 101, "TotalSpineSeg_step1", "nnUNetTrainer", "nnUNetPlans", "3d_fullres")
-        _populate_totalseg_spec(tss_res, 102, "TotalSpineSeg_step2", "nnUNetTrainer", "nnUNetPlans", "3d_fullres")
+        _populate_totalseg_spec(tss_res, 101, "TotalSpineSeg_step1", "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres")
+        _populate_totalseg_spec(tss_res, 102, "TotalSpineSeg_step2", "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres")
+        (tss_res / "Dataset101_TotalSpineSeg_step1/nnUNetTrainerDAExtGPU__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth").rename(
+            tss_res / "Dataset101_TotalSpineSeg_step1/nnUNetTrainerDAExtGPU__nnUNetPlans__3d_fullres/fold_0/checkpoint_best.pth"
+        )
         packs.write_models_manifest(spine_mroot, pack_ids=["spine-mri-gpu"])
         self._cli_json(["pack", "enable", str(ws), "spine-mri-gpu", "--model-root", str(spine_mroot), "--allow-noncommercial"])
 
@@ -1752,6 +1813,16 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             "PATH": f"{fake_cli_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
         }):
+            for bad_tag, s1_slug, fold_idx in [("alt_ds", "AltStep1", 0), ("fold1_only", "TotalSpineSeg_step1", 1)]:
+                bad_sp = self.base / f"bad_spine_{bad_tag}"
+                bad_res = bad_sp / "neuropoly--totalspineseg/b062b10e/nnUNet/results"
+                _populate_totalseg_spec(bad_res, 101, s1_slug, "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres", fold=fold_idx)
+                _populate_totalseg_spec(bad_res, 102, "TotalSpineSeg_step2", "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres", fold=fold_idx)
+                packs.write_models_manifest(bad_sp, pack_ids=["spine-mri-gpu"])
+                bad_sp_res = packs.run_pack(ws, "spine-mri-gpu", model="neuropoly/totalspineseg", model_root=bad_sp, input_path=str(nii_in), allow_noncommercial=True)
+                self.assertEqual(bad_sp_res["status"], "unavailable")
+                self.assertEqual(bad_sp_res["exit_code"], 3)
+                self.assertIn("Dataset101_TotalSpineSeg_step1", bad_sp_res["diagnostic"])
             den_ok = self._cli_json(["pack", "run", str(ws), "dental-cbct-gpu", "--input", f"{tok}:{sid}", "--output", str(dental_out_nii)])
             sp_ok = self._cli_json(["pack", "run", str(ws), "spine-mri-gpu", "--model", "neuropoly/totalspineseg", "--input", str(nii_in), "--output", str(spine_out_tar), "--allow-noncommercial"])
         self.assertEqual(den_ok["status"], "SUCCEEDED")
