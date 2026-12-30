@@ -601,6 +601,22 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertEqual(len(pw_ok["verified_open_tasks"]), len(gpu_worker.OPEN_PREWARM_TOTALSEG_TASKS))
         self.assertEqual(pw_ok["not_prewarmed_licensed_tasks"], ["tissue_types", "tissue_types_mr"])
         mf_file = pw_root / gpu_worker.MODELS_MANIFEST_FILENAME
+
+        # Simulate mutable .totalsegmentator/config.json (including legacy manifest entry + prediction_counter 1 -> 2):
+        # Prewarm rerun MUST succeed, migrate/prune .totalsegmentator/config.json out of manifest, and keep all 72 weight entries!
+        mutable_cfg = pw_root / ".totalsegmentator/config.json"
+        mutable_cfg.write_text('{"totalseg_id":"totalseg_TEST","send_usage_stats":false,"prediction_counter":1}', encoding="utf-8")
+        legacy_doc = json.loads(mf_file.read_text(encoding="utf-8"))
+        legacy_doc["files"][".totalsegmentator/config.json"] = "0" * 64  # stale digest from prediction_counter=0!
+        mf_file.write_text(json.dumps(legacy_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        mutable_cfg.write_text('{"totalseg_id":"totalseg_TEST","send_usage_stats":false,"prediction_counter":2}', encoding="utf-8")
+
+        self.assertIsNotNone(gpu_worker.verify_existing_models_manifest(pw_root))
+        pw_migrated = gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(len(pw_migrated["verified_open_tasks"]), len(gpu_worker.OPEN_PREWARM_TOTALSEG_TASKS))
+        migrated_doc = json.loads(mf_file.read_text(encoding="utf-8"))
+        self.assertNotIn(".totalsegmentator/config.json", migrated_doc["files"])
+        self.assertEqual(len(migrated_doc["files"]), 24 * 3)
         orig_mf_bytes = mf_file.read_bytes()
 
         ckpt_117 = next(pw_res.glob("Dataset117_*/**/checkpoint_final.pth"))

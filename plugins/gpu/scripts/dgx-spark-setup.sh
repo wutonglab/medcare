@@ -29,7 +29,7 @@ if ! id medcare-gpu >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home -d /var/lib/medcare-gpu-login -s /bin/sh medcare-gpu
 fi
 install -d -o root -g medcare-gpu -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin" /var/lib/medcare-gpu-login /var/lib/medcare-gpu-login/.ssh
-install -d -o medcare-gpu -g medcare-gpu -m 0700 "$DEST_DIR/weights"
+install -d -o medcare-gpu -g medcare-gpu -m 0700 "$DEST_DIR/weights" "$DEST_DIR/totalseg-home"
 
 echo "[3/5] Building isolated Python environment with CUDA PyTorch, SimpleITK 2.5.8, TotalSegmentator 2.18.0 & RapidOCR..."
 umask 022
@@ -55,7 +55,7 @@ set -eu
 [ -z "\${SSH_ORIGINAL_COMMAND:-}" ] || exit 126
 umask 077
 export HOME="$DEST_DIR/weights"
-export TOTALSEG_HOME_DIR="${TOTALSEG_HOME_DIR:-$DEST_DIR/weights/.totalsegmentator}"
+export TOTALSEG_HOME_DIR="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"
 export PYTHONPATH="$DEST_DIR"
 exec "$DEST_DIR/venv/bin/python" -B -s -m medcare_gpu_plugin.worker
 EOF
@@ -74,7 +74,7 @@ if [[ "$PREWARM" == "--prewarm-weights" ]]; then
 from medcare_gpu_plugin.worker import verify_existing_models_manifest
 verify_existing_models_manifest('$DEST_DIR/weights')
 "
-  sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$DEST_DIR/weights/.totalsegmentator" "$DEST_DIR/venv/bin/python" -c '
+  sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$DEST_DIR/totalseg-home" TOTALSEG_WEIGHTS_PATH="$DEST_DIR/weights/.totalsegmentator/nnunet/results" "$DEST_DIR/venv/bin/python" -c '
 from totalsegmentator.libs import download_pretrained_weights
 from medcare_gpu_plugin.worker import OPEN_PREWARM_TASK_IDS
 for tid in OPEN_PREWARM_TASK_IDS:

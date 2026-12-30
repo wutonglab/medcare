@@ -277,32 +277,63 @@ def _load_manifest_map(root: Path, *, required: bool) -> dict[str, str] | None:
     return out
 
 
-def _verify_pytorch_zip_checkpoint(base_dir: Path, rel_path: str | Path) -> None:
-    """Verify via O_NOFOLLOW fd that a .pth checkpoint is a structurally intact, CRC-clean PyTorch ZIP archive."""
+_MUTABLE_TOTALSEG_CONFIG_RELS = frozenset({
+    "config.json",
+    ".totalsegmentator/config.json",
+    "totalsegmentator/config.json",
+})
+
+
+def _is_mutable_totalseg_runtime_file(rel_path: str | Path) -> bool:
+    norm = Path(rel_path).as_posix()
+    return norm in _MUTABLE_TOTALSEG_CONFIG_RELS or norm.endswith("/.totalsegmentator/config.json")
+
+
+def _hash_and_verify_artifact_nofollow(base_dir: Path, rel_path: str | Path) -> str | None:
+    """Open rel_path ONCE via O_RDONLY|O_NOFOLLOW and compute SHA-256 + (for .pth) PyTorch ZIP/CRC on that exact fd."""
     _assert_no_symlinks_rel(base_dir, rel_path)
-    fd = _open_rel_nofollow_fd(base_dir, rel_path)
+    try:
+        fd = _open_rel_nofollow_fd(base_dir, rel_path)
+    except FileNotFoundError:
+        return None
     with os.fdopen(fd, "rb") as fobj:
-        st = os.fstat(fobj.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
-            raise ValueError(f"checkpoint must be a non-empty regular file: {base_dir / rel_path}")
-        if not zipfile.is_zipfile(fobj):
-            raise ValueError(f"corrupted or truncated PyTorch ZIP checkpoint: {base_dir / rel_path}")
-        fobj.seek(0)
-        try:
-            with zipfile.ZipFile(fobj, "r") as zf:
-                names = zf.namelist()
-                if not names or not any(n == "data.pkl" or n.endswith("/data.pkl") for n in names):
-                    raise ValueError(f"invalid PyTorch archive layout (missing data.pkl): {base_dir / rel_path}")
-                bad = zf.testzip()
-                if bad is not None:
-                    raise ValueError(f"CRC mismatch on member {bad!r} in PyTorch checkpoint: {base_dir / rel_path}")
-        except zipfile.BadZipFile as exc:
-            raise ValueError(f"corrupted PyTorch ZIP checkpoint {base_dir / rel_path}: {exc}") from exc
+        st_before = os.fstat(fobj.fileno())
+        if not stat.S_ISREG(st_before.st_mode) or st_before.st_size <= 0:
+            raise ValueError(f"model artifact must be a non-empty regular file: {base_dir / rel_path}")
+        h = hashlib.sha256()
+        total_read = 0
+        while True:
+            buf = fobj.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+            total_read += len(buf)
+        if total_read != st_before.st_size:
+            raise ValueError(f"concurrent size change during SHA-256 read on {base_dir / rel_path}")
+        if str(rel_path).endswith(".pth"):
+            fobj.seek(0)
+            if not zipfile.is_zipfile(fobj):
+                raise ValueError(f"corrupted or truncated PyTorch ZIP checkpoint: {base_dir / rel_path}")
+            fobj.seek(0)
+            try:
+                with zipfile.ZipFile(fobj, "r") as zf:
+                    names = zf.namelist()
+                    if not names or not any(n == "data.pkl" or n.endswith("/data.pkl") for n in names):
+                        raise ValueError(f"invalid PyTorch archive layout (missing data.pkl): {base_dir / rel_path}")
+                    bad = zf.testzip()
+                    if bad is not None:
+                        raise ValueError(f"CRC mismatch on member {bad!r} in PyTorch checkpoint: {base_dir / rel_path}")
+            except zipfile.BadZipFile as exc:
+                raise ValueError(f"corrupted PyTorch ZIP checkpoint {base_dir / rel_path}: {exc}") from exc
+        st_after = os.fstat(fobj.fileno())
+        if (st_after.st_ino, st_after.st_size, st_after.st_mtime_ns) != (
+            st_before.st_ino, st_before.st_size, st_before.st_mtime_ns
+        ):
+            raise ValueError(f"concurrent modification detected while verifying {base_dir / rel_path}")
+        return h.hexdigest()
 
 
-def verify_existing_models_manifest(root_dir: str | Path) -> dict[str, str] | None:
-    """If medcare_models_manifest.json exists, verify every registered file matches its trusted digest before any update."""
-    root = _assert_strict_dir_no_symlinks(root_dir)
+def _load_existing_immutable_baseline(root: Path) -> dict[str, str] | None:
     mf_cand = _assert_no_symlinks_rel(root, MODELS_MANIFEST_FILENAME)
     try:
         mf_cand.lstat()
@@ -310,24 +341,35 @@ def verify_existing_models_manifest(root_dir: str | Path) -> dict[str, str] | No
         return None
     existing_mf = _load_manifest_map(root, required=True)
     assert existing_mf is not None
-    for rel_k, expected_sha in sorted(existing_mf.items()):
-        actual_sha = _sha256_rel_nofollow(root, rel_k)
+    return {
+        rel_k: expected_sha.lower()
+        for rel_k, expected_sha in existing_mf.items()
+        if not _is_mutable_totalseg_runtime_file(rel_k)
+    }
+
+
+def verify_existing_models_manifest(root_dir: str | Path) -> dict[str, str] | None:
+    """If medcare_models_manifest.json exists, verify every immutable registered file via single-fd SHA-256 + ZIP/CRC."""
+    root = _assert_strict_dir_no_symlinks(root_dir)
+    baseline = _load_existing_immutable_baseline(root)
+    if baseline is None:
+        return None
+    for rel_k, expected_sha in sorted(baseline.items()):
+        actual_sha = _hash_and_verify_artifact_nofollow(root, rel_k)
         if actual_sha is None:
             raise ValueError(
                 f"registered model artifact {rel_k!r} missing from {root}; refusing to overwrite {MODELS_MANIFEST_FILENAME}"
             )
-        if actual_sha.lower() != expected_sha.lower():
+        if actual_sha.lower() != expected_sha:
             raise ValueError(
                 f"SHA-256 mismatch on registered model artifact {rel_k!r} in {root} "
                 f"(expected {expected_sha}, got {actual_sha}); refusing to overwrite {MODELS_MANIFEST_FILENAME}"
             )
-        if rel_k.endswith(".pth"):
-            _verify_pytorch_zip_checkpoint(root, rel_k)
-    return existing_mf
+    return baseline
 
 
 def _scan_worker_models_map(root: Path) -> dict[str, str]:
-    verify_existing_models_manifest(root)
+    baseline = _load_existing_immutable_baseline(root)
     files_map: dict[str, str] = {}
 
     def _walk(rel_dir: str):
@@ -338,20 +380,33 @@ def _scan_worker_models_map(root: Path) -> dict[str, str]:
             if ent.is_symlink():
                 raise ValueError(f"symlink forbidden in model root: {ent.path}")
             child_rel = f"{rel_dir}/{ent.name}" if rel_dir else ent.name
-            if child_rel == MODELS_MANIFEST_FILENAME or ent.name.startswith(f".{MODELS_MANIFEST_FILENAME}.tmp."):
+            if (
+                child_rel == MODELS_MANIFEST_FILENAME
+                or ent.name.startswith(f".{MODELS_MANIFEST_FILENAME}.tmp.")
+                or _is_mutable_totalseg_runtime_file(child_rel)
+            ):
                 continue
             if ent.is_dir(follow_symlinks=False):
                 _walk(child_rel)
             elif ent.is_file(follow_symlinks=False):
-                if ent.stat(follow_symlinks=False).st_size <= 0:
-                    raise ValueError(f"empty model file forbidden: {root / child_rel}")
-                if child_rel.endswith(".pth"):
-                    _verify_pytorch_zip_checkpoint(root, child_rel)
-                sha = _sha256_rel_nofollow(root, child_rel)
-                if sha:
-                    files_map[child_rel] = sha
+                sha = _hash_and_verify_artifact_nofollow(root, child_rel)
+                if sha is None:
+                    raise ValueError(f"model file disappeared during scan: {root / child_rel}")
+                files_map[child_rel] = sha
 
     _walk("")
+    if baseline is not None:
+        for rel_k, expected_sha in sorted(baseline.items()):
+            cand_sha = files_map.get(rel_k)
+            if cand_sha is None:
+                raise ValueError(
+                    f"registered model artifact {rel_k!r} missing from {root}; refusing to overwrite {MODELS_MANIFEST_FILENAME}"
+                )
+            if cand_sha.lower() != expected_sha:
+                raise ValueError(
+                    f"SHA-256 mismatch on registered model artifact {rel_k!r} in {root} "
+                    f"(expected {expected_sha}, got {cand_sha}); refusing to overwrite {MODELS_MANIFEST_FILENAME}"
+                )
     if not files_map:
         raise ValueError(f"no non-empty model files found in {root}")
     return files_map
@@ -580,16 +635,22 @@ def resolve_monai_bundle_dir() -> tuple[Path, Path, Path] | None:
 def _writable_totalseg_home(tmp_dir: Path) -> Path:
     env_home = os.environ.get("TOTALSEG_HOME_DIR", "").strip()
     mroot, _ = _shared_model_root_and_manifest()
-    for raw_cand in ([env_home] if env_home else []) + [str(_default_weights_root() / ".totalsegmentator")]:
+    wroot = _default_weights_root()
+    default_sep_home = wroot.parent / "totalseg-home"
+    cands = ([env_home] if env_home else []) + ([str(default_sep_home)] if wroot != Path("/") else [])
+    for raw_cand in cands:
         try:
             p = Path(raw_cand).expanduser()
             if ".." in p.parts or p.is_symlink():
                 continue
-            if mroot is not None and (p.resolve(strict=False) == mroot or p.resolve(strict=False).is_relative_to(mroot)):
+            p_res = p.resolve(strict=False)
+            if mroot is not None and (p_res == mroot or p_res.is_relative_to(mroot)):
+                continue
+            if not env_home and (p_res == wroot.resolve(strict=False) or p_res.is_relative_to(wroot.resolve(strict=False))):
                 continue
             if p.is_dir() and os.access(p, os.W_OK | os.X_OK):
                 return p.resolve(strict=True)
-            if not p.exists() and p.parent.is_dir() and not p.parent.is_symlink() and os.access(p.parent, os.W_OK | os.X_OK):
+            if env_home and not p.exists() and p.parent.is_dir() and not p.parent.is_symlink() and os.access(p.parent, os.W_OK | os.X_OK):
                 p.mkdir(mode=0o700, exist_ok=True)
                 return p.resolve(strict=True)
         except Exception:
@@ -619,7 +680,14 @@ def _dataset_specs_present_in_results_dir(
     rel_results: str,
     specs: list[tuple[int, str, str, str, tuple[int, ...] | None]],
     mf: dict[str, str],
+    *,
+    preverified_mf: bool = False,
 ) -> bool:
+    def _has_verified(rel_f: str) -> bool:
+        if preverified_mf:
+            return Path(rel_f).as_posix() in mf
+        return _verify_file_in_root(base_root, rel_f, mf, True) is not None
+
     rdir = _assert_no_symlinks_rel(base_root, rel_results)
     if not rdir.is_dir():
         return False
@@ -640,11 +708,11 @@ def _dataset_specs_present_in_results_dir(
         tr_dir = _assert_no_symlinks_rel(base_root, tr_rel)
         if not tr_dir.is_dir():
             return False
-        if any(_verify_file_in_root(base_root, f"{tr_rel}/{fn}", mf, True) is None for fn in ("dataset.json", "plans.json")):
+        if any(not _has_verified(f"{tr_rel}/{fn}") for fn in ("dataset.json", "plans.json")):
             return False
         if folds is not None:
             for f_idx in folds:
-                if _verify_file_in_root(base_root, f"{tr_rel}/fold_{f_idx}/checkpoint_final.pth", mf, True) is None:
+                if not _has_verified(f"{tr_rel}/fold_{f_idx}/checkpoint_final.pth"):
                     return False
         else:
             fold_dirs: list[str] = []
@@ -655,7 +723,7 @@ def _dataset_specs_present_in_results_dir(
                     if fe.is_dir(follow_symlinks=False) and fe.name.startswith("fold_") and fe.name != "fold_all":
                         fold_dirs.append(fe.name)
             if not fold_dirs or any(
-                _verify_file_in_root(base_root, f"{tr_rel}/{fd}/checkpoint_final.pth", mf, True) is None
+                not _has_verified(f"{tr_rel}/{fd}/checkpoint_final.pth")
                 for fd in sorted(fold_dirs)
             ):
                 return False
@@ -667,7 +735,7 @@ def verify_open_totalseg_prewarm(
     rel_results: str = ".totalsegmentator/nnunet/results",
     tasks: tuple[str, ...] = OPEN_PREWARM_TOTALSEG_TASKS,
 ) -> dict:
-    """Verify existing manifest digests, PyTorch ZIP structure, and every open TotalSegmentator task BEFORE writing manifest."""
+    """Verify existing manifest digests, PyTorch ZIP structure, and every open TotalSegmentator task on single-fd digests BEFORE writing."""
     root = _assert_strict_dir_no_symlinks(weights_root)
     candidate_mf = _scan_worker_models_map(root)
     missing: list[str] = []
@@ -675,7 +743,7 @@ def verify_open_totalseg_prewarm(
         modes = (False, True) if tname in FAST_ALLOWED_TASKS else (False,)
         for fast_flag in modes:
             specs = _required_specs_for_totalseg(tname, fast_flag, ["spleen"] if tname in ROI_SUBSET_ALLOWED_TASKS else None)
-            if not _dataset_specs_present_in_results_dir(root, rel_results, specs, candidate_mf):
+            if not _dataset_specs_present_in_results_dir(root, rel_results, specs, candidate_mf, preverified_mf=True):
                 missing.append(f"{tname}(fast={fast_flag})")
     if missing:
         raise RuntimeError(
