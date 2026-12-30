@@ -322,6 +322,47 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertEqual(vlm_def["agreed_count"], 1)
             self.assertEqual(seen_payloads, [b"LOCAL_BETA_SLIP"])
 
+        # Custom manifest profile root (`nested/custom`):
+        # Case A (MEDCARE_PATIENT_DIR + legacy global MEDCARE_HOME=<mp_ws>/state) AND
+        # Case B (no MEDCARE_PATIENT_DIR, direct MEDCARE_HOME=<mp_ws>/nested/custom/state + MEDCARE_PROFILE=case-custom)
+        profiles.init_profile(mp_ws, "case-custom", name="Custom", sex="M", birth_year=1972, root="nested/custom", set_default=True)
+        (mp_ws / "nested/custom/inbox").mkdir(parents=True, exist_ok=True)
+        (mp_ws / "nested/custom/inbox/slip.png").write_bytes(b"CUSTOM_ROOT_SLIP")
+        (mp_ws / "state/packs.json").write_text(json.dumps({
+            "schema": packs.STATE_SCHEMA,
+            "profile": None,
+            "enabled_packs": ["core-cpu"],
+            "pack_configs": {},
+        }), encoding="utf-8")
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+
+        seen_payloads.clear()
+        with patch.dict(os.environ, {
+            "MEDCARE_PATIENT_DIR": str(mp_ws),
+            "MEDCARE_HOME": str(mp_ws / "state"),
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }), patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            res_ca = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(res_ca["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"CUSTOM_ROOT_SLIP"])
+
+        seen_payloads.clear()
+        with patch.dict(os.environ, {
+            "MEDCARE_HOME": str(mp_ws / "nested/custom/state"),
+            "MEDCARE_PROFILE": "case-custom",
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }), patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            res_cb = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(res_cb["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"CUSTOM_ROOT_SLIP"])
+        with patch.dict(os.environ, {
+            "MEDCARE_HOME": str(mp_ws / "nested/custom/state"),
+            "MEDCARE_PROFILE": "case-alpha",
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }):
+            with self.assertRaises(ValueError):
+                gpu_client.vlm_dual_intake("slip.png")
+
         # Exact MEDCARE_HOME path consistency with viewer.home() (no expanduser/strip divergence on literal '~')
         tilde_cwd = self.base / "tilde_cwd"
         tilde_cwd.mkdir(mode=0o700)
@@ -509,6 +550,39 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
                  patch.object(gpu_worker, "_load_safe_checkpoint", side_effect=[cuda_arch, {"model": {}}]):
                 gpu_worker.build_monai_dints_network(arch_p, wt_p, "cuda:0")
             self.assertEqual(seen_arch, [(2, 2), (2, 2)])
+
+        # Verify TotalSegmentator v2.18.0 open task IDs, lung_vessels=117 (not 258), licensed exclusion, and fail-fast prewarm verifier
+        self.assertEqual([s[0] for s in gpu_worker.TOTALSEG_TASK_SPECS[("lung_vessels", False)]], [117, 297])
+        self.assertIn(117, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        self.assertNotIn(258, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        self.assertNotIn(481, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        self.assertNotIn(925, gpu_worker.OPEN_PREWARM_TASK_IDS)
+        for tname in gpu_worker.OPEN_PREWARM_TOTALSEG_TASKS:
+            self.assertNotIn(tname, gpu_worker.LICENSED_TOTALSEG_TASKS)
+            for f_mode in ((False, True) if tname in gpu_worker.FAST_ALLOWED_TASKS else (False,)):
+                req_ids = {s[0] for s in gpu_worker._required_specs_for_totalseg(
+                    tname, f_mode, ["spleen"] if tname in gpu_worker.ROI_SUBSET_ALLOWED_TASKS else None
+                )}
+                self.assertTrue(req_ids.issubset(set(gpu_worker.OPEN_PREWARM_TASK_IDS)), tname)
+
+        setup_sh = (ENGINE_ROOT / "plugins/gpu/scripts/dgx-spark-setup.sh").read_text(encoding="utf-8")
+        self.assertIn("OPEN_PREWARM_TASK_IDS", setup_sh)
+        self.assertIn("verify_open_totalseg_prewarm", setup_sh)
+        self.assertNotIn("skip weight", setup_sh)
+
+        # Partial prewarm MUST fail closed and remove incomplete manifest; complete subset succeeds
+        pw_root = self.base / "prewarm_check"
+        pw_res = pw_root / ".totalsegmentator/nnunet/results"
+        _populate_totalseg_spec(pw_res, 117, "lung_airways_arteries_veins_282subj", "nnUNetTrainerSkeletonRecall", "nnUNetPlans", "3d_fullres")
+        with self.assertRaises(RuntimeError):
+            gpu_worker.verify_open_totalseg_prewarm(pw_root, tasks=("lung_vessels",))
+        self.assertFalse((pw_root / gpu_worker.MODELS_MANIFEST_FILENAME).exists())
+
+        _populate_totalseg_spec(pw_res, 297, "TotalSegmentator_total_3mm_1559subj", "nnUNetTrainer_4000epochs_NoMirroring", "nnUNetPlans", "3d_fullres")
+        pw_ok = gpu_worker.verify_open_totalseg_prewarm(pw_root, tasks=("lung_vessels",))
+        self.assertEqual(pw_ok["verified_open_tasks"], ["lung_vessels"])
+        self.assertEqual(pw_ok["not_prewarmed_licensed_tasks"], ["tissue_types", "tissue_types_mr"])
+        self.assertTrue((pw_root / gpu_worker.MODELS_MANIFEST_FILENAME).is_file())
 
 
 if __name__ == "__main__":

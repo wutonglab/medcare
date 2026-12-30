@@ -24,7 +24,7 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
         fast: bool = False,
         query_point: list[float] | None = None,
     ) -> dict:
-        """[GPU Plugin] 3D TotalSegmentator deep-learning segmentation (tasks: total 117 CT organs, total_mr 50 MR organs, liver_segments Couinaud FLR%, liver_vessels, lung_nodules, tissue_types, vertebrae_body, vertebrae_mr, teeth, craniofacial_structures) with optional 3D distance to query_point=[slice,x,y]."""
+        """[GPU Plugin] 3D TotalSegmentator deep-learning segmentation (open Apache-2.0 tasks: total 117 CT organs, total_mr 50 MR organs, liver_segments Couinaud FLR%, liver_vessels, lung_nodules, lung_vessels, pleural_pericard_effusion, vertebrae_body, vertebrae_mr, teeth, craniofacial_structures; tissue_types requires upstream TotalSegmentator license) with optional 3D distance to query_point=[slice,x,y]."""
         return client.segment_organs(
             token, series, task=task, roi_subset=roi_subset,
             fast=fast, query_point=query_point, plugin_cfg=cfg,

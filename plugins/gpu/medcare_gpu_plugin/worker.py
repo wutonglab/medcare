@@ -13,10 +13,26 @@ from pathlib import Path
 
 ALLOWED_TASKS = {
     "total", "total_mr", "liver_vessels", "liver_segments", "liver_segments_mr",
-    "lung_nodules", "lung_vessels", "pleural_pericardial_effusion",
+    "lung_nodules", "lung_vessels", "pleural_pericard_effusion", "pleural_pericardial_effusion",
     "tissue_types", "tissue_types_mr", "body", "body_mr", "vertebrae_mr",
     "vertebrae_body", "teeth", "craniofacial_structures",
 }
+TOTALSEG_CLI_TASK_ALIASES = {
+    "pleural_pericardial_effusion": "pleural_pericard_effusion",
+}
+# Tasks in TotalSegmentator v2.18.0 `commercial_models` (map_to_binary.py:852-858) require a separate upstream license key
+# and are NOT downloaded by default --prewarm-weights.
+LICENSED_TOTALSEG_TASKS = frozenset({"tissue_types", "tissue_types_mr"})
+OPEN_PREWARM_TOTALSEG_TASKS = (
+    "total", "total_mr", "body", "body_mr", "liver_vessels", "liver_segments", "liver_segments_mr",
+    "lung_nodules", "lung_vessels", "pleural_pericard_effusion", "vertebrae_mr",
+    "vertebrae_body", "craniofacial_structures", "teeth",
+)
+# Exact open/unlicensed dataset IDs required by OPEN_PREWARM_TOTALSEG_TASKS (default + --fast + 6mm/3mm crop models) in v2.18.0:
+OPEN_PREWARM_TASK_IDS = (
+    291, 292, 293, 294, 295, 297, 298, 299, 300,
+    850, 851, 852, 597, 598, 8, 570, 576, 913, 117, 315, 756, 305, 115, 113,
+)
 FAST_ALLOWED_TASKS = {"total", "total_mr", "body", "body_mr", "lung_vessels", "vertebrae_mr"}
 ROI_SUBSET_ALLOWED_TASKS = {"total", "total_mr"}
 NONCOMMERCIAL_WORKER_ACTIONS = {"nnunet_panorama", "vlm_dual_ocr"}
@@ -44,6 +60,7 @@ TOTALSEG_TASK_SPECS: dict[tuple[str, bool], tuple[tuple[int, str, str, str, tupl
     ("lung_nodules", False): ((913, "nnUNetTrainer_MOSAIC_1k_QuarterLR_NoMirroring", "nnUNetPlans", "3d_fullres", (0,)), _CROP_CT_6MM),
     ("lung_vessels", False): ((117, "nnUNetTrainerSkeletonRecall", "nnUNetPlans", "3d_fullres", (0,)), _CROP_CT_3MM),
     ("lung_vessels", True): ((117, "nnUNetTrainerSkeletonRecall", "nnUNetPlans", "3d_fullres", (0,)), _CROP_CT_3MM),
+    ("pleural_pericard_effusion", False): ((315, "nnUNetTrainer", "nnUNetPlans", "3d_fullres", None), _CROP_CT_6MM),
     ("pleural_pericardial_effusion", False): ((315, "nnUNetTrainer", "nnUNetPlans", "3d_fullres", None), _CROP_CT_6MM),
     ("tissue_types", False): ((481, "nnUNetTrainer", "nnUNetPlans", "3d_fullres", (0,)),),
     ("tissue_types_mr", False): ((925, "nnUNetTrainer_DASegOrd0_NoMirroring", "nnUNetPlans", "3d_fullres", (0,)),),
@@ -583,6 +600,37 @@ def _dataset_specs_present_in_results_dir(
     return True
 
 
+def verify_open_totalseg_prewarm(
+    weights_root: str | Path,
+    rel_results: str = ".totalsegmentator/nnunet/results",
+    tasks: tuple[str, ...] = OPEN_PREWARM_TOTALSEG_TASKS,
+) -> dict:
+    """Write medcare_models_manifest.json and strictly verify every open TotalSegmentator v2.18.0 task checkpoint_final.pth."""
+    root = _assert_strict_dir_no_symlinks(weights_root)
+    mf_path = root / MODELS_MANIFEST_FILENAME
+    build_worker_models_manifest(root)
+    mf = _load_manifest_map(root, required=True)
+    assert mf is not None
+    missing: list[str] = []
+    for tname in tasks:
+        modes = (False, True) if tname in FAST_ALLOWED_TASKS else (False,)
+        for fast_flag in modes:
+            specs = _required_specs_for_totalseg(tname, fast_flag, ["spleen"] if tname in ROI_SUBSET_ALLOWED_TASKS else None)
+            if not _dataset_specs_present_in_results_dir(root, rel_results, specs, mf):
+                missing.append(f"{tname}(fast={fast_flag})")
+    if missing:
+        with contextlib.suppress(FileNotFoundError):
+            mf_path.unlink()
+        raise RuntimeError(
+            f"Prewarm incomplete: missing verified TotalSegmentator v2.18.0 checkpoint_final.pth for {', '.join(missing)}"
+        )
+    return {
+        "verified_open_tasks": list(tasks),
+        "not_prewarmed_licensed_tasks": sorted(LICENSED_TOTALSEG_TASKS),
+        "manifest_files": len(mf),
+    }
+
+
 def _locate_manifest_for_weights_dir(wp_clean: Path) -> tuple[Path, str, dict[str, str]]:
     for anc in (wp_clean, *list(wp_clean.parents)[:4]):
         if anc == Path("/") or any(anc == Path(sp) for sp in ("/proc", "/sys", "/dev")):
@@ -764,6 +812,7 @@ def _shm_dir() -> Path | None:
 
 def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subset: list[str] | None = None, device: str = "gpu") -> tuple[dict, bytes]:
     safe_rois = validate_totalseg_options(task, fast=fast, roi_subset=roi_subset)
+    cli_task = TOTALSEG_CLI_TASK_ALIASES.get(task, task)
     with tempfile.TemporaryDirectory(dir=_shm_dir(), prefix="mcgpu_") as tmp:
         d = Path(tmp)
         os.chmod(d, 0o700)
@@ -774,9 +823,9 @@ def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subs
 
         exe = shutil.which("TotalSegmentator")
         if exe:
-            cmd = [exe, "-i", str(in_nii), "-o", str(out_dir), "--task", task, "--device", device]
+            cmd = [exe, "-i", str(in_nii), "-o", str(out_dir), "--task", cli_task, "--device", device]
         else:
-            cmd = [sys.executable, "-m", "totalsegmentator.bin.TotalSegmentator", "-i", str(in_nii), "-o", str(out_dir), "--task", task, "--device", device]
+            cmd = [sys.executable, "-m", "totalsegmentator.bin.TotalSegmentator", "-i", str(in_nii), "-o", str(out_dir), "--task", cli_task, "--device", device]
         if fast:
             cmd.append("--fast")
         if safe_rois:

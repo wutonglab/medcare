@@ -69,24 +69,24 @@ chown root:medcare-gpu /var/lib/medcare-gpu-login/.ssh/authorized_keys
 chmod 0640 /var/lib/medcare-gpu-login/.ssh/authorized_keys
 
 if [[ "$PREWARM" == "--prewarm-weights" ]]; then
-  echo "[5/5] Pre-downloading TotalSegmentator weights and generating SHA-256 manifest..."
-  sudo -u medcare-gpu TOTALSEG_HOME_DIR="$DEST_DIR/weights/.totalsegmentator" "$DEST_DIR/venv/bin/python" -c '
+  echo "[5/5] Pre-downloading all open Apache-2.0 TotalSegmentator v2.18.0 task weights (fail-fast) and verifying SHA-256 manifest..."
+  sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" TOTALSEG_HOME_DIR="$DEST_DIR/weights/.totalsegmentator" "$DEST_DIR/venv/bin/python" -c '
 from totalsegmentator.libs import download_pretrained_weights
-for tid in (291, 292, 293, 294, 295, 297, 298, 850, 851, 852, 258, 913, 8, 570, 481):
-    try:
-        download_pretrained_weights(tid)
-    except Exception as e:
-        print("skip weight", tid, e)
+from medcare_gpu_plugin.worker import OPEN_PREWARM_TASK_IDS
+for tid in OPEN_PREWARM_TASK_IDS:
+    download_pretrained_weights(tid)
 '
   PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c "
-from medcare_gpu_plugin.worker import build_worker_models_manifest
-m = build_worker_models_manifest('$DEST_DIR/weights')
-print('Verified SHA-256 manifest written:', len(m['files']), 'files')
+from medcare_gpu_plugin.worker import verify_open_totalseg_prewarm
+res = verify_open_totalseg_prewarm('$DEST_DIR/weights')
+print('Verified open TotalSegmentator tasks (' + str(res['manifest_files']) + ' SHA-256 files):', ', '.join(res['verified_open_tasks']))
+print('NOTE — NOT prewarmed (upstream TotalSegmentator license required):', ', '.join(res['not_prewarmed_licensed_tasks']))
+print('NOTE — NOT prewarmed (provision separately via MEDCARE_MODEL_ROOT + medcare_models_manifest.json): nnunet_panorama, nnunet_panther_mr, monai_pancreas_tumor, merlin_3d, qwen25vl, torchxrayvision')
 "
   chown root:medcare-gpu "$DEST_DIR/weights/medcare_models_manifest.json"
   chmod 0640 "$DEST_DIR/weights/medcare_models_manifest.json"
 else
-  echo "[5/5] Skipping weight prewarm (pass --prewarm-weights to pre-fetch offline weights)."
+  echo "[5/5] Skipping weight prewarm (no weights or medcare_models_manifest.json installed yet; pass --prewarm-weights or mount verified MEDCARE_MODEL_ROOT before offline inference)."
 fi
 
 echo "================================================================="

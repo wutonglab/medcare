@@ -448,11 +448,41 @@ def validated_runtime_state_dir() -> Path:
     return assert_strict_dir_no_symlinks(h, expand_user=False)
 
 
+_STOP_PROFILE_ANCESTORS = frozenset({
+    Path("/"), Path("/tmp"), Path("/var/tmp"), Path("/private/tmp"), Path("/private/var/tmp"),
+    Path("/proc"), Path("/sys"), Path("/dev"), Path("/home"), Path("/Users"), Path("/root"),
+})
+
+
+def _find_enclosing_profile_workspace(st_dir: Path) -> Path | None:
+    uid = os.getuid()
+    for anc in st_dir.parents:
+        if anc == Path(anc.anchor) or anc in _STOP_PROFILE_ANCESTORS:
+            break
+        try:
+            anc_st = anc.lstat()
+        except OSError:
+            break
+        if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode) or anc_st.st_uid != uid:
+            break
+        pf = anc / "profiles.json"
+        try:
+            pf_st = pf.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(pf_st.st_mode) or not stat.S_ISREG(pf_st.st_mode):
+            raise ValueError(f"invalid profiles.json (symlink or non-regular file): {pf}")
+        if pf_st.st_uid != uid:
+            break
+        return assert_strict_dir_no_symlinks(anc, expand_user=False)
+    return None
+
+
 def resolve_runtime_context(explicit_profile: str | None = None, *, need_inbox: bool = False) -> dict:
     """Resolve the single authoritative runtime (profile, state_dir, inbox_dir) context.
 
     Guarantees non-commercial consent checks (`packs.json`) and `inbox/` reads always bind
-    to the exact same active profile, including local default-profile fallback.
+    to the exact same active profile, including custom manifest profile roots and default-profile fallback.
     """
     exp_slug = profiles.validate_slug(explicit_profile) if (explicit_profile is not None and explicit_profile != "") else None
     has_home_env = os.environ.get("MEDCARE_HOME") is not None
@@ -465,7 +495,17 @@ def resolve_runtime_context(explicit_profile: str | None = None, *, need_inbox: 
         sel = exp_slug if exp_slug is not None else profiles.effective_selector(None)
         eff_prof, prof_dir = profiles.resolve_profile(case_root, sel)
         default_st = profiles.default_state_dir(case_root, eff_prof, prof_dir)
-        if base_state is not None:
+        legacy_global_st = (case_root / "state").resolve(strict=False)
+        target_prof_st = default_st.resolve(strict=False)
+        if eff_prof is not None:
+            if base_state is None or base_state == legacy_global_st or base_state == target_prof_st:
+                default_st.mkdir(mode=0o700, parents=True, exist_ok=True)
+                st_dir = assert_strict_dir_no_symlinks(default_st, expand_user=False)
+            elif base_state.is_relative_to(case_root):
+                raise ValueError(f"MEDCARE_HOME {base_state} mismatches active profile {eff_prof!r} state {target_prof_st}")
+            else:
+                st_dir = base_state
+        elif base_state is not None:
             st_dir = base_state
         else:
             default_st.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -532,37 +572,39 @@ def resolve_runtime_context(explicit_profile: str | None = None, *, need_inbox: 
     st_dir = base_state if base_state is not None else validated_runtime_state_dir()
     sel = exp_slug if exp_slug is not None else profiles.effective_selector(None)
 
-    if len(st_dir.parts) >= 4 and st_dir.parent.name == "profiles" and st_dir.parent.parent.name == "state":
-        cand_root = st_dir.parents[2]
-        if (cand_root / "profiles.json").exists():
-            case_root = assert_strict_dir_no_symlinks(cand_root, expand_user=False)
-            inferred_slug = profiles.validate_slug(st_dir.name)
-            if sel is not None and sel != inferred_slug:
-                raise ValueError(f"active profile {sel!r} mismatches MEDCARE_HOME profile {inferred_slug!r}")
-            eff_prof, prof_dir = profiles.resolve_profile(case_root, inferred_slug)
+    enc_root = _find_enclosing_profile_workspace(st_dir)
+    if enc_root is not None:
+        if st_dir == (enc_root / "state").resolve(strict=False):
+            eff_prof, prof_dir = profiles.resolve_profile(enc_root, sel)
+            prof_st = profiles.default_state_dir(enc_root, eff_prof, prof_dir)
+            prof_st.mkdir(mode=0o700, parents=True, exist_ok=True)
+            eff_state = assert_strict_dir_no_symlinks(prof_st, expand_user=False)
+            inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
+            return {"profile": eff_prof, "state_dir": eff_state, "inbox_dir": inbox_dir}
+
+        if sel is not None:
+            eff_prof, prof_dir = profiles.resolve_profile(enc_root, sel)
+            expected_st = profiles.default_state_dir(enc_root, eff_prof, prof_dir).resolve(strict=False)
+            if st_dir != expected_st:
+                raise ValueError(f"active profile {eff_prof!r} state {expected_st} mismatches MEDCARE_HOME {st_dir}")
             inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
             return {"profile": eff_prof, "state_dir": st_dir, "inbox_dir": inbox_dir}
 
-    if len(st_dir.parts) >= 4 and st_dir.name == "state" and st_dir.parent.parent.name == "profiles":
-        cand_root = st_dir.parents[2]
-        if (cand_root / "profiles.json").exists():
-            case_root = assert_strict_dir_no_symlinks(cand_root, expand_user=False)
-            inferred_slug = profiles.validate_slug(st_dir.parent.name)
-            if sel is not None and sel != inferred_slug:
-                raise ValueError(f"active profile {sel!r} mismatches MEDCARE_HOME profile {inferred_slug!r}")
-            eff_prof, prof_dir = profiles.resolve_profile(case_root, inferred_slug)
-            inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
-            return {"profile": eff_prof, "state_dir": st_dir, "inbox_dir": inbox_dir}
+        manifest = profiles.load_manifest(enc_root)
+        matched_slugs = [
+            slug
+            for slug, entry in (manifest.get("profiles") or {}).items()
+            if profiles.default_state_dir(
+                enc_root, slug, profiles.resolve_rel_root(enc_root, entry["root"])
+            ).resolve(strict=False) == st_dir
+        ]
+        if len(matched_slugs) != 1:
+            raise ValueError(f"MEDCARE_HOME {st_dir} does not match a unique profile state directory in {enc_root / 'profiles.json'}")
+        eff_prof, prof_dir = profiles.resolve_profile(enc_root, matched_slugs[0])
+        inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
+        return {"profile": eff_prof, "state_dir": st_dir, "inbox_dir": inbox_dir}
 
     case_root = assert_strict_dir_no_symlinks(st_dir.parent, expand_user=False)
-    if (case_root / "profiles.json").exists():
-        eff_prof, prof_dir = profiles.resolve_profile(case_root, sel)
-        prof_st = profiles.default_state_dir(case_root, eff_prof, prof_dir)
-        prof_st.mkdir(mode=0o700, parents=True, exist_ok=True)
-        eff_state = assert_strict_dir_no_symlinks(prof_st, expand_user=False)
-        inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
-        return {"profile": eff_prof, "state_dir": eff_state, "inbox_dir": inbox_dir}
-
     if sel is not None:
         raise ValueError(f"profile {sel!r} requested, but {case_root / 'profiles.json'} does not exist")
     inbox_dir = profiles.assert_no_symlinks_in_relpath(case_root, "inbox") if need_inbox else None

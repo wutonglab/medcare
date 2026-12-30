@@ -12,7 +12,7 @@
 | 工具名 | 能力说明 |
 |---|---|
 | `gpu_status` | 探测本机 CUDA 或远端 DGX Spark 协处理节点的架构（`aarch64`/`x86_64`）、GPU 型号、统一内存容量、`worker_sha256` 及 8 大开源模型就绪状态 |
-| `gpu_segment_organs` | **3D `TotalSegmentator v2` 深度学习分割**：自动将 DICOM 剥离全部患者身份标签转为匿名三维矩阵流式送入 GPU `/dev/shm` 内存盘，支持开放 `Apache-2.0` 任务：`total`（117 类 CT 全器官血管）、`total_mr`（50 类 MR 器官）、`liver_segments`（Couinaud 肝八段体积与残肝比 `FLR%`）、`liver_vessels`、`lung_nodules`、`tissue_types`、`vertebrae_body` / `vertebrae_mr`（脊柱椎体）及 `teeth`（77 类牙位/牙髓/修复体）与 `craniofacial_structures`（颅颌面骨；按 `v2.18.0` 契约后三项仅全分辨率运行，拒绝 `--fast` 与 `roi_subset`） |
+| `gpu_segment_organs` | **3D `TotalSegmentator v2` 深度学习分割**：自动将 DICOM 剥离全部患者身份标签转为匿名三维矩阵流式送入 GPU `/dev/shm` 内存盘，默认支持开放 `Apache-2.0` 任务：`total`（117 类 CT 全器官血管）、`total_mr`（50 类 MR 器官）、`body` / `body_mr`、`liver_segments` / `liver_segments_mr`（Couinaud 肝八段体积与残肝比 `FLR%`）、`liver_vessels`、`lung_nodules`、`lung_vessels`（`v2.18.0` 任务 `117`）、`pleural_pericard_effusion`、`vertebrae_body` / `vertebrae_mr`（脊柱椎体）及 `teeth`（77 类牙位/牙髓/修复体）与 `craniofacial_structures`（颅颌面骨；按 `v2.18.0` 契约后三项拒绝 `--fast` 与 `roi_subset`）。注：`tissue_types`（`481`）与 `tissue_types_mr`（`925`）属上游需独立许可证任务，默认不预热 |
 | `gpu_specialist_models` | **专科冠军分割与胸片模型簇**：支持 `nnunet_panorama`（*Lancet Oncol* 2026 6类 CT 胰胆管与肿瘤分割）、`nnunet_panther_mr`（*MedIA* 2026 PANTHER 第一名 T1w CE MRI 胰腺肿瘤分割）、`monai_pancreas_tumor`（MONAI DiNTS）与 `cxr_torchxrayvision`（18类胸片征象筛查） |
 | `gpu_merlin_3d_findings` | **斯坦福 `Merlin`（*Nature* 2026）全卷 3D CT 基础模型独立二审**：对整套薄层腹部 CT 执行 20+ 项关键征象零样本视觉-语言对比防漏筛查 |
 | `gpu_vlm_dual_intake` | **`Qwen2.5-VL-3B` + `RapidOCR` 本地离线双通道病历单据对账**：双路独立提取复杂化验单/报告数值并逐项交叉校验，不一致项自动拦截 |
@@ -49,6 +49,7 @@ git clone git@github.com:wutonglab/medcare.git
 cd medcare
 sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <MEDCARE_VM_IP> /path/to/gpu_client_id.pub --prewarm-weights
 ```
+> `--prewarm-weights` 会严格预下载并逐项校验全部开放 `Apache-2.0` `TotalSegmentator v2.18.0` 任务的 `checkpoint_final.pth` 并写出 `medcare_models_manifest.json`（任一任务下载或校验失败即非零退出）；需上游独立许可的任务（`tissue_types` / `tissue_types_mr`）及第三方专科模型（`PANORAMA`、`PANTHER`、`MONAI DiNTS`、`Merlin`、`Qwen2.5-VL` 等）需另行配置至受信任 `MEDCARE_MODEL_ROOT` 并生成清单。
 
 ### 2. 在 MedCare 虚拟机一键插拔插件
 
