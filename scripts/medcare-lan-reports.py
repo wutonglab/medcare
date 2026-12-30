@@ -320,15 +320,14 @@ class LANReportsServer(ThreadingHTTPServer):
         reports_dir: str | Path,
         aliases: Mapping[str, str] | None = None,
         *,
-        root_fd: int | None = None,
+        aliases_file: str | Path | None = None,
     ):
-        if root_fd is None:
-            self.reports_dir, self.root_fd = open_reports_root(reports_dir)
-        else:
-            self.reports_dir = Path(reports_dir)
-            self.root_fd = root_fd
-        self.aliases = dict(aliases or {})
+        self.reports_dir, self.root_fd = open_reports_root(reports_dir)
         try:
+            loaded = load_aliases(aliases_file, root_fd=self.root_fd) if aliases_file else {}
+            if aliases:
+                loaded.update(aliases)
+            self.aliases = loaded
             super().__init__(server_address, LANReportsHandler)
         except Exception:
             self._close_root_fd()
@@ -355,15 +354,33 @@ class LANReportsHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         return
 
-    def end_headers(self) -> None:
-        if not getattr(self, "_sec_headers_added", False):
-            self._sec_headers_added = True
+    def send_response(self, code: int, message: str | None = None) -> None:
+        super().send_response(code, message)
+        if code >= 200:
             self.send_header("Cache-Control", "no-store, max-age=0, must-revalidate")
             self.send_header("X-Content-Type-Options", "nosniff")
-        super().end_headers()
+
+    def _send_method_not_allowed(self) -> None:
+        self.close_connection = True
+        self.send_response(405, "Method Not Allowed")
+        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Connection", "close")
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        msg = b"405 Method Not Allowed: read-only server\n"
+        self.send_header("Content-Length", str(len(msg)))
+        self.end_headers()
+        self.wfile.write(msg)
+
+    def handle_expect_100(self) -> bool:
+        if not is_lan_client(self.client_address[0]):
+            self.send_error(403, "LAN access only")
+            return False
+        if self.command not in ("GET", "HEAD"):
+            self._send_method_not_allowed()
+            return False
+        return super().handle_expect_100()
 
     def parse_request(self) -> bool:
-        self._sec_headers_added = False
         line = str(self.raw_requestline, "iso-8859-1").rstrip("\r\n")
         words = line.split()
         if not words:
@@ -387,15 +404,7 @@ class LANReportsHandler(BaseHTTPRequestHandler):
             self.send_error(505, "HTTP/1.0 or HTTP/1.1 required")
             return False
         if self.command not in ("GET", "HEAD"):
-            self.close_connection = True
-            self.send_response(405, "Method Not Allowed")
-            self.send_header("Allow", "GET, HEAD")
-            self.send_header("Connection", "close")
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            msg = b"405 Method Not Allowed: read-only server\n"
-            self.send_header("Content-Length", str(len(msg)))
-            self.end_headers()
-            self.wfile.write(msg)
+            self._send_method_not_allowed()
             return False
         return True
 
@@ -433,14 +442,14 @@ def create_server(
     port: int = DEFAULT_PORT,
     aliases: Mapping[str, str] | None = None,
     *,
-    root_fd: int | None = None,
+    aliases_file: str | Path | None = None,
 ) -> LANReportsServer:
     cls: type[LANReportsServer] = LANReportsServer
     if ":" in bind:
         class _IPv6LANReportsServer(LANReportsServer):
             address_family = socket.AF_INET6
         cls = _IPv6LANReportsServer
-    return cls((bind, port), reports_dir, aliases=aliases, root_fd=root_fd)
+    return cls((bind, port), reports_dir, aliases=aliases, aliases_file=aliases_file)
 
 
 def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> argparse.Namespace:
@@ -482,16 +491,12 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_config(argv)
-    reports_dir, root_fd = open_reports_root(args.reports_dir)
-    try:
-        aliases = load_aliases(args.aliases_file, root_fd=root_fd)
-        srv = create_server(reports_dir, bind=args.bind, port=args.port, aliases=aliases, root_fd=root_fd)
-        root_fd = -1
-    except Exception:
-        if root_fd >= 0:
-            os.close(root_fd)
-        raise
-    with srv:
+    with create_server(
+        args.reports_dir,
+        bind=args.bind,
+        port=args.port,
+        aliases_file=args.aliases_file,
+    ) as srv:
         srv.serve_forever()
     return 0
 

@@ -1,3 +1,4 @@
+import errno
 import http.client
 import importlib.util
 import ipaddress
@@ -130,6 +131,26 @@ class LANReportsServerTests(unittest.TestCase):
         self.assertEqual(hdr_post.get("allow"), "GET, HEAD")
         self._assert_sec_headers(hdr_post)
 
+        raw_get_100 = self._raw_exchange(
+            port,
+            b"GET /01-clinician-summary.html HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\n\r\n",
+        )
+        self.assertTrue(raw_get_100.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"), raw_get_100[:40])
+        _, final_get = raw_get_100.split(b"\r\n\r\n", 1)
+        self.assertTrue(final_get.startswith(b"HTTP/1.1 200 OK\r\n"), final_get[:40])
+        self.assertIn(b"cache-control: no-store, max-age=0, must-revalidate\r\n", final_get.lower())
+        self.assertIn(b"x-content-type-options: nosniff\r\n", final_get.lower())
+        self.assertTrue(final_get.endswith(b"<h1>Synthetic Report</h1>\n"))
+
+        raw_post_100 = self._raw_exchange(
+            port,
+            b"POST /01-clinician-summary.html HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
+        )
+        self.assertNotIn(b"100 Continue", raw_post_100)
+        self.assertTrue(raw_post_100.startswith(b"HTTP/1.1 405 "), raw_post_100[:40])
+        self.assertIn(b"no-store", raw_post_100.lower())
+        self.assertIn(b"nosniff", raw_post_100.lower())
+
     def test_lan_ip_allowlist_non_lan_403_and_http09_rejection(self) -> None:
         for allowed in (
             "127.0.0.1",
@@ -250,6 +271,21 @@ class LANReportsServerTests(unittest.TestCase):
 
         st_ambig, _, _ = self._request(port, "GET", "/04-ambiguous.html")
         self.assertEqual(st_ambig, 404)
+
+        with self.assertRaises(OSError) as cm:
+            lan_reports.main(
+                [
+                    "--reports-dir",
+                    str(self.reports_dir),
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--aliases-file",
+                    str(aliases_path),
+                ]
+            )
+        self.assertEqual(cm.exception.errno, errno.EADDRINUSE)
 
         for bad_map in (
             {"x.html": "../outside.html"},
