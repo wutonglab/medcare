@@ -1697,8 +1697,9 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             packs.run_pack(ws, "spine-mri-gpu", dry_run=True)
         self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+        self.assertEqual(packs.run_pack(ws, "hepatobiliary-gpu", dry_run=True)["status"], "DRY_RUN")
         with self.assertRaises(PermissionError):
-            packs.run_pack(ws, "hepatobiliary-gpu", dry_run=True)
+            packs.run_pack(ws, "hepatobiliary-gpu", model="MIC-DKFZ/nnUNet_panorama", dry_run=True)
 
         self._cli_json(["pack", "enable", str(ws), "general-multimodal-gpu", "--allow-noncommercial", "--accept-gated-terms"])
         with self.assertRaises(PermissionError):
@@ -1724,7 +1725,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "medcare-gpu@gpu-node"}), \
              patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": True}, b"")):
             with self.assertRaises(PermissionError):
-                packs.run_pack(ws, "spine-mri-gpu", model="neuropoly/totalspineseg", input_path=str(nii_in), allow_noncommercial=True)
+                packs.run_pack(ws, "spine-mri-gpu", model="spinetools/SpineNet", input_path=str(nii_in), allow_noncommercial=True)
 
         # 2) Input kind boundary enforcement (reject mismatched file types & outside-inbox images before SSH)
         bad_txt = self.base / "note.txt"
@@ -1952,6 +1953,137 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertEqual(sp_ok["masks_persisted"], ["final_spine_seg.nii.gz"])
         with tarfile.open(spine_out_tar, "r:gz") as stf:
             self.assertEqual(stf.getnames(), ["final_spine_seg.nii.gz"])
+
+    def test_live_archive_meta_markers_and_mixed_pack_noncommercial_scoping(self):
+        ws = self.base / "live_reg_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+
+        # (a) Shared read-only archive with .gitattributes/.DS_Store in SHA256SUMS + IT .sha256/.verified markers on disk
+        it_src = self.base / "it_ro_archive"
+        q_sub = "ncbi--medcpt-query-encoder/d83a36cc"
+        (it_src / q_sub / "imgs").mkdir(parents=True)
+        (it_src / q_sub / "model.safetensors").write_bytes(b"MEDCPT_REAL_SAFES")
+        (it_src / q_sub / "config.json").write_text('{"hidden_size":768}\n', encoding="utf-8")
+        (it_src / q_sub / ".gitattributes").write_text("*.safetensors filter=lfs\n", encoding="utf-8")
+        (it_src / q_sub / "imgs/.DS_Store").write_bytes(b"DSSTORE")
+        (it_src / q_sub / ".sha256").write_text("it-marker\n", encoding="utf-8")
+        (it_src / q_sub / ".verified").write_text("verified-by-it\n", encoding="utf-8")
+        sums_rels = (f"{q_sub}/.gitattributes", f"{q_sub}/imgs/.DS_Store", f"{q_sub}/config.json", f"{q_sub}/model.safetensors")
+        sums_txt = "\n".join(
+            f"{hashlib.sha256((it_src / rf).read_bytes()).hexdigest()}  {rf}" for rf in sums_rels
+        ) + "\n"
+        (it_src / "SHA256SUMS").write_text(sums_txt, encoding="utf-8")
+
+        dst_models = self.base / "it_staged_models"
+        inst = self._cli_json([
+            "pack", "install", str(ws), "research-rag-cpu", "--model", "ncbi/MedCPT-Query-Encoder",
+            "--source-root", str(it_src), "--target-root", str(dst_models), "--enable",
+        ])
+        self.assertEqual(inst["status"], "INSTALLED")
+        self.assertTrue(inst["sha256sums_verified"])
+        self.assertEqual(inst["staged_files_count"], 2)
+        self.assertEqual(packs.validate_model_root(dst_models, pack_id="research-rag-cpu"), str(dst_models.resolve()))
+        mf_files = sorted(json.loads((dst_models / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"))["files"])
+        self.assertEqual(mf_files, [f"{q_sub}/config.json", f"{q_sub}/model.safetensors"])
+
+        # Real weight tamper, missing config, and extra unlisted weight MUST still hard-fail
+        (it_src / q_sub / "model.safetensors").write_bytes(b"TAMPERED_SAFES")
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=it_src, target_root=self.base / "bad_tamper")
+        (it_src / q_sub / "model.safetensors").write_bytes(b"MEDCPT_REAL_SAFES")
+        (it_src / q_sub / "config.json").unlink()
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=it_src, target_root=self.base / "bad_missing")
+        (it_src / q_sub / "config.json").write_text('{"hidden_size":768}\n', encoding="utf-8")
+        (it_src / q_sub / "rogue.bin").write_bytes(b"UNLISTED")
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=it_src, target_root=self.base / "bad_rogue")
+        (it_src / q_sub / "rogue.bin").unlink()
+
+        # Legacy verified destination containing .verified/.sha256 manifest entries MUST reinstall & merge cleanly
+        (dst_models / q_sub / ".verified").write_text("legacy-verified\n", encoding="utf-8")
+        (dst_models / q_sub / ".sha256").write_text("legacy-sha\n", encoding="utf-8")
+        legacy_mf = packs.write_models_manifest(dst_models, pack_ids=["research-rag-cpu"])
+        self.assertIn(f"{q_sub}/.verified", legacy_mf["files"])
+        reinst = packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=it_src, target_root=dst_models, enable=True)
+        self.assertEqual(reinst["status"], "INSTALLED")
+        self.assertEqual(packs.validate_model_root(dst_models, pack_id="research-rag-cpu"), str(dst_models.resolve()))
+        post_mf_files = json.loads((dst_models / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"))["files"]
+        self.assertIn(f"{q_sub}/.verified", post_mf_files)
+        self.assertIn(f"{q_sub}/.sha256", post_mf_files)
+
+        # Candidate with local SHA256SUMS + markers but missing payload MUST fail immediately without alias fallback
+        local_src = self.base / "local_sums_no_fallback"
+        (local_src / q_sub).mkdir(parents=True)
+        (local_src / q_sub / ".gitattributes").write_text("*.safetensors filter=lfs\n", encoding="utf-8")
+        (local_src / q_sub / ".verified").write_text("verified\n", encoding="utf-8")
+        (local_src / q_sub / "SHA256SUMS").write_text(f"{'a' * 64}  model.safetensors\n", encoding="utf-8")
+        fb_alias = local_src / "weights/ncbi--medcpt-query-encoder"
+        fb_alias.mkdir(parents=True)
+        (fb_alias / "model.safetensors").write_bytes(b"UNPINNED_FALLBACK_WEIGHTS")
+        no_fb_dst = self.base / "no_fb_dst"
+        with self.assertRaisesRegex(ValueError, "missing source files declared"):
+            packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=local_src, target_root=no_fb_dst)
+        self.assertFalse(no_fb_dst.exists())
+
+        # (b) Mixed-pack Apache-2.0 models succeed without MEDCARE_ALLOW_NONCOMMERCIAL while non-commercial models stay blocked
+        with self.assertRaises(ValueError):
+            packs.enable_pack(ws, "spine-mri-gpu")
+        with self.assertRaises(ValueError):
+            packs.enable_pack(ws, "hepatobiliary-gpu")
+        self._cli_json(["pack", "enable", str(ws), "spine-mri-gpu", "--allow-noncommercial"])
+        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+
+        vol = sitk.GetImageFromArray(np.ones((16, 8, 8), dtype=np.int16))
+        vol.SetSpacing([1.0, 1.0, 2.0])
+        nii_in = self.base / "mix_ct.nii.gz"
+        sitk.WriteImage(vol, str(nii_in), useCompression=True)
+        m_img = sitk.GetImageFromArray(np.ones((16, 8, 8), dtype=np.uint8))
+        m_img.CopyInformation(vol)
+        m_nii = self.base / "vertebrae_body.nii.gz"
+        sitk.WriteImage(m_img, str(m_nii), useCompression=True)
+        tbuf = io.BytesIO()
+        with tarfile.open(fileobj=tbuf, mode="w:gz") as tf:
+            tf.add(str(m_nii), arcname="vertebrae_body.nii.gz")
+        slip_png = ws / "inbox/slip.png"
+        from PIL import Image
+        Image.new("RGB", (32, 32), color=(255, 255, 255)).save(slip_png)
+
+        def _mock_remote_no_nc(_gcfg, hdr, _pay=b"", timeout=600):
+            if hdr["action"] == "ping":
+                return {"ok": True, "noncommercial_runtime_enabled": False, "model_root": "/remote/weights", "worker_sha256": "b" * 64}, b""
+            if hdr["action"] == "ocr":
+                return {"ok": True, "lines_count": 1, "text": "ALT\t40.0\tU/L 7-40", "row_boxes": []}, b""
+            return {"ok": True, "task": hdr.get("task", "total"), "masks_count": 1}, tbuf.getvalue()
+
+        out_vert = self.base / "out_vert.nii.gz"
+        out_tot = self.base / "out_total.nii"
+        with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "nvidia@gpu-worker"}), \
+             patch.object(gpu_client, "_ssh_call", side_effect=_mock_remote_no_nc):
+            vert_ok = self._cli_json([
+                "pack", "run", str(ws), "spine-mri-gpu", "--model", "wasserth/TotalSegmentator:vertebrae_body",
+                "--input", str(nii_in), "--output", str(out_vert), "--allow-noncommercial",
+            ])
+            tot_ok = self._cli_json([
+                "pack", "run", str(ws), "hepatobiliary-gpu", "--model", "wasserth/TotalSegmentator",
+                "--task", "total", "--input", str(nii_in), "--output", str(out_tot),
+            ])
+            ocr_ok = self._cli_json([
+                "pack", "run", str(ws), "hepatobiliary-gpu", "--model", "RapidAI/RapidOCR",
+                "--input", str(slip_png), "--allow-noncommercial",
+            ])
+            self.assertEqual(vert_ok["status"], "SUCCEEDED")
+            self.assertFalse(vert_ok["license_gate"]["noncommercial_required"])
+            self.assertTrue(vert_ok["license_gate"]["workspace_noncommercial_opt_in"])
+            self.assertEqual(tot_ok["status"], "SUCCEEDED")
+            self.assertEqual(ocr_ok["status"], "SUCCEEDED")
+            for nc_pack, nc_model, nc_in in (
+                ("hepatobiliary-gpu", "MIC-DKFZ/nnUNet_panorama", nii_in),
+                ("hepatobiliary-gpu", "Qwen/Qwen2.5-VL-3B-Instruct", slip_png),
+                ("spine-mri-gpu", "spinetools/SpineNet", nii_in),
+            ):
+                with self.assertRaises(PermissionError):
+                    packs.run_pack(ws, nc_pack, model=nc_model, input_path=str(nc_in), allow_noncommercial=True)
 
 
 if __name__ == "__main__":
