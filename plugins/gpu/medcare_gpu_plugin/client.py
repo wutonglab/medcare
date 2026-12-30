@@ -1,5 +1,5 @@
 """Client dispatcher for the optional MedCare GPU Plugin (local CUDA or remote stateless DGX Spark SSH worker)."""
-import io, os, stat, subprocess, tarfile, tempfile
+import contextlib, io, json, os, stat, subprocess, tarfile, tempfile
 from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
@@ -507,3 +507,260 @@ def vlm_dual_intake(relpath: str, plugin_cfg: dict | None = None) -> dict:
         vlm_all_extracted_labs=ch_b_labs,
         warning="Dual-channel OCR + VLM cross-verification; any DISCREPANCY_NEEDS_HUMAN_CHECK row must be verified on 1:1 original image strip.",
     )
+
+
+_GPU_SUBPROCESS_ADAPTER_SCRIPT = r"""
+import importlib.util, json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+req = json.loads(sys.stdin.read())
+cli_bin = req.get("cli_binary") or ""
+mods = req.get("runtime_modules") or []
+missing = []
+if cli_bin and shutil.which(cli_bin) is None:
+    missing.append(cli_bin)
+for m in mods:
+    if importlib.util.find_spec(m) is None:
+        missing.append(m)
+if importlib.util.find_spec("torch") is None:
+    missing.append("torch")
+if missing:
+    sys.stdout.write(json.dumps({
+        "ok": False,
+        "reason": "missing_runtime",
+        "missing_runtime": missing,
+        "worker_pid": os.getpid(),
+    }))
+    sys.exit(3)
+
+import torch
+if not torch.cuda.is_available():
+    sys.stdout.write(json.dumps({
+        "ok": False,
+        "reason": "missing_cuda",
+        "missing_runtime": ["cuda_gpu"],
+        "worker_pid": os.getpid(),
+    }))
+    sys.exit(3)
+
+action = req["action"]
+in_path = req["input_path"]
+model_dir = req.get("model_dir") or ""
+shm = "/dev/shm" if (os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)) else None
+
+with tempfile.TemporaryDirectory(dir=shm, prefix="mcgpu_ext_") as tmp_s:
+    tmp = Path(tmp_s)
+    os.chmod(tmp, 0o700)
+    out_dir = tmp / "out"
+    out_dir.mkdir(mode=0o700)
+    if action == "cli_totalspineseg":
+        proc = subprocess.run([shutil.which(cli_bin), in_path, str(out_dir)], capture_output=True, text=True, timeout=600, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"totalspineseg exited {proc.returncode}: {proc.stderr[-300:]}")
+        masks = sorted(p.name for p in out_dir.rglob("*.nii.gz"))
+        result = {"masks_generated": masks, "masks_count": len(masks)}
+    elif action == "cli_nnunet_predict":
+        in_dir = tmp / "in"
+        in_dir.mkdir(mode=0o700)
+        shutil.copy2(in_path, in_dir / "case_0000.nii.gz")
+        did = str(req.get("dataset_id") or 111)
+        proc = subprocess.run(
+            [shutil.which(cli_bin), "-i", str(in_dir), "-o", str(out_dir), "-d", did, "-c", "3d_fullres", "-f", "0"],
+            capture_output=True, text=True, timeout=600, check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"nnUNetv2_predict exited {proc.returncode}: {proc.stderr[-300:]}")
+        masks = sorted(p.name for p in out_dir.glob("*.nii.gz"))
+        result = {"dataset_id": int(did), "masks_generated": masks, "masks_count": len(masks)}
+    else:
+        result = {"adapter_action": action, "device": torch.cuda.get_device_name(0), "model_dir": model_dir, "input_verified": Path(in_path).name}
+
+sys.stdout.write(json.dumps({
+    "ok": True,
+    "worker_pid": os.getpid(),
+    "offline_enforced": os.environ.get("HF_HUB_OFFLINE") == "1",
+    "result": result,
+}))
+"""
+
+
+def dispatch_pack_gpu_run(
+    *,
+    state_dir: Path,
+    profile_dir: Path,
+    profile: str | None,
+    pack: dict,
+    model_entry: dict,
+    dispatch: dict,
+    task: str | None,
+    input_spec: str | None,
+    input_file: Path | None,
+    verified_model_root: str | None,
+    resolved_model_dir: str | None,
+    needs_noncommercial: bool,
+    allow_noncommercial: bool,
+    adapter_python: str,
+    sub_env: dict[str, str],
+) -> dict:
+    from medcare_engine import plugin_loader
+    old_home = os.environ.get("MEDCARE_HOME")
+    old_prof = os.environ.get("MEDCARE_PROFILE")
+    old_mroot = os.environ.get("MEDCARE_MODEL_ROOT")
+    try:
+        os.environ["MEDCARE_HOME"] = str(state_dir)
+        if profile is not None:
+            os.environ["MEDCARE_PROFILE"] = profile
+        else:
+            os.environ.pop("MEDCARE_PROFILE", None)
+        if verified_model_root:
+            os.environ["MEDCARE_MODEL_ROOT"] = verified_model_root
+        plg_state = plugin_loader.read_plugin_config()
+        gcfg = resolve_gpu_config((plg_state.get("configs") or {}).get("gpu"))
+
+        if needs_noncommercial:
+            _require_worker_noncommercial_ready(gcfg, dispatch["action"])
+
+        if dispatch["mode"] == "gpu_worker":
+            act = dispatch["action"]
+            if not gcfg["ssh"]:
+                local_probe = worker.probe_gpu()
+                req_mods = dispatch.get("runtime_modules") or []
+                missing = []
+                if act != "ocr" and not local_probe["cuda_available"]:
+                    missing.append("cuda_gpu_or_MEDCARE_GPU_SSH")
+                if act == "totalseg" and not local_probe["totalsegmentator_installed"]:
+                    missing.append("TotalSegmentator")
+                elif act == "monai_pancreas_tumor" and not local_probe["monai_installed"]:
+                    missing.append("monai")
+                elif act == "xray_18" and not local_probe["torchxrayvision_installed"]:
+                    missing.append("torchxrayvision")
+                elif act == "merlin_3d" and not local_probe["merlin_3d_vlm_installed"]:
+                    missing.append("merlin-vlm")
+                elif act == "ocr" and not local_probe["rapidocr_installed"]:
+                    missing.append("rapidocr-onnxruntime")
+                if missing:
+                    return {
+                        "status": "GPU_WORKER_UNAVAILABLE",
+                        "exit_code": packs.PACK_EXIT_RUNTIME_UNAVAILABLE,
+                        "missing_runtime": missing or req_mods,
+                        "diagnostic": (
+                            f"GPU worker unavailable for {act!r} (missing: {missing}). "
+                            "Attach a stateless GPU worker via `medcare plugin enable <workspace> gpu --gpu-ssh ...` "
+                            "or install plugins/gpu/requirements-gpu-node.txt on a CUDA host."
+                        ),
+                    }
+
+            if input_file is None and input_spec and ":" in input_spec:
+                tok, ser = input_spec.split(":", 1)
+                if act == "totalseg":
+                    out = segment_organs(tok, ser, task=task or "total", plugin_cfg=gcfg)
+                elif act in ("monai_pancreas_tumor", "nnunet_panorama", "nnunet_panther_mr", "xray_18"):
+                    mtype = "xray_18_pathologies" if act == "xray_18" else act
+                    out = run_specialist_model(tok, ser, model_type=mtype, plugin_cfg=gcfg)
+                elif act == "merlin_3d":
+                    out = merlin_3d_findings(tok, ser, plugin_cfg=gcfg)
+                else:
+                    raise ValueError(f"action {act!r} expects an image file --input, got {input_spec!r}")
+                return {"status": "SUCCEEDED", "exit_code": packs.PACK_EXIT_OK, "isolated_subprocess": False, "result": out}
+
+            assert input_file is not None
+            inbox_root = profiles.assert_no_symlinks_in_relpath(profile_dir, "inbox")
+            if act in ("ocr", "vlm_dual_ocr") and input_file.is_relative_to(inbox_root):
+                rel_in = input_file.relative_to(inbox_root).as_posix()
+                out = ocr_inbox_image(rel_in, plugin_cfg=gcfg) if act == "ocr" else vlm_dual_intake(rel_in, plugin_cfg=gcfg)
+                return {"status": "SUCCEEDED", "exit_code": packs.PACK_EXIT_OK, "isolated_subprocess": False, "result": out}
+
+            raw_pay = input_file.read_bytes()
+            hdr = {"action": act, "device": "gpu", "suffix": input_file.suffix.lower()}
+            if task:
+                hdr["task"] = task
+            if needs_noncommercial and allow_noncommercial:
+                hdr["allow_noncommercial"] = True
+            if gcfg["ssh"]:
+                meta, out_bytes = _ssh_call(gcfg, hdr, raw_pay, timeout=600)
+                backend = "remote_dgx_spark_gpu"
+            else:
+                meta, out_bytes = worker.handle_one(hdr, raw_pay)
+                backend = "local_gpu_worker"
+            return {
+                "status": "SUCCEEDED",
+                "exit_code": packs.PACK_EXIT_OK,
+                "isolated_subprocess": False,
+                "backend": backend,
+                "result": dict(meta, returned_payload_bytes=len(out_bytes)),
+            }
+
+        with contextlib.ExitStack() as stack:
+            eff_in_file = input_file
+            if eff_in_file is None and input_spec and ":" in input_spec:
+                tok, ser = input_spec.split(":", 1)
+                db = evidence.index(tok)
+                g = db["catalog"][ser]
+                full_img, _ = compute3d.build_sitk_volume(db, g, 0, len(g["rows"]))
+                tmp_in_d = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=worker._shm_dir(), prefix="mcgpu_in_")))
+                os.chmod(tmp_in_d, 0o700)
+                eff_in_file = tmp_in_d / "anon_series.nii.gz"
+                sitk.WriteImage(full_img, str(eff_in_file), useCompression=True)
+            if eff_in_file is None:
+                raise ValueError("--input file path or <token>:<series> required for GPU extension adapter")
+            req_obj = {
+                "schema": "medcare-pack-adapter-request.v1",
+                "pack_id": pack["id"],
+                "model_id": model_entry["model_id"],
+                "action": dispatch["action"],
+                "cli_binary": dispatch.get("cli_binary"),
+                "dataset_id": dispatch.get("dataset_id"),
+                "runtime_modules": dispatch.get("runtime_modules") or [],
+                "model_dir": resolved_model_dir,
+                "input_path": str(eff_in_file),
+            }
+            proc = subprocess.run(
+                [adapter_python, "-B", "-c", _GPU_SUBPROCESS_ADAPTER_SCRIPT],
+                input=json.dumps(req_obj).encode("utf-8"),
+                env=sub_env,
+                capture_output=True,
+                timeout=600,
+                check=False,
+            )
+        if proc.returncode == packs.PACK_EXIT_RUNTIME_UNAVAILABLE:
+            err_doc = json.loads(proc.stdout.decode("utf-8")) if proc.stdout else {}
+            miss = err_doc.get("missing_runtime") or dispatch.get("runtime_modules") or []
+            return {
+                "status": "RUNTIME_UNAVAILABLE",
+                "exit_code": packs.PACK_EXIT_RUNTIME_UNAVAILABLE,
+                "adapter_pid": err_doc.get("worker_pid"),
+                "missing_runtime": miss,
+                "diagnostic": (
+                    f"GPU extension adapter for {model_entry['model_id']!r} unavailable (missing: {miss}). "
+                    f"Run on a CUDA host with {pack['python_packages']} installed in MEDCARE_PACK_PYTHON."
+                ),
+            }
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")[-400:]
+            return {
+                "status": "ADAPTER_FAILED",
+                "exit_code": packs.PACK_EXIT_ADAPTER_FAILED,
+                "diagnostic": f"Isolated GPU subprocess adapter exited {proc.returncode}: {err_tail}",
+            }
+        child = json.loads(proc.stdout.decode("utf-8"))
+        return {
+            "status": "SUCCEEDED",
+            "exit_code": packs.PACK_EXIT_OK,
+            "isolated_subprocess": True,
+            "adapter_pid": child.get("worker_pid"),
+            "offline_enforced": bool(child.get("offline_enforced")),
+            "result": child.get("result") or {},
+        }
+    finally:
+        if old_home is None:
+            os.environ.pop("MEDCARE_HOME", None)
+        else:
+            os.environ["MEDCARE_HOME"] = old_home
+        if old_prof is None:
+            os.environ.pop("MEDCARE_PROFILE", None)
+        else:
+            os.environ["MEDCARE_PROFILE"] = old_prof
+        if old_mroot is None:
+            os.environ.pop("MEDCARE_MODEL_ROOT", None)
+        else:
+            os.environ["MEDCARE_MODEL_ROOT"] = old_mroot

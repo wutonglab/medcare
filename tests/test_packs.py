@@ -1,4 +1,4 @@
-import contextlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, types, unittest, zipfile
+import contextlib, hashlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, types, unittest, zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -113,7 +113,8 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             "MEDCARE_PROFILE", "MEDCARE_HARDWARE_TIER", "MEDCARE_HARDWARE_PROFILE_JSON",
             "MEDCARE_MODEL_ROOT", "MEDCARE_ALLOWED_MODEL_ROOTS", "MEDCARE_ALLOW_NONCOMMERCIAL",
             "MEDCARE_PATIENT_DIR", "MEDCARE_MOUNT", "MEDCARE_VM_CONFIG", "MEDCARE_INSTALL_DEST",
-            "TOTALSEG_HOME_DIR", "TOTALSEG_WEIGHTS_PATH",
+            "TOTALSEG_HOME_DIR", "TOTALSEG_WEIGHTS_PATH", "MEDCARE_PACK_PYTHON",
+            "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE", "MEDCARE_OFFLINE", "MEDCARE_GPU_SSH",
         ):
             os.environ.pop(k, None)
 
@@ -1217,6 +1218,241 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertNotEqual(sym_err.returncode, 0)
         ak_path.unlink()
         ak_path.write_text(ak_saved, encoding="utf-8")
+
+    def test_pack_install_golden_path_manifest_and_upstream_secret_scrub(self):
+        ws = self.base / "install_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+        src_arch = self.base / "ro_archive"
+        sv_sub = "funaudiollm--sensevoicesmall/e8033a3e"
+        fw_sub = "systran--faster-whisper-small/536b0662"
+        (src_arch / sv_sub).mkdir(parents=True)
+        (src_arch / fw_sub).mkdir(parents=True)
+        (src_arch / sv_sub / "model.pt").write_bytes(b"SYN_SENSEVOICE_WEIGHTS")
+        (src_arch / sv_sub / "config.yaml").write_text("model: sensevoice\n", encoding="utf-8")
+        (src_arch / fw_sub / "model.bin").write_bytes(b"SYN_FASTER_WHISPER_INT8")
+        (src_arch / fw_sub / "config.json").write_text('{"d_model":512}\n', encoding="utf-8")
+        sums_lines = []
+        for rel_f in (f"{sv_sub}/config.yaml", f"{sv_sub}/model.pt", f"{fw_sub}/config.json", f"{fw_sub}/model.bin"):
+            digest = hashlib.sha256((src_arch / rel_f).read_bytes()).hexdigest()
+            sums_lines.append(f"{digest}  {rel_f}")
+        (src_arch / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+        dst_root = self.base / "staged_voice_models"
+        dry = self._cli_json(["pack", "install", str(ws), "voice-clinic-cpu", "--source-root", str(src_arch), "--target-root", str(dst_root), "--dry-run"])
+        self.assertEqual(dry["status"], "DRY_RUN")
+        self.assertEqual(dry["filesystem_writes"], 0)
+        self.assertEqual(dry["network_calls"], 0)
+        self.assertFalse(dst_root.exists())
+        self.assertIn("faster-whisper>=1.1.0", dry["python_packages"])
+        self.assertTrue(dry["license_checks"]["gates_satisfied"])
+
+        inst = self._cli_json(["pack", "install", str(ws), "voice-clinic-cpu", "--source-root", str(src_arch), "--target-root", str(dst_root), "--enable"])
+        self.assertEqual(inst["status"], "INSTALLED")
+        self.assertTrue(inst["sha256sums_verified"])
+        self.assertTrue(inst["validated_model_root"])
+        self.assertTrue(inst["enabled"])
+        self.assertEqual(inst["staged_files_count"], 4)
+        self.assertEqual(packs.validate_model_root(dst_root, pack_id="voice-clinic-cpu"), str(dst_root.resolve()))
+        st = packs.read_packs_state(ws)
+        self.assertIn("voice-clinic-cpu", st["enabled_packs"])
+        self.assertEqual(st["pack_configs"]["voice-clinic-cpu"]["model_root"], str(dst_root.resolve()))
+
+        # Test `medcare pack manifest` helper CLI + offline mocked `--from-upstream` + HF_TOKEN secret scrubbing
+        rag_root = self.base / "rag_manual_root"
+        (rag_root / "ncbi--medcpt-query-encoder/d83a36cc").mkdir(parents=True)
+        (rag_root / "ncbi--medcpt-query-encoder/d83a36cc/model.safetensors").write_bytes(b"SYN_MEDCPT_Q")
+        mf_cli = self._cli_json(["pack", "manifest", str(rag_root), "--pack", "research-rag-cpu"])
+        self.assertEqual(mf_cli["verified_files_count"], 1)
+        self.assertEqual(packs.validate_model_root(rag_root, pack_id="research-rag-cpu"), str(rag_root.resolve()))
+
+        fake_blob = b"UPSTREAM_MEDCPT_SAFE_BYTES"
+        fake_sha = hashlib.sha256(fake_blob).hexdigest()
+        tree_bytes = json.dumps([{"type": "file", "path": "model.safetensors", "lfs": {"oid": fake_sha}}]).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=60):
+            data = tree_bytes if "/api/models/" in req.full_url else fake_blob
+            cm = MagicMock()
+            cm.__enter__.return_value = io.BytesIO(data)
+            cm.__exit__.return_value = False
+            return cm
+
+        up_dst = self.base / "upstream_models"
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_TESTSECRET9999999999"}), \
+             patch("importlib.util.find_spec", return_value=None), \
+             patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            up_res = self._cli_json(["pack", "install", str(ws), "research-rag-cpu", "--from-upstream", "--model", "ncbi/MedCPT-Query-Encoder", "--target-root", str(up_dst)])
+            self.assertNotIn("hf_TESTSECRET", json.dumps(up_res))
+            self.assertEqual(packs.validate_model_root(up_dst, pack_id="research-rag-cpu"), str(up_dst.resolve()))
+
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_LEAKPROBE1234567890"}), \
+             patch("importlib.util.find_spec", return_value=None), \
+             patch("urllib.request.urlopen", side_effect=RuntimeError("401 Bearer hf_LEAKPROBE1234567890 rejected")):
+            with self.assertRaises(RuntimeError) as ctx_err:
+                packs.install_pack(ws, "research-rag-cpu", from_upstream=True, model_filter="ncbi/MedCPT-Query-Encoder", target_root=self.base / "fail_up")
+            self.assertNotIn("hf_LEAKPROBE1234567890", str(ctx_err.exception))
+            self.assertIn("[REDACTED]", str(ctx_err.exception))
+
+    def test_pack_install_security_symlinks_tamper_traversal_and_license_gates(self):
+        ws = self.base / "sec_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+        src = self.base / "sec_src"
+        q_sub = "ncbi--medcpt-query-encoder/d83a36cc"
+        a_sub = "ncbi--medcpt-article-encoder/d05a736d"
+        for sub in (q_sub, a_sub):
+            (src / sub).mkdir(parents=True)
+            (src / sub / "model.safetensors").write_bytes(f"GOOD_{sub}".encode("utf-8"))
+        good_sums = "\n".join(
+            f"{hashlib.sha256((src / sub / 'model.safetensors').read_bytes()).hexdigest()}  {sub}/model.safetensors"
+            for sub in (q_sub, a_sub)
+        ) + "\n"
+        (src / "SHA256SUMS").write_text(good_sums, encoding="utf-8")
+
+        # 1) --allow-noncommercial & --accept-gated-terms hard blocks BEFORE any target directory creation
+        nc_dst = self.base / "blocked_nc_dst"
+        with self.assertRaises(PermissionError):
+            packs.install_pack(ws, "hepatobiliary-gpu", source_root=src, target_root=nc_dst)
+        self.assertFalse(nc_dst.exists())
+
+        gt_dst = self.base / "blocked_gt_dst"
+        with self.assertRaises(PermissionError):
+            packs.install_pack(ws, "general-multimodal-gpu", source_root=src, target_root=gt_dst, allow_noncommercial=True)
+        self.assertFalse(gt_dst.exists())
+
+        dry_gm = self._cli_json(["pack", "install", str(ws), "general-multimodal-gpu", "--dry-run"])
+        self.assertEqual(dry_gm["license_checks"]["missing_flags"], ["--allow-noncommercial", "--accept-gated-terms"])
+
+        # 2) Path traversal rejection (target_root, source_root, and SHA256SUMS '../outside')
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=f"{self.base}/sub/../escape")
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=f"{src}/../sec_src", target_root=self.base / "clean_t")
+        (src / "SHA256SUMS").write_text(good_sums + ("0" * 64) + "  ../outside.bin\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=self.base / "trav_dst")
+        (src / "SHA256SUMS").write_text(good_sums, encoding="utf-8")
+
+        # 3) Tampered SHA-256 rejection with zero target artifacts written
+        (src / a_sub / "model.safetensors").write_bytes(b"TAMPERED_PAYLOAD")
+        tamper_dst = self.base / "tamper_dst"
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=tamper_dst)
+        self.assertFalse(tamper_dst.exists())
+        (src / a_sub / "model.safetensors").write_bytes(f"GOOD_{a_sub}".encode("utf-8"))
+
+        # 4) Symlink / O_NOFOLLOW rejection (inside model subtree, source_root symlink, target_root symlink)
+        outside_sec = self.base / "secret.txt"
+        outside_sec.write_text("DO_NOT_STAGE", encoding="utf-8")
+        sym_leaf = src / q_sub / "leak.bin"
+        sym_leaf.symlink_to(outside_sec)
+        sym_dst = self.base / "sym_leaf_dst"
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=sym_dst)
+        self.assertFalse(sym_dst.exists())
+        sym_leaf.unlink()
+
+        sym_src = self.base / "sym_src_root"
+        sym_src.symlink_to(src)
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=sym_src, target_root=self.base / "ok_dst")
+        real_dst = self.base / "real_dst"
+        real_dst.mkdir()
+        sym_target = self.base / "sym_target_root"
+        sym_target.symlink_to(real_dst)
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=sym_target)
+
+    def test_pack_run_actions_gates_gpu_dispatch_and_isolated_cpu_subprocess(self):
+        ws = self.base / "run_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+        _write_ct_16(ws / "raw/CT16")
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        os.environ["MEDCARE_HOME"] = str(ws / "state")
+        cat = viewer.catalog()
+        tok, sid = cat["token"], cat["series"][0]["series"]
+
+        hb_acts = self._cli_json(["pack", "run", str(ws), "hepatobiliary-gpu", "--list-actions"])
+        self.assertFalse(hb_acts["pack_enabled"])
+        self.assertEqual(hb_acts["actions_count"], 8)
+        self.assertIn("RapidAI/RapidOCR", [a["model_id"] for a in hb_acts["actions"]])
+
+        # Disabled-pack refusal + non-commercial CLI & worker dual-gate refusal
+        with self.assertRaises(PermissionError):
+            packs.run_pack(ws, "spine-mri-gpu", dry_run=True)
+        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+        with self.assertRaises(PermissionError):
+            packs.run_pack(ws, "hepatobiliary-gpu", dry_run=True)
+        nii_in = self.base / "syn_vol.nii.gz"
+        nii_in.write_bytes(b"SYN_NII")
+        with self.assertRaises(PermissionError):
+            packs.run_pack(ws, "hepatobiliary-gpu", model="MIC-DKFZ/nnUNet_panorama", input_path=str(nii_in), allow_noncommercial=True)
+
+        # Stage & enable voice-clinic-cpu, verify --dry-run, missing-runtime exit code 3, and real isolated CPU subprocess execution
+        src_v = self.base / "voice_src"
+        for sub, fn in [("funaudiollm--sensevoicesmall/e8033a3e", "model.pt"), ("systran--faster-whisper-small/536b0662", "model.bin")]:
+            (src_v / sub).mkdir(parents=True)
+            (src_v / sub / fn).write_bytes(b"SYN_WEIGHT")
+        v_mroot = self.base / "voice_mroot"
+        self._cli_json(["pack", "install", str(ws), "voice-clinic-cpu", "--source-root", str(src_v), "--target-root", str(v_mroot), "--enable"])
+
+        wav_in = self.base / "consult.wav"
+        wav_in.write_bytes(b"RIFF_SYN_AUDIO")
+        dry_run_rec = self._cli_json(["pack", "run", str(ws), "voice-clinic-cpu", "--model", "Systran/faster-whisper-small", "--input", str(wav_in), "--dry-run"])
+        self.assertEqual(dry_run_rec["status"], "DRY_RUN")
+        self.assertEqual(dry_run_rec["verified_model_root"], str(v_mroot.resolve()))
+        self.assertTrue(dry_run_rec["resolved_model_dir"].endswith("systran--faster-whisper-small/536b0662"))
+
+        miss_buf = io.StringIO()
+        with contextlib.redirect_stdout(miss_buf), self.assertRaises(SystemExit) as cm_miss:
+            cli.main(["pack", "run", str(ws), "voice-clinic-cpu", "--model", "Systran/faster-whisper-small", "--input", str(wav_in), "--json"])
+        self.assertEqual(cm_miss.exception.code, 3)
+        self.assertEqual(json.loads(miss_buf.getvalue())["status"], "RUNTIME_UNAVAILABLE")
+
+        fake_site = self.base / "fake_site"
+        fake_site.mkdir()
+        (fake_site / "faster_whisper.py").write_text(
+            "import os, types\nfrom pathlib import Path\n"
+            "class WhisperModel:\n"
+            "    def __init__(self, mdir, device='cpu', compute_type='int8', local_files_only=False):\n"
+            "        assert local_files_only is True and os.environ.get('HF_HUB_OFFLINE') == '1'\n"
+            "        assert 'HF_TOKEN' not in os.environ and (Path(mdir) / 'model.bin').is_file()\n"
+            "    def transcribe(self, path):\n"
+            "        assert Path(path).is_file()\n"
+            "        return [types.SimpleNamespace(text='synthetic ward note')], types.SimpleNamespace(language='en')\n",
+            encoding="utf-8",
+        )
+        out_receipt_p = self.base / "voice_receipt.json"
+        with patch.dict(os.environ, {"PYTHONPATH": f"{fake_site}:{ENGINE_ROOT / 'src'}", "HF_TOKEN": "hf_SHOULD_NOT_ENTER_SUBPROC"}):
+            ok_rec = self._cli_json(["pack", "run", str(ws), "voice-clinic-cpu", "--model", "Systran/faster-whisper-small", "--input", str(wav_in), "--output", str(out_receipt_p)])
+        self.assertEqual(ok_rec["status"], "SUCCEEDED")
+        self.assertTrue(ok_rec["isolated_subprocess"])
+        self.assertNotEqual(ok_rec["adapter_pid"], os.getpid())
+        self.assertEqual(ok_rec["result"]["transcript"], "synthetic ward note")
+        self.assertEqual(json.loads(out_receipt_p.read_text(encoding="utf-8"))["status"], "SUCCEEDED")
+
+        # Built-in GPU worker dispatch (#1) & GPU extension subprocess adapter (#11) absent-runtime exit code 3
+        self._cli_json(["pack", "enable", str(ws), "dental-cbct-gpu"])
+        ext_miss_buf = io.StringIO()
+        with contextlib.redirect_stdout(ext_miss_buf), self.assertRaises(SystemExit) as cm_ext:
+            cli.main(["pack", "run", str(ws), "dental-cbct-gpu", "--input", f"{tok}:{sid}", "--json"])
+        self.assertEqual(cm_ext.exception.code, 3)
+        self.assertEqual(json.loads(ext_miss_buf.getvalue())["status"], "RUNTIME_UNAVAILABLE")
+
+        gpu_miss_buf = io.StringIO()
+        with patch.object(gpu_worker, "probe_gpu", return_value={"cuda_available": False, "totalsegmentator_installed": False}), \
+             contextlib.redirect_stdout(gpu_miss_buf), self.assertRaises(SystemExit) as cm_gpu:
+            cli.main(["pack", "run", str(ws), "dental-cbct-gpu", "--model", "wasserth/TotalSegmentator:teeth+craniofacial_structures", "--input", f"{tok}:{sid}", "--json"])
+        self.assertEqual(cm_gpu.exception.code, 3)
+        self.assertEqual(json.loads(gpu_miss_buf.getvalue())["status"], "GPU_WORKER_UNAVAILABLE")
+
+        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1", "MEDCARE_GPU_SSH": "medcare-gpu@gpu-node"}), \
+             patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": True}, b"")), \
+             patch.object(gpu_client, "segment_organs", return_value={"segmented_structures_count": 2, "backend": "remote_dgx_spark_gpu"}):
+            gpu_ok = self._cli_json(["pack", "run", str(ws), "hepatobiliary-gpu", "--model", "wasserth/TotalSegmentator", "--input", f"{tok}:{sid}", "--allow-noncommercial"])
+        self.assertEqual(gpu_ok["status"], "SUCCEEDED")
+        self.assertEqual(gpu_ok["result"]["backend"], "remote_dgx_spark_gpu")
 
 
 if __name__ == "__main__":
