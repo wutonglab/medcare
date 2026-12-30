@@ -47,9 +47,12 @@
 ```bash
 git clone git@github.com:wutonglab/medcare.git
 cd medcare
+# 标准特权隔离部署（创建系统账户 medcare-gpu 与 /opt/medcare-gpu）：
 sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <MEDCARE_VM_IP> /path/to/gpu_client_id.pub --prewarm-weights
+# 无免密 sudo 的开发者账号用户态部署（安装至 $HOME/medcare-gpu 并原子追加 ~/.ssh/authorized_keys）：
+bash plugins/gpu/scripts/dgx-spark-setup.sh --user-mode <MEDCARE_VM_IP> /path/to/gpu_client_id.pub --prewarm-weights
 ```
-> `--prewarm-weights` 会严格预下载并逐项校验全部开放 `Apache-2.0` `TotalSegmentator v2.18.0` 任务的 `checkpoint_final.pth` 并写出 `medcare_models_manifest.json`（任一任务下载或校验失败即非零退出）；需上游独立许可的任务（`tissue_types` / `tissue_types_mr`）及第三方专科模型（`PANORAMA`、`PANTHER`、`MONAI DiNTS`、`Merlin`、`Qwen2.5-VL` 等）需另行配置至受信任 `MEDCARE_MODEL_ROOT` 并生成清单。
+> `--prewarm-weights` 会严格预下载并逐项校验全部开放 `Apache-2.0` `TotalSegmentator v2.18.0` 任务的 `checkpoint_final.pth` 并写出 `medcare_models_manifest.json`（任一任务下载或校验失败即非零退出）；需上游独立许可的任务（`tissue_types` / `tissue_types_mr`）及第三方专科模型（`PANORAMA`、`PANTHER`、`MONAI DiNTS`、`Merlin`、`Qwen2.5-VL` 等）需另行配置至受信任 `MEDCARE_MODEL_ROOT` 并生成清单。NVIDIA DGX Spark GB10（`CUDA 13.0`、`aarch64`）用户态部署、依赖锁版、离线 `BiomedCLIP` 配置与合成零 PHI 基准参考见 [`docs/DEPLOY-DGX-SPARK.md`](../../docs/DEPLOY-DGX-SPARK.md)。
 
 ### 2. 在 MedCare 虚拟机一键插拔插件
 

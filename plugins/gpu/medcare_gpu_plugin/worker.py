@@ -77,6 +77,10 @@ TOTALSEG_TASK_SPECS: dict[tuple[str, bool], tuple[tuple[int, str, str, str, tupl
         _CROP_CT_6MM,
     ),
 }
+TASK_WEIGHT_IDS: dict[str, tuple[int, ...]] = {
+    tname: tuple(spec[0] for spec in TOTALSEG_TASK_SPECS[(tname, False)])
+    for tname in sorted(ALLOWED_TASKS)
+}
 
 
 def validate_totalseg_options(
@@ -120,9 +124,9 @@ def require_worker_noncommercial_opt_in(action: str, caller_acknowledged: bool =
         )
 
 
-def _assert_strict_dir_no_symlinks(raw_path: str | Path) -> Path:
+def _assert_strict_dir_no_symlinks(raw_path: str | Path, *, allow_dev_shm: bool = False) -> Path:
     raw_s = str(raw_path or "")
-    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
+    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or (os.name == "nt" and "\\" in raw_s):
         raise ValueError(f"invalid directory path: {raw_path!r}")
     p = Path(raw_s).expanduser()
     if ".." in p.parts:
@@ -142,7 +146,12 @@ def _assert_strict_dir_no_symlinks(raw_path: str | Path) -> Path:
     if not cur.exists() or not cur.is_dir():
         raise ValueError(f"directory does not exist: {raw_path!r}")
     resolved = cur.resolve(strict=True)
-    if resolved == Path("/") or any(resolved == Path(sp) or resolved.is_relative_to(Path(sp)) for sp in ("/proc", "/sys", "/dev")):
+    shm_root = Path("/dev/shm")
+    in_allowed_shm = allow_dev_shm and resolved != shm_root and resolved.is_relative_to(shm_root)
+    if not in_allowed_shm and (
+        resolved == Path("/")
+        or any(resolved == Path(sp) or resolved.is_relative_to(Path(sp)) for sp in ("/proc", "/sys", "/dev"))
+    ):
         raise ValueError(f"unsafe system directory forbidden: {resolved}")
     if not os.access(resolved, os.R_OK | os.X_OK):
         raise ValueError(f"directory is not readable: {resolved}")
@@ -700,7 +709,7 @@ def ensure_totalseg_runtime_config(
     t_raw = Path(target_home_dir).expanduser()
     if not t_raw.exists() and t_raw.parent.is_dir() and not t_raw.parent.is_symlink() and os.access(t_raw.parent, os.W_OK | os.X_OK):
         t_raw.mkdir(mode=0o700, exist_ok=True)
-    dst_dir = _assert_strict_dir_no_symlinks(t_raw)
+    dst_dir = _assert_strict_dir_no_symlinks(t_raw, allow_dev_shm=True)
     dst_cfg = dst_dir / "config.json"
     try:
         dst_st = dst_cfg.lstat()
@@ -1079,7 +1088,8 @@ def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subs
         out_dir.mkdir(mode=0o700)
         in_nii.write_bytes(nii_bytes)
 
-        exe = shutil.which("TotalSegmentator")
+        sub_env = resolve_totalseg_env(d, task=task, fast=fast, roi_subset=safe_rois or None)
+        exe = shutil.which("TotalSegmentator", path=sub_env.get("PATH"))
         if exe:
             cmd = [exe, "-i", str(in_nii), "-o", str(out_dir), "--task", cli_task, "--device", device]
         else:
@@ -1089,7 +1099,6 @@ def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subs
         if safe_rois:
             cmd.extend(["--roi_subset", *safe_rois])
 
-        sub_env = resolve_totalseg_env(d, task=task, fast=fast, roi_subset=safe_rois or None)
         proc = subprocess.run(cmd, capture_output=True, timeout=600, check=False, env=sub_env)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace")[-600:]
@@ -1100,7 +1109,7 @@ def run_totalseg_local(nii_bytes: bytes, task: str, fast: bool = False, roi_subs
         with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
             for mp in mask_files:
                 tf.add(mp, arcname=mp.name)
-        return dict(ok=True, task=task, masks_count=len(mask_files)), tar_buf.getvalue()
+        return dict(ok=True, task=task, cli_task=cli_task, masks_count=len(mask_files)), tar_buf.getvalue()
 
 
 def run_ocr_local(img_bytes: bytes, suffix: str = ".png") -> tuple[dict, bytes]:
