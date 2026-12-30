@@ -9,7 +9,7 @@
 MedCare is built on three explicit engineering and scientific commitments:
 1. **Full Attribution & Zero-Bundling Respect for Upstream Medical AI**: This repository distributes **zero** third-party model weights. Every external segmentation, speech, retrieval, OCR, and multimodal model (`N=24` distinct models across `N=7` packs; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)) is fetched or mounted read-only from its official upstream source under its exact upstream license terms (`--allow-noncommercial`, isolated `LGPL-3.0-only` CLI subprocesses, and binding `LicenseRef-Google-HAI-DEF` terms).
 2. **MedCare's Own Deterministic Clinical & Zero-PHI Engineering Build**: All clinical math, 16-bit DICOM physics, registration, privacy isolation, and report verification are clean-room `Apache-2.0` code built in this repository—**36 pure-CPU MCP tools** (`0` GPU required; `check2` statically bans `import torch`), **three-tier Zero-PHI isolation** (CPU control plane + read-only `NFSv4.1 ro,root_squash` DICOM & checksum-verified model root + stateless GPU worker), the **`check1..check6` cryptographic chain**, and **dual-track Zero-Layer flat HTML reports**.
-3. **Agent-First Out-of-the-Box & Skill-ified Workflow**: Anyone cloning this repository can hand a single prompt to **Devin, Cursor, Claude Code, Codex, or Orca Bot**; `medcare up --agent <devin|cursor|claude|codex|orca>` auto-wires MCP server configs and atomically (`O_NOFOLLOW`) installs all **5 built-in Agent Skills** (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) from `templates/skills/` into each CLI's native workspace discovery directory (`.devin/skills/`, `.cursor/skills/`, `.claude/skills/`, `.codex/skills/`, and Orca scaffold) so agents execute end-to-end without manual glue code.
+3. **Agent-First Out-of-the-Box & Skill-ified Workflow**: Anyone cloning this repository can hand a single prompt to **Devin, Cursor, Claude Code, Codex, or Orca Bot**; `medcare up --agent <devin|cursor|claude|codex|orca>` merges workspace MCP server configs (including `.codex/config.toml` for Codex and an `orca-bot/` scaffold for Orca) and installs all **5 built-in Agent Skills** (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) from `templates/skills/` into each CLI's native discovery directory (`.devin/skills/`, `.cursor/skills/`, `.claude/skills/`, `.codex/skills/`, and `orca-bot/{skills,.devin/skills}/`) via per-file `O_NOFOLLOW` replacement under a pinned workspace `root_fd`.
 
 | Scope | What We Cite (Upstream Community · Zero Weights Bundled) | What We Build (`wutonglab/medcare` · `Apache-2.0`) |
 |---|---|---|
@@ -69,14 +69,14 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu
 ./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial      # optional: --model-root <dir>
 ./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # full examples: docs/ARCHITECTURE.md
-./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial
+./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial --accept-gated-terms   # only after accepting upstream gated terms
 
 # 5. Auto-generate standardized dual-track Zero-Layer Family & Clinician Reference Papers + full verification:
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ./bin/medcare verify-all ~/medcare-cases/case-01 --reports-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ```
 
-`medcare up` automatically extracts offline `inbox/` drafts, detects standard `DICOMDIR` CDs vs. exported `.dcm` folders, builds de-identified 3D spatial indexes, writes MCP server config, atomically (`O_NOFOLLOW`) installs all 5 built-in Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) into `.claude/skills/`, `.devin/skills/`, `.cursor/skills/`, `.codex/skills/`, or the `orca-bot/` scaffold, and probes all 36 (or 42) MCP tools.
+`medcare up` extracts local `inbox/` drafts (surfacing `inbox_skipped` separately from MCP `READY` if optional `pdftotext` or `rapidocr-onnxruntime`/`tesseract-ocr` backends are absent), detects `DICOMDIR` CDs vs. exported `.dcm` folders, builds de-identified 3D spatial indexes, merges MCP config (`.mcp.json`, `.devin/mcp_config.local.json`, `.cursor/mcp.json`, `.codex/config.toml`, or the `orca-bot/` scaffold), installs all 5 built-in Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) per file via `O_NOFOLLOW`, and probes MCP registration plus representative tool calls across all 36 (or 42) tools.
 
 ### Declarative Specialty & Modality Model Packs (`medcare pack` · `N=7` Packs, `26` Catalog Entries → `24` Models)
 

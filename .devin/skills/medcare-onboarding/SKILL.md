@@ -32,17 +32,17 @@ When a user hands you the `medcare` repository and asks you to deploy it, verify
    - **`~/medcare-cases/case-01/inbox/`**: Drop PDF discharge notes, lab slip photos, or text notes here.
    - **`~/medcare-cases/case-01/raw/<StudyName>/`**: Drop hospital DICOM CDs (`DICOMDIR` + `DICOM/`) or plain exported `.dcm` folders here.
 4. Re-run `./bin/medcare up ~/medcare-cases/case-01 --agent devin`:
-   - Automatically extracts `inbox/` into `state/drafts/` offline;
-   - Automatically detects `DICOMDIR` vs plain `.dcm` folders (and even groups loose `raw/*.dcm` files into `raw/imported_study/`) to build de-identified `state/catalog.json`;
-   - Validates & publishes `state/records.json` and verifies all 36 (or 42) MCP tools via `probe`.
+   - Extracts `inbox/` into `state/drafts/` offline and surfaces `inbox_skipped` / `inbox_skipped_files` if optional PDF (`poppler-utils` `pdftotext`) or image OCR (`rapidocr-onnxruntime` / `tesseract-ocr`) backends are missing;
+   - Automatically detects `DICOMDIR` vs plain `.dcm` folders (grouping loose `raw/*.dcm` files into `raw/imported_study/`) to build de-identified `state/catalog.json`;
+   - Merges MCP config (`.codex/config.toml` for Codex; `orca-bot/` scaffold for Orca), installs all 5 Skills via per-file `O_NOFOLLOW` replacement, publishes `state/records.json`, and runs `probe` across MCP registration + representative calls.
 
 ## Step 3 — Optional Production VM Isolation & Optional GPU Plugin
 - **No GPU available?** Stop here — all **36 VM-Core MCP tools** run 100% on CPU (`8–16 GiB RAM`).
 - **Have a local CUDA GPU (`>=16 GiB VRAM`, `24 GiB` recommended) or remote NVIDIA DGX Spark (`>=32 GiB` Unified Memory)?**
-  See `plugins/gpu/README.md` (`sudo bash plugins/gpu/scripts/dgx-spark-setup.sh ...` then `./bin/medcare plugin enable ~/medcare-cases/case-01 gpu ...`) to unlock the **6 stateless `/dev/shm` zero-residue deep-learning tools** (42 tools total).
+  See `plugins/gpu/README.md` (`sudo bash plugins/gpu/scripts/dgx-spark-setup.sh ...` then `./bin/medcare plugin enable ~/medcare-cases/case-01 gpu ...`) to unlock the **6 stateless deep-learning tools** (42 tools total; prefers `0700` `/dev/shm` scratch when writable and falls back to OS `tempdir` otherwise).
 - **Need multi-user / read-only NFSv4.1 + restricted SSH production isolation?**
-  Follow `docs/DEPLOY-VM.md` (`scripts/vm-install.sh` + `scripts/refresh.sh` + `scripts/admin.sh`).
+  `medcare ward` `0700` sandboxes isolate case files and DICOM identities on disk, not processes running under the same OS UID; for OS-user/VM boundary enforcement, follow `docs/DEPLOY-VM.md` (`scripts/vm-install.sh` + `scripts/refresh.sh` + `scripts/admin.sh`).
 
 ## Step 4 — Mandatory Privacy & Clinical Safety Redlines
-- **Zero-PHI in Code Repo**: Never copy real patient files, `.dcm` slices, private keys, or LAN IPs into the `medcare` repository.
+- **Zero-PHI in Code Repo & OCR Caller Redaction**: Never copy real patient files, `.dcm` slices, private keys, or LAN IPs into the `medcare` repository. Remote OCR tools (`gpu_ocr_inbox_image`, `gpu_vlm_dual_intake`) send raw `inbox/` image bytes to the configured worker and return unredacted text—redact PHI on the caller side before any OCR output enters an online LLM/agent.
 - **Evidence Four-Way Separation**: Always separate (1) Hospital verbatim reports, (2) Family/patient notes, (3) Quantitative DICOM/algorithmic measurements, and (4) Questions for the attending physician / pathologist. Never present algorithmic output as a definitive clinical diagnosis or alter prescriptions without physician orders.

@@ -414,7 +414,17 @@ def extract_inbox(patient_dir: Path, state_dir: Path | None = None) -> dict:
             vis_bytes = raw
         if text is None:
             skipped += 1
-            items.append({"file": rel, "sha256": sha[:16], "status": "skipped_missing_tool_or_unsupported"})
+            if ext == ".pdf":
+                reason = "missing_pdf_backend (install poppler-utils for pdftotext)" if not has_pdf else "pdftotext_extraction_failed"
+            elif ext in IMAGE_EXTS:
+                reason = (
+                    "missing_image_ocr_backend (install rapidocr-onnxruntime or tesseract-ocr + tesseract-ocr-chi-sim)"
+                    if (rapid_engine is None and not has_ocr)
+                    else "image_ocr_extraction_failed"
+                )
+            else:
+                reason = f"unsupported_inbox_extension ({ext or 'no_ext'})"
+            items.append({"file": rel, "sha256": sha[:16], "status": "skipped_missing_tool_or_unsupported", "reason": reason})
             continue
         out_path = drafts / f"{sha[:16]}-{src.stem}.json"
         cands = extract_candidate_lab_rows(text)

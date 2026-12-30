@@ -9,7 +9,7 @@
 MedCare 立足三大工程与科研准则：
 1. **充分致谢与零权重捆绑尊重上游医疗 AI**：本仓**不打包分发任何第三方模型权重**。全部 `N=24` 款外部模型（横跨 `N=7` 个专科包，完整出处与文献引用见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）均由用户从上游官方源按需拉取或经哈希校验通过（checksum-verified）的只读模型根挂载，严格区分并执行开放商用/署名、独立 `LGPL-3.0-only` CLI 子进程、非商用科研双门禁（`--allow-noncommercial` + Worker `MEDCARE_ALLOW_NONCOMMERCIAL=1`）及具约束力的 `LicenseRef-Google-HAI-DEF` 门控条款。
 2. **自主构建确定性临床计算与零隐私工程底座**：本仓全部临床公式、16-bit 物理测绘、配准、隔离与对账均为自主编写的 `Apache-2.0` 确定性工程代码——含 **36 项纯 CPU 核心 MCP 工具**（`0` GPU 依赖，`check2` 静态严禁 `import torch`）、**Zero-PHI 三层解耦隔离**（纯 CPU 控制面 + 只读 `NFSv4.1 ro,root_squash` DICOM 与哈希校验模型根 + 无状态 GPU 节点）、**`check1..check6` 六原则密码学对账链**及**医患双轨零层平铺报告**。
-3. **Agent 优先开箱即用与 Skill 化工作流**：任何人克隆本仓后只需将一句话交给 **Devin、Cursor、Claude Code、Codex 或 Orca Bot**，`medcare up --agent <devin|cursor|claude|codex|orca>` 自动写入对应 MCP 配置，并以 `O_NOFOLLOW` 安全原子拷贝将 `templates/skills/` 下全部 **5 个内置 Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`）安装至各 CLI 原生发现目录（`.devin/skills/`、`.cursor/skills/`、`.claude/skills/`、`.codex/skills/` 及 Orca 脚手架），零手工胶水代码跑通端到端交付。
+3. **Agent 优先开箱即用与 Skill 化工作流**：任何人克隆本仓后只需将一句话交给 **Devin、Cursor、Claude Code、Codex 或 Orca Bot**，`medcare up --agent <devin|cursor|claude|codex|orca>` 无损合并写入工作区 MCP 配置（含 Codex `.codex/config.toml` 与 Orca `orca-bot/` 配置脚手架），并在锁定工作区 `root_fd` 下以单文件级 `O_NOFOLLOW` 替换将 `templates/skills/` 下全部 **5 个内置 Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`）安装至各 CLI 原生发现目录（`.devin/skills/`、`.cursor/skills/`、`.claude/skills/`、`.codex/skills/` 及 `orca-bot/` 脚手架）。
 
 | 维度 | 我们致谢引用的上游成果（零捆绑分发权重） | 我们自主构建的确定性底座（`wutonglab/medcare` · `Apache-2.0`） |
 |---|---|---|
@@ -69,7 +69,7 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu
 ./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial      # 可选：--model-root <dir>
 ./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # 完整命令见 docs/ARCHITECTURE.md
-./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial
+./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial --accept-gated-terms   # 仅在已接受上游门控条款后使用
 
 # 5. 一键生成跨专科双轨零层平铺《家属门诊沟通单》与《临床医生 MDT 参考简报》并全栈对账：
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F

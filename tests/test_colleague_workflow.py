@@ -1,5 +1,6 @@
-import contextlib, io, json, tempfile, tomllib, unittest
+import contextlib, io, json, os, shutil, subprocess, tempfile, tomllib, unittest
 from pathlib import Path
+from unittest.mock import patch
 from PIL import Image
 from pydicom import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
@@ -252,7 +253,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
             "devin": ([".devin/skills"], ".devin/mcp_config.local.json"),
             "claude": ([".claude/skills"], ".mcp.json"),
             "cursor": ([".cursor/skills"], ".cursor/mcp.json"),
-            "codex": ([".codex/skills"], "codex_mcp.toml"),
+            "codex": ([".codex/skills"], ".codex/config.toml"),
             "orca": (["orca-bot/skills", "orca-bot/.devin/skills"], "orca-bot/.devin/mcp_config.local.json"),
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -264,6 +265,9 @@ class ColleagueWorkflowTests(unittest.TestCase):
                 mcp_path = cdir / mcp_rel
                 self.assertTrue(mcp_path.is_file())
                 self.assertEqual(mcp_path.stat().st_mode & 0o777, 0o600)
+                if agent == "codex":
+                    self.assertFalse((cdir / ".agents/skills").exists())
+                    self.assertIn("medcare", tomllib.loads(mcp_path.read_text(encoding="utf-8"))["mcp_servers"])
                 self.assertEqual(len(res["skills_installed"]), 5 * len(skill_roots))
                 for sroot in skill_roots:
                     for sname in cli.BUILTIN_SKILLS:
@@ -314,3 +318,98 @@ class ColleagueWorkflowTests(unittest.TestCase):
             sym_agent_root.symlink_to(victim_dir)
             with self.assertRaises(ValueError):
                 cli.cmd_up(cli.argparse.Namespace(patient_dir=str(base / "clean-case"), agent="cursor", agent_dir=str(sym_agent_root), server_name="medcare"))
+
+    def test_pinned_root_fd_orca_rebind_codex_merge_and_inbox_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "cmd_probe", return_value={"core_tools": 36, "tools": 36}):
+            base = Path(tmp)
+            victim = base / "victim"
+            victim.mkdir(mode=0o700)
+
+            # 1) Pinned root_fd lifetime: swapping agent_dir pathname to a symlink mid-provisioning never touches victim
+            agent_ws = base / "mutable-agent-ws"
+            agent_ws.mkdir(mode=0o700)
+            moved_ws = base / "moved-real-ws"
+            orig_install = cli._install_agent_skills_at_fd
+
+            def _swap_during_provision(tfd, tdir, ag):
+                res_s = orig_install(tfd, tdir, ag)
+                os.rename(agent_ws, moved_ws)
+                agent_ws.symlink_to(victim)
+                return res_s
+
+            with patch.object(cli, "_install_agent_skills_at_fd", side_effect=_swap_during_provision):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(base / "case-pin"), agent="cursor", agent_dir=str(agent_ws), server_name="medcare"))
+            self.assertEqual(list(victim.iterdir()), [])
+            self.assertTrue((moved_ws / ".cursor/mcp.json").is_file())
+
+            ww_dir = base / "world-writable"
+            ww_dir.mkdir(mode=0o700)
+            os.chmod(ww_dir, 0o777)
+            try:
+                with self.assertRaises(PermissionError):
+                    cli.cmd_up(cli.argparse.Namespace(patient_dir=str(ww_dir), agent="none", agent_dir="", server_name="medcare"))
+            finally:
+                os.chmod(ww_dir, 0o700)
+
+            # 2) Orca cross-case rebind refusal + same-case unrelated MCP server preservation
+            shared_orca = base / "shared-orca"
+            case1, case2 = base / "orca-c1", base / "orca-c2"
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case1), agent="orca", agent_dir=str(shared_orca), server_name="medcare"))
+            mcp_f = shared_orca / ".devin/mcp_config.local.json"
+            doc1 = json.loads(mcp_f.read_text(encoding="utf-8"))
+            doc1["customSetting"] = True
+            doc1["mcpServers"]["other_srv"] = {"command": "echo", "args": ["ok"]}
+            mcp_f.write_text(json.dumps(doc1), encoding="utf-8")
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case1), agent="orca", agent_dir=str(shared_orca), server_name="medcare"))
+            merged_orca = json.loads(mcp_f.read_text(encoding="utf-8"))
+            self.assertTrue(merged_orca["customSetting"])
+            self.assertIn("other_srv", merged_orca["mcpServers"])
+
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case2), agent="orca", agent_dir=str(shared_orca), server_name="medcare"))
+            self.assertIn(str(case1.resolve()), (shared_orca / "SOUL.md").read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.loads(mcp_f.read_text(encoding="utf-8"))["mcpServers"]["medcare"]["env"]["MEDCARE_PATIENT_DIR"],
+                str(case1.resolve()),
+            )
+
+            # 3) Codex .codex/config.toml lossless merge + cross-case refusal
+            codex_ws = base / "codex-case"
+            (codex_ws / ".codex").mkdir(parents=True, mode=0o700)
+            (codex_ws / ".codex/config.toml").write_text(
+                '# user codex config\nmodel = "gpt-5-codex"\napproval_policy = "never"\n\n'
+                '[features]\nunified_exec = true\n\n[mcp_servers.other]\ncommand = "true"\nargs = []\n',
+                encoding="utf-8",
+            )
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(codex_ws), agent="codex", agent_dir="", server_name="medcare"))
+            raw_toml = (codex_ws / ".codex/config.toml").read_text(encoding="utf-8")
+            parsed_toml = tomllib.loads(raw_toml)
+            self.assertIn("# user codex config", raw_toml)
+            self.assertEqual(parsed_toml["model"], "gpt-5-codex")
+            self.assertTrue(parsed_toml["features"]["unified_exec"])
+            self.assertEqual(parsed_toml["mcp_servers"]["other"]["command"], "true")
+            self.assertEqual(parsed_toml["mcp_servers"]["medcare"]["env"]["MEDCARE_PATIENT_DIR"], str(codex_ws.resolve()))
+            if shutil.which("codex"):
+                ch = base / "codex-home"
+                ch.mkdir(mode=0o700)
+                (ch / "config.toml").write_text(f'[projects.{json.dumps(str(codex_ws.resolve()))}]\ntrust_level = "trusted"\n', encoding="utf-8")
+                disc = subprocess.run(["codex", "mcp", "list", "--json"], cwd=codex_ws, env={**os.environ, "CODEX_HOME": str(ch)}, capture_output=True, text=True, timeout=20, check=True)
+                self.assertEqual({s["name"] for s in json.loads(disc.stdout)}, {"medcare", "other"})
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case2), agent="codex", agent_dir=str(codex_ws), server_name="medcare"))
+
+            # 4) Explicit inbox_skipped reporting when local OCR/PDF backends are absent
+            skip_ws = base / "skip-case"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(skip_ws), orca_bot_dir="", server_name="medcare"))
+            (skip_ws / "inbox/note.txt").write_text("ALT  42  U/L 0-40\n", encoding="utf-8")
+            (skip_ws / "inbox/slip.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (skip_ws / "inbox/report.pdf").write_bytes(b"%PDF-1.4\n")
+            with patch("medcare_engine.intake_local._load_rapidocr", return_value=None), \
+                 patch("medcare_engine.intake_local.shutil.which", return_value=None):
+                up_sk = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(skip_ws), agent="none", agent_dir="", server_name="medcare"))
+            self.assertEqual(up_sk["status"], "READY")
+            self.assertEqual(up_sk["intake_status"], "PARTIAL_SKIPPED")
+            self.assertEqual(up_sk["inbox_extracted"], 1)
+            self.assertEqual(up_sk["inbox_skipped"], 2)
+            self.assertEqual([x["file"] for x in up_sk["inbox_skipped_files"]], ["report.pdf", "slip.png"])
+            self.assertIn("intake_warning", up_sk)

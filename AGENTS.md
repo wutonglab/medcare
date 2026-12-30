@@ -10,7 +10,7 @@ If the user asks you to **"set up MedCare"**, **"deploy this repo"**, or **"anal
 
 ### 1. Bootstrap & Self-Test (`< 30s`, Zero Patient Data Needed)
 ```bash
-bash scripts/setup.sh          # Creates .venv, installs CPU dependencies, runs 21 unit tests
+bash scripts/setup.sh          # Creates .venv, installs core CPU dependencies, runs full unit test suite
 ./bin/medcare demo             # Runs a 100% synthetic 3D CT + lab showcase across all 36 core MCP tools
 ```
 - **Host / VM Minimums (Pure VM Core)**: Linux or macOS, Python `3.11+`, `2–4 vCPU`, `8–16 GiB RAM`, `30 GB` disk, **`0 GPU` required**.
@@ -27,7 +27,7 @@ Place (or ask the user to place) raw materials into the generated folders inside
 ```bash
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude
 ```
-`medcare up` automatically extracts `inbox/` drafts, detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, writes the MCP config, atomically (`O_NOFOLLOW`) installs all 5 built-in Agent Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) into the selected CLI's native discovery directory (`.devin/skills/`, `.claude/skills/`, `.cursor/skills/`, `.codex/skills/`, or Orca scaffold), and runs `probe` end-to-end health verification.
+`medcare up` extracts `inbox/` drafts (surfacing `inbox_skipped` / `inbox_skipped_files` separately from MCP `READY` if optional `poppler-utils` `pdftotext` or `rapidocr-onnxruntime`/`tesseract-ocr` backends are missing), detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, merges MCP config (`.mcp.json`, `.devin/mcp_config.local.json`, `.cursor/mcp.json`, `.codex/config.toml`, or an `orca-bot/` configuration scaffold — refusing cross-case rebinding), installs all 5 built-in Agent Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) via per-file `O_NOFOLLOW` replacement under a pinned workspace `root_fd`, and runs `probe` to verify MCP tool registration and representative calls.
 
 ### 3. Specialty- & Hardware-Aware Model Packs & Optional Stateless GPU Plugin
 Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `voice-clinic-cpu`, `research-rag-cpu`) and optional GPU (`hepatobiliary-gpu`, `spine-mri-gpu`, `dental-cbct-gpu`, `general-multimodal-gpu`) packs matched to present case files and hardware (`auto | cpu | gpu-16g | gpu-24g | uma-128g`):

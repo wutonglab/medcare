@@ -1,5 +1,5 @@
 """Generate MCP configurations for local single-machine mode or restricted-SSH VM mode."""
-import ipaddress, json, os, re, stat, subprocess, sys
+import copy, datetime, ipaddress, json, os, re, stat, subprocess, sys, tomllib
 from pathlib import Path
 from .viewer import ENGINE_ROOT
 
@@ -257,6 +257,8 @@ def local_client(patient_dir, python_executable=None, server_name="medcare", pro
 
 
 def to_codex_toml(config, server_name="medcare"):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", str(server_name)):
+        raise ValueError(f"invalid Codex MCP server_name: {server_name!r}")
     spec = config["mcpServers"][server_name]
     lines = [
         f"[mcp_servers.{server_name}]",
@@ -270,3 +272,169 @@ def to_codex_toml(config, server_name="medcare"):
         for k, v in sorted(spec["env"].items()):
             lines.append(f"{k} = {json.dumps(v)}")
     return "\n".join(lines)
+
+
+def merge_json_mcp_config(
+    existing_bytes: bytes | None,
+    new_cfg: dict,
+    *,
+    server_name: str = "medcare",
+    expected_patient_dir: str | Path | None = None,
+    strict_any_medcare_server: bool = False,
+) -> bytes:
+    if existing_bytes is None or not existing_bytes.strip():
+        return (json.dumps(new_cfg, indent=2) + "\n").encode("utf-8")
+    try:
+        doc = json.loads(existing_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"malformed existing MCP JSON config: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("existing MCP JSON config must be a JSON object")
+    servers = doc.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("existing mcpServers field must be a JSON object")
+    exp_pdir = str(Path(expected_patient_dir).resolve(strict=False)) if expected_patient_dir else None
+    if exp_pdir:
+        for sname, sdef in servers.items():
+            if not isinstance(sdef, dict):
+                continue
+            s_env = sdef.get("env") if isinstance(sdef.get("env"), dict) else {}
+            bound = s_env.get("MEDCARE_PATIENT_DIR")
+            if bound and (sname == server_name or strict_any_medcare_server):
+                if str(Path(str(bound)).resolve(strict=False)) != exp_pdir:
+                    raise ValueError(
+                        f"MCP config server {sname!r} is already bound to another case ({bound} != {exp_pdir}); refusing to rebind"
+                    )
+    merged_servers = dict(servers)
+    merged_servers[server_name] = new_cfg["mcpServers"][server_name]
+    merged_doc = dict(doc)
+    merged_doc["mcpServers"] = merged_servers
+    return (json.dumps(merged_doc, indent=2) + "\n").encode("utf-8")
+
+
+def _toml_key(k: str) -> str:
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k)
+
+
+def _toml_scalar(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
+        return v.isoformat()
+    if isinstance(v, list):
+        if v and all(isinstance(x, dict) for x in v):
+            raise TypeError("array of tables handled at table level")
+        return "[" + ", ".join(_toml_scalar(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{_toml_key(ik)} = {_toml_scalar(iv)}" for ik, iv in v.items()) + " }"
+    raise TypeError(f"unsupported TOML value type: {type(v)!r}")
+
+
+def _dump_toml_doc(data: dict) -> str:
+    out: list[str] = []
+
+    def _emit_table(prefix: list[str], tbl: dict) -> None:
+        scalars, subtables, aot = [], [], []
+        for k, v in tbl.items():
+            if isinstance(v, dict):
+                subtables.append((k, v))
+            elif isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
+                aot.append((k, v))
+            else:
+                scalars.append((k, v))
+        if prefix and (scalars or (not subtables and not aot)):
+            if out:
+                out.append("")
+            out.append("[" + ".".join(_toml_key(p) for p in prefix) + "]")
+        for k, v in scalars:
+            out.append(f"{_toml_key(k)} = {_toml_scalar(v)}")
+        for k, v in subtables:
+            _emit_table([*prefix, k], v)
+        for k, items in aot:
+            hdr = "[[" + ".".join(_toml_key(p) for p in [*prefix, k]) + "]]"
+            for item in items:
+                if out:
+                    out.append("")
+                out.append(hdr)
+                _emit_table([], item)
+
+    _emit_table([], data)
+    return "\n".join(out) + "\n"
+
+
+def _header_key_path(line: str) -> list[str] | None:
+    s = line.strip()
+    if not s.startswith("["):
+        return None
+    try:
+        parsed = tomllib.loads(s + "\n")
+    except Exception:
+        return None
+    path: list[str] = []
+    cur = parsed
+    while isinstance(cur, dict) and len(cur) == 1:
+        k, nxt = next(iter(cur.items()))
+        path.append(k)
+        if isinstance(nxt, list) and len(nxt) == 1 and isinstance(nxt[0], dict):
+            cur = nxt[0]
+        else:
+            cur = nxt
+    return path or None
+
+
+def merge_codex_config_toml(
+    existing_bytes: bytes | None,
+    new_cfg: dict,
+    *,
+    server_name: str = "medcare",
+    expected_patient_dir: str | Path | None = None,
+) -> bytes:
+    block = to_codex_toml(new_cfg, server_name=server_name)
+    new_srv_doc = tomllib.loads(block + "\n")["mcp_servers"][server_name]
+    if existing_bytes is None or not existing_bytes.strip():
+        return (block + "\n").encode("utf-8")
+    try:
+        existing_txt = existing_bytes.decode("utf-8")
+        before = tomllib.loads(existing_txt)
+    except Exception as exc:
+        raise ValueError(f"malformed existing .codex/config.toml: {exc}") from exc
+    exp_pdir = str(Path(expected_patient_dir).resolve(strict=False)) if expected_patient_dir else None
+    mcp_tbl = before.get("mcp_servers")
+    if mcp_tbl is not None and not isinstance(mcp_tbl, dict):
+        raise ValueError("existing .codex/config.toml mcp_servers must be a table")
+    if exp_pdir and isinstance(mcp_tbl, dict):
+        old_srv = mcp_tbl.get(server_name)
+        if isinstance(old_srv, dict) and isinstance(old_srv.get("env"), dict):
+            bound = old_srv["env"].get("MEDCARE_PATIENT_DIR")
+            if bound and str(Path(str(bound)).resolve(strict=False)) != exp_pdir:
+                raise ValueError(
+                    f".codex/config.toml mcp_servers.{server_name} is already bound to another case ({bound} != {exp_pdir}); refusing to rebind"
+                )
+    expected_after = copy.deepcopy(before)
+    expected_after.setdefault("mcp_servers", {})[server_name] = new_srv_doc
+
+    kept_lines: list[str] = []
+    skip_section = False
+    for raw_line in existing_txt.splitlines():
+        hpath = _header_key_path(raw_line)
+        if hpath is not None:
+            skip_section = len(hpath) >= 2 and hpath[0] == "mcp_servers" and hpath[1] == server_name
+        if not skip_section:
+            kept_lines.append(raw_line)
+    prefix_txt = "\n".join(kept_lines).rstrip()
+    candidate = (f"{prefix_txt}\n\n{block}\n" if prefix_txt else f"{block}\n")
+    try:
+        if tomllib.loads(candidate) == expected_after:
+            return candidate.encode("utf-8")
+    except Exception:
+        pass
+    fallback = _dump_toml_doc(expected_after)
+    if tomllib.loads(fallback) != expected_after:
+        raise RuntimeError("Codex TOML merge verification failed")
+    return fallback.encode("utf-8")
