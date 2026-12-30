@@ -37,6 +37,7 @@ FAST_ALLOWED_TASKS = {"total", "total_mr", "body", "body_mr", "lung_vessels", "v
 ROI_SUBSET_ALLOWED_TASKS = {"total", "total_mr"}
 NONCOMMERCIAL_WORKER_ACTIONS = {"nnunet_panorama", "vlm_dual_ocr"}
 MODELS_MANIFEST_FILENAME = "medcare_models_manifest.json"
+MODELS_LOCK_FILENAME = ".medcare_models.lock"
 MANIFEST_SCHEMA = "medcare-models-manifest.v1"
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
@@ -416,7 +417,7 @@ def _scan_worker_models_snapshot(root: Path) -> tuple[dict[str, str], dict[str, 
                 raise ValueError(f"symlink forbidden in model root: {ent.path}")
             child_rel = f"{rel_dir}/{ent.name}" if rel_dir else ent.name
             if (
-                child_rel == MODELS_MANIFEST_FILENAME
+                child_rel in (MODELS_MANIFEST_FILENAME, MODELS_LOCK_FILENAME)
                 or ent.name.startswith(f".{MODELS_MANIFEST_FILENAME}.tmp.")
                 or _is_mutable_totalseg_runtime_file(child_rel)
             ):

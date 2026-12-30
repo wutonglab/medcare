@@ -407,12 +407,14 @@ def main(argv=None):
     pk_rc.add_argument("--hardware", choices=["auto", "cpu", "gpu-16g", "gpu-24g", "uma-128g"], default="auto", help="Target hardware tier")
     pk_rc.add_argument("--specialty", default="", help="Optional explicit clinical specialty hint (hepatobiliary|spine|dental|voice|research|general)")
     pk_rc.add_argument("--allow-noncommercial", action="store_true", help="Mark non-commercial research packs ready for research activation")
+    pk_rc.add_argument("--accept-gated-terms", action="store_true", help="Mark gated-terms packs ready after accepting upstream terms")
     pk_rc.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pk_en = pck_sub.add_parser("enable", help="Enable a model pack for a patient workspace (<case_dir>/state/packs.json)")
     pk_en.add_argument("case_dir")
     pk_en.add_argument("pack_id")
     pk_en.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     pk_en.add_argument("--allow-noncommercial", action="store_true", help="Explicitly acknowledge non-commercial research model terms")
+    pk_en.add_argument("--accept-gated-terms", action="store_true", help="Explicitly confirm upstream gated-terms acceptance (e.g. HAI-DEF)")
     pk_en.add_argument("--model-root", default="", help="Optional shared read-only model root directory (e.g. /mnt/models/medcare)")
     pk_en.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pk_di = pck_sub.add_parser("disable", help="Disable an optional model pack for a patient workspace")
@@ -420,6 +422,38 @@ def main(argv=None):
     pk_di.add_argument("pack_id")
     pk_di.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     pk_di.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pk_mf = pck_sub.add_parser("manifest", help="Generate and cryptographically verify medcare_models_manifest.json for a model root")
+    pk_mf.add_argument("model_root")
+    pk_mf.add_argument("--pack", action="append", default=[], help="Optional pack ID(s) covered by this model root (repeatable)")
+    pk_mf.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pk_is = pck_sub.add_parser("install", help="Stage from read-only archive or download pinned upstream pack weights and verify manifest")
+    pk_is.add_argument("case_dir")
+    pk_is.add_argument("pack_id")
+    pk_is.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pk_is.add_argument("--source-root", default="", help="Stage pinned model subtrees from a read-only local/shared archive")
+    pk_is.add_argument("--target-root", default="", help="Destination model root directory (default: <case_dir>/state/models)")
+    pk_is.add_argument("--from-upstream", action="store_true", help="Download pinned revisions from official HuggingFace/HTTP endpoints")
+    pk_is.add_argument("--include-optional", action="store_true", help="Require staging/downloading optional models in the pack")
+    pk_is.add_argument("--model", default="", help="Optional single model_id within the pack to stage/download")
+    pk_is.add_argument("--allow-noncommercial", action="store_true", help="Required hard-gate opt-in for packs containing non-commercial models")
+    pk_is.add_argument("--accept-gated-terms", action="store_true", help="Required hard-gate opt-in for packs containing gated-terms models (e.g. HAI-DEF)")
+    pk_is.add_argument("--enable", action="store_true", help="Automatically enable the installed pack with --model-root=<target_root>")
+    pk_is.add_argument("--dry-run", action="store_true", help="Print deterministic install & license plan with zero network or filesystem writes")
+    pk_is.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    pk_rn = pck_sub.add_parser("run", help="Execute an enabled model pack action via GPU worker or isolated subprocess adapter")
+    pk_rn.add_argument("case_dir")
+    pk_rn.add_argument("pack_id")
+    pk_rn.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pk_rn.add_argument("--list-actions", action="store_true", help="List available models and dispatch actions in the pack")
+    pk_rn.add_argument("--model", default="", help="Target model_id from packs_catalog.json (defaults to pack primary model)")
+    pk_rn.add_argument("--input", default="", help="Input file path or <token>:<series> identifier")
+    pk_rn.add_argument("--output", default="", help="Optional path to atomically write structured JSON receipt")
+    pk_rn.add_argument("--model-root", default="", help="Verified model root directory (overrides packs.json / MEDCARE_MODEL_ROOT)")
+    pk_rn.add_argument("--task", default="", help="Optional model task override (e.g. liver_segments, vertebrae_body, teeth)")
+    pk_rn.add_argument("--dry-run", action="store_true", help="Validate gates and emit deterministic execution plan without running inference")
+    pk_rn.add_argument("--allow-noncommercial", action="store_true", help="Explicitly confirm non-commercial research eligibility for this run")
+    pk_rn.add_argument("--accept-gated-terms", action="store_true", help="Explicitly confirm upstream gated-terms acceptance for this run")
+    pk_rn.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     s_prof = sub.add_parser("profile", help="Manage backward-compatible multi-profile manifest (profiles.json)")
     prof_sub = s_prof.add_subparsers(dest="profile_action", required=True)
@@ -669,6 +703,7 @@ def main(argv=None):
                 hardware=args.hardware,
                 specialty=args.specialty or None,
                 allow_noncommercial=args.allow_noncommercial,
+                accept_gated_terms=args.accept_gated_terms,
             )
             fmt_fn = packs.format_recommendations
         elif args.pack_action == "enable":
@@ -677,16 +712,59 @@ def main(argv=None):
                 args.pack_id,
                 profile=args.profile,
                 allow_noncommercial=args.allow_noncommercial,
+                accept_gated_terms=args.accept_gated_terms,
                 model_root=args.model_root or None,
             )
             fmt_fn = packs.format_pack_mutation
-        else:
+        elif args.pack_action == "disable":
             data = packs.disable_pack(args.case_dir, args.pack_id, profile=args.profile)
             fmt_fn = packs.format_pack_mutation
+        elif args.pack_action == "manifest":
+            data = packs.build_pack_manifest(args.model_root, pack_ids=args.pack or None)
+            fmt_fn = packs.format_pack_manifest
+        elif args.pack_action == "install":
+            data = packs.install_pack(
+                args.case_dir,
+                args.pack_id,
+                profile=args.profile,
+                source_root=args.source_root or None,
+                target_root=args.target_root or None,
+                from_upstream=args.from_upstream,
+                include_optional=args.include_optional,
+                model_filter=args.model or None,
+                allow_noncommercial=args.allow_noncommercial,
+                accept_gated_terms=args.accept_gated_terms,
+                enable=args.enable,
+                dry_run=args.dry_run,
+            )
+            fmt_fn = packs.format_pack_install
+        else:
+            data = packs.run_pack(
+                args.case_dir,
+                args.pack_id,
+                profile=args.profile,
+                list_actions=args.list_actions,
+                model=args.model or None,
+                input_path=args.input or None,
+                output_path=args.output or None,
+                model_root=args.model_root or None,
+                task=args.task or None,
+                dry_run=args.dry_run,
+                allow_noncommercial=args.allow_noncommercial,
+                accept_gated_terms=args.accept_gated_terms,
+            )
+            fmt_fn = packs.format_pack_run
+        data = packs._sanitize_obj(data)
+        exit_rc = int(data.get("exit_code", 0)) if args.pack_action == "run" else 0
         if args.json:
+            if exit_rc != 0:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
+                sys.exit(exit_rc)
             res = data
         else:
             print(fmt_fn(data))
+            if exit_rc != 0:
+                sys.exit(exit_rc)
             res = None
     elif args.cmd == "profile":
         if args.profile_action == "list":

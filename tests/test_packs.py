@@ -1,4 +1,4 @@
-import contextlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, types, unittest, zipfile
+import contextlib, errno, hashlib, io, json, os, shlex, struct, subprocess, sys, tarfile, tempfile, threading, time, types, unittest, zipfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -113,7 +113,8 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             "MEDCARE_PROFILE", "MEDCARE_HARDWARE_TIER", "MEDCARE_HARDWARE_PROFILE_JSON",
             "MEDCARE_MODEL_ROOT", "MEDCARE_ALLOWED_MODEL_ROOTS", "MEDCARE_ALLOW_NONCOMMERCIAL",
             "MEDCARE_PATIENT_DIR", "MEDCARE_MOUNT", "MEDCARE_VM_CONFIG", "MEDCARE_INSTALL_DEST",
-            "TOTALSEG_HOME_DIR", "TOTALSEG_WEIGHTS_PATH",
+            "TOTALSEG_HOME_DIR", "TOTALSEG_WEIGHTS_PATH", "MEDCARE_PACK_PYTHON",
+            "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE", "MEDCARE_OFFLINE", "MEDCARE_GPU_SSH",
         ):
             os.environ.pop(k, None)
 
@@ -1217,6 +1218,740 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertNotEqual(sym_err.returncode, 0)
         ak_path.unlink()
         ak_path.write_text(ak_saved, encoding="utf-8")
+
+    def test_pack_install_golden_path_manifest_and_upstream_secret_scrub(self):
+        import email, urllib.request, urllib.response
+        ws = self.base / "install_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+        src_arch = self.base / "ro_archive"
+        sv_sub = "funaudiollm--sensevoicesmall/e8033a3e"
+        fw_sub = "systran--faster-whisper-small/536b0662"
+        (src_arch / sv_sub).mkdir(parents=True)
+        (src_arch / fw_sub).mkdir(parents=True)
+        (src_arch / sv_sub / "model.pt").write_bytes(b"SYN_SENSEVOICE_WEIGHTS")
+        (src_arch / sv_sub / "config.yaml").write_text("model: sensevoice\n", encoding="utf-8")
+        (src_arch / fw_sub / "model.bin").write_bytes(b"SYN_FASTER_WHISPER_INT8")
+        (src_arch / fw_sub / "config.json").write_text('{"d_model":512}\n', encoding="utf-8")
+        sums_lines = []
+        for rel_f in (f"{sv_sub}/config.yaml", f"{sv_sub}/model.pt", f"{fw_sub}/config.json", f"{fw_sub}/model.bin"):
+            digest = hashlib.sha256((src_arch / rel_f).read_bytes()).hexdigest()
+            sums_lines.append(f"{digest}  {rel_f}")
+        (src_arch / "SHA256SUMS").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+        dst_root = self.base / "staged_voice_models"
+        dry = self._cli_json(["pack", "install", str(ws), "voice-clinic-cpu", "--source-root", str(src_arch), "--target-root", str(dst_root), "--dry-run"])
+        self.assertEqual(dry["status"], "DRY_RUN")
+        self.assertEqual(dry["filesystem_writes"], 0)
+        self.assertEqual(dry["network_calls"], 0)
+        self.assertFalse(dst_root.exists())
+        self.assertIn("faster-whisper>=1.1.0", dry["python_packages"])
+        self.assertTrue(dry["license_checks"]["gates_satisfied"])
+
+        # Short-write resilience on single-pass held-dir_fd staging + manifest write
+        real_os_write = os.write
+        with patch("os.write", side_effect=lambda fd, b: real_os_write(fd, memoryview(b)[:7])):
+            inst = self._cli_json(["pack", "install", str(ws), "voice-clinic-cpu", "--source-root", str(src_arch), "--target-root", str(dst_root), "--enable"])
+        self.assertEqual(inst["status"], "INSTALLED")
+        self.assertTrue(inst["sha256sums_verified"])
+        self.assertTrue(inst["validated_model_root"])
+        self.assertTrue(inst["enabled"])
+        self.assertEqual(inst["staged_files_count"], 4)
+        self.assertEqual(packs.validate_model_root(dst_root, pack_id="voice-clinic-cpu"), str(dst_root.resolve()))
+        st = packs.read_packs_state(ws)
+        self.assertIn("voice-clinic-cpu", st["enabled_packs"])
+        self.assertEqual(st["pack_configs"]["voice-clinic-cpu"]["model_root"], str(dst_root.resolve()))
+
+        # Disallowed root MUST be rejected BEFORE `pack manifest` writes any file
+        allowed_dir = self.base / "allowed_mroot"
+        allowed_dir.mkdir()
+        rag_root = self.base / "rag_manual_root"
+        (rag_root / "ncbi--medcpt-query-encoder/d83a36cc").mkdir(parents=True)
+        (rag_root / "ncbi--medcpt-query-encoder/d83a36cc/model.safetensors").write_bytes(b"SYN_MEDCPT_Q")
+        with patch.dict(os.environ, {"MEDCARE_ALLOWED_MODEL_ROOTS": str(allowed_dir)}):
+            with self.assertRaises(ValueError):
+                packs.build_pack_manifest(rag_root, pack_ids=["research-rag-cpu"])
+        self.assertFalse((rag_root / packs.MODELS_MANIFEST_FILENAME).exists())
+
+        mf_cli = self._cli_json(["pack", "manifest", str(rag_root), "--pack", "research-rag-cpu"])
+        self.assertEqual(mf_cli["verified_files_count"], 1)
+        self.assertEqual(packs.validate_model_root(rag_root, pack_id="research-rag-cpu"), str(rag_root.resolve()))
+
+        # Native worker path alignment: MONAI stages directly into monai_bundles/pancreas_ct_dints_segmentation
+        monai_src = self.base / "monai_src"
+        (monai_src / "monai--pancreas_ct_dints_segmentation/8527b960/models").mkdir(parents=True)
+        (monai_src / "monai--pancreas_ct_dints_segmentation/8527b960/models/search_code_18590.json").write_text("{}", encoding="utf-8")
+        (monai_src / "monai--pancreas_ct_dints_segmentation/8527b960/models/model.safetensors").write_bytes(b"SAFE_DINTS")
+        monai_dst = self.base / "monai_native_dst"
+        self._cli_json([
+            "pack", "install", str(ws), "hepatobiliary-gpu", "--model", "MONAI/pancreas_ct_dints_segmentation",
+            "--source-root", str(monai_src), "--target-root", str(monai_dst), "--allow-noncommercial",
+        ])
+        self.assertTrue((monai_dst / "monai_bundles/pancreas_ct_dints_segmentation/models/model.safetensors").is_file())
+
+        # Offline RedirectHandler test: HF_TOKEN sent to huggingface.co, STRIPPED on 302 redirect to cdn-lfs-us-1.huggingface.co!
+        fake_blob = b"UPSTREAM_MEDCPT_SAFE_BYTES"
+        fake_sha = hashlib.sha256(fake_blob).hexdigest()
+        tree_bytes = json.dumps([{"type": "file", "path": "model.safetensors", "lfs": {"oid": fake_sha}}]).encode("utf-8")
+        seen_hops: list[tuple[str, dict]] = []
+
+        def _mk_http_resp(url: str, code: int, body: bytes, hdrs: dict | None = None):
+            msg = email.message_from_string("".join(f"{k}: {v}\r\n" for k, v in (hdrs or {}).items()))
+            r = urllib.response.addinfourl(io.BytesIO(body), msg, url, code=code)
+            r.msg = msg
+            return r
+
+        def _fake_https_open(_self, req):
+            hdr_low = {k.lower(): v for k, v in req.header_items()}
+            seen_hops.append((req.full_url, hdr_low))
+            if "/api/models/" in req.full_url:
+                return _mk_http_resp(req.full_url, 200, tree_bytes)
+            if req.full_url.startswith("https://huggingface.co/"):
+                return _mk_http_resp(req.full_url, 302, b"", {"Location": "https://cdn-lfs-us-1.huggingface.co/repos/lfs_blob"})
+            if req.full_url.startswith("https://cdn-lfs-us-1.huggingface.co/"):
+                return _mk_http_resp(req.full_url, 200, fake_blob)
+            raise AssertionError(f"unexpected URL: {req.full_url}")
+
+        up_dst = self.base / "upstream_models"
+        with patch.dict(os.environ, {"HF_TOKEN": "hf_TESTSECRET9999999999"}), \
+             patch("importlib.util.find_spec", return_value=None), \
+             patch.object(urllib.request.HTTPSHandler, "https_open", _fake_https_open):
+            up_res = self._cli_json(["pack", "install", str(ws), "research-rag-cpu", "--from-upstream", "--model", "ncbi/MedCPT-Query-Encoder", "--target-root", str(up_dst)])
+            self.assertNotIn("hf_TESTSECRET", json.dumps(up_res))
+            self.assertEqual(packs.validate_model_root(up_dst, pack_id="research-rag-cpu"), str(up_dst.resolve()))
+        self.assertEqual(len(seen_hops), 3)
+        self.assertIn("authorization", seen_hops[1][1])
+        self.assertNotIn("authorization", seen_hops[2][1])
+
+        # Disallowed redirect host, HTTP downgrade, Zenodo external host rejection, MedSAM Zenodo weights_upstream, and hub endpoint="https://huggingface.co"
+        for bad_loc in ("https://evil.example.com/model.safetensors", "http://huggingface.co/model.safetensors"):
+            with patch("importlib.util.find_spec", return_value=None), \
+                 patch.object(urllib.request.HTTPSHandler, "https_open", lambda _s, req, bl=bad_loc: (
+                     _mk_http_resp(req.full_url, 200, tree_bytes) if "/api/models/" in req.full_url else _mk_http_resp(req.full_url, 302, b"", {"Location": bl})
+                 )):
+                with self.assertRaises(ValueError):
+                    packs.install_pack(ws, "research-rag-cpu", from_upstream=True, model_filter="ncbi/MedCPT-Query-Encoder", target_root=self.base / "bad_redir")
+
+        zen_bad_doc = json.dumps({"files": [{"key": "medsam_vit_b.pth", "links": {"self": "https://s3.external.example/medsam_vit_b.pth"}, "checksum": f"sha256:{fake_sha}"}]}).encode("utf-8")
+        with patch.object(urllib.request.HTTPSHandler, "https_open", lambda _s, req: _mk_http_resp(req.full_url, 200, zen_bad_doc)):
+            with self.assertRaises(ValueError):
+                packs.install_pack(
+                    ws, "general-multimodal-gpu", from_upstream=True, model_filter="bowang-lab/MedSAM",
+                    target_root=self.base / "bad_zen", allow_noncommercial=True, accept_gated_terms=True,
+                )
+
+        zen_good_doc = json.dumps({"files": [{"key": "medsam_vit_b.pth", "links": {"self": "https://zenodo.org/api/records/10689643/files/medsam_vit_b.pth/content"}, "checksum": f"sha256:{fake_sha}"}]}).encode("utf-8")
+        medsam_dst = self.base / "medsam_zen_dst"
+        with patch.object(urllib.request.HTTPSHandler, "https_open", lambda _s, req: (
+            _mk_http_resp(req.full_url, 200, zen_good_doc) if req.full_url.endswith("/10689643") else _mk_http_resp(req.full_url, 200, fake_blob)
+        )):
+            ms_ok = packs.install_pack(
+                ws, "general-multimodal-gpu", from_upstream=True, model_filter="bowang-lab/MedSAM",
+                target_root=medsam_dst, allow_noncommercial=True, accept_gated_terms=True,
+            )
+            self.assertEqual(ms_ok["staged_models"], ["bowang-lab/MedSAM"])
+
+        # GitHub source-only repo MUST reject --from-upstream (never stage source tarball as weights)
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "spine-mri-gpu", from_upstream=True, model_filter="neuropoly/totalspineseg", target_root=self.base / "no_tar", allow_noncommercial=True)
+
+        # Even when huggingface_hub is installed in sys.modules, upstream downloads MUST still use the unified stdlib RedirectHandler
+        seen_hops.clear()
+        forbid_hub = types.SimpleNamespace(snapshot_download=lambda **kw: (_ for _ in ()).throw(AssertionError("bypassed RedirectHandler")))
+        with patch.dict(sys.modules, {"huggingface_hub": forbid_hub}), \
+             patch.object(urllib.request.HTTPSHandler, "https_open", _fake_https_open):
+            packs.install_pack(ws, "research-rag-cpu", from_upstream=True, model_filter="ncbi/MedCPT-Query-Encoder", target_root=self.base / "unified_hub_dst")
+        self.assertEqual(len(seen_hops), 3)
+        self.assertNotIn("authorization", seen_hops[2][1])
+
+    def test_pack_install_security_symlinks_tamper_traversal_and_license_gates(self):
+        ws = self.base / "sec_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+        src = self.base / "sec_src"
+        q_sub = "ncbi--medcpt-query-encoder/d83a36cc"
+        a_sub = "ncbi--medcpt-article-encoder/d05a736d"
+        for sub in (q_sub, a_sub):
+            (src / sub).mkdir(parents=True)
+            (src / sub / "model.safetensors").write_bytes(f"GOOD_{sub}".encode("utf-8"))
+        good_sums = "\n".join(
+            f"{hashlib.sha256((src / sub / 'model.safetensors').read_bytes()).hexdigest()}  {sub}/model.safetensors"
+            for sub in (q_sub, a_sub)
+        ) + "\n"
+        (src / "SHA256SUMS").write_text(good_sums, encoding="utf-8")
+
+        # 1) --allow-noncommercial & --accept-gated-terms hard blocks across install & enable
+        nc_dst = self.base / "blocked_nc_dst"
+        with self.assertRaises(PermissionError):
+            packs.install_pack(ws, "hepatobiliary-gpu", source_root=src, target_root=nc_dst)
+        self.assertFalse(nc_dst.exists())
+
+        gt_dst = self.base / "blocked_gt_dst"
+        with self.assertRaises(PermissionError):
+            packs.install_pack(ws, "general-multimodal-gpu", source_root=src, target_root=gt_dst, allow_noncommercial=True)
+        self.assertFalse(gt_dst.exists())
+        with self.assertRaises(ValueError):
+            packs.enable_pack(ws, "general-multimodal-gpu", allow_noncommercial=True)
+
+        dry_gm = self._cli_json(["pack", "install", str(ws), "general-multimodal-gpu", "--dry-run"])
+        self.assertEqual(dry_gm["license_checks"]["missing_flags"], ["--allow-noncommercial", "--accept-gated-terms"])
+
+        # 2) Reject source directories that contain only tarballs/README without loadable weights
+        tar_only_src = self.base / "tar_only_src"
+        (tar_only_src / q_sub).mkdir(parents=True)
+        (tar_only_src / q_sub / "source-d83a36cc.tar.gz").write_bytes(b"FAKE_TARBALL")
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=tar_only_src, model_filter="ncbi/MedCPT-Query-Encoder", target_root=self.base / "tar_only_dst")
+
+        # 3) Path traversal rejection (target_root, source_root, and SHA256SUMS '../outside')
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=f"{self.base}/sub/../escape")
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=f"{src}/../sec_src", target_root=self.base / "clean_t")
+        (src / "SHA256SUMS").write_text(good_sums + ("0" * 64) + "  ../outside.bin\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=self.base / "trav_dst")
+        (src / "SHA256SUMS").write_text(good_sums, encoding="utf-8")
+
+        # 4) Tampered SHA-256 rejection with zero target artifacts written
+        (src / a_sub / "model.safetensors").write_bytes(b"TAMPERED_PAYLOAD")
+        tamper_dst = self.base / "tamper_dst"
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=tamper_dst)
+        self.assertFalse(tamper_dst.exists())
+        (src / a_sub / "model.safetensors").write_bytes(f"GOOD_{a_sub}".encode("utf-8"))
+
+        # 5) Symlink / O_NOFOLLOW rejection + extra unverified file in staged model_root rejection
+        outside_sec = self.base / "secret.txt"
+        outside_sec.write_text("DO_NOT_STAGE", encoding="utf-8")
+        sym_leaf = src / q_sub / "leak.bin"
+        sym_leaf.symlink_to(outside_sec)
+        sym_dst = self.base / "sym_leaf_dst"
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=sym_dst)
+        self.assertFalse(sym_dst.exists())
+        sym_leaf.unlink()
+
+        sym_src = self.base / "sym_src_root"
+        sym_src.symlink_to(src)
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=sym_src, target_root=self.base / "ok_dst")
+        real_dst = self.base / "real_dst"
+        real_dst.mkdir()
+        sym_target = self.base / "sym_target_root"
+        sym_target.symlink_to(real_dst)
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=sym_target)
+
+        clean_mroot = self.base / "clean_rag_mroot"
+        packs.install_pack(ws, "research-rag-cpu", source_root=src, target_root=clean_mroot)
+        extra_f = clean_mroot / q_sub / "unlisted_extra_weights.bin"
+        extra_f.write_bytes(b"UNVERIFIED_EXTRA")
+        with self.assertRaises(ValueError):
+            packs.validate_model_root(clean_mroot, pack_id="research-rag-cpu")
+
+        # 6) Transactional multi-model install: conflict on 2nd model leaves existing root 100% valid & retryable!
+        tx_mroot = self.base / "tx_rag_mroot"
+        packs.install_pack(ws, "research-rag-cpu", source_root=src, model_filter="ncbi/MedCPT-Article-Encoder", target_root=tx_mroot)
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="research-rag-cpu"), str(tx_mroot.resolve()))
+        conflict_src = self.base / "conflict_src"
+        for sub, body in [(q_sub, b"NEW_QUERY_OK"), (a_sub, b"CONFLICTING_ARTICLE_BYTES")]:
+            (conflict_src / sub).mkdir(parents=True)
+            (conflict_src / sub / "model.safetensors").write_bytes(body)
+        with self.assertRaises(ValueError):
+            packs.install_pack(ws, "research-rag-cpu", source_root=conflict_src, target_root=tx_mroot)
+        self.assertFalse((tx_mroot / q_sub).exists())
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="research-rag-cpu"), str(tx_mroot.resolve()))
+        packs.install_pack(ws, "research-rag-cpu", source_root=conflict_src, model_filter="ncbi/MedCPT-Query-Encoder", target_root=tx_mroot)
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="research-rag-cpu"), str(tx_mroot.resolve()))
+
+        # 7) LEDGER.json inventory boundary: rejects model directories outside verified weights/ inventory
+        ledger_root = self.base / "ledger_mroot"
+        fw_w = ledger_root / "weights/systran--faster-whisper-small"
+        fw_w.mkdir(parents=True)
+        (fw_w / "model.bin").write_bytes(b"LEDGER_FW")
+        fw_sha = hashlib.sha256(b"LEDGER_FW").hexdigest()
+        (ledger_root / "LEDGER.json").write_text(json.dumps({
+            "schema": packs.LEDGER_SCHEMA,
+            "downloaded_models": [{"local_slug": "systran--faster-whisper-small", "files": [{"path": "model.bin", "sha256": fw_sha}]}],
+        }), encoding="utf-8")
+        os.chmod(ledger_root / "LEDGER.json", 0o644)
+        (ledger_root / q_sub).mkdir(parents=True)
+        (ledger_root / q_sub / "model.safetensors").write_bytes(b"UNINVENTORIED_OUTSIDE_WEIGHTS")
+        packs.enable_pack(ws, "research-rag-cpu")
+        packs.enable_pack(ws, "voice-clinic-cpu")
+        with self.assertRaises(ValueError):
+            packs.run_pack(ws, "research-rag-cpu", model="ncbi/MedCPT-Query-Encoder", model_root=ledger_root, dry_run=True)
+        lg_ok = packs.run_pack(ws, "voice-clinic-cpu", model="Systran/faster-whisper-small", model_root=ledger_root, dry_run=True)
+        self.assertEqual(lg_ok["resolved_model_dir"], str(fw_w.resolve()))
+
+        # 8) Concurrent installs on same target_root serialize via persistent flock(LOCK_EX) with zero lost updates;
+        #    and MEDCARE_ALLOWED_MODEL_ROOTS pointing directly to an existing empty target directory succeeds!
+        conc_src = self.base / "conc_src"
+        sv_sub = "funaudiollm--sensevoicesmall/e8033a3e"
+        fw_sub = "systran--faster-whisper-small/536b0662"
+        for sub, fn in [(sv_sub, "model.pt"), (fw_sub, "model.bin"), (q_sub, "model.safetensors"), (a_sub, "model.safetensors")]:
+            (conc_src / sub).mkdir(parents=True)
+            (conc_src / sub / fn).write_bytes(f"CONC_{sub}".encode("utf-8"))
+
+        approved_empty_dst = self.base / "approved_empty_dst"
+        approved_empty_dst.mkdir()
+        with patch.dict(os.environ, {"MEDCARE_ALLOWED_MODEL_ROOTS": str(approved_empty_dst)}):
+            dry_app = packs.install_pack(ws, "research-rag-cpu", source_root=conc_src, target_root=approved_empty_dst, dry_run=True)
+            self.assertEqual(dry_app["status"], "DRY_RUN")
+            real_app = packs.install_pack(ws, "research-rag-cpu", source_root=conc_src, target_root=approved_empty_dst, enable=True)
+            self.assertEqual(real_app["status"], "INSTALLED")
+            self.assertEqual(packs.validate_model_root(approved_empty_dst, pack_id="research-rag-cpu"), str(approved_empty_dst.resolve()))
+            with self.assertRaises(ValueError):
+                packs.install_pack(ws, "research-rag-cpu", source_root=conc_src, target_root=self.base / "unapproved_sibling")
+
+        conc_ws = self.base / "conc_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(conc_ws), orca_bot_dir="", server_name="medcare"))
+        conc_root = self.base / "conc_mroot"
+        packs.install_pack(conc_ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=conc_root)
+        stage_barrier = threading.Barrier(2, timeout=10)
+        orig_verify_loadable = packs._verify_loadable_model_files
+        orig_write_mf = packs.write_models_manifest
+
+        def _synced_verify_loadable(*args, **kwargs):
+            orig_verify_loadable(*args, **kwargs)
+            stage_barrier.wait()
+
+        conc_results: list[dict] = []
+        conc_errors: list[BaseException] = []
+        mid_publish_threads: list[threading.Thread] = []
+
+        def _mid_publish_enable() -> None:
+            try:
+                packs.enable_pack(conc_ws, "voice-clinic-cpu", model_root=conc_root)
+            except BaseException as exc:  # pragma: no cover
+                conc_errors.append(exc)
+
+        def _hooked_write_mf(mroot, *args, **kwargs):
+            if Path(mroot).resolve() == conc_root.resolve() and not mid_publish_threads:
+                rt = threading.Thread(target=_mid_publish_enable)
+                mid_publish_threads.append(rt)
+                rt.start()
+                time.sleep(0.03)
+            return orig_write_mf(mroot, *args, **kwargs)
+
+        def _worker_install(pid: str, mid: str) -> None:
+            try:
+                conc_results.append(packs.install_pack(conc_ws, pid, source_root=conc_src, model_filter=mid, target_root=conc_root, enable=True))
+            except BaseException as exc:  # pragma: no cover
+                conc_errors.append(exc)
+
+        with patch.object(packs, "_verify_loadable_model_files", side_effect=_synced_verify_loadable), \
+             patch.object(packs, "write_models_manifest", side_effect=_hooked_write_mf):
+            t1 = threading.Thread(target=_worker_install, args=("voice-clinic-cpu", "Systran/faster-whisper-small"))
+            t2 = threading.Thread(target=_worker_install, args=("research-rag-cpu", "ncbi/MedCPT-Query-Encoder"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15)
+            t2.join(timeout=15)
+            for rt in mid_publish_threads:
+                rt.join(timeout=15)
+        self.assertEqual(conc_errors, [])
+        self.assertEqual([r["status"] for r in conc_results], ["INSTALLED", "INSTALLED"])
+        self.assertEqual(packs.validate_model_root(conc_root, pack_id="voice-clinic-cpu"), str(conc_root.resolve()))
+        self.assertEqual(packs.validate_model_root(conc_root, pack_id="research-rag-cpu"), str(conc_root.resolve()))
+        conc_mf = json.loads((conc_root / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted(conc_mf["files"].keys()),
+            sorted([f"{sv_sub}/model.pt", f"{fw_sub}/model.bin", f"{q_sub}/model.safetensors"]),
+        )
+        self.assertNotIn(packs.MODELS_LOCK_FILENAME, conc_mf["files"])
+        self.assertEqual(gpu_worker.build_worker_models_manifest(conc_root)["files"], conc_mf["files"])
+        self.assertEqual(set(packs.read_packs_state(conc_ws)["enabled_packs"]), {"core-cpu", "voice-clinic-cpu", "research-rag-cpu"})
+
+        # 9) Post-replace directory fsync(EIO) rollback restores consistent manifest + inventory & allows clean retry!
+        orig_fsync = os.fsync
+        tx_ino = tx_mroot.stat().st_ino
+
+        def _eio_after_mf_replace(fd: int) -> None:
+            if os.fstat(fd).st_ino == tx_ino and (tx_mroot / packs.MODELS_MANIFEST_FILENAME).is_file():
+                if sv_sub in (tx_mroot / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"):
+                    raise OSError(errno.EIO, "simulated dir fsync EIO after manifest replace")
+            orig_fsync(fd)
+
+        with patch("os.fsync", side_effect=_eio_after_mf_replace), self.assertRaises(OSError) as cm_eio:
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=tx_mroot)
+        self.assertEqual(cm_eio.exception.errno, errno.EIO)
+        self.assertFalse((tx_mroot / sv_sub).exists())
+        self.assertNotIn(sv_sub, (tx_mroot / packs.MODELS_MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="research-rag-cpu"), str(tx_mroot.resolve()))
+        retry_ok = packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=tx_mroot)
+        self.assertEqual(retry_ok["status"], "INSTALLED")
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="voice-clinic-cpu"), str(tx_mroot.resolve()))
+
+        fresh_eio = self.base / "fresh_eio_dst"
+        fresh_eio.mkdir()
+        fresh_ino = fresh_eio.stat().st_ino
+
+        def _eio_fresh_mf(fd: int) -> None:
+            if os.fstat(fd).st_ino == fresh_ino and (fresh_eio / packs.MODELS_MANIFEST_FILENAME).is_file():
+                raise OSError(errno.EIO, "simulated fresh dir fsync EIO")
+            orig_fsync(fd)
+
+        with patch("os.fsync", side_effect=_eio_fresh_mf), self.assertRaises(OSError):
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=fresh_eio)
+        self.assertFalse((fresh_eio / packs.MODELS_MANIFEST_FILENAME).exists())
+        self.assertFalse((fresh_eio / sv_sub).exists())
+        self.assertEqual(
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="FunAudioLLM/SenseVoiceSmall", target_root=fresh_eio)["status"],
+            "INSTALLED",
+        )
+
+        # Post-rename artifact parent-dir fsync(EIO) rollback cleans up the newly renamed file + parent dirs & allows retry!
+        def _eio_after_artifact_replace(fd: int) -> None:
+            fw_dir = tx_mroot / fw_sub
+            if fw_dir.is_dir() and os.fstat(fd).st_ino == fw_dir.stat().st_ino and (fw_dir / "model.bin").is_file():
+                raise OSError(errno.EIO, "simulated artifact parent dir fsync EIO after replace")
+            orig_fsync(fd)
+
+        with patch("os.fsync", side_effect=_eio_after_artifact_replace), self.assertRaises(OSError) as cm_art_eio:
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="Systran/faster-whisper-small", target_root=tx_mroot)
+        self.assertEqual(cm_art_eio.exception.errno, errno.EIO)
+        self.assertFalse((tx_mroot / fw_sub).exists())
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="voice-clinic-cpu"), str(tx_mroot.resolve()))
+        self.assertEqual(
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="Systran/faster-whisper-small", target_root=tx_mroot)["status"],
+            "INSTALLED",
+        )
+
+        # 10) Legacy writable root (no pre-existing .medcare_models.lock) creates & holds LOCK_SH on first read so concurrent first install queues cleanly!
+        legacy_root = self.base / "legacy_writable_mroot"
+        (legacy_root / sv_sub).mkdir(parents=True)
+        (legacy_root / sv_sub / "model.pt").write_bytes(b"LEGACY_SV")
+        packs.write_models_manifest(legacy_root, pack_ids=["voice-clinic-cpu"])
+        (legacy_root / packs.MODELS_LOCK_FILENAME).unlink()
+        self.assertFalse((legacy_root / packs.MODELS_LOCK_FILENAME).exists())
+
+        # Read-only directory (0555) without lock file still validates cleanly without write permission
+        os.chmod(legacy_root, 0o555)
+        try:
+            self.assertEqual(packs.validate_model_root(legacy_root, pack_id="voice-clinic-cpu"), str(legacy_root.resolve()))
+            self.assertFalse((legacy_root / packs.MODELS_LOCK_FILENAME).exists())
+        finally:
+            os.chmod(legacy_root, 0o755)
+
+        orig_read_mf = packs._read_manifest_file_strict_perms
+        leg_errors: list[BaseException] = []
+        leg_install_res: list[dict] = []
+        leg_writer_threads: list[threading.Thread] = []
+
+        def _first_install_on_legacy() -> None:
+            try:
+                leg_install_res.append(packs.install_pack(conc_ws, "voice-clinic-cpu", source_root=conc_src, model_filter="Systran/faster-whisper-small", target_root=legacy_root))
+            except BaseException as exc:  # pragma: no cover
+                leg_errors.append(exc)
+
+        def _hooked_legacy_read_mf(root: Path, filename: str, **kw):
+            raw = orig_read_mf(root, filename, **kw)
+            if root.resolve() == legacy_root.resolve() and filename == packs.MODELS_MANIFEST_FILENAME and not leg_writer_threads:
+                wt = threading.Thread(target=_first_install_on_legacy)
+                leg_writer_threads.append(wt)
+                wt.start()
+                time.sleep(0.03)
+            return raw
+
+        with patch.object(packs, "_read_manifest_file_strict_perms", side_effect=_hooked_legacy_read_mf):
+            self.assertEqual(packs.validate_model_root(legacy_root, pack_id="voice-clinic-cpu"), str(legacy_root.resolve()))
+            for wt in leg_writer_threads:
+                wt.join(timeout=15)
+        self.assertEqual(leg_errors, [])
+        self.assertEqual([r["status"] for r in leg_install_res], ["INSTALLED"])
+        self.assertTrue((legacy_root / packs.MODELS_LOCK_FILENAME).is_file())
+        self.assertEqual(packs.validate_model_root(legacy_root, pack_id="voice-clinic-cpu"), str(legacy_root.resolve()))
+
+    def test_pack_run_actions_gates_gpu_dispatch_and_isolated_cpu_subprocess(self):
+        ws = self.base / "run_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
+        _write_ct_16(ws / "raw/CT16")
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        os.environ["MEDCARE_HOME"] = str(ws / "state")
+        cat = viewer.catalog()
+        tok, sid = cat["token"], cat["series"][0]["series"]
+
+        hb_acts = self._cli_json(["pack", "run", str(ws), "hepatobiliary-gpu", "--list-actions"])
+        self.assertFalse(hb_acts["pack_enabled"])
+        self.assertEqual(hb_acts["actions_count"], 8)
+        self.assertIn("RapidAI/RapidOCR", [a["model_id"] for a in hb_acts["actions"]])
+
+        # Valid 3D NIfTI volume fixture for 3D actions
+        vol_sitk = sitk.GetImageFromArray(np.ones((16, 8, 8), dtype=np.int16))
+        vol_sitk.SetSpacing([1.0, 1.0, 2.0])
+        nii_in = self.base / "syn_vol.nii.gz"
+        sitk.WriteImage(vol_sitk, str(nii_in), useCompression=True)
+        mask_sitk = sitk.GetImageFromArray(np.ones((16, 8, 8), dtype=np.uint8))
+        mask_sitk.CopyInformation(vol_sitk)
+        tmp_m_nii = self.base / "liver_segment_1.nii.gz"
+        sitk.WriteImage(mask_sitk, str(tmp_m_nii), useCompression=True)
+        mask_tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=mask_tar_buf, mode="w:gz") as mtf:
+            mtf.add(str(tmp_m_nii), arcname="liver_segment_1.nii.gz")
+        mask_tar_bytes = mask_tar_buf.getvalue()
+
+        # 1) Disabled-pack, non-commercial, gated-terms, and local-host vs remote-SSH non-commercial separation
+        with self.assertRaises(PermissionError):
+            packs.run_pack(ws, "spine-mri-gpu", dry_run=True)
+        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+        with self.assertRaises(PermissionError):
+            packs.run_pack(ws, "hepatobiliary-gpu", dry_run=True)
+
+        self._cli_json(["pack", "enable", str(ws), "general-multimodal-gpu", "--allow-noncommercial", "--accept-gated-terms"])
+        with self.assertRaises(PermissionError):
+            packs.run_pack(ws, "general-multimodal-gpu", model="google/medsiglip-448", dry_run=True, allow_noncommercial=True)
+
+        # Unimplemented GPU extension action MUST return status="unavailable" & exit 3 (never fake exit 0)
+        png_in = self.base / "slide.png"
+        from PIL import Image
+        Image.new("RGB", (16, 16), color=(10, 20, 30)).save(png_in)
+        unimpl_buf = io.StringIO()
+        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
+             contextlib.redirect_stdout(unimpl_buf), self.assertRaises(SystemExit) as cm_unimpl:
+            cli.main([
+                "pack", "run", str(ws), "general-multimodal-gpu", "--model", "google/medsiglip-448",
+                "--input", str(png_in), "--allow-noncommercial", "--accept-gated-terms", "--json",
+            ])
+        self.assertEqual(cm_unimpl.exception.code, 3)
+        self.assertEqual(json.loads(unimpl_buf.getvalue())["status"], "unavailable")
+
+        # Local subprocess_gpu MUST enforce local host MEDCARE_ALLOW_NONCOMMERCIAL=1 even when MEDCARE_GPU_SSH is set!
+        self._cli_json(["pack", "enable", str(ws), "spine-mri-gpu", "--allow-noncommercial"])
+        self.assertEqual(packs._clean_subprocess_env(allow_nc=True, verified_mroot=None)["MEDCARE_ALLOW_NONCOMMERCIAL"], "0")
+        with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "medcare-gpu@gpu-node"}), \
+             patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": True}, b"")):
+            with self.assertRaises(PermissionError):
+                packs.run_pack(ws, "spine-mri-gpu", model="neuropoly/totalspineseg", input_path=str(nii_in), allow_noncommercial=True)
+
+        # 2) Input kind boundary enforcement (reject mismatched file types & outside-inbox images before SSH)
+        bad_txt = self.base / "note.txt"
+        bad_txt.write_text(" clinical query text\nsecond abstract line\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            packs.run_pack(ws, "hepatobiliary-gpu", model="wasserth/TotalSegmentator", input_path=str(bad_txt), allow_noncommercial=True)
+        with self.assertRaises(ValueError):
+            packs.run_pack(ws, "hepatobiliary-gpu", model="RapidAI/RapidOCR", input_path=str(png_in), allow_noncommercial=True)
+
+        # 3) Voice & RAG CPU isolated subprocess adapters (real child PID, socket network block, and preserved RAG embeddings/similarity)
+        src_cpu = self.base / "cpu_src"
+        for sub, fn in [
+            ("funaudiollm--sensevoicesmall/e8033a3e", "model.pt"),
+            ("systran--faster-whisper-small/536b0662", "model.bin"),
+            ("ncbi--medcpt-query-encoder/d83a36cc", "model.safetensors"),
+            ("ncbi--medcpt-article-encoder/d05a736d", "model.safetensors"),
+        ]:
+            (src_cpu / sub).mkdir(parents=True)
+            (src_cpu / sub / fn).write_bytes(b"SYN_WEIGHT")
+        cpu_mroot = self.base / "cpu_mroot"
+        self._cli_json(["pack", "install", str(ws), "voice-clinic-cpu", "--source-root", str(src_cpu), "--target-root", str(cpu_mroot), "--enable"])
+        self._cli_json(["pack", "install", str(ws), "research-rag-cpu", "--source-root", str(src_cpu), "--target-root", str(cpu_mroot), "--enable"])
+
+        wav_in = self.base / "consult.wav"
+        wav_in.write_bytes(b"RIFF_SYN_AUDIO")
+        dry_run_rec = self._cli_json(["pack", "run", str(ws), "voice-clinic-cpu", "--model", "Systran/faster-whisper-small", "--input", str(wav_in), "--dry-run"])
+        self.assertEqual(dry_run_rec["status"], "DRY_RUN")
+        self.assertEqual(dry_run_rec["remote_readiness"], "unchecked_in_dry_run")
+        self.assertEqual(dry_run_rec["verified_revision"], "536b0662742c02347bc0e980a01041f333bce120")
+
+        fake_site = self.base / "fake_site"
+        fake_site.mkdir()
+        (fake_site / "faster_whisper.py").write_text(
+            "import errno, os, socket, types\nfrom pathlib import Path\n"
+            "class WhisperModel:\n"
+            "    def __init__(self, mdir, device='cpu', compute_type='int8', local_files_only=False):\n"
+            "        assert local_files_only is True and 'HF_TOKEN' not in os.environ and (Path(mdir) / 'model.bin').is_file()\n"
+            "        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "        try:\n"
+            "            assert s.connect_ex(('198.51.100.1', 443)) == errno.ENETUNREACH\n"
+            "        finally:\n"
+            "            s.close()\n"
+            "    def transcribe(self, path):\n"
+            "        return [types.SimpleNamespace(text='synthetic ward note')], types.SimpleNamespace(language='en')\n",
+            encoding="utf-8",
+        )
+        (fake_site / "transformers.py").write_text(
+            "import types\nfrom pathlib import Path\n"
+            "class AutoTokenizer:\n"
+            "    @staticmethod\n"
+            "    def from_pretrained(mdir, local_files_only=False):\n"
+            "        assert local_files_only is True and (Path(mdir) / 'model.safetensors').is_file()\n"
+            "        return lambda texts, **kw: {'n': len(texts)}\n"
+            "class _Vec3D:\n"
+            "    def __init__(self, n):\n"
+            "        self._d = [[[3.0, 4.0, 0.0, 0.0]] if i == 0 else [[0.0, 4.0, 3.0, 0.0]] for i in range(n)]\n"
+            "    def __getitem__(self, idx):\n"
+            "        return [r[0] for r in self._d]\n"
+            "class AutoModel:\n"
+            "    @staticmethod\n"
+            "    def from_pretrained(mdir, local_files_only=False):\n"
+            "        return lambda **enc: types.SimpleNamespace(last_hidden_state=_Vec3D(enc['n']))\n",
+            encoding="utf-8",
+        )
+        out_receipt_p = self.base / "voice_receipt.json"
+        rag_out_p = self.base / "rag_receipt.json"
+        with patch.dict(os.environ, {"PYTHONPATH": f"{fake_site}:{ENGINE_ROOT / 'src'}", "HF_TOKEN": "hf_SHOULD_NOT_ENTER_SUBPROC"}):
+            ok_rec = self._cli_json(["pack", "run", str(ws), "voice-clinic-cpu", "--model", "Systran/faster-whisper-small", "--input", str(wav_in), "--output", str(out_receipt_p)])
+            rag_rec = self._cli_json(["pack", "run", str(ws), "research-rag-cpu", "--model", "ncbi/MedCPT-Query-Encoder", "--input", str(bad_txt), "--output", str(rag_out_p)])
+        self.assertEqual(ok_rec["status"], "SUCCEEDED")
+        self.assertNotEqual(ok_rec["adapter_pid"], os.getpid())
+        self.assertEqual(rag_rec["result"]["embeddings"], [[0.6, 0.8, 0.0, 0.0], [0.0, 0.8, 0.6, 0.0]])
+        self.assertEqual(rag_rec["result"]["cosine_similarity"], [[1.0, 0.64], [0.64, 1.0]])
+
+        # 4) Real _ssh_call (mocking ONLY subprocess.run): token:series writes real .tar.gz, cached mask provenance + readable .nii,
+        #    stderr secret scrubbed BEFORE 300-char truncation, and corrupt packet JSON caught as exit 4!
+        ping_pkt = io.BytesIO()
+        gpu_worker.write_packet(ping_pkt, {"ok": True, "noncommercial_runtime_enabled": True, "model_root": "/remote/verified/models", "worker_sha256": "a" * 64}, b"")
+        seg_pkt = io.BytesIO()
+        gpu_worker.write_packet(seg_pkt, {"ok": True, "task": "liver_segments", "masks_count": 1}, mask_tar_bytes)
+
+        def _fake_ssh_subproc(cmd, input=b"", **kw):
+            req_h, _ = gpu_worker.read_packet(io.BytesIO(input))
+            out_b = ping_pkt.getvalue() if req_h["action"] == "ping" else seg_pkt.getvalue()
+            return subprocess.CompletedProcess(cmd, 0, stdout=out_b, stderr=b"")
+
+        ser_tar_out = self.base / "segmentation.tar.gz"
+        with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "medcare-gpu@gpu-node"}), \
+             patch("medcare_gpu_plugin.client.subprocess.run", side_effect=_fake_ssh_subproc):
+            ser_seg = self._cli_json([
+                "pack", "run", str(ws), "hepatobiliary-gpu", "--model", "wasserth/TotalSegmentator",
+                "--input", f"{tok}:{sid}", "--output", str(ser_tar_out), "--allow-noncommercial",
+            ])
+        self.assertEqual(ser_seg["status"], "SUCCEEDED")
+        self.assertEqual(ser_seg["model_source"], "remote_worker_managed")
+        self.assertIsNone(ser_seg["verified_revision"])
+        self.assertTrue(tarfile.is_tarfile(ser_tar_out))
+        with tarfile.open(ser_tar_out, "r:gz") as vtf:
+            self.assertEqual(vtf.getnames(), ["liver_segment_1.nii.gz"])
+
+        # Subsequent local cached token:series run with a new --model-root MUST report cached_workspace_mask (verified_revision=None) & write readable uncompressed .nii!
+        ts_local_mroot = self.base / "ts_local_mroot"
+        _populate_totalseg_spec(ts_local_mroot / "totalsegmentator/nnunet/results", 570, "liver_segments", "nnUNetTrainerNoMirroring", "nnUNetPlans", "3d_fullres")
+        packs.write_models_manifest(ts_local_mroot, pack_ids=["hepatobiliary-gpu"])
+        plain_nii_out = self.base / "cached_seg.nii"
+        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
+             patch.object(gpu_worker, "probe_gpu", return_value={"cuda_available": True, "totalsegmentator_installed": True}):
+            cached_seg = self._cli_json([
+                "pack", "run", str(ws), "hepatobiliary-gpu", "--model", "wasserth/TotalSegmentator",
+                "--model-root", str(ts_local_mroot), "--input", f"{tok}:{sid}", "--output", str(plain_nii_out), "--allow-noncommercial",
+            ])
+        self.assertEqual(cached_seg["model_source"], "cached_workspace_mask")
+        self.assertTrue(cached_seg["cached"])
+        self.assertIsNone(cached_seg["verified_revision"])
+        raw_nii_head = plain_nii_out.read_bytes()[:4]
+        self.assertNotEqual(raw_nii_head[:2], b"\x1f\x8b")
+        self.assertEqual(struct.unpack("<i", raw_nii_head)[0], 348)
+        self.assertEqual(sitk.ReadImage(str(plain_nii_out)).GetSize(), (8, 8, 16))
+
+        # Direct _ssh_call tests via subprocess.run: (a) secret across 300-byte stderr boundary scrubbed BEFORE slice; (b) bad JSON packet caught as exit 4
+        boundary_tok = "hf_SSHREALBOUNDARY9876543210ABCDEF"
+        ssh_stderr_b = (("P" * 280) + f"Bearer {boundary_tok} " + ("Q" * 290)).encode("utf-8")
+        for bad_proc in (
+            subprocess.CompletedProcess(["ssh"], 255, stdout=b"", stderr=ssh_stderr_b),
+            subprocess.CompletedProcess(["ssh"], 0, stdout=struct.pack(">I", 12) + b"{bad-json!!!", stderr=ssh_stderr_b),
+        ):
+            ssh_err_buf = io.StringIO()
+            with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "medcare-gpu@gpu-node"}), \
+                 patch("medcare_gpu_plugin.client.subprocess.run", return_value=bad_proc), \
+                 contextlib.redirect_stdout(ssh_err_buf), self.assertRaises(SystemExit) as cm_ssh_err:
+                cli.main(["pack", "run", str(ws), "hepatobiliary-gpu", "--model", "wasserth/TotalSegmentator", "--input", str(nii_in), "--allow-noncommercial", "--json"])
+            self.assertEqual(cm_ssh_err.exception.code, 4)
+            err_json_txt = ssh_err_buf.getvalue()
+            self.assertNotIn("SSHREALBOUNDARY", err_json_txt)
+            self.assertNotIn("9876543210ABCDEF", err_json_txt)
+            self.assertEqual(json.loads(err_json_txt)["status"], "ADAPTER_FAILED")
+
+        # 5) Dental nnUNetv2 & TotalSpineSeg CLI layouts: reject safetensors-only; require exact Dataset101+102 under nnUNet/results & package ONLY step2_output!
+        self._cli_json(["pack", "enable", str(ws), "dental-cbct-gpu"])
+        st_only_mroot = self.base / "st_only_dental"
+        st_tr = st_only_mroot / "gaudot--slicerdentalsegmentator/1e9cdb8e/Dataset111_Dental/nnUNetTrainer__nnUNetPlans__3d_fullres"
+        (st_tr / "fold_0").mkdir(parents=True)
+        (st_tr / "dataset.json").write_text("{}", encoding="utf-8")
+        (st_tr / "plans.json").write_text("{}", encoding="utf-8")
+        _write_nnunet_safetensors(st_tr / "fold_0/checkpoint_final.safetensors")
+        packs.write_models_manifest(st_only_mroot, pack_ids=["dental-cbct-gpu"])
+        st_only_res = packs.run_pack(ws, "dental-cbct-gpu", model_root=st_only_mroot, input_path=str(nii_in))
+        self.assertEqual(st_only_res["status"], "unavailable")
+        self.assertEqual(st_only_res["exit_code"], 3)
+
+        dental_mroot = self.base / "dental_mroot"
+        ds111 = dental_mroot / "gaudot--slicerdentalsegmentator/1e9cdb8e/Dataset111_Dental/nnUNetTrainer__nnUNetPlans__3d_fullres"
+        (ds111 / "fold_0").mkdir(parents=True)
+        (ds111 / "dataset.json").write_text("{}", encoding="utf-8")
+        (ds111 / "plans.json").write_text("{}", encoding="utf-8")
+        _write_valid_pth_zip(ds111 / "fold_0/checkpoint_final.pth")
+        packs.write_models_manifest(dental_mroot, pack_ids=["dental-cbct-gpu"])
+        self._cli_json(["pack", "enable", str(ws), "dental-cbct-gpu", "--model-root", str(dental_mroot)])
+
+        spine_mroot = self.base / "spine_mroot"
+        tss_res = spine_mroot / "neuropoly--totalspineseg/b062b10e/nnUNet/results"
+        _populate_totalseg_spec(tss_res, 101, "TotalSpineSeg_step1", "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres")
+        _populate_totalseg_spec(tss_res, 102, "TotalSpineSeg_step2", "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres")
+        (tss_res / "Dataset101_TotalSpineSeg_step1/nnUNetTrainerDAExtGPU__nnUNetPlans__3d_fullres/fold_0/checkpoint_final.pth").rename(
+            tss_res / "Dataset101_TotalSpineSeg_step1/nnUNetTrainerDAExtGPU__nnUNetPlans__3d_fullres/fold_0/checkpoint_best.pth"
+        )
+        packs.write_models_manifest(spine_mroot, pack_ids=["spine-mri-gpu"])
+        self._cli_json(["pack", "enable", str(ws), "spine-mri-gpu", "--model-root", str(spine_mroot), "--allow-noncommercial"])
+
+        fake_gpu_site = self.base / "fake_gpu_site"
+        fake_gpu_site.mkdir()
+        (fake_gpu_site / "nnunetv2.py").write_text("", encoding="utf-8")
+        (fake_gpu_site / "totalspineseg.py").write_text("", encoding="utf-8")
+        (fake_gpu_site / "torch.py").write_text(
+            "class cuda:\n    @staticmethod\n    def is_available(): return True\n", encoding="utf-8"
+        )
+        fake_cli_bin = self.base / "fake_cli_bin"
+        fake_cli_bin.mkdir()
+        nn_exe = fake_cli_bin / "nnUNetv2_predict"
+        nn_exe.write_text(
+            f"#!{sys.executable}\nimport errno, os, shutil, socket, sys\nfrom pathlib import Path\n"
+            "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+            "assert s.connect_ex(('198.51.100.1', 443)) == errno.ENETUNREACH; s.close()\n"
+            "assert Path(os.environ['nnUNet_results']).joinpath('Dataset111_Dental').is_dir()\n"
+            "assert '-chk' in sys.argv and sys.argv[sys.argv.index('-chk') + 1] == 'checkpoint_final.pth'\n"
+            "out_d = Path(sys.argv[sys.argv.index('-o') + 1])\n"
+            f"shutil.copy2({str(tmp_m_nii)!r}, out_d / 'case.nii.gz')\n",
+            encoding="utf-8",
+        )
+        nn_exe.chmod(0o755)
+        tss_exe = fake_cli_bin / "totalspineseg"
+        tss_exe.write_text(
+            f"#!{sys.executable}\nimport os, shutil, sys\nfrom pathlib import Path\n"
+            "dd = Path(sys.argv[sys.argv.index('--data-dir') + 1])\n"
+            "assert (dd / 'nnUNet/results/Dataset101_TotalSpineSeg_step1').is_dir() and (dd / 'nnUNet/results/Dataset102_TotalSpineSeg_step2').is_dir()\n"
+            "out_d = Path(sys.argv[2])\n"
+            "(out_d / 'step1_output').mkdir(parents=True); (out_d / 'step2_output').mkdir(parents=True)\n"
+            f"shutil.copy2({str(tmp_m_nii)!r}, out_d / 'step1_output/intermediate_step1.nii.gz')\n"
+            f"shutil.copy2({str(tmp_m_nii)!r}, out_d / 'step2_output/final_spine_seg.nii.gz')\n",
+            encoding="utf-8",
+        )
+        tss_exe.chmod(0o755)
+        dental_out_nii = self.base / "dental_mask.nii.gz"
+        spine_out_tar = self.base / "spine_masks.tar.gz"
+        with patch.dict(os.environ, {
+            "PYTHONPATH": f"{fake_gpu_site}:{ENGINE_ROOT / 'src'}",
+            "PATH": f"{fake_cli_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "MEDCARE_ALLOW_NONCOMMERCIAL": "1",
+        }):
+            for bad_tag, s1_slug, fold_idx in [("alt_ds", "AltStep1", 0), ("fold1_only", "TotalSpineSeg_step1", 1)]:
+                bad_sp = self.base / f"bad_spine_{bad_tag}"
+                bad_res = bad_sp / "neuropoly--totalspineseg/b062b10e/nnUNet/results"
+                _populate_totalseg_spec(bad_res, 101, s1_slug, "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres", fold=fold_idx)
+                _populate_totalseg_spec(bad_res, 102, "TotalSpineSeg_step2", "nnUNetTrainerDAExtGPU", "nnUNetPlans", "3d_fullres", fold=fold_idx)
+                packs.write_models_manifest(bad_sp, pack_ids=["spine-mri-gpu"])
+                bad_sp_res = packs.run_pack(ws, "spine-mri-gpu", model="neuropoly/totalspineseg", model_root=bad_sp, input_path=str(nii_in), allow_noncommercial=True)
+                self.assertEqual(bad_sp_res["status"], "unavailable")
+                self.assertEqual(bad_sp_res["exit_code"], 3)
+                self.assertIn("Dataset101_TotalSpineSeg_step1", bad_sp_res["diagnostic"])
+            den_ok = self._cli_json(["pack", "run", str(ws), "dental-cbct-gpu", "--input", f"{tok}:{sid}", "--output", str(dental_out_nii)])
+            sp_ok = self._cli_json(["pack", "run", str(ws), "spine-mri-gpu", "--model", "neuropoly/totalspineseg", "--input", str(nii_in), "--output", str(spine_out_tar), "--allow-noncommercial"])
+        self.assertEqual(den_ok["status"], "SUCCEEDED")
+        self.assertEqual(dental_out_nii.read_bytes(), tmp_m_nii.read_bytes())
+        self.assertEqual(sp_ok["status"], "SUCCEEDED")
+        self.assertEqual(sp_ok["masks_persisted"], ["final_spine_seg.nii.gz"])
+        with tarfile.open(spine_out_tar, "r:gz") as stf:
+            self.assertEqual(stf.getnames(), ["final_spine_seg.nii.gz"])
 
 
 if __name__ == "__main__":
