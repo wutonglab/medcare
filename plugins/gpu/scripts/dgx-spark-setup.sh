@@ -14,21 +14,12 @@ resolve_gpu_setup_paths() {
 }
 
 run_as_gpu_user() {
-  if [[ -n "${MEDCARE_SETUP_NO_PRIV:-}" ]]; then
-    "$@"
-  else
-    sudo -u medcare-gpu "$@"
-  fi
+  sudo -u medcare-gpu "$@"
 }
 
 create_gpu_runtime_dirs() {
-  if [[ -n "${MEDCARE_SETUP_NO_PRIV:-}" ]]; then
-    install -d -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin"
-    install -d -m 0700 "$WEIGHTS_DIR" "$TOTALSEG_HOME_TARGET"
-  else
-    install -d -o root -g medcare-gpu -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin" /var/lib/medcare-gpu-login /var/lib/medcare-gpu-login/.ssh
-    install -d -o medcare-gpu -g medcare-gpu -m 0700 "$WEIGHTS_DIR" "$TOTALSEG_HOME_TARGET"
-  fi
+  install -d -o root -g medcare-gpu -m 0750 "$DEST_DIR" "$DEST_DIR/medcare_gpu_plugin" /var/lib/medcare-gpu-login /var/lib/medcare-gpu-login/.ssh
+  install -d -o medcare-gpu -g medcare-gpu -m 0700 "$WEIGHTS_DIR" "$TOTALSEG_HOME_TARGET"
 }
 
 install_worker_and_entrypoint() {
@@ -36,12 +27,8 @@ install_worker_and_entrypoint() {
   local py_bin="$2"
   printf '"""Worker package."""\n' > "$DEST_DIR/medcare_gpu_plugin/__init__.py"
   chmod 0640 "$DEST_DIR/medcare_gpu_plugin/__init__.py"
-  if [[ -z "${MEDCARE_SETUP_NO_PRIV:-}" ]]; then
-    chgrp medcare-gpu "$DEST_DIR/medcare_gpu_plugin/__init__.py"
-    install -m 0640 -g medcare-gpu "$plugin_root/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
-  else
-    install -m 0640 "$plugin_root/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
-  fi
+  chgrp medcare-gpu "$DEST_DIR/medcare_gpu_plugin/__init__.py"
+  install -m 0640 -g medcare-gpu "$plugin_root/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
 
   run_as_gpu_user env PYTHONPATH="$DEST_DIR" "$py_bin" -c '
 import sys
@@ -57,9 +44,7 @@ ensure_totalseg_runtime_config(sys.argv[1], sys.argv[2])
     printf 'exec %q -B -s -m medcare_gpu_plugin.worker\n' "$py_bin"
   } > "$DEST_DIR/run-worker"
 
-  if [[ -z "${MEDCARE_SETUP_NO_PRIV:-}" ]]; then
-    chown root:medcare-gpu "$DEST_DIR/run-worker"
-  fi
+  chown root:medcare-gpu "$DEST_DIR/run-worker"
   chmod 0750 "$DEST_DIR/run-worker"
 }
 
@@ -85,9 +70,7 @@ print("Verified open TotalSegmentator tasks (" + str(res["manifest_files"]) + " 
 print("NOTE — NOT prewarmed (upstream TotalSegmentator license required):", ", ".join(res["not_prewarmed_licensed_tasks"]))
 print("NOTE — NOT prewarmed (provision separately via MEDCARE_MODEL_ROOT + medcare_models_manifest.json): nnunet_panorama, nnunet_panther_mr, monai_pancreas_tumor, merlin_3d, qwen25vl, torchxrayvision")
 ' "$WEIGHTS_DIR"
-  if [[ -z "${MEDCARE_SETUP_NO_PRIV:-}" ]]; then
-    chown root:medcare-gpu "$WEIGHTS_DIR/medcare_models_manifest.json"
-  fi
+  chown root:medcare-gpu "$WEIGHTS_DIR/medcare_models_manifest.json"
   chmod 0640 "$WEIGHTS_DIR/medcare_models_manifest.json"
 }
 

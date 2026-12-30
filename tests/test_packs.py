@@ -720,6 +720,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         # 1) default path, 2) explicit path containing spaces + '}' brace, and 3) relative path executed from another cwd,
         # verifying all 4 places (mkdir, config migration, run-worker entrypoint with conflicting env, and --prewarm-weights)!
         setup_script_path = ENGINE_ROOT / "plugins/gpu/scripts/dgx-spark-setup.sh"
+        self.assertNotIn("MEDCARE_SETUP_NO_PRIV", setup_script_path.read_text(encoding="utf-8"))
         plugin_root_path = ENGINE_ROOT / "plugins/gpu"
         stub_site = self.base / "stub_totalseg_site"
         (stub_site / "totalsegmentator").mkdir(parents=True)
@@ -765,10 +766,30 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         install_cwd.mkdir()
         other_cwd.mkdir()
 
-        for mode_tag, raw_env_dir, exp_target in [
-            ("default", None, (self.base / "inst_default/totalseg-home").resolve()),
-            ("special_brace", str(self.base / "custom dir } brace"), (self.base / "custom dir } brace").resolve()),
-            ("relative_cwd", "rel sub/ts } home", (install_cwd / "rel sub/ts } home").resolve()),
+        # Test-only bash shims for OS privilege primitives (`sudo`, `install`, `chown`, `chgrp`) so the unmodified
+        # production functions (`run_as_gpu_user`, `create_gpu_runtime_dirs`, `install_worker_and_entrypoint`,
+        # `run_prewarm_weights`) run verbatim AND log every privilege drop / SSH dir creation!
+        test_priv_shims = (
+            'sudo() { printf "sudo %s %s\\n" "$1" "$2" >> "$PRIV_LOG"; shift 2; "$@"; }; '
+            'chown() { printf "chown %s\\n" "$1" >> "$PRIV_LOG"; }; '
+            'chgrp() { printf "chgrp %s\\n" "$1" >> "$PRIV_LOG"; }; '
+            'install() { '
+            '  local args=(); '
+            '  while [[ $# -gt 0 ]]; do '
+            '    case "$1" in '
+            '      -o|-g) printf "install %s %s\\n" "$1" "$2" >> "$PRIV_LOG"; shift 2 ;; '
+            '      /var/lib/medcare-gpu-login*) printf "sshdir %s\\n" "$1" >> "$PRIV_LOG"; args+=("$DEST_DIR/ssh_stub${1#/var/lib/medcare-gpu-login}"); shift ;; '
+            '      *) args+=("$1"); shift ;; '
+            '    esac; '
+            '  done; '
+            '  command install "${args[@]}"; '
+            '}; '
+        )
+
+        for mode_tag, raw_env_dir, exp_target, no_priv_val in [
+            ("default", None, (self.base / "inst_default/totalseg-home").resolve(), "0"),
+            ("special_brace", str(self.base / "custom dir } brace"), (self.base / "custom dir } brace").resolve(), "1"),
+            ("relative_cwd", "rel sub/ts } home", (install_cwd / "rel sub/ts } home").resolve(), None),
         ]:
             dest_d = self.base / f"inst_{mode_tag}"
             (dest_d / "weights/.totalsegmentator").mkdir(parents=True)
@@ -778,12 +799,17 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             )
             pw_log = self.base / f"pw_home_{mode_tag}.txt"
             wk_log = self.base / f"wk_home_{mode_tag}.txt"
+            priv_log = self.base / f"priv_{mode_tag}.txt"
             sub_env = dict(
                 os.environ,
-                MEDCARE_SETUP_NO_PRIV="1",
                 MEDCARE_GPU_DEST=str(dest_d),
                 MEDCARE_TEST_PREWARM_LOG=str(pw_log),
+                PRIV_LOG=str(priv_log),
             )
+            if no_priv_val is None:
+                sub_env.pop("MEDCARE_SETUP_NO_PRIV", None)
+            else:
+                sub_env["MEDCARE_SETUP_NO_PRIV"] = no_priv_val
             if raw_env_dir is None:
                 sub_env.pop("TOTALSEG_HOME_DIR", None)
             else:
@@ -792,12 +818,18 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             subprocess.run(
                 [
                     "bash", "-c",
-                    'set -euo pipefail; source "$1"; resolve_gpu_setup_paths; '
-                    'create_gpu_runtime_dirs; install_worker_and_entrypoint "$2" "$3"; run_prewarm_weights "$3"',
+                    'set -euo pipefail; source "$1"; ' + test_priv_shims +
+                    'resolve_gpu_setup_paths; create_gpu_runtime_dirs; '
+                    'install_worker_and_entrypoint "$2" "$3"; run_prewarm_weights "$3"',
                     "--", str(setup_script_path), str(plugin_root_path), str(wrap_py),
                 ],
                 cwd=str(install_cwd), env=sub_env, capture_output=True, text=True, check=True,
             )
+            # Even with MEDCARE_SETUP_NO_PRIV=0 or =1, production script MUST still drop privileges & create SSH login dirs!
+            priv_lines = priv_log.read_text(encoding="utf-8")
+            self.assertGreaterEqual(priv_lines.count("sudo -u medcare-gpu"), 2)
+            self.assertIn("sshdir /var/lib/medcare-gpu-login/.ssh", priv_lines)
+            self.assertIn("install -o medcare-gpu", priv_lines)
             # 1 & 2: directory created + legacy config migrated to exact resolved target
             inst_cfg = json.loads((exp_target / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(inst_cfg["prediction_counter"], 17)
