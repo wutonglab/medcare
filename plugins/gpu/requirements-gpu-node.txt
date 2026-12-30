@@ -7,7 +7,7 @@ torchxrayvision==1.3.5
 opencv-python-headless==4.13.0.92
 scikit-image==0.25.2
 merlin-vlm==0.0.7
-safetensors==0.5.3
+safetensors>=0.7.0,<1.0
 transformers==4.51.3
 accelerate==1.6.0
 qwen-vl-utils==0.0.10

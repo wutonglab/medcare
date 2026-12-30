@@ -67,65 +67,9 @@ def _require_worker_noncommercial_ready(gcfg: dict, action: str) -> None:
         )
 
 
-def _resolve_inbox_dir(
-    active_profile: str | None = None,
-    validated_state_dir: Path | None = None,
-) -> Path:
-    prof = packs.active_runtime_profile(active_profile)
-    pat_env = os.environ.get("MEDCARE_PATIENT_DIR", "").strip()
-    if pat_env:
-        repo_dir = packs.assert_strict_dir_no_symlinks(pat_env)
-        _, prof_dir = profiles.resolve_profile(sync.patient_root(repo_dir), prof)
-        return profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox")
-
-    raw_mnt = os.environ.get("MEDCARE_MOUNT", "").strip()
-    vm_cfg_p = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
-    if vm_cfg_p and Path(vm_cfg_p).is_file():
-        vc = site_config.load_vm_config(vm_cfg_p)
-        if vc and vc.get("mount"):
-            raw_mnt = str(vc["mount"]).strip()
-    if raw_mnt:
-        mnt_dir = packs.assert_strict_dir_no_symlinks(raw_mnt)
-        prof_marker = mnt_dir / "PROFILE"
-        try:
-            pm_st = prof_marker.lstat()
-        except FileNotFoundError:
-            pm_st = None
-        if pm_st is not None:
-            if stat.S_ISLNK(pm_st.st_mode) or not stat.S_ISREG(pm_st.st_mode) or pm_st.st_size > 64:
-                raise ValueError("invalid PROFILE marker on mount")
-            export_prof = profiles.validate_slug(prof_marker.read_text(encoding="utf-8").strip())
-        else:
-            export_prof = None
-
-        if prof is None:
-            if export_prof is not None:
-                raise ValueError(f"mount bound to profile {export_prof!r}, cannot use in unprofiled mode")
-            if (mnt_dir / "profiles.json").exists() or (mnt_dir / "profiles").exists():
-                raise ValueError("multi-profile mount requires an active profile")
-            return profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
-        if export_prof is not None:
-            if export_prof != prof:
-                raise ValueError(f"mount bound to {export_prof!r} != active profile {prof!r}")
-            return profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
-        if (mnt_dir / "profiles.json").exists():
-            _, p_dir = profiles.resolve_profile(mnt_dir, prof)
-            return profiles.assert_no_symlinks_in_relpath(p_dir, "inbox")
-        return profiles.assert_no_symlinks_in_relpath(mnt_dir, f"profiles/{prof}/inbox")
-
-    st_dir = validated_state_dir or packs.validated_runtime_state_dir()
-    if prof is None:
-        case_root = packs.assert_strict_dir_no_symlinks(st_dir.parent)
-        if (case_root / "profiles.json").exists():
-            _, p_dir = profiles.resolve_profile(case_root, None)
-            return profiles.assert_no_symlinks_in_relpath(p_dir, "inbox")
-        return profiles.assert_no_symlinks_in_relpath(case_root, "inbox")
-    if st_dir.name == prof and st_dir.parent.name == "profiles" and st_dir.parent.parent.name == "state":
-        case_root = packs.assert_strict_dir_no_symlinks(st_dir.parents[2])
-        _, p_dir = profiles.resolve_profile(case_root, prof)
-        return profiles.assert_no_symlinks_in_relpath(p_dir, "inbox")
-    prof_root = packs.assert_strict_dir_no_symlinks(st_dir.parent)
-    return profiles.assert_no_symlinks_in_relpath(prof_root, "inbox")
+def _resolve_inbox_dir(active_profile: str | None = None) -> Path:
+    ctx = packs.resolve_runtime_context(active_profile, need_inbox=True)
+    return ctx["inbox_dir"]
 
 
 def segment_organs(
@@ -264,8 +208,9 @@ def segment_organs(
 
 
 def ocr_inbox_image(relpath: str, plugin_cfg: dict | None = None) -> dict:
-    st_dir = packs.validated_runtime_state_dir()
-    inbox = _resolve_inbox_dir(validated_state_dir=st_dir)
+    ctx = packs.resolve_runtime_context(need_inbox=True)
+    st_dir = ctx["state_dir"]
+    inbox = ctx["inbox_dir"]
     target = profiles.assert_no_symlinks_in_relpath(inbox, relpath)
     if not target.is_file():
         raise ValueError("image must reside inside <patient_dir>/inbox/")
@@ -315,8 +260,10 @@ def run_specialist_model(
     mtype = model_type.strip().lower()
     gcfg = resolve_gpu_config(plugin_cfg)
     if mtype == "nnunet_panorama":
-        st_dir = packs.validated_runtime_state_dir()
-        packs.require_state_noncommercial_opt_in(st_dir, "hepatobiliary-gpu")
+        ctx = packs.resolve_runtime_context(need_inbox=False)
+        packs.require_state_noncommercial_opt_in(
+            ctx["state_dir"], "hepatobiliary-gpu", expected_profile=ctx["profile"], strict_profile=True
+        )
         _require_worker_noncommercial_ready(gcfg, mtype)
     db = evidence.index(token)
     g = db["catalog"][series]
@@ -388,12 +335,12 @@ def run_specialist_model(
         lic_map = {
             "monai_pancreas_tumor": "Apache-2.0",
             "nnunet_panorama": "CC-BY-NC-SA-4.0 (research/personal non-commercial)",
-            "nnunet_panther_mr": "CC-BY-4.0 (DKFZ PANTHER 1st-Place Winner)",
+            "nnunet_panther_mr": "CC-BY-4.0 (DKFZ PANTHER Task 1 single-fold release)",
         }
         id_map = {
             "monai_pancreas_tumor": "monai_pancreas_ct_dints_v0.5.2",
-            "nnunet_panorama": "nnUNet_PANORAMA_ResEncUNetL_LancetOncol2026",
-            "nnunet_panther_mr": "nnUNet_PANTHER_Task1_T1CE_MRI_ResEncUNetL_MedIA2026",
+            "nnunet_panorama": "nnUNet_PANORAMA_ResEncUNetL_fold_all",
+            "nnunet_panther_mr": "nnUNet_PANTHER_Task1_T1CE_MRI_ResEncUNetL_fold_0",
         }
         return dict(
             token=token, series=series, model=id_map[mtype],
@@ -490,11 +437,12 @@ def vlm_dual_intake(relpath: str, plugin_cfg: dict | None = None) -> dict:
     """Dual-channel consensus document reader: reconciles Channel A (RapidOCR) against Channel B (Qwen2.5-VL-3B-Instruct Qwen Research License)."""
     from medcare_engine import clinical
     gcfg = resolve_gpu_config(plugin_cfg)
-    st_dir = packs.validated_runtime_state_dir()
-    active_prof = packs.active_runtime_profile()
-    packs.require_state_noncommercial_opt_in(st_dir, "hepatobiliary-gpu", expected_profile=active_prof)
+    ctx = packs.resolve_runtime_context(need_inbox=True)
+    packs.require_state_noncommercial_opt_in(
+        ctx["state_dir"], "hepatobiliary-gpu", expected_profile=ctx["profile"], strict_profile=True
+    )
     _require_worker_noncommercial_ready(gcfg, "vlm_dual_ocr")
-    inbox = _resolve_inbox_dir(active_profile=active_prof, validated_state_dir=st_dir)
+    inbox = ctx["inbox_dir"]
     target = profiles.assert_no_symlinks_in_relpath(inbox, relpath)
     if not target.is_file():
         raise ValueError("image must reside inside <patient_dir>/inbox/")

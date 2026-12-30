@@ -262,7 +262,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         mp_ws = self.base / "mp_ws"
         cli.cmd_init(cli.argparse.Namespace(patient_dir=str(mp_ws), orca_bot_dir="", server_name="medcare"))
         profiles.init_profile(mp_ws, "case-alpha", name="Alpha", sex="M", birth_year=1960, root=".", set_default=True)
-        profiles.init_profile(mp_ws, "case-beta", name="Beta", sex="F", birth_year=1964)
+        profiles.init_profile(mp_ws, "case-beta", name="Beta", sex="F", birth_year=1964, set_default=True)
         self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-beta", "--allow-noncommercial"])
 
         mnt_root = self.base / "nfs_mount"
@@ -295,6 +295,46 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gpu_client.vlm_dual_intake("slip.png")
 
+        # Local unmounted default-profile fallback (MEDCARE_HOME=<mp_ws>/state, NO MEDCARE_PROFILE/MOUNT/PATIENT_DIR):
+        # Consent AND inbox MUST bind to the exact same default profile (`case-beta`), NEVER accepting unprofiled/alpha state!
+        (mp_ws / "inbox").mkdir(exist_ok=True)
+        (mp_ws / "inbox/slip.png").write_bytes(b"ALPHA_TOP_SLIP")
+        (mp_ws / "profiles/case-beta/inbox").mkdir(parents=True, exist_ok=True)
+        (mp_ws / "profiles/case-beta/inbox/slip.png").write_bytes(b"LOCAL_BETA_SLIP")
+        self._cli_json(["pack", "disable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-beta"])
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-alpha", "--allow-noncommercial"])
+        (mp_ws / "state/packs.json").write_text(json.dumps({
+            "schema": packs.STATE_SCHEMA,
+            "profile": None,
+            "enabled_packs": ["core-cpu", "hepatobiliary-gpu"],
+            "pack_configs": {"hepatobiliary-gpu": {"allow_noncommercial": True}},
+        }), encoding="utf-8")
+
+        seen_payloads.clear()
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(mp_ws / "state"), "MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
+            with self.assertRaises(PermissionError):
+                gpu_client.vlm_dual_intake("slip.png")
+
+        self._cli_json(["pack", "enable", str(mp_ws), "hepatobiliary-gpu", "--profile", "case-beta", "--allow-noncommercial"])
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(mp_ws / "state"), "MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
+             patch.object(gpu_worker, "run_vlm_dual_ocr_local", side_effect=_fake_vlm):
+            vlm_def = gpu_client.vlm_dual_intake("slip.png")
+            self.assertEqual(vlm_def["agreed_count"], 1)
+            self.assertEqual(seen_payloads, [b"LOCAL_BETA_SLIP"])
+
+        # Exact MEDCARE_HOME path consistency with viewer.home() (no expanduser/strip divergence on literal '~')
+        tilde_cwd = self.base / "tilde_cwd"
+        tilde_cwd.mkdir(mode=0o700)
+        (tilde_cwd / "~").symlink_to(ws)
+        old_cwd = os.getcwd()
+        os.chdir(tilde_cwd)
+        try:
+            with patch.dict(os.environ, {"MEDCARE_HOME": "~/state"}):
+                with self.assertRaises(ValueError):
+                    packs.validated_runtime_state_dir()
+        finally:
+            os.chdir(old_cwd)
+
     def test_panorama_safetensors_dints_cuda_tensors_totalseg_fallback_and_qwen_processor_template(self):
         mroot = self.base / "models_ro"
         monai_d = mroot / "monai_bundles/pancreas_ct_dints_segmentation/models"
@@ -324,12 +364,15 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         (ptr_d / "plans.json").write_text("{}", encoding="utf-8")
         (ptr_d / "fold_0/checkpoint_best.pth").write_bytes(b"PANTHER_PTH")
 
-        # Shared Qwen has chat_template ONLY inside tokenizer_config.json (missing chat_template.jinja/.json!) -> MUST NOT report ready
+        # Shared Qwen has whitespace-only chat_template.jinja coexisting with valid chat_template.json:
+        # Per Transformers v4.51.3 file-existence precedence, MUST reject sq (NEVER fall back to sq/chat_template.json)!
         sq = mroot / "qwen25vl"
         sq.mkdir(parents=True)
         for fn, body in [
             ("config.json", "{}"), ("preprocessor_config.json", "{}"),
             ("tokenizer_config.json", '{"chat_template":"{{ messages }}"}'), ("tokenizer.json", "{}"),
+            ("chat_template.jinja", "   \n\t  "),
+            ("chat_template.json", '{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}"}'),
             ("model.safetensors", "SAFEWEIGHTS"),
         ]:
             (sq / fn).write_text(body, encoding="utf-8")
@@ -351,7 +394,12 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
 
         def_home = self.base / "gpu_home"
         local_ts = def_home / ".totalsegmentator/nnunet/results"
-        _populate_totalseg_spec(local_ts, 305, "vertebrae_discs_1559subj", "nnUNetTrainer_DASegOrd0", "nnUNetPlans", "3d_fullres")
+        # Populate Dataset305 with ONLY checkpoint_final.safetensors (missing checkpoint_final.pth!) -> TotalSegmentator MUST reject!
+        safets_fold = local_ts / "Dataset305_vertebrae_discs_1559subj/nnUNetTrainer_DASegOrd0__nnUNetPlans__3d_fullres/fold_0"
+        safets_fold.mkdir(parents=True)
+        (safets_fold.parent / "dataset.json").write_text("{}", encoding="utf-8")
+        (safets_fold.parent / "plans.json").write_text("{}", encoding="utf-8")
+        _write_nnunet_safetensors(safets_fold / "checkpoint_final.safetensors")
 
         with patch.dict(os.environ, {
             "HOME": str(def_home),
@@ -361,28 +409,59 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             st_p = gpu_worker.probe_gpu()
             self.assertTrue(st_p["panorama_resenc_ready"])
             self.assertEqual(gpu_worker.resolve_panorama_dir()[1], "checkpoint_final.safetensors")
-            self.assertFalse(st_p["qwen25_vl_ready"])  # tokenizer_config-only is NOT processor-ready!
+            self.assertFalse(st_p["qwen25_vl_ready"])  # whitespace chat_template.jinja MUST NOT fall back to sq/chat_template.json!
 
-            # Unmanifested local fallback Dataset305 MUST fail closed BEFORE spawning TotalSegmentator subprocess!
-            with patch("subprocess.run") as mock_unverified:
+            # Even WITH a valid manifest on def_home, safetensors-only TotalSegmentator Dataset305 (missing checkpoint_final.pth) MUST fail closed!
+            gpu_worker.build_worker_models_manifest(def_home)
+            with patch("subprocess.run") as mock_safets_only:
                 with self.assertRaises(RuntimeError):
                     gpu_worker.run_totalseg_local(b"NII", task="vertebrae_body", fast=False, device="gpu")
-                mock_unverified.assert_not_called()
+                mock_safets_only.assert_not_called()
 
-            # Sign local fallback def_home + add complete local qwen25vl with chat_template.jinja -> both fallback cleanly!
+            # Add real checkpoint_final.pth + local qwen25vl with chat_template.json and regenerate worker manifest via build_worker_models_manifest!
+            (safets_fold / "checkpoint_final.pth").write_bytes(b"FAKE_PTH")
             dq = def_home / "qwen25vl"
             dq.mkdir()
+            valid_qwen_tmpl = "{% for m in messages %}{{ m.content }}{% endfor %}"
             for fn, body in [
                 ("config.json", "{}"), ("preprocessor_config.json", "{}"),
                 ("tokenizer_config.json", "{}"), ("tokenizer.json", "{}"),
-                ("chat_template.jinja", "{% for m in messages %}{{ m.content }}{% endfor %}"),
+                ("chat_template.json", json.dumps({"chat_template": valid_qwen_tmpl})),
                 ("model.safetensors", "SAFEWEIGHTS"),
             ]:
                 (dq / fn).write_text(body, encoding="utf-8")
-            packs.write_models_manifest(def_home)
+            gpu_worker.build_worker_models_manifest(def_home)
 
             self.assertTrue(gpu_worker.probe_gpu()["qwen25_vl_ready"])
-            self.assertEqual(gpu_worker.resolve_qwen25vl_dir(), dq.resolve())
+            self.assertEqual(gpu_worker.resolve_qwen25vl_bundle(), (dq.resolve(), valid_qwen_tmpl))
+
+            # Verify run_vlm_dual_ocr_local passes validated chat_template explicitly to processor.apply_chat_template
+            seen_ct_kwargs = {}
+            fake_proc_obj = MagicMock()
+            fake_proc_obj.apply_chat_template.side_effect = lambda msgs, **kw: (seen_ct_kwargs.update(kw) or "PROMPT")
+            fake_inputs = MagicMock(input_ids=[[1, 2]])
+            fake_inputs.to.return_value = fake_inputs
+            fake_proc_obj.return_value = fake_inputs
+            fake_proc_obj.batch_decode.return_value = ['{"document_type":"lab_slip","labs":[]}']
+            fake_vlm_mod = MagicMock()
+            fake_vlm_mod.to.return_value = fake_vlm_mod
+            fake_vlm_mod.generate.return_value = [[1, 2, 3]]
+            fake_tf = types.SimpleNamespace(
+                AutoProcessor=types.SimpleNamespace(from_pretrained=lambda *a, **k: fake_proc_obj),
+                Qwen2_5_VLForConditionalGeneration=types.SimpleNamespace(from_pretrained=lambda *a, **k: fake_vlm_mod),
+            )
+            fake_pil = types.SimpleNamespace(Image=types.SimpleNamespace(open=lambda _b: MagicMock(convert=lambda _m: "IMG")))
+            fake_t = types.SimpleNamespace(
+                device=lambda d: types.SimpleNamespace(type=d.split(":")[0]),
+                cuda=types.SimpleNamespace(is_available=lambda: False),
+                bfloat16="bf16", float32="fp32",
+                no_grad=lambda: MagicMock(__enter__=lambda s: None, __exit__=lambda *a: False),
+            )
+            with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
+                 patch.dict(sys.modules, {"torch": fake_t, "PIL": fake_pil, "transformers": fake_tf}), \
+                 patch.object(gpu_worker, "run_ocr_local", return_value=({"text": ""}, b"")):
+                gpu_worker.run_vlm_dual_ocr_local(b"PNG", suffix=".png", allow_noncommercial=True)
+            self.assertEqual(seen_ct_kwargs.get("chat_template"), valid_qwen_tmpl)
 
             for open_task, exp_wp in [
                 ("teeth", ts_res.resolve()),

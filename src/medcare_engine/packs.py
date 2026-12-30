@@ -95,17 +95,18 @@ def _pack_noncommercial_models(pack: dict) -> list[dict]:
     return [m for m in pack.get("models", []) if m.get("license_classification") == "non_commercial_research_only"]
 
 
-def assert_strict_dir_no_symlinks(raw_path: str | Path) -> Path:
+def assert_strict_dir_no_symlinks(raw_path: str | Path, *, expand_user: bool = True) -> Path:
     """Validate every path component from root '/' down to raw_path before calling resolve().
 
     Note on OS boundary: ancestor components above the workspace/model root are verified at entry;
     all relative reads inside the root additionally use kernel openat(2) per-segment O_DIRECTORY|O_NOFOLLOW
     descriptor traversal (`_open_rel_nofollow_fd`).
     """
-    raw_s = str(raw_path or "")
-    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
+    raw_s = "" if raw_path is None else str(raw_path)
+    if (not raw_s or (expand_user and not raw_s.strip())
+            or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s):
         raise ValueError(f"invalid directory path: {raw_path!r}")
-    p = Path(raw_s).expanduser()
+    p = Path(raw_s).expanduser() if expand_user else Path(raw_s)
     if ".." in p.parts:
         raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_path!r}")
     if not p.is_absolute():
@@ -420,39 +421,19 @@ def _resolve_case_state_dir(case_dir: str | Path | None, profile: str | None = N
     return repo_dir, eff_prof, pdir, state_dir
 
 
-def active_runtime_profile(explicit_profile: str | None = None) -> str | None:
-    if explicit_profile is not None and explicit_profile != "":
-        return profiles.validate_slug(explicit_profile)
-    inst_dest = os.environ.get("MEDCARE_INSTALL_DEST", "").strip()
-    vm_cfg = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
-    if inst_dest or (vm_cfg and Path(vm_cfg).is_file()):
-        prof, _, _ = profiles.resolve_vm_runtime(
-            inst_dest or None,
-            vm_config=vm_cfg or None,
-        )
-        return prof
-    env_p = os.environ.get("MEDCARE_PROFILE", "").strip()
-    if env_p:
-        return profiles.validate_slug(env_p)
-    pat_dir = os.environ.get("MEDCARE_PATIENT_DIR", "").strip()
-    if pat_dir:
-        checked_pat = assert_strict_dir_no_symlinks(pat_dir)
-        eff_p, _ = profiles.resolve_profile(sync.patient_root(checked_pat), None)
-        return eff_p
-    return None
-
-
 def validated_runtime_state_dir() -> Path:
-    """Validate raw MEDCARE_HOME (before viewer.home() calls resolve()) so runtime consent checks match CLI ancestor guarantees."""
+    """Validate the exact MEDCARE_HOME path (matching viewer.home() without strip/expanduser divergence) before resolve()."""
     from . import viewer
-    raw_home = os.environ.get("MEDCARE_HOME", "").strip() or str(Path.home() / ".local/share/medcare")
-    if any(ord(c) < 32 or ord(c) == 127 for c in raw_home) or "\\" in raw_home:
-        raise ValueError(f"invalid MEDCARE_HOME path: {raw_home!r}")
-    p = Path(raw_home).expanduser()
+    raw_env = os.environ.get("MEDCARE_HOME")
+    raw_p = Path(raw_env) if raw_env is not None else (Path.home() / ".local/share/medcare")
+    raw_s = str(raw_p)
+    if not raw_s or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
+        raise ValueError(f"invalid MEDCARE_HOME path: {raw_env!r}")
+    if ".." in raw_p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden in MEDCARE_HOME: {raw_env!r}")
+    p = raw_p if raw_p.is_absolute() else (Path.cwd() / raw_p)
     if ".." in p.parts:
-        raise ValueError(f"unsafe parent traversal '..' forbidden in MEDCARE_HOME: {raw_home!r}")
-    if not p.is_absolute():
-        p = Path.cwd() / p
+        raise ValueError(f"unsafe parent traversal '..' forbidden in MEDCARE_HOME: {raw_env!r}")
     cur = Path(p.anchor)
     for idx, part in enumerate(p.parts[1:]):
         cur = cur / part
@@ -462,7 +443,134 @@ def validated_runtime_state_dir() -> Path:
                 continue
             raise ValueError(f"symlink component forbidden in MEDCARE_HOME: {cur}")
     h = viewer.home()
-    return assert_strict_dir_no_symlinks(h)
+    if h != cur.resolve(strict=True):
+        raise ValueError(f"MEDCARE_HOME changed during resolution: {cur} -> {h}")
+    return assert_strict_dir_no_symlinks(h, expand_user=False)
+
+
+def resolve_runtime_context(explicit_profile: str | None = None, *, need_inbox: bool = False) -> dict:
+    """Resolve the single authoritative runtime (profile, state_dir, inbox_dir) context.
+
+    Guarantees non-commercial consent checks (`packs.json`) and `inbox/` reads always bind
+    to the exact same active profile, including local default-profile fallback.
+    """
+    exp_slug = profiles.validate_slug(explicit_profile) if (explicit_profile is not None and explicit_profile != "") else None
+    has_home_env = os.environ.get("MEDCARE_HOME") is not None
+    base_state = validated_runtime_state_dir() if has_home_env else None
+
+    pat_raw = os.environ.get("MEDCARE_PATIENT_DIR")
+    if pat_raw is not None and pat_raw != "":
+        repo_dir = assert_strict_dir_no_symlinks(pat_raw, expand_user=False)
+        case_root = sync.patient_root(repo_dir)
+        sel = exp_slug if exp_slug is not None else profiles.effective_selector(None)
+        eff_prof, prof_dir = profiles.resolve_profile(case_root, sel)
+        default_st = profiles.default_state_dir(case_root, eff_prof, prof_dir)
+        if base_state is not None:
+            st_dir = base_state
+        else:
+            default_st.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st_dir = assert_strict_dir_no_symlinks(default_st, expand_user=False)
+        inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
+        return {"profile": eff_prof, "state_dir": st_dir, "inbox_dir": inbox_dir}
+
+    inst_dest = os.environ.get("MEDCARE_INSTALL_DEST", "")
+    vm_cfg_p = os.environ.get("MEDCARE_VM_CONFIG", "")
+    raw_mnt = os.environ.get("MEDCARE_MOUNT", "")
+    has_vm_cfg = bool(vm_cfg_p and Path(vm_cfg_p).is_file())
+    if has_vm_cfg:
+        from . import site_config
+        vc = site_config.load_vm_config(vm_cfg_p)
+        if vc and vc.get("mount"):
+            raw_mnt = str(vc["mount"])
+
+    if inst_dest or has_vm_cfg or raw_mnt:
+        if exp_slug is not None:
+            eff_prof = exp_slug
+        elif inst_dest or has_vm_cfg:
+            eff_prof, _, _ = profiles.resolve_vm_runtime(inst_dest or None, vm_config=vm_cfg_p or None)
+        else:
+            env_p = os.environ.get("MEDCARE_PROFILE", "")
+            eff_prof = profiles.validate_slug(env_p) if env_p else None
+        st_dir = base_state if base_state is not None else validated_runtime_state_dir()
+        inbox_dir = None
+        if raw_mnt:
+            mnt_dir = assert_strict_dir_no_symlinks(raw_mnt, expand_user=False)
+            prof_marker = mnt_dir / "PROFILE"
+            try:
+                pm_st = prof_marker.lstat()
+            except FileNotFoundError:
+                pm_st = None
+            if pm_st is not None:
+                if stat.S_ISLNK(pm_st.st_mode) or not stat.S_ISREG(pm_st.st_mode) or pm_st.st_size > 64:
+                    raise ValueError("invalid PROFILE marker on mount")
+                export_prof = profiles.validate_slug(prof_marker.read_text(encoding="utf-8").strip())
+            else:
+                export_prof = None
+
+            if eff_prof is None:
+                if export_prof is not None:
+                    raise ValueError(f"mount bound to profile {export_prof!r}, cannot use in unprofiled mode")
+                if (mnt_dir / "profiles.json").exists() or (mnt_dir / "profiles").exists():
+                    raise ValueError("multi-profile mount requires an active profile")
+                if need_inbox:
+                    inbox_dir = profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
+            elif export_prof is not None:
+                if export_prof != eff_prof:
+                    raise ValueError(f"mount bound to {export_prof!r} != active profile {eff_prof!r}")
+                if need_inbox:
+                    inbox_dir = profiles.assert_no_symlinks_in_relpath(mnt_dir, "inbox")
+            elif (mnt_dir / "profiles.json").exists():
+                eff_prof, p_dir = profiles.resolve_profile(mnt_dir, eff_prof)
+                if need_inbox:
+                    inbox_dir = profiles.assert_no_symlinks_in_relpath(p_dir, "inbox")
+            elif need_inbox:
+                inbox_dir = profiles.assert_no_symlinks_in_relpath(mnt_dir, f"profiles/{eff_prof}/inbox")
+        elif need_inbox:
+            raise ValueError("VM runtime has no mounted inbox configured")
+        return {"profile": eff_prof, "state_dir": st_dir, "inbox_dir": inbox_dir}
+
+    st_dir = base_state if base_state is not None else validated_runtime_state_dir()
+    sel = exp_slug if exp_slug is not None else profiles.effective_selector(None)
+
+    if len(st_dir.parts) >= 4 and st_dir.parent.name == "profiles" and st_dir.parent.parent.name == "state":
+        cand_root = st_dir.parents[2]
+        if (cand_root / "profiles.json").exists():
+            case_root = assert_strict_dir_no_symlinks(cand_root, expand_user=False)
+            inferred_slug = profiles.validate_slug(st_dir.name)
+            if sel is not None and sel != inferred_slug:
+                raise ValueError(f"active profile {sel!r} mismatches MEDCARE_HOME profile {inferred_slug!r}")
+            eff_prof, prof_dir = profiles.resolve_profile(case_root, inferred_slug)
+            inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
+            return {"profile": eff_prof, "state_dir": st_dir, "inbox_dir": inbox_dir}
+
+    if len(st_dir.parts) >= 4 and st_dir.name == "state" and st_dir.parent.parent.name == "profiles":
+        cand_root = st_dir.parents[2]
+        if (cand_root / "profiles.json").exists():
+            case_root = assert_strict_dir_no_symlinks(cand_root, expand_user=False)
+            inferred_slug = profiles.validate_slug(st_dir.parent.name)
+            if sel is not None and sel != inferred_slug:
+                raise ValueError(f"active profile {sel!r} mismatches MEDCARE_HOME profile {inferred_slug!r}")
+            eff_prof, prof_dir = profiles.resolve_profile(case_root, inferred_slug)
+            inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
+            return {"profile": eff_prof, "state_dir": st_dir, "inbox_dir": inbox_dir}
+
+    case_root = assert_strict_dir_no_symlinks(st_dir.parent, expand_user=False)
+    if (case_root / "profiles.json").exists():
+        eff_prof, prof_dir = profiles.resolve_profile(case_root, sel)
+        prof_st = profiles.default_state_dir(case_root, eff_prof, prof_dir)
+        prof_st.mkdir(mode=0o700, parents=True, exist_ok=True)
+        eff_state = assert_strict_dir_no_symlinks(prof_st, expand_user=False)
+        inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox") if need_inbox else None
+        return {"profile": eff_prof, "state_dir": eff_state, "inbox_dir": inbox_dir}
+
+    if sel is not None:
+        raise ValueError(f"profile {sel!r} requested, but {case_root / 'profiles.json'} does not exist")
+    inbox_dir = profiles.assert_no_symlinks_in_relpath(case_root, "inbox") if need_inbox else None
+    return {"profile": None, "state_dir": st_dir, "inbox_dir": inbox_dir}
+
+
+def active_runtime_profile(explicit_profile: str | None = None) -> str | None:
+    return resolve_runtime_context(explicit_profile, need_inbox=False)["profile"]
 
 
 def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | None, check_profile: bool = True) -> tuple[list[str], dict[str, dict]]:
@@ -519,8 +627,9 @@ def require_state_noncommercial_opt_in(
     pack_id: str,
     *,
     expected_profile: str | None = None,
+    strict_profile: bool = False,
 ) -> dict:
-    st_root = assert_strict_dir_no_symlinks(state_dir)
+    st_root = assert_strict_dir_no_symlinks(state_dir, expand_user=False)
     if st_root == ENGINE_ROOT or st_root.is_relative_to(ENGINE_ROOT):
         raise ValueError("patient state directory must reside outside engine repository")
     sf = profiles.assert_no_symlinks_in_relpath(st_root, PACKS_STATE_FILENAME)
@@ -530,7 +639,9 @@ def require_state_noncommercial_opt_in(
             f"non-commercial model blocked: pack {pack_id!r} is not enabled with --allow-noncommercial in {sf}"
         )
     st = json.loads(raw_b.decode("utf-8"))
-    want_prof = active_runtime_profile(expected_profile)
+    want_prof = (
+        profiles.validate_slug(expected_profile) if expected_profile is not None else None
+    ) if strict_profile else active_runtime_profile(expected_profile)
     try:
         enabled, configs = _validate_packs_state_payload(st, sf, want_prof, check_profile=True)
     except ValueError as exc:

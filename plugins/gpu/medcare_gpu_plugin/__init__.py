@@ -43,7 +43,7 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
         number: int = 1,
         bbox: list[int] | None = None,
     ) -> dict:
-        """[GPU Plugin] Run specialist open-source models: 'nnunet_panorama' (Lancet Oncology 2026 CT 6-class PDAC+ducts+vessels), 'nnunet_panther_mr' (MedIA 2026 PANTHER 1st-Place Winner T1w CE MRI pancreatic tumor+parenchyma, CC-BY-4.0), 'monai_pancreas_tumor' (Apache-2.0 DiNTS), 'xray_18_pathologies' (TorchXRayVision), or 'box_guided_2d'."""
+        """[GPU Plugin] Run specialist open-source models: 'nnunet_panorama' (Lancet Oncology 2026 CT 6-class PDAC+ducts+vessels), 'nnunet_panther_mr' (MedIA 2026 PANTHER Task 1 winning team's single-fold T1w CE MRI pancreatic tumor+parenchyma checkpoint, CC-BY-4.0), 'monai_pancreas_tumor' (Apache-2.0 DiNTS), 'xray_18_pathologies' (TorchXRayVision), or 'box_guided_2d'."""
         return client.run_specialist_model(
             token, series, model_type=model_type, number=number, bbox=bbox, plugin_cfg=cfg,
         )

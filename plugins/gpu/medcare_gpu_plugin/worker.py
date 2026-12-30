@@ -260,6 +260,47 @@ def _load_manifest_map(root: Path, *, required: bool) -> dict[str, str] | None:
     return out
 
 
+def build_worker_models_manifest(root_dir: str | Path) -> dict:
+    """Compute SHA-256 checksums for all regular files under root_dir and write medcare_models_manifest.json (0640)."""
+    root = _assert_strict_dir_no_symlinks(root_dir)
+    files_map: dict[str, str] = {}
+
+    def _walk(rel_dir: str):
+        cur_p = _assert_no_symlinks_rel(root, rel_dir) if rel_dir else root
+        with os.scandir(cur_p) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for ent in entries:
+            if ent.is_symlink():
+                raise ValueError(f"symlink forbidden in model root: {ent.path}")
+            child_rel = f"{rel_dir}/{ent.name}" if rel_dir else ent.name
+            if child_rel == MODELS_MANIFEST_FILENAME:
+                continue
+            if ent.is_dir(follow_symlinks=False):
+                _walk(child_rel)
+            elif ent.is_file(follow_symlinks=False):
+                if ent.stat(follow_symlinks=False).st_size > 0:
+                    sha = _sha256_rel_nofollow(root, child_rel)
+                    if sha:
+                        files_map[child_rel] = sha
+
+    _walk("")
+    if not files_map:
+        raise ValueError(f"no non-empty model files found in {root}")
+    payload = {
+        "schema": MANIFEST_SCHEMA,
+        "files": files_map,
+    }
+    mf_path = root / MODELS_MANIFEST_FILENAME
+    tmp_path = root / f".{MODELS_MANIFEST_FILENAME}.tmp.{os.getpid()}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
+    try:
+        os.write(fd, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, mf_path)
+    return payload
+
+
 def _enforce_allowed_roots(mroot: Path) -> None:
     allowed_env = os.environ.get("MEDCARE_ALLOWED_MODEL_ROOTS", "").strip()
     if allowed_env:
@@ -330,14 +371,25 @@ def _raise_unlisted(norm_rel: str, base_root: Path):
 
 
 def _resolve_qwen_chat_template(base_root: Path, rel_dir: str, mf: dict[str, str] | None, req_mf: bool) -> str | None:
-    """Follow Transformers v4.51.3 AutoProcessor priority: chat_template.jinja -> chat_template.json."""
-    jinja_f = _verify_file_in_root(base_root, f"{rel_dir}/chat_template.jinja", mf, req_mf)
-    if jinja_f is not None:
-        raw_j = _read_rel_bytes_nofollow(base_root, f"{rel_dir}/chat_template.jinja")
-        if raw_j is not None:
+    """Follow Transformers v4.51.3 AutoProcessor file-existence priority: chat_template.jinja -> chat_template.json.
+
+    If chat_template.jinja exists on disk, Transformers selects it unconditionally over chat_template.json;
+    therefore an empty, whitespace-only, or unverified chat_template.jinja MUST reject this directory
+    rather than falling back to chat_template.json.
+    """
+    jinja_path = _assert_no_symlinks_rel(base_root, f"{rel_dir}/chat_template.jinja")
+    if jinja_path.exists():
+        try:
+            jinja_f = _verify_file_in_root(base_root, f"{rel_dir}/chat_template.jinja", mf, req_mf)
+            if jinja_f is None:
+                return None
+            raw_j = _read_rel_bytes_nofollow(base_root, f"{rel_dir}/chat_template.jinja")
+            if raw_j is None:
+                return None
             tmpl = raw_j.decode("utf-8", errors="strict")
-            if tmpl.strip():
-                return tmpl
+            return tmpl if tmpl.strip() else None
+        except Exception:
+            return None
     ct_f = _verify_file_in_root(base_root, f"{rel_dir}/chat_template.json", mf, req_mf)
     if ct_f is not None:
         raw_ct = _read_rel_bytes_nofollow(base_root, f"{rel_dir}/chat_template.json")
@@ -351,7 +403,7 @@ def _resolve_qwen_chat_template(base_root: Path, rel_dir: str, mf: dict[str, str
     return None
 
 
-def resolve_qwen25vl_dir() -> Path | None:
+def resolve_qwen25vl_bundle() -> tuple[Path, str] | None:
     for base_root, prefix, mf, is_shared in _candidate_roots():
         rel_dir = f"{prefix}qwen25vl"
         cdir = _assert_no_symlinks_rel(base_root, rel_dir)
@@ -364,10 +416,11 @@ def resolve_qwen25vl_dir() -> Path | None:
             _verify_file_in_root(base_root, f"{rel_dir}/tokenizer.json", mf, is_shared) is not None
             or _verify_file_in_root(base_root, f"{rel_dir}/vocab.json", mf, is_shared) is not None
         )
-        if not has_tok or _resolve_qwen_chat_template(base_root, rel_dir, mf, is_shared) is None:
+        chat_tmpl = _resolve_qwen_chat_template(base_root, rel_dir, mf, is_shared) if has_tok else None
+        if not has_tok or chat_tmpl is None:
             continue
         if _verify_file_in_root(base_root, f"{rel_dir}/model.safetensors", mf, is_shared) is not None:
-            return cdir
+            return cdir, chat_tmpl
         idx_f = _verify_file_in_root(base_root, f"{rel_dir}/model.safetensors.index.json", mf, is_shared)
         if idx_f is not None:
             raw_idx = _read_rel_bytes_nofollow(base_root, f"{rel_dir}/model.safetensors.index.json")
@@ -383,8 +436,13 @@ def resolve_qwen25vl_dir() -> Path | None:
                     and _verify_file_in_root(base_root, f"{rel_dir}/{sh}", mf, is_shared) is not None
                     for sh in shards
                 ):
-                    return cdir
+                    return cdir, chat_tmpl
     return None
+
+
+def resolve_qwen25vl_dir() -> Path | None:
+    b = resolve_qwen25vl_bundle()
+    return b[0] if b is not None else None
 
 
 def resolve_panorama_dir() -> tuple[Path, str] | None:
@@ -507,11 +565,7 @@ def _dataset_specs_present_in_results_dir(
             return False
         if folds is not None:
             for f_idx in folds:
-                has_ck = (
-                    _verify_file_in_root(base_root, f"{tr_rel}/fold_{f_idx}/checkpoint_final.safetensors", mf, True) is not None
-                    or _verify_file_in_root(base_root, f"{tr_rel}/fold_{f_idx}/checkpoint_final.pth", mf, True) is not None
-                )
-                if not has_ck:
+                if _verify_file_in_root(base_root, f"{tr_rel}/fold_{f_idx}/checkpoint_final.pth", mf, True) is None:
                     return False
         else:
             fold_dirs: list[str] = []
@@ -522,10 +576,7 @@ def _dataset_specs_present_in_results_dir(
                     if fe.is_dir(follow_symlinks=False) and fe.name.startswith("fold_") and fe.name != "fold_all":
                         fold_dirs.append(fe.name)
             if not fold_dirs or any(
-                (
-                    _verify_file_in_root(base_root, f"{tr_rel}/{fd}/checkpoint_final.safetensors", mf, True) is None
-                    and _verify_file_in_root(base_root, f"{tr_rel}/{fd}/checkpoint_final.pth", mf, True) is None
-                )
+                _verify_file_in_root(base_root, f"{tr_rel}/{fd}/checkpoint_final.pth", mf, True) is None
                 for fd in sorted(fold_dirs)
             ):
                 return False
@@ -1194,7 +1245,7 @@ def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu", allow_nonco
 
 
 def run_nnunet_panther_mr_local(nii_bytes: bytes, device: str = "gpu") -> tuple[dict, bytes]:
-    """Run DKFZ PANTHER Challenge 1st-Place Winner (CC-BY-4.0, MedIA 2026) T1w CE MRI Pancreatic Tumor 3D ResEncUNet-L in /dev/shm."""
+    """Run DKFZ PANTHER Task 1 winning team's released single-fold (fold_0, CC-BY-4.0, MedIA 2026; not the 6-fold competition ensemble) T1w CE MRI Pancreatic Tumor 3D ResEncUNet-L in /dev/shm."""
     import numpy as np
     import SimpleITK as sitk
     import torch
@@ -1264,7 +1315,7 @@ def run_nnunet_panther_mr_local(nii_bytes: bytes, device: str = "gpu") -> tuple[
                 tf.add(str(out_p), arcname=fname)
                 exported.append(fname)
         tb = tar_buf.getvalue()
-        return {"ok": True, "model": "nnUNet_PANTHER_Task1_T1CE_MRI_ResEncUNetL", "license": "CC-BY-4.0", "masks": exported, "payload_bytes": len(tb)}, tb
+        return {"ok": True, "model": "nnUNet_PANTHER_Task1_T1CE_MRI_ResEncUNetL_fold_0", "license": "CC-BY-4.0", "masks": exported, "payload_bytes": len(tb)}, tb
 
 
 def run_merlin_3d_local(nii_bytes: bytes, custom_findings: list[str] | None = None) -> tuple[dict, bytes]:
@@ -1323,9 +1374,10 @@ def run_vlm_dual_ocr_local(img_bytes: bytes, suffix: str = ".png", allow_noncomm
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
     ocr_meta, _ = run_ocr_local(img_bytes, suffix=suffix)
-    w_root = resolve_qwen25vl_dir()
-    if w_root is None:
+    q_bundle = resolve_qwen25vl_bundle()
+    if q_bundle is None:
         raise RuntimeError("Qwen2.5-VL-3B-Instruct complete verified weights directory (including chat_template + safetensors) not found")
+    w_root, validated_template = q_bundle
 
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
@@ -1347,7 +1399,9 @@ def run_vlm_dual_ocr_local(img_bytes: bytes, suffix: str = ".png", allow_noncomm
         '"key_findings": "concise verbatim summary"}. Do not guess unreadable digits.'
     )
     messages = [{"role": "user", "content": [{"type": "image", "image": im}, {"type": "text", "text": prompt}]}]
-    text_in = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    text_in = processor.apply_chat_template(
+        messages, chat_template=validated_template, tokenize=False, add_generation_prompt=True
+    )
     inputs = processor(text=[text_in], images=[im], padding=True, return_tensors="pt").to(dev)
     with torch.no_grad():
         gen_ids = model.generate(**inputs, max_new_tokens=768, do_sample=False)

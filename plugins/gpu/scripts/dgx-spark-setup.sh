@@ -69,15 +69,22 @@ chown root:medcare-gpu /var/lib/medcare-gpu-login/.ssh/authorized_keys
 chmod 0640 /var/lib/medcare-gpu-login/.ssh/authorized_keys
 
 if [[ "$PREWARM" == "--prewarm-weights" ]]; then
-  echo "[5/5] Pre-downloading TotalSegmentator weights (total, total_mr, liver_vessels, liver_segments, lung_nodules, tissue_types)..."
+  echo "[5/5] Pre-downloading TotalSegmentator weights and generating SHA-256 manifest..."
   sudo -u medcare-gpu TOTALSEG_HOME_DIR="$DEST_DIR/weights/.totalsegmentator" "$DEST_DIR/venv/bin/python" -c '
 from totalsegmentator.libs import download_pretrained_weights
-for tid in (291, 292, 293, 294, 295, 850, 851, 258, 913, 8, 570, 481):
+for tid in (291, 292, 293, 294, 295, 297, 298, 850, 851, 852, 258, 913, 8, 570, 481):
     try:
         download_pretrained_weights(tid)
     except Exception as e:
         print("skip weight", tid, e)
 '
+  PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c "
+from medcare_gpu_plugin.worker import build_worker_models_manifest
+m = build_worker_models_manifest('$DEST_DIR/weights')
+print('Verified SHA-256 manifest written:', len(m['files']), 'files')
+"
+  chown root:medcare-gpu "$DEST_DIR/weights/medcare_models_manifest.json"
+  chmod 0640 "$DEST_DIR/weights/medcare_models_manifest.json"
 else
   echo "[5/5] Skipping weight prewarm (pass --prewarm-weights to pre-fetch offline weights)."
 fi
