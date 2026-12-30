@@ -442,6 +442,18 @@ def _scan_worker_models_map(root: Path) -> dict[str, str]:
     return _scan_worker_models_snapshot(root)[0]
 
 
+def _write_all_and_fsync(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, f"short write ({written}/{total} bytes written)")
+        written += n
+    os.fsync(fd)
+
+
 def _atomic_write_models_manifest(
     root: Path,
     files_map: dict[str, str],
@@ -451,12 +463,13 @@ def _atomic_write_models_manifest(
         "schema": MANIFEST_SCHEMA,
         "files": files_map,
     }
+    raw_bytes = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     mf_path = root / MODELS_MANIFEST_FILENAME
     tmp_path = root / f".{MODELS_MANIFEST_FILENAME}.tmp.{os.getpid()}"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
     try:
         try:
-            os.write(fd, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            _write_all_and_fsync(fd, raw_bytes)
         finally:
             os.close(fd)
         if stat_sigs is not None:
@@ -732,8 +745,7 @@ def ensure_totalseg_runtime_config(
     fd = os.open(tmp_cfg, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         try:
-            os.write(fd, payload_bytes)
-            os.fsync(fd)
+            _write_all_and_fsync(fd, payload_bytes)
         finally:
             os.close(fd)
         try:

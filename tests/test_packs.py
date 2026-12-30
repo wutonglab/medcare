@@ -678,47 +678,158 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertEqual(json.loads((race_home / "config.json").read_text(encoding="utf-8"))["prediction_counter"], 21)
         self.assertEqual(list(race_home.glob(".config.json.tmp.*")), [])
 
-        # (c) Installer TOTALSEG_HOME_TARGET logic MUST migrate to BOTH default ($DEST_DIR/totalseg-home) and explicit TOTALSEG_HOME_DIR,
-        # and write the exact same target into the generated run-worker entrypoint!
-        self.assertIn('TOTALSEG_HOME_TARGET="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"', setup_sh)
-        inst_snippet = (
-            'set -euo pipefail; DEST_DIR="$1"; PY_BIN="$2"; WORKER_SRC="$3"; '
-            'TOTALSEG_HOME_TARGET="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"; '
-            'mkdir -p -m 0750 "$DEST_DIR/medcare_gpu_plugin"; '
-            'mkdir -p -m 0700 "$DEST_DIR/weights" "$TOTALSEG_HOME_TARGET"; '
-            'printf \'"""Worker package."""\\n\' > "$DEST_DIR/medcare_gpu_plugin/__init__.py"; '
-            'cp "$WORKER_SRC" "$DEST_DIR/medcare_gpu_plugin/worker.py"; '
-            'PYTHONPATH="$DEST_DIR" "$PY_BIN" -c \'import sys; '
-            'from medcare_gpu_plugin.worker import ensure_totalseg_runtime_config; '
-            'ensure_totalseg_runtime_config(sys.argv[1], sys.argv[2])\' '
-            '"$TOTALSEG_HOME_TARGET" "$DEST_DIR/weights"; '
-            'printf \'export TOTALSEG_HOME_DIR="${TOTALSEG_HOME_DIR:-%s}"\\n\' "$TOTALSEG_HOME_TARGET" > "$DEST_DIR/run-worker"'
+        # (b2) Short write (stalled 0-byte return or EFBIG/RLIMIT_FSIZE mid-write) MUST fail without publishing partial config.json,
+        # while multi-chunk partial writes loop cleanly to completion!
+        short_home = self.base / "short_write_home"
+        short_home.mkdir()
+        real_os_write = os.write
+        calls_zero = [0]
+
+        def _stalled_short_write(fd, buf):
+            calls_zero[0] += 1
+            return real_os_write(fd, buf[:8]) if calls_zero[0] == 1 else 0
+
+        with patch("os.write", side_effect=_stalled_short_write):
+            with self.assertRaises(OSError):
+                gpu_worker.ensure_totalseg_runtime_config(short_home, upg_weights)
+        self.assertFalse((short_home / "config.json").exists())
+        self.assertEqual(list(short_home.glob(".config.json.tmp.*")), [])
+
+        calls_efbig = [0]
+
+        def _efbig_mid_write(fd, buf):
+            calls_efbig[0] += 1
+            if calls_efbig[0] == 1:
+                return real_os_write(fd, buf[:16])
+            raise OSError(27, "File too large")
+
+        with patch("os.write", side_effect=_efbig_mid_write):
+            with self.assertRaises(OSError):
+                gpu_worker.ensure_totalseg_runtime_config(short_home, upg_weights)
+        self.assertFalse((short_home / "config.json").exists())
+        self.assertEqual(list(short_home.glob(".config.json.tmp.*")), [])
+
+        chunked_home = self.base / "chunked_write_home"
+        chunked_home.mkdir()
+        with patch("os.write", side_effect=lambda fd, buf: real_os_write(fd, buf[:7])):
+            gpu_worker.ensure_totalseg_runtime_config(chunked_home, upg_weights)
+        self.assertEqual(json.loads((chunked_home / "config.json").read_text(encoding="utf-8"))["prediction_counter"], 42)
+        self.assertEqual(list(chunked_home.glob(".config.json.tmp.*")), [])
+
+        # (c) Source & execute the ACTUAL production functions in dgx-spark-setup.sh (NO copy-paste!) across:
+        # 1) default path, 2) explicit path containing spaces + '}' brace, and 3) relative path executed from another cwd,
+        # verifying all 4 places (mkdir, config migration, run-worker entrypoint with conflicting env, and --prewarm-weights)!
+        setup_script_path = ENGINE_ROOT / "plugins/gpu/scripts/dgx-spark-setup.sh"
+        plugin_root_path = ENGINE_ROOT / "plugins/gpu"
+        stub_site = self.base / "stub_totalseg_site"
+        (stub_site / "totalsegmentator").mkdir(parents=True)
+        (stub_site / "totalsegmentator/__init__.py").write_text("", encoding="utf-8")
+        (stub_site / "totalsegmentator/libs.py").write_text(
+            "import io, json, os, zipfile\n"
+            "from pathlib import Path\n"
+            "from medcare_gpu_plugin.worker import TOTALSEG_TASK_SPECS\n"
+            "SPEC_BY_DID = {did: (tr, pl, mod) for sp in TOTALSEG_TASK_SPECS.values() for did, tr, pl, mod, _ in sp}\n"
+            "def download_pretrained_weights(tid):\n"
+            "    log_f = os.environ.get('MEDCARE_TEST_PREWARM_LOG')\n"
+            "    if log_f:\n"
+            "        Path(log_f).write_text(os.environ.get('TOTALSEG_HOME_DIR', ''), encoding='utf-8')\n"
+            "    wdir = Path(os.environ['TOTALSEG_WEIGHTS_PATH'])\n"
+            "    tr, pl, mod = SPEC_BY_DID[int(tid)]\n"
+            "    fdir = wdir / f'Dataset{int(tid):03d}_syn' / f'{tr}__{pl}__{mod}' / 'fold_0'\n"
+            "    fdir.mkdir(parents=True, exist_ok=True)\n"
+            "    (fdir.parent / 'dataset.json').write_text('{}', encoding='utf-8')\n"
+            "    (fdir.parent / 'plans.json').write_text(json.dumps({'plans_name': pl}), encoding='utf-8')\n"
+            "    ck = fdir / 'checkpoint_final.pth'\n"
+            "    if not ck.exists():\n"
+            "        b = io.BytesIO()\n"
+            "        with zipfile.ZipFile(b, 'w') as zf:\n"
+            "            zf.writestr('archive/version', '3\\n')\n"
+            "            zf.writestr('archive/data.pkl', b'OK')\n"
+            "        ck.write_bytes(b.getvalue())\n",
+            encoding="utf-8",
         )
-        worker_py_src = str(ENGINE_ROOT / "plugins/gpu/medcare_gpu_plugin/worker.py")
-        for mode_tag, custom_env_dir in [("default", None), ("explicit", self.base / "custom_totalseg_home")]:
+        wrap_py = self.base / "wrap_python.sh"
+        wrap_py.write_text(
+            f"#!/usr/bin/env bash\n"
+            f"if [[ -n \"${{MEDCARE_TEST_WORKER_ENV_LOG:-}}\" ]]; then\n"
+            f"  printf '%s' \"${{TOTALSEG_HOME_DIR:-}}\" > \"$MEDCARE_TEST_WORKER_ENV_LOG\"\n"
+            f"fi\n"
+            f"export PYTHONPATH=\"{stub_site}${{PYTHONPATH:+:$PYTHONPATH}}\"\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n",
+            encoding="utf-8",
+        )
+        os.chmod(wrap_py, 0o755)
+
+        install_cwd = self.base / "install_cwd"
+        other_cwd = self.base / "other_runtime_cwd"
+        install_cwd.mkdir()
+        other_cwd.mkdir()
+
+        for mode_tag, raw_env_dir, exp_target in [
+            ("default", None, (self.base / "inst_default/totalseg-home").resolve()),
+            ("special_brace", str(self.base / "custom dir } brace"), (self.base / "custom dir } brace").resolve()),
+            ("relative_cwd", "rel sub/ts } home", (install_cwd / "rel sub/ts } home").resolve()),
+        ]:
             dest_d = self.base / f"inst_{mode_tag}"
             (dest_d / "weights/.totalsegmentator").mkdir(parents=True)
             (dest_d / "weights/.totalsegmentator/config.json").write_text(
                 '{"totalseg_id":"totalseg_INST","send_usage_stats":false,"prediction_counter":17,"license_number":"aca_INST1234567890"}',
                 encoding="utf-8",
             )
-            sub_env = dict(os.environ)
-            if custom_env_dir is None:
-                sub_env.pop("TOTALSEG_HOME_DIR", None)
-                exp_target = dest_d / "totalseg-home"
-            else:
-                sub_env["TOTALSEG_HOME_DIR"] = str(custom_env_dir)
-                exp_target = custom_env_dir
-            r_inst = subprocess.run(
-                ["bash", "-c", inst_snippet, "--", str(dest_d), sys.executable, worker_py_src],
-                env=sub_env, capture_output=True, text=True, check=True,
+            pw_log = self.base / f"pw_home_{mode_tag}.txt"
+            wk_log = self.base / f"wk_home_{mode_tag}.txt"
+            sub_env = dict(
+                os.environ,
+                MEDCARE_SETUP_NO_PRIV="1",
+                MEDCARE_GPU_DEST=str(dest_d),
+                MEDCARE_TEST_PREWARM_LOG=str(pw_log),
             )
-            self.assertEqual(r_inst.returncode, 0)
-            self.assertIn(f"${{TOTALSEG_HOME_DIR:-{exp_target}}}", (dest_d / "run-worker").read_text(encoding="utf-8"))
+            if raw_env_dir is None:
+                sub_env.pop("TOTALSEG_HOME_DIR", None)
+            else:
+                sub_env["TOTALSEG_HOME_DIR"] = raw_env_dir
+
+            subprocess.run(
+                [
+                    "bash", "-c",
+                    'set -euo pipefail; source "$1"; resolve_gpu_setup_paths; '
+                    'create_gpu_runtime_dirs; install_worker_and_entrypoint "$2" "$3"; run_prewarm_weights "$3"',
+                    "--", str(setup_script_path), str(plugin_root_path), str(wrap_py),
+                ],
+                cwd=str(install_cwd), env=sub_env, capture_output=True, text=True, check=True,
+            )
+            # 1 & 2: directory created + legacy config migrated to exact resolved target
             inst_cfg = json.loads((exp_target / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(inst_cfg["prediction_counter"], 17)
             self.assertEqual(inst_cfg["license_number"], "aca_INST1234567890")
             self.assertIs(inst_cfg["send_usage_stats"], False)
+            # 4: prewarm saw exact resolved target and published manifest
+            self.assertEqual(pw_log.read_text(encoding="utf-8"), str(exp_target))
+            self.assertTrue((dest_d / "weights/medcare_models_manifest.json").is_file())
+
+            # 3: execute real generated run-worker from DIFFERENT cwd with CONFLICTING inherited TOTALSEG_HOME_DIR!
+            pkt_in = io.BytesIO()
+            gpu_worker.write_packet(pkt_in, {"action": "ping"}, b"")
+            run_env = dict(
+                os.environ,
+                TOTALSEG_HOME_DIR=str(self.base / "CONFLICTING_STALE_ENV_DIR"),
+                MEDCARE_TEST_WORKER_ENV_LOG=str(wk_log),
+            )
+            run_env.pop("SSH_ORIGINAL_COMMAND", None)
+            rw_proc = subprocess.run(
+                [str(dest_d / "run-worker")],
+                input=pkt_in.getvalue(), cwd=str(other_cwd), env=run_env, capture_output=True, check=True,
+            )
+            resp_meta, _ = gpu_worker.read_packet(io.BytesIO(rw_proc.stdout))
+            self.assertTrue(resp_meta["ok"])
+            self.assertEqual(wk_log.read_text(encoding="utf-8"), str(exp_target))
+
+            # Forced-command guard on generated run-worker still exits 126
+            deny_proc = subprocess.run(
+                [str(dest_d / "run-worker")],
+                cwd=str(other_cwd), env=dict(run_env, SSH_ORIGINAL_COMMAND="id"), capture_output=True, check=False,
+            )
+            self.assertEqual(deny_proc.returncode, 126)
 
         # Verify pre-publish snapshot stability: if a scanned checkpoint disappears (directory still present) or mutates
         # after single-fd scan and before task check / atomic publish, prewarm MUST fail closed and leave existing manifest untouched!
