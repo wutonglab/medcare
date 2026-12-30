@@ -30,8 +30,11 @@ resolve_gpu_setup_paths() {
   local raw_ts_home="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"
   TOTALSEG_HOME_TARGET="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_ts_home")"
   WEIGHTS_DIR="$DEST_DIR/weights"
-  local raw_model_root="${MEDCARE_MODEL_ROOT:-$WEIGHTS_DIR}"
-  MODEL_ROOT_TARGET="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_model_root")"
+  if [[ -n "${MEDCARE_MODEL_ROOT:-}" && -n "${MEDCARE_MODEL_ROOT//[[:space:]]/}" ]]; then
+    MODEL_ROOT_TARGET="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$MEDCARE_MODEL_ROOT")"
+  else
+    MODEL_ROOT_TARGET=""
+  fi
   TOTALSEG_WEIGHTS_TARGET="$WEIGHTS_DIR/.totalsegmentator/nnunet/results"
 }
 
@@ -98,7 +101,9 @@ ensure_totalseg_runtime_config(sys.argv[1], sys.argv[2])
     printf 'export PATH=%q\n' "$DEST_DIR/venv/bin:/usr/local/bin:/usr/bin:/bin"
     printf 'export HOME=%q\n' "$WEIGHTS_DIR"
     printf 'export TOTALSEG_HOME_DIR=%q\n' "$TOTALSEG_HOME_TARGET"
-    printf 'export MEDCARE_MODEL_ROOT=%q\n' "$MODEL_ROOT_TARGET"
+    if [[ -n "${MODEL_ROOT_TARGET:-}" ]]; then
+      printf 'export MEDCARE_MODEL_ROOT=%q\n' "$MODEL_ROOT_TARGET"
+    fi
     printf '%s\n' 'export HF_HUB_OFFLINE=1' 'export TRANSFORMERS_OFFLINE=1'
     printf 'export PYTHONPATH=%q\n' "$DEST_DIR"
     printf 'exec %q -B -s -m medcare_gpu_plugin.worker\n' "$py_bin"
@@ -120,17 +125,18 @@ install_authorized_key() {
   local self_ips
   self_ips="$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//' || true)"
   if [[ $user_mode == 0 ]]; then
-    local pubkey_clean
+    local pubkey_clean cmd_escaped
     pubkey_clean="$(awk '{print $1, $2}' "$pubkey_file")"
-    printf 'restrict,from="%s%s",command="%s/run-worker" %s\n' \
-      "$caller_ip" "${self_ips:+,$self_ips}" "$DEST_DIR" "$pubkey_clean" > /var/lib/medcare-gpu-login/.ssh/authorized_keys
+    cmd_escaped="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]).replace("\\", "\\\\").replace("\"", "\\\""))' "$DEST_DIR/run-worker")"
+    printf 'restrict,from="%s%s",command="%s" %s\n' \
+      "$caller_ip" "${self_ips:+,$self_ips}" "$cmd_escaped" "$pubkey_clean" > /var/lib/medcare-gpu-login/.ssh/authorized_keys
     chown root:medcare-gpu /var/lib/medcare-gpu-login/.ssh/authorized_keys
     chmod 0640 /var/lib/medcare-gpu-login/.ssh/authorized_keys
     return 0
   fi
 
   python3 -c '
-import errno, ipaddress, os, re, stat, sys
+import errno, fcntl, ipaddress, os, re, shlex, stat, sys
 
 caller_ip, pubkey_file, self_ips, dest_dir = sys.argv[1:5]
 from_ips = []
@@ -173,7 +179,8 @@ if len(pub_parts) < 2 or not re.fullmatch(r"(?:ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-
     raise ValueError("malformed OpenSSH public key")
 key_type, key_b64 = pub_parts[0], pub_parts[1]
 
-cmd_escaped = (dest_dir + "/run-worker").replace("\\", "\\\\").replace("\"", "\\\"")
+shell_worker_cmd = shlex.quote(os.path.join(dest_dir, "run-worker"))
+cmd_escaped = shell_worker_cmd.replace("\\", "\\\\").replace("\"", "\\\"")
 entry = f"restrict,from=\"{chr(44).join(from_ips)}\",command=\"{cmd_escaped}\" {key_type} {key_b64} medcare-stateless-worker"
 
 home_raw = os.path.normpath(os.environ.get("HOME", "").strip())
@@ -205,6 +212,19 @@ def _write_full_fsync(fd: int, data: bytes) -> None:
         off += n
     os.fsync(fd)
 
+def _is_medcare_worker_entry(stripped_line: str) -> bool:
+    if not stripped_line.startswith("restrict,"):
+        return False
+    m = re.search(r"command=\"((?:\\.|[^\"\\])*)\"", stripped_line)
+    if not m:
+        return False
+    raw_cmd = re.sub(r"\\(.)", r"\1", m.group(1))
+    try:
+        argv = shlex.split(raw_cmd)
+    except ValueError:
+        return False
+    return len(argv) == 1 and argv[0].endswith("/run-worker")
+
 try:
     dir_st = os.fstat(dir_fd)
     if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != os.getuid():
@@ -212,89 +232,151 @@ try:
     if dir_st.st_mode & 0o077:
         os.fchmod(dir_fd, 0o700)
 
-    existing_bytes = None
     try:
-        ak_fd = os.open("authorized_keys", os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
-    except FileNotFoundError:
-        ak_fd = None
+        lock_fd = os.open(".authorized_keys.medcare.lock", os.O_RDWR | os.O_CREAT | o_nofollow, 0o600, dir_fd=dir_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ValueError("symlink forbidden on ~/.ssh/authorized_keys") from exc
+            raise ValueError("symlink forbidden on ~/.ssh/.authorized_keys.medcare.lock") from exc
         raise
-
-    if ak_fd is not None:
-        try:
-            ak_st = os.fstat(ak_fd)
-            if not stat.S_ISREG(ak_st.st_mode) or ak_st.st_uid != os.getuid():
-                raise ValueError("unsafe ~/.ssh/authorized_keys ownership or file type")
-            chunks = []
-            while True:
-                buf = os.read(ak_fd, 65536)
-                if not buf:
-                    break
-                chunks.append(buf)
-            existing_bytes = b"".join(chunks)
-        finally:
-            os.close(ak_fd)
-
-    existing_lines = existing_bytes.decode("utf-8", errors="surrogateescape").splitlines() if existing_bytes is not None else []
-    kept_lines = []
-    for ln in existing_lines:
-        stripped = ln.strip()
-        if stripped and not stripped.startswith("#"):
-            toks = stripped.split()
-            if key_b64 in toks:
-                is_worker_tag = any(t == "medcare-stateless-worker" or t.startswith("medcare-stateless-worker@") for t in toks)
-                if stripped.startswith("restrict,") and "/run-worker\"" in stripped and is_worker_tag:
-                    continue
-                raise ValueError("refusing to reuse or overwrite an existing non-MedCare SSH key in ~/.ssh/authorized_keys")
-        kept_lines.append(ln)
-
-    if existing_bytes is not None:
-        try:
-            bak_st = os.stat("authorized_keys.bak", dir_fd=dir_fd, follow_symlinks=False)
-            if not stat.S_ISREG(bak_st.st_mode):
-                raise ValueError("symlink or non-regular file forbidden on ~/.ssh/authorized_keys.bak")
-        except FileNotFoundError:
-            pass
-        bak_tmp = f".authorized_keys.bak.tmp.{os.getpid()}"
-        bfd = os.open(bak_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=dir_fd)
-        try:
-            try:
-                _write_full_fsync(bfd, existing_bytes)
-            finally:
-                os.close(bfd)
-            os.replace(bak_tmp, "authorized_keys.bak", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        except Exception:
-            try:
-                os.unlink(bak_tmp, dir_fd=dir_fd)
-            except FileNotFoundError:
-                pass
-            raise
-
-    kept_lines.append(entry)
-    new_bytes = ("\n".join(kept_lines) + "\n").encode("utf-8", errors="surrogateescape")
-    tmp_name = f".authorized_keys.tmp.{os.getpid()}"
-    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=dir_fd)
     try:
+        lock_st = os.fstat(lock_fd)
+        if not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != os.getuid():
+            raise ValueError("unsafe ~/.ssh/.authorized_keys.medcare.lock ownership or file type")
+        if lock_st.st_mode & 0o077:
+            os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        published = False
+        for attempt in range(4):
+            existing_bytes = None
+            orig_sig = None
+            try:
+                ak_fd = os.open("authorized_keys", os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+            except FileNotFoundError:
+                ak_fd = None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError("symlink forbidden on ~/.ssh/authorized_keys") from exc
+                raise
+
+            if ak_fd is not None:
+                try:
+                    ak_st = os.fstat(ak_fd)
+                    if not stat.S_ISREG(ak_st.st_mode) or ak_st.st_uid != os.getuid():
+                        raise ValueError("unsafe ~/.ssh/authorized_keys ownership or file type")
+                    orig_sig = (ak_st.st_dev, ak_st.st_ino, ak_st.st_size, ak_st.st_mtime_ns)
+                    chunks = []
+                    while True:
+                        buf = os.read(ak_fd, 65536)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                    existing_bytes = b"".join(chunks)
+                    ak_st2 = os.fstat(ak_fd)
+                    after_sig = (ak_st2.st_dev, ak_st2.st_ino, ak_st2.st_size, ak_st2.st_mtime_ns)
+                finally:
+                    os.close(ak_fd)
+                if after_sig != orig_sig or len(existing_bytes) != ak_st.st_size:
+                    if attempt < 3:
+                        continue
+                    raise RuntimeError("concurrent modification detected while reading ~/.ssh/authorized_keys")
+
+            existing_lines = existing_bytes.decode("utf-8", errors="surrogateescape").splitlines() if existing_bytes is not None else []
+            kept_lines = []
+            for ln in existing_lines:
+                stripped = ln.strip()
+                if stripped and not stripped.startswith("#"):
+                    toks = stripped.split()
+                    if key_b64 in toks:
+                        is_worker_tag = any(t == "medcare-stateless-worker" or t.startswith("medcare-stateless-worker@") for t in toks)
+                        if _is_medcare_worker_entry(stripped) and is_worker_tag:
+                            continue
+                        raise ValueError("refusing to reuse or overwrite an existing non-MedCare SSH key in ~/.ssh/authorized_keys")
+                kept_lines.append(ln)
+
+            nonce = f"{os.getpid()}.{attempt}.{os.urandom(4).hex()}"
+            kept_lines.append(entry)
+            new_bytes = ("\n".join(kept_lines) + "\n").encode("utf-8", errors="surrogateescape")
+            tmp_name = f".authorized_keys.tmp.{nonce}"
+            bak_tmp = f".authorized_keys.bak.tmp.{nonce}"
+
+            def _cleanup_tmps():
+                for fn_c in (tmp_name, bak_tmp):
+                    try:
+                        os.unlink(fn_c, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+
+            try:
+                if existing_bytes is not None:
+                    bfd = os.open(bak_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=dir_fd)
+                    try:
+                        _write_full_fsync(bfd, existing_bytes)
+                    finally:
+                        os.close(bfd)
+
+                tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=dir_fd)
+                try:
+                    _write_full_fsync(tfd, new_bytes)
+                finally:
+                    os.close(tfd)
+
+                if orig_sig is None:
+                    try:
+                        os.link(tmp_name, "authorized_keys", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    except FileExistsError:
+                        try:
+                            cur_st = os.stat("authorized_keys", dir_fd=dir_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            cur_st = None
+                        if cur_st is not None and not stat.S_ISREG(cur_st.st_mode):
+                            raise ValueError("symlink forbidden on ~/.ssh/authorized_keys")
+                        _cleanup_tmps()
+                        if attempt < 3:
+                            continue
+                        raise RuntimeError("concurrent creation detected on ~/.ssh/authorized_keys; refusing to clobber")
+                    _cleanup_tmps()
+                    os.fsync(dir_fd)
+                    published = True
+                    break
+
+                try:
+                    cur_st = os.stat("authorized_keys", dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    _cleanup_tmps()
+                    if attempt < 3:
+                        continue
+                    raise RuntimeError("concurrent unlink detected on ~/.ssh/authorized_keys; refusing to clobber")
+                if not stat.S_ISREG(cur_st.st_mode):
+                    raise ValueError("symlink forbidden on ~/.ssh/authorized_keys")
+                try:
+                    bak_st = os.stat("authorized_keys.bak", dir_fd=dir_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(bak_st.st_mode):
+                        raise ValueError("symlink or non-regular file forbidden on ~/.ssh/authorized_keys.bak")
+                except FileNotFoundError:
+                    pass
+                cur_sig = (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns)
+                if cur_sig != orig_sig:
+                    _cleanup_tmps()
+                    if attempt < 3:
+                        continue
+                    raise RuntimeError("concurrent modification detected on ~/.ssh/authorized_keys; refusing to clobber")
+
+                os.replace(bak_tmp, "authorized_keys.bak", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.replace(tmp_name, "authorized_keys", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.fsync(dir_fd)
+                published = True
+                break
+            except Exception:
+                _cleanup_tmps()
+                raise
+        if not published:
+            raise RuntimeError("failed to update ~/.ssh/authorized_keys safely")
+    finally:
         try:
-            _write_full_fsync(tfd, new_bytes)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
         finally:
-            os.close(tfd)
-        try:
-            cur_st = os.stat("authorized_keys", dir_fd=dir_fd, follow_symlinks=False)
-            if not stat.S_ISREG(cur_st.st_mode):
-                raise ValueError("symlink forbidden on ~/.ssh/authorized_keys")
-        except FileNotFoundError:
-            pass
-        os.replace(tmp_name, "authorized_keys", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        os.fsync(dir_fd)
-    except Exception:
-        try:
-            os.unlink(tmp_name, dir_fd=dir_fd)
-        except FileNotFoundError:
-            pass
-        raise
+            os.close(lock_fd)
 finally:
     os.close(dir_fd)
 ' "$caller_ip" "$pubkey_file" "$self_ips" "$DEST_DIR"

@@ -8,12 +8,12 @@ Reference guide for deploying the Zero-PHI MedCare GPU Plugin Worker on an **NVI
   ```bash
   sudo bash plugins/gpu/scripts/dgx-spark-setup.sh <MEDCARE_VM_IP> /path/to/gpu_client_id.pub --prewarm-weights
   ```
-- **Non-root developer mode (`--user-mode`, zero `sudo` required)**: provisions `$HOME/medcare-gpu` (`0750`) and atomically appends a `restrict,from="<MEDCARE_VM_IP>,...",command="$HOME/medcare-gpu/run-worker"` entry to `~/.ssh/authorized_keys` (creating `0600` temp + `authorized_keys.bak` via `O_NOFOLLOW`, never clobbering or reusing existing interactive keys):
+- **Non-root developer mode (`--user-mode`, zero `sudo` required)**: provisions `$HOME/medcare-gpu` (`0750`) and atomically appends a `restrict,from="<MEDCARE_VM_IP>,...",command="..."` entry to `~/.ssh/authorized_keys` (serialized via persistent `.authorized_keys.medcare.lock` + `lstat` check, creating `0600` temp + `authorized_keys.bak` via `O_NOFOLLOW`, never clobbering or reusing existing interactive keys):
   ```bash
   bash plugins/gpu/scripts/dgx-spark-setup.sh --user-mode <MEDCARE_VM_IP> /path/to/gpu_client_id.pub --prewarm-weights
   ./bin/medcare plugin enable ~/medcare-cases/case-01 gpu --gpu-ssh <DEV_USER>@<DGX_SPARK_IP> --gpu-key ~/.ssh/gpu_client_id --gpu-known-hosts ~/.ssh/gpu_known_hosts
   ```
-- Generated `run-worker` rejects any `SSH_ORIGINAL_COMMAND` (`exit 126`), sets `umask 077`, and exports literal-quoted `PATH="$DEST_DIR/venv/bin:/usr/local/bin:/usr/bin:/bin"`, `TOTALSEG_HOME_DIR`, `MEDCARE_MODEL_ROOT`, `HF_HUB_OFFLINE=1`, and `TRANSFORMERS_OFFLINE=1`.
+- Generated `run-worker` rejects any `SSH_ORIGINAL_COMMAND` (`exit 126`), sets `umask 077`, and exports literal-quoted `PATH="$DEST_DIR/venv/bin:/usr/local/bin:/usr/bin:/bin"`, `TOTALSEG_HOME_DIR`, optional `MEDCARE_MODEL_ROOT` (only when configured at install time), `HF_HUB_OFFLINE=1`, and `TRANSFORMERS_OFFLINE=1`.
 
 ## 2. Verified `cu130` `aarch64` Triplet, Transitive Pins & Air-Gapped `BiomedCLIP`
 

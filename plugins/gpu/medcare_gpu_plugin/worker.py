@@ -1045,20 +1045,11 @@ def probe_gpu() -> dict:
         has_merlin = True
     except Exception:
         pass
-    raw_mroot = os.environ.get("MEDCARE_MODEL_ROOT", "").strip()
-    try:
-        w_root = _weights_root()
-        has_panorama = resolve_panorama_dir() is not None
-        has_panther_mr = resolve_panther_dir() is not None
-        has_qwen_vl = resolve_qwen25vl_dir() is not None
-        has_monai_bundle = resolve_monai_bundle_dir() is not None
-    except ValueError as exc:
-        if raw_mroot and f"missing verified {MODELS_MANIFEST_FILENAME}" in str(exc):
-            w_root = _assert_strict_dir_no_symlinks(raw_mroot)
-            _enforce_allowed_roots(w_root)
-            has_panorama = has_panther_mr = has_qwen_vl = has_monai_bundle = False
-        else:
-            raise
+    w_root = _weights_root()
+    has_panorama = resolve_panorama_dir() is not None
+    has_panther_mr = resolve_panther_dir() is not None
+    has_qwen_vl = resolve_qwen25vl_dir() is not None
+    has_monai_bundle = resolve_monai_bundle_dir() is not None
     return dict(
         ok=True,
         arch=platform.machine(),

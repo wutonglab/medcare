@@ -960,7 +960,10 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         # Default mode WITHOUT --user-mode MUST reject non-root even if env vars try to force user mode
         dev_key = self.base / "dev_id"
         wk_key = self.base / "wk_id"
-        for kp in (dev_key, wk_key):
+        wk_key2 = self.base / "wk_id2"
+        wk_key3 = self.base / "wk_id3"
+        ext_key = self.base / "ext_id"
+        for kp in (dev_key, wk_key, wk_key2, wk_key3, ext_key):
             subprocess.run(["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", str(kp)], check=True)
         if os.geteuid() != 0:
             no_flag = subprocess.run(
@@ -971,28 +974,30 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertEqual(no_flag.returncode, 2)
             self.assertIn("Usage:", no_flag.stdout + no_flag.stderr)
 
-        # Explicit --user-mode: deploys into $HOME/medcare-gpu with zero sudo/chown/chgrp, literal-quoted env, & O_NOFOLLOW authorized_keys
-        user_home = self.base / "spark dev } home"
+        # (1a & 2) Default --user-mode (NO MEDCARE_MODEL_ROOT) on $HOME containing spaces + shell metacharacters:
+        #   - run-worker omits MEDCARE_MODEL_ROOT so legacy local .totalsegmentator/medcare_models_manifest.json resolves!
+        #   - authorized_keys command="..." unescapes cleanly and launches via `/bin/sh -c` with exit 0 (not 127)!
+        import fcntl, re
+        user_home = self.base / "spark's dev } home"
         (user_home / ".ssh").mkdir(parents=True, mode=0o755)
         orig_ak = "# existing fleet key\n" + Path(f"{dev_key}.pub").read_text(encoding="utf-8")
         ak_path = user_home / ".ssh/authorized_keys"
         ak_path.write_text(orig_ak, encoding="utf-8")
-        custom_mroot = self.base / "shared } models"
-        custom_mroot.mkdir()
         env_json_out = self.base / "user_worker_env.json"
         u_wrap = self.base / "u_wrap_py.sh"
         u_wrap.write_text(
             f"#!/usr/bin/env bash\n"
             f"if [[ -n \"${{MEDCARE_TEST_WORKER_ENV_JSON:-}}\" ]]; then\n"
             f"  {shlex.quote(sys.executable)} -c 'import json, os, sys; f=open(sys.argv[1],\"w\",encoding=\"utf-8\"); "
-            f"json.dump({{k: os.environ.get(k, \"\") for k in (\"PATH\",\"HOME\",\"TOTALSEG_HOME_DIR\",\"MEDCARE_MODEL_ROOT\",\"HF_HUB_OFFLINE\",\"TRANSFORMERS_OFFLINE\")}}, f); f.close()' \"$MEDCARE_TEST_WORKER_ENV_JSON\"\n"
+            f"json.dump({{k: os.environ.get(k) for k in (\"PATH\",\"HOME\",\"TOTALSEG_HOME_DIR\",\"MEDCARE_MODEL_ROOT\",\"HF_HUB_OFFLINE\",\"TRANSFORMERS_OFFLINE\")}}, f); f.close()' \"$MEDCARE_TEST_WORKER_ENV_JSON\"\n"
             f"fi\n"
             f"exec {shlex.quote(sys.executable)} \"$@\"\n",
             encoding="utf-8",
         )
         u_wrap.chmod(0o755)
-        u_env = dict(os.environ, HOME=str(user_home), MEDCARE_MODEL_ROOT=str(custom_mroot))
+        u_env = dict(os.environ, HOME=str(user_home))
         u_env.pop("MEDCARE_GPU_DEST", None)
+        u_env.pop("MEDCARE_MODEL_ROOT", None)
         no_priv_trap = 'sudo() { exit 99; }; chown() { exit 99; }; chgrp() { exit 99; }; '
         subprocess.run(
             [
@@ -1006,58 +1011,128 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             env=u_env, capture_output=True, text=True, check=True,
         )
         exp_dest = (user_home / "medcare-gpu").resolve()
+        self.assertNotIn("MEDCARE_MODEL_ROOT", (exp_dest / "run-worker").read_text(encoding="utf-8"))
         self.assertEqual(
             (exp_dest / "pip-constraints.txt").read_text(encoding="utf-8").splitlines(),
             ["torch==2.11.0+cu130", "torchvision==0.26.0+cu130", "torchaudio==2.11.0+cu130"],
         )
-        pkt = io.BytesIO()
-        gpu_worker.write_packet(pkt, {"action": "ping"}, b"")
-        rw = subprocess.run(
-            [str(exp_dest / "run-worker")],
-            input=pkt.getvalue(),
-            env=dict(os.environ, PATH="/usr/bin:/bin", HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0",
-                     MEDCARE_MODEL_ROOT="/stale", TOTALSEG_HOME_DIR="/stale", MEDCARE_TEST_WORKER_ENV_JSON=str(env_json_out)),
-            capture_output=True, check=True,
-        )
-        ping_meta, _ = gpu_worker.read_packet(io.BytesIO(rw.stdout))
-        self.assertTrue(ping_meta["ok"])
-        self.assertEqual(ping_meta["model_root"], str(custom_mroot.resolve()))
+        # Populate legacy nested .totalsegmentator/medcare_models_manifest.json (NO top-level weights/medcare_models_manifest.json!)
+        leg_ts_dir = exp_dest / "weights/.totalsegmentator"
+        _populate_totalseg_spec(leg_ts_dir / "nnunet/results", 299, "body", "nnUNetTrainer", "nnUNetPlans", "3d_fullres")
+        gpu_worker.build_worker_models_manifest(leg_ts_dir)
+        self.assertFalse((exp_dest / "weights/medcare_models_manifest.json").exists())
+        (exp_dest / "venv/bin").mkdir(parents=True, exist_ok=True)
+        (exp_dest / "venv/bin/TotalSegmentator").write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+        (exp_dest / "venv/bin/TotalSegmentator").chmod(0o755)
+
+        ak_after_first = ak_path.read_text(encoding="utf-8")
+        wk_line = next(ln for ln in ak_after_first.splitlines() if "medcare-stateless-worker" in ln)
+        m_cmd = re.search(r'command="((?:\\.|[^"\\])*)"', wk_line)
+        self.assertIsNotNone(m_cmd)
+        forced_shell_cmd = re.sub(r"\\(.)", r"\1", m_cmd.group(1))
+        pkt_body = io.BytesIO()
+        gpu_worker.write_packet(pkt_body, {"action": "totalseg", "task": "body", "fast": False, "device": "cpu"}, b"NII")
+        sh_env = dict(os.environ, PATH="/usr/bin:/bin", HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0",
+                      TOTALSEG_HOME_DIR="/stale", MEDCARE_TEST_WORKER_ENV_JSON=str(env_json_out))
+        sh_env.pop("MEDCARE_MODEL_ROOT", None)
+        sh_env.pop("SSH_ORIGINAL_COMMAND", None)
+        rw = subprocess.run(["/bin/sh", "-c", forced_shell_cmd], input=pkt_body.getvalue(), env=sh_env, capture_output=True, check=True)
+        ts_meta, _ = gpu_worker.read_packet(io.BytesIO(rw.stdout))
+        self.assertTrue(ts_meta["ok"])
         exported = json.loads(env_json_out.read_text(encoding="utf-8"))
         self.assertTrue(exported["PATH"].startswith(f"{exp_dest / 'venv/bin'}:"))
         self.assertEqual(exported["HF_HUB_OFFLINE"], "1")
         self.assertEqual(exported["TRANSFORMERS_OFFLINE"], "1")
-        self.assertEqual(exported["MEDCARE_MODEL_ROOT"], str(custom_mroot.resolve()))
+        self.assertIsNone(exported["MEDCARE_MODEL_ROOT"])
         self.assertEqual(exported["TOTALSEG_HOME_DIR"], str((exp_dest / "totalseg-home").resolve()))
 
+        # (1b) Explicit MEDCARE_MODEL_ROOT at install time IS emitted and strictly rejects unverified roots!
+        custom_mroot = self.base / "shared } models"
+        custom_mroot.mkdir()
+        exp_home = self.base / "explicit_mroot_home"
+        exp_home.mkdir()
+        exp_env = dict(u_env, HOME=str(exp_home), MEDCARE_MODEL_ROOT=str(custom_mroot))
+        subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; source "$1"; ' + no_priv_trap +
+             'resolve_gpu_setup_paths --user-mode; create_gpu_runtime_dirs --user-mode; install_worker_and_entrypoint "$2" "$3" --user-mode',
+             "--", str(setup_path), str(ENGINE_ROOT / "plugins/gpu"), str(u_wrap)],
+            env=exp_env, capture_output=True, text=True, check=True,
+        )
+        exp_rw = exp_home / "medcare-gpu/run-worker"
+        self.assertIn("MEDCARE_MODEL_ROOT=", exp_rw.read_text(encoding="utf-8"))
+        pkt_ping = io.BytesIO()
+        gpu_worker.write_packet(pkt_ping, {"action": "ping"}, b"")
+        unver_proc = subprocess.run([str(exp_rw)], input=pkt_ping.getvalue(), env=dict(sh_env, MEDCARE_MODEL_ROOT="/stale"), capture_output=True, check=False)
+        self.assertNotEqual(unver_proc.returncode, 0)
+        unver_meta, _ = gpu_worker.read_packet(io.BytesIO(unver_proc.stdout))
+        self.assertFalse(unver_meta["ok"])
+        self.assertIn("missing verified medcare_models_manifest.json", unver_meta["error"])
+        _populate_totalseg_spec(custom_mroot / "totalsegmentator/nnunet/results", 299, "body", "nnUNetTrainer", "nnUNetPlans", "3d_fullres")
+        packs.write_models_manifest(custom_mroot)
+        ver_proc = subprocess.run([str(exp_rw)], input=pkt_ping.getvalue(), env=dict(sh_env, MEDCARE_MODEL_ROOT="/stale"), capture_output=True, check=True)
+        ver_meta, _ = gpu_worker.read_packet(io.BytesIO(ver_proc.stdout))
+        self.assertTrue(ver_meta["ok"])
+        self.assertEqual(ver_meta["model_root"], str(custom_mroot.resolve()))
+
+        # (3) Backup/mode + idempotent rerun + flock serialization + pre-replace lstat CAS retry against external writer
         bak_path = user_home / ".ssh/authorized_keys.bak"
+        lock_path = user_home / ".ssh/.authorized_keys.medcare.lock"
         self.assertEqual(ak_path.lstat().st_mode & 0o777, 0o600)
         self.assertEqual(bak_path.lstat().st_mode & 0o777, 0o600)
+        self.assertEqual(lock_path.lstat().st_mode & 0o777, 0o600)
         self.assertEqual(bak_path.read_text(encoding="utf-8"), orig_ak)
-        ak_after_first = ak_path.read_text(encoding="utf-8")
         self.assertIn(orig_ak.strip(), ak_after_first)
         self.assertEqual(ak_after_first.count("medcare-stateless-worker"), 1)
 
-        # Idempotent rerun keeps exact single worker entry; reusing existing interactive key or symlinked authorized_keys fails closed
-        subprocess.run(
-            ["bash", "-c", 'set -euo pipefail; source "$1"; resolve_gpu_setup_paths --user-mode; install_authorized_key 198.51.100.10 "$2" --user-mode',
-             "--", str(setup_path), f"{wk_key}.pub"],
-            env=u_env, capture_output=True, text=True, check=True,
-        )
+        ak_cmd = 'set -euo pipefail; source "$1"; resolve_gpu_setup_paths --user-mode; install_authorized_key 198.51.100.10 "$2" --user-mode'
+        subprocess.run(["bash", "-c", ak_cmd, "--", str(setup_path), f"{wk_key}.pub"], env=u_env, capture_output=True, text=True, check=True)
         self.assertEqual(ak_path.read_text(encoding="utf-8").count("medcare-stateless-worker"), 1)
-        reuse_err = subprocess.run(
-            ["bash", "-c", 'set -euo pipefail; source "$1"; resolve_gpu_setup_paths --user-mode; install_authorized_key 198.51.100.10 "$2" --user-mode',
-             "--", str(setup_path), f"{dev_key}.pub"],
-            env=u_env, capture_output=True, text=True, check=False,
+
+        # Hold .authorized_keys.medcare.lock while spawning two concurrent updaters so both contend & serialize without lost keys
+        with open(lock_path, "r+b") as lkf:
+            fcntl.flock(lkf.fileno(), fcntl.LOCK_EX)
+            p1 = subprocess.Popen(["bash", "-c", ak_cmd, "--", str(setup_path), f"{wk_key2}.pub"], env=u_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            p2 = subprocess.Popen(["bash", "-c", ak_cmd, "--", str(setup_path), f"{wk_key3}.pub"], env=u_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            fcntl.flock(lkf.fileno(), fcntl.LOCK_UN)
+        p1.communicate(timeout=15)
+        p2.communicate(timeout=15)
+        self.assertEqual(p1.returncode, 0)
+        self.assertEqual(p2.returncode, 0)
+
+        # Simulate external non-locking writer mutating authorized_keys between initial read and os.replace via sitecustomize shim
+        race_site = self.base / "race_site"
+        race_site.mkdir()
+        marker_f = self.base / "race_once.flag"
+        marker_f.write_text("1", encoding="utf-8")
+        ext_pub_txt = Path(f"{ext_key}.pub").read_text(encoding="utf-8").strip() + "\n"
+        (race_site / "sitecustomize.py").write_text(
+            f"import os\n_orig_open = os.open\n"
+            f"def _hook_open(path, flags, *a, **kw):\n"
+            f"    if isinstance(path, str) and path.startswith('.authorized_keys.tmp.') and os.path.exists({str(marker_f)!r}):\n"
+            f"        os.unlink({str(marker_f)!r})\n"
+            f"        with open({str(ak_path)!r}, 'ab') as ef:\n"
+            f"            ef.write({ext_pub_txt.encode('utf-8')!r}); ef.flush(); os.fsync(ef.fileno())\n"
+            f"    return _orig_open(path, flags, *a, **kw)\n"
+            f"os.open = _hook_open\n",
+            encoding="utf-8",
         )
+        wk_key4 = self.base / "wk_id4"
+        subprocess.run(["ssh-keygen", "-q", "-N", "", "-t", "ed25519", "-f", str(wk_key4)], check=True)
+        subprocess.run(
+            ["bash", "-c", ak_cmd, "--", str(setup_path), f"{wk_key4}.pub"],
+            env=dict(u_env, PYTHONPATH=str(race_site)), capture_output=True, text=True, check=True,
+        )
+        merged_ak = ak_path.read_text(encoding="utf-8")
+        for req_pub in (dev_key, wk_key, wk_key2, wk_key3, wk_key4, ext_key):
+            self.assertIn(Path(f"{req_pub}.pub").read_text(encoding="utf-8").split()[1], merged_ak)
+        self.assertEqual(list((user_home / ".ssh").glob(".authorized_keys*tmp*")), [])
+
+        reuse_err = subprocess.run(["bash", "-c", ak_cmd, "--", str(setup_path), f"{dev_key}.pub"], env=u_env, capture_output=True, text=True, check=False)
         self.assertNotEqual(reuse_err.returncode, 0)
         ak_saved = ak_path.read_text(encoding="utf-8")
         ak_path.unlink()
         ak_path.symlink_to(bak_path)
-        sym_err = subprocess.run(
-            ["bash", "-c", 'set -euo pipefail; source "$1"; resolve_gpu_setup_paths --user-mode; install_authorized_key 198.51.100.10 "$2" --user-mode',
-             "--", str(setup_path), f"{wk_key}.pub"],
-            env=u_env, capture_output=True, text=True, check=False,
-        )
+        sym_err = subprocess.run(["bash", "-c", ak_cmd, "--", str(setup_path), f"{wk_key}.pub"], env=u_env, capture_output=True, text=True, check=False)
         self.assertNotEqual(sym_err.returncode, 0)
         ak_path.unlink()
         ak_path.write_text(ak_saved, encoding="utf-8")
