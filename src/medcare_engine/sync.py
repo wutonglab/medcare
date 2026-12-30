@@ -41,7 +41,10 @@ def patient_root(path=None):
     target = path or os.environ.get("MEDCARE_PATIENT_DIR")
     if not target:
         raise ValueError("patient directory required (pass path or set MEDCARE_PATIENT_DIR)")
-    return Path(target).resolve(strict=True)
+    p = Path(target)
+    if p.is_symlink():
+        raise ValueError(f"symlink forbidden in patient records: {p}")
+    return p.resolve(strict=True)
 
 
 def allowed(path):
@@ -77,16 +80,23 @@ def docs_in_git(root, commit, prefix=""):
 
 
 def docs_on_disk(root):
-    root = Path(root).resolve(strict=True)
+    p_root = Path(root)
+    if p_root.is_symlink():
+        raise ValueError(f"symlink forbidden in patient records: {p_root}")
+    root = p_root.resolve(strict=True)
     found = []
     for base in ("records", "imaging"):
         sub = root / base
+        if sub.is_symlink():
+            raise ValueError(f"symlink forbidden in patient records: {sub}")
         if not sub.is_dir():
             continue
         for p in sorted(sub.rglob("*")):
             if p.is_symlink():
                 raise ValueError(f"symlink forbidden in patient records: {p}")
             if p.is_file():
+                if not p.resolve(strict=True).is_relative_to(root):
+                    raise ValueError(f"record path escapes root: {p}")
                 rel = p.relative_to(root).as_posix()
                 if snapshot_eligible(rel):
                     found.append(rel)
@@ -212,60 +222,63 @@ def pull(root, expected_repo=None):
     return head(root)
 
 
-def _allowed_repo_path(path):
-    if allowed(path) or path == "profiles.json":
-        return True
-    m = re.fullmatch(r"profiles/([a-z0-9][a-z0-9_-]{0,47})/(.+)", path)
-    return bool(m and (allowed(m.group(2)) or m.group(2) == "records/updates/.gitkeep"))
-
-
-def _validate_repo_blob(path, data):
-    if allowed(path):
-        validate(path, data)
-        return
+def _canonical_repo_subpath(path: str, registered_roots: set[str]) -> tuple[str | None, str | None]:
     if path == "profiles.json":
-        if not data or len(data) > 512_000 or b"\0" in data:
-            raise ValueError("invalid profiles.json")
-        s = data.decode("utf-8")
-        if SECRET_RE.search(s):
-            raise ValueError("possible credential, phone or identity number in profiles.json")
-        from . import profiles as prof_mod
-        prof_mod.validate_manifest_data(json.loads(s))
-        return
-    m = re.fullmatch(r"profiles/([a-z0-9][a-z0-9_-]{0,47})/(.+)", path)
-    if m:
-        if m.group(2) == "records/updates/.gitkeep":
-            if data:
-                raise ValueError("non-empty .gitkeep forbidden")
-            return
-        validate(m.group(2), data)
-        return
-    raise ValueError(f"only approved text paths allowed: {path}")
+        return "manifest", "profiles.json"
+    if allowed(path) or (path == "records/updates/.gitkeep" and "." in registered_roots):
+        return "record", path
+    for r in sorted(x for x in registered_roots if x != "."):
+        if path.startswith(r + "/"):
+            sub = path[len(r) + 1:]
+            if allowed(sub) or sub == "records/updates/.gitkeep":
+                return "record", sub
+    return None, None
 
 
 def inspect(root, base, tree, show=False):
+    from . import profiles as prof_mod
     changes = git(root, "diff", "--no-renames", "--name-status", "-z", base, tree).decode().split("\0")[:-1]
     if not changes:
         raise ValueError("no changes")
+    manifest = prof_mod.load_manifest_from_git_tree(root, tree, reject_untracked_disk_manifest=False)
+    registered_roots = {e["root"] for e in manifest["profiles"].values()}
     for status, path in zip(changes[::2], changes[1::2], strict=True):
-        if status not in ("A", "M") or not _allowed_repo_path(path):
+        kind, sub = _canonical_repo_subpath(path, registered_roots)
+        if status not in ("A", "M") or kind is None:
             raise ValueError(f"unexpected path, deletion or rename: {path}")
         if not git(root, "ls-tree", tree, "--", path).startswith(b"100644 blob "):
             raise ValueError("regular non-executable text only")
-        _validate_repo_blob(path, git(root, "show", tree + ":" + path))
+        blob = git(root, "show", tree + ":" + path)
+        if kind == "manifest":
+            continue
+        if sub == "records/updates/.gitkeep":
+            if blob:
+                raise ValueError("non-empty .gitkeep forbidden")
+        else:
+            validate(sub, blob)
     if show:
         print(git(root, "diff", "--no-ext-diff", "--no-textconv", base, tree).decode())
     return hashlib.sha256((base + ":" + tree).encode()).hexdigest()
 
 
 def review(root, paths, expected_repo=None):
+    from . import profiles as prof_mod
     root = patient_root(root)
     remote = fetch(root, expected_repo)
     if remote != head(root):
         if git(root, "status", "--porcelain") or git(root, "rev-list", "--parents", "-1", "HEAD").decode().split()[1:] != [remote]:
             raise ValueError("diverged or edited: preserve and reconcile locally, never force")
         return inspect(root, remote, git(root, "rev-parse", "HEAD^{tree}").decode().strip(), True)
-    if not paths or not all(_allowed_repo_path(p) for p in paths):
+    if not paths:
+        raise ValueError("explicit approved record paths required")
+    for p in paths:
+        prof_mod.assert_no_symlinks_in_relpath(root, p)
+    if "profiles.json" in paths or (root / "profiles.json").exists() or (root / "profiles.json").is_symlink():
+        manifest = prof_mod.load_manifest(root)
+    else:
+        manifest = prof_mod.load_manifest_from_git_tree(root, head(root))
+    registered_roots = {e["root"] for e in manifest["profiles"].values()}
+    if not all(_canonical_repo_subpath(p, registered_roots)[0] is not None for p in paths):
         raise ValueError("explicit approved record paths required")
     git(root, "add", "--", *paths)
     return inspect(root, remote, git(root, "write-tree").decode().strip(), True)
@@ -294,14 +307,19 @@ def push(root, approval, expected_repo=None, message="Update reviewed patient re
 def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: str | None = None):
     from . import profiles as prof_mod
     repo_root = patient_root(root)
-    eff_profile, pdir = prof_mod.resolve_profile(repo_root, profile)
-    rel_prefix = "" if pdir == repo_root else (pdir.relative_to(repo_root).as_posix() + "/")
-    dest = Path(dest).resolve()
+    raw_dest = Path(dest)
+    if raw_dest.is_symlink() or raw_dest.parent.is_symlink():
+        raise ValueError(f"symlink forbidden for snapshot destination: {dest}")
+    dest = raw_dest.resolve()
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if strict_git:
         commit = head(repo_root)
         if fetch(repo_root, expected_repo) != commit or git(repo_root, "status", "--porcelain"):
             raise ValueError("require clean main equal to private origin")
+        eff_profile, rel_root = prof_mod.resolve_profile_in_git(
+            repo_root, commit, profile, reject_untracked_disk_manifest=True
+        )
+        rel_prefix = "" if rel_root == "." else (rel_root + "/")
         paths = docs_in_git(repo_root, commit, prefix=rel_prefix)
         if not TRACKED.issubset(paths):
             raise ValueError("incomplete core record set")
@@ -319,6 +337,7 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
                     raise ValueError(f"unsafe snapshot file: {p}")
             records[p] = blob.decode("utf-8")
     else:
+        eff_profile, pdir = prof_mod.resolve_profile(repo_root, profile)
         paths = docs_on_disk(pdir)
         if not TRACKED.issubset(paths):
             missing = sorted(TRACKED - set(paths))
@@ -326,7 +345,8 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
         records = {}
         h = hashlib.sha256()
         for p in paths:
-            blob = (pdir / p).read_bytes()
+            fp = prof_mod.assert_no_symlinks_in_relpath(pdir, p)
+            blob = fp.read_bytes()
             if allowed(p):
                 validate(p, blob)
             else:
@@ -339,11 +359,29 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
         if (repo_root / ".git").exists():
             try:
                 if not git(repo_root, "status", "--porcelain"):
-                    commit = head(repo_root)
+                    git_commit = head(repo_root)
+                    g_prof, g_rel_root = prof_mod.resolve_profile_in_git(
+                        repo_root, git_commit, profile, reject_untracked_disk_manifest=True
+                    )
+                    g_prefix = "" if g_rel_root == "." else (g_rel_root + "/")
+                    g_paths = docs_in_git(repo_root, git_commit, prefix=g_prefix)
+                    if g_prof == eff_profile and g_paths == paths:
+                        g_recs = {
+                            p: git(repo_root, "show", git_commit + ":" + g_prefix + p).decode("utf-8")
+                            for p in g_paths
+                        }
+                        if g_recs == records:
+                            commit = git_commit
             except Exception:
                 pass
+    payload = {"commit": commit, "files": records}
+    if eff_profile is not None:
+        payload["profile"] = eff_profile
     with tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", encoding="utf-8", delete=False) as f:
-        json.dump({"commit": commit, "profile": eff_profile, "files": records}, f, ensure_ascii=False)
+        json.dump(payload, f, ensure_ascii=False)
     os.chmod(f.name, 0o600)
     os.replace(f.name, dest)
-    return dict(commit=commit, profile=eff_profile, files=len(paths), snapshot=str(dest))
+    out = dict(commit=commit, files=len(paths), snapshot=str(dest))
+    if eff_profile is not None:
+        out["profile"] = eff_profile
+    return out

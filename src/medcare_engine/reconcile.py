@@ -512,18 +512,33 @@ def check4_deployment_parity(
         if mismatched:
             violations.append(f"installed runtime SHA-256 drift at {dest}: {mismatched}")
 
-        # Verify published records.json commit == patient_dir Git HEAD
+        # Verify published records.json commit & profile identity == patient_dir Git HEAD
         if patient_dir and (Path(patient_dir) / ".git").exists():
-            rec_path = (dest / "profiles" / profile / "records.json") if profile else (dest / "records.json")
+            from . import profiles as prof_mod
             try:
-                rec_raw = _read_bytes_cli(rec_path)
-                pub_commit = json.loads(rec_raw.decode("utf-8")).get("commit")
-                git_head = sync.head(Path(patient_dir))
-                checks_done["published_records_commit"] = pub_commit
-                if pub_commit != git_head:
-                    violations.append(f"published {rec_path} commit ({pub_commit}) != patient Git HEAD ({git_head})")
+                repo_root = sync.patient_root(patient_dir)
+                git_head = sync.head(repo_root)
+                eff_prof, _ = prof_mod.resolve_profile_in_git(
+                    repo_root, git_head, profile, reject_untracked_disk_manifest=True
+                )
             except Exception as exc:
-                violations.append(f"unable to verify {rec_path} against patient Git HEAD: {exc}")
+                violations.append(f"unable to resolve profile against patient Git HEAD: {exc}")
+                eff_prof = profile
+                git_head = None
+            if git_head is not None:
+                rec_path = (dest / "profiles" / eff_prof / "records.json") if eff_prof else (dest / "records.json")
+                try:
+                    rec_raw = _read_bytes_cli(rec_path)
+                    rec_obj = json.loads(rec_raw.decode("utf-8"))
+                    prof_mod.verify_snapshot_profile(rec_obj, eff_prof, str(rec_path))
+                    pub_commit = rec_obj.get("commit")
+                    checks_done["published_records_commit"] = pub_commit
+                    if eff_prof is not None:
+                        checks_done["published_records_profile"] = eff_prof
+                    if pub_commit != git_head:
+                        violations.append(f"published {rec_path} commit ({pub_commit}) != patient Git HEAD ({git_head})")
+                except Exception as exc:
+                    violations.append(f"unable to verify {rec_path} against patient Git HEAD: {exc}")
 
     # 3. Remote GPU Worker SHA-256 parity (when vm_config has gpu ssh enabled)
     if vm_config:

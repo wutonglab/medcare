@@ -108,34 +108,53 @@ def verify_ward_isolation(ward_dir: str | Path) -> dict:
 
 
 def _load_case_files(cdir: Path, records_json: str = "", profile: str | None = None) -> tuple[str, dict]:
+    from . import profiles as prof_mod
+    if Path(cdir).is_symlink():
+        raise ValueError(f"symlink forbidden: {cdir}")
+    repo_root = Path(cdir).resolve(strict=True)
+    git_clean = False
+    git_commit = ""
+    if (repo_root / ".git").exists():
+        try:
+            if not sync.git(repo_root, "status", "--porcelain"):
+                git_clean = True
+                git_commit = sync.head(repo_root)
+        except Exception:
+            git_clean = False
+    if git_clean:
+        eff_profile, rel_root = prof_mod.resolve_profile_in_git(
+            repo_root, git_commit, profile, reject_untracked_disk_manifest=True
+        )
+        pdir = prof_mod.resolve_rel_root(repo_root, rel_root)
+    else:
+        eff_profile, pdir = prof_mod.resolve_profile(repo_root, profile)
+
     if records_json:
         from . import reconcile
-        d = json.loads(reconcile._read_bytes_cli(Path(records_json)).decode("utf-8"))
+        rj = Path(records_json)
+        if rj.is_symlink():
+            raise ValueError(f"symlink forbidden: {rj}")
+        d = json.loads(reconcile._read_bytes_cli(rj).decode("utf-8"))
+        prof_mod.verify_snapshot_profile(d, eff_profile, str(rj))
         return d["commit"], d["files"]
-    from . import profiles as prof_mod
-    eff_profile, pdir = prof_mod.resolve_profile(cdir, profile)
-    if profile:
-        snap = cdir / "state/profiles" / profile / "records.json"
-        if not snap.is_file() and pdir != cdir:
-            snap = pdir / "state/records.json"
-    else:
-        snap = cdir / "state/records.json"
+
+    snap = prof_mod.assert_no_symlinks_in_relpath(pdir, "state/records.json")
     if snap.is_file():
         d = json.loads(snap.read_text(encoding="utf-8"))
+        prof_mod.verify_snapshot_profile(d, eff_profile, str(snap))
         return d["commit"], d["files"]
-    if (cdir / ".git").exists():
-        try:
-            if not sync.git(cdir, "status", "--porcelain"):
-                commit = sync.head(cdir)
-                rel_prefix = "" if pdir == cdir else (pdir.relative_to(cdir).as_posix() + "/")
-                return commit, {
-                    p: sync.git(cdir, "show", commit + ":" + rel_prefix + p).decode("utf-8")
-                    for p in sync.docs_in_git(cdir, commit, prefix=rel_prefix)
-                }
-        except Exception:
-            pass
+
+    if git_clean:
+        rel_prefix = "" if pdir == repo_root else (pdir.relative_to(repo_root).as_posix() + "/")
+        git_files = {
+            p: sync.git(repo_root, "show", git_commit + ":" + rel_prefix + p).decode("utf-8")
+            for p in sync.docs_in_git(repo_root, git_commit, prefix=rel_prefix)
+        }
+        if sync.TRACKED.issubset(git_files):
+            return git_commit, git_files
+
     paths = sync.docs_on_disk(pdir)
-    return "working-tree", {p: (pdir / p).read_text(encoding="utf-8") for p in paths}
+    return "working-tree", {p: prof_mod.assert_no_symlinks_in_relpath(pdir, p).read_text(encoding="utf-8") for p in paths}
 
 
 def build_ward_round_board_html(ward_dir: str | Path, out_html: str | Path) -> dict:

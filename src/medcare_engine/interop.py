@@ -9,6 +9,8 @@ from . import clinical, sync
 
 
 def _read_or_init_csv(path: Path, header: list[str]) -> list[list[str]]:
+    if path.is_symlink():
+        raise ValueError(f"symlink forbidden in patient records: {path}")
     if not path.exists():
         return []
     with path.open(encoding="utf-8") as fh:
@@ -17,13 +19,14 @@ def _read_or_init_csv(path: Path, header: list[str]) -> list[list[str]]:
 
 
 def _write_validated_csv(pdir: Path, rel: str, header: list[str], rows: list[list[str]]) -> None:
+    from . import profiles as prof_mod
     buf = io.StringIO()
     w = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
     w.writerow(header)
     w.writerows(rows)
     raw = buf.getvalue().encode("utf-8")
     sync.validate(rel, raw)
-    dest = pdir / rel
+    dest = prof_mod.assert_no_symlinks_in_relpath(pdir, rel)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(raw)
 

@@ -16,15 +16,21 @@ PY="${MEDCARE_PYTHON:-$ROOT/.venv/bin/python}"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.cli sync "$PATIENT_DIR" pull --repo "$EXPECTED_REPO" >/dev/null
+PUB_ARGS=("$tmp/records.json" --patient-dir "$PATIENT_DIR" --repo "$EXPECTED_REPO")
 if [[ -n "${MEDCARE_PROFILE:-}" ]]; then
-  PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.gateway publish "$tmp/records.json" --patient-dir "$PATIENT_DIR" --repo "$EXPECTED_REPO" --profile "$MEDCARE_PROFILE"
-  TARGET_DIR="$DEST_DIR/profiles/$MEDCARE_PROFILE"
+  PUB_ARGS+=(--profile "$MEDCARE_PROFILE")
+fi
+PUB_JSON="$(PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.gateway publish "${PUB_ARGS[@]}")"
+echo "$PUB_JSON"
+EFF_PROFILE="$(PYTHONPATH="$ROOT/src" "$PY" -B -c 'import json, sys; d = json.loads(sys.argv[1]); print(d.get("profile") or "")' "$PUB_JSON")"
+if [[ -n "$EFF_PROFILE" ]]; then
+  [[ "$EFF_PROFILE" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || { echo "invalid effective profile slug: $EFF_PROFILE" >&2; exit 2; }
+  TARGET_DIR="$DEST_DIR/profiles/$EFF_PROFILE"
   sudo install -d -o root -g mcview -m 0750 "$DEST_DIR/profiles" "$TARGET_DIR"
   sudo install -o root -g mcview -m 0640 "$tmp/records.json" "$TARGET_DIR/records.next"
   sudo mv -fT "$TARGET_DIR/records.next" "$TARGET_DIR/records.json"
-  echo "Published to $TARGET_DIR/records.json (profile=$MEDCARE_PROFILE). Verify patient_files.commit on the client."
+  echo "Published to $TARGET_DIR/records.json (profile=$EFF_PROFILE). Verify patient_files.commit on the client."
 else
-  PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.gateway publish "$tmp/records.json" --patient-dir "$PATIENT_DIR" --repo "$EXPECTED_REPO"
   sudo install -o root -g mcview -m 0640 "$tmp/records.json" "$DEST_DIR/records.next"
   sudo mv -fT "$DEST_DIR/records.next" "$DEST_DIR/records.json"
   echo "Published to $DEST_DIR/records.json. Verify patient_files.commit on the client."

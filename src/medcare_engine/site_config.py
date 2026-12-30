@@ -18,7 +18,7 @@ def source(value):
     return value
 
 
-def server_vm_files(export, bot_ip, pub, mount_where="/mnt/medcare", serve_cmd="/opt/medcare/serve"):
+def server_vm_files(export, bot_ip, pub, mount_where="/mnt/medcare", serve_cmd="/opt/medcare/serve", profile=None):
     source(export)
     ip = ipaddress.IPv4Address(bot_ip)
     if ip.is_unspecified or ip.is_multicast:
@@ -45,10 +45,14 @@ TimeoutSec=45
 WantedBy=multi-user.target
 """
     auth = f'restrict,from="{ip}",command="{serve_cmd}" {key}\n'
+    vm_cfg = {"source": export, "mount": mount_where}
+    if profile:
+        from . import profiles as prof_mod
+        vm_cfg["profile"] = prof_mod.validate_slug(profile)
     return {
         unit_name: mount,
         "authorized_keys": auth,
-        "medcare.json": json.dumps({"source": export, "mount": mount_where}),
+        "medcare.json": json.dumps(vm_cfg),
     }
 
 
@@ -68,24 +72,32 @@ def ssh_client(host, key, known, user="mcview", port=22, server_name="medcare"):
     return {"mcpServers": {server_name: {"command": "/usr/bin/ssh", "args": args + [user + "@" + host]}}}
 
 
-def local_client(patient_dir, python_executable=None, server_name="medcare"):
-    pdir = Path(patient_dir).resolve(strict=True)
+def local_client(patient_dir, python_executable=None, server_name="medcare", profile=None):
+    raw_p = Path(patient_dir)
+    if raw_p.is_symlink():
+        raise ValueError(f"symlink forbidden: {patient_dir}")
+    repo_root = raw_p.resolve(strict=True)
+    from . import profiles as prof_mod
+    eff_prof, pdir = prof_mod.resolve_profile(repo_root, profile)
     state_dir = pdir / "state"
     records_file = state_dir / "records.json"
     py = os.path.abspath(python_executable or sys.executable)
     src_dir = str((ENGINE_ROOT / "src").resolve())
+    env = {
+        "PYTHONPATH": src_dir,
+        "MEDCARE_PATIENT_DIR": str(repo_root),
+        "MEDCARE_HOME": str(state_dir),
+        "MEDCARE_RECORDS": str(records_file),
+        "MEDCARE_SERVER_NAME": server_name,
+    }
+    if eff_prof is not None:
+        env["MEDCARE_PROFILE"] = eff_prof
     return {
         "mcpServers": {
             server_name: {
                 "command": py,
                 "args": ["-B", "-s", "-m", "medcare_engine.server"],
-                "env": {
-                    "PYTHONPATH": src_dir,
-                    "MEDCARE_PATIENT_DIR": str(pdir),
-                    "MEDCARE_HOME": str(state_dir),
-                    "MEDCARE_RECORDS": str(records_file),
-                    "MEDCARE_SERVER_NAME": server_name,
-                },
+                "env": env,
             }
         }
     }

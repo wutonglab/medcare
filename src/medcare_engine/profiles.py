@@ -1,5 +1,5 @@
 """Backward-compatible multi-profile manifest (`medcare-profiles.v1`) and deterministic identity triage router."""
-import datetime, json, os, re, tempfile
+import datetime, json, math, os, re, tempfile
 from pathlib import Path
 from . import sync
 from .viewer import ENGINE_ROOT
@@ -8,6 +8,7 @@ SCHEMA = "medcare-profiles.v1"
 MANIFEST_FILENAME = "profiles.json"
 SLUG_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
 _NAME_SEP_RE = re.compile(r"[\s^·•]+")
+_RESERVED_TOP_DIRS = {"records", "imaging", "raw", "state", "inbox", ".git"}
 
 _SCAFFOLD_FILES = (
     ("records/timeline.md", "# 病程与临床事件时间线\n"),
@@ -51,27 +52,68 @@ def _canon_name(name: str | None) -> str:
 def _check_year(val, label: str) -> int:
     if isinstance(val, bool) or val is None:
         raise ValueError(f"invalid {label}: {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"non-finite {label}: {val!r}")
     yr = int(val)
-    if yr < 1900 or yr > 2100 or float(val) != yr:
+    if yr < 1900 or yr > 2100 or fv != yr:
         raise ValueError(f"{label} out of range [1900..2100]: {val!r}")
     return yr
 
 
-def _resolve_inside_repo(repo_root: Path, rel_root: str) -> Path:
-    if not isinstance(rel_root, str) or not rel_root or "\0" in rel_root or "\\" in rel_root:
-        raise ValueError(f"invalid profile root: {rel_root!r}")
-    if rel_root == ".":
-        return repo_root
-    rel_path = Path(rel_root)
-    if rel_path.is_absolute() or ".." in rel_path.parts or "." in rel_path.parts:
-        raise ValueError(f"unsafe profile root path: {rel_root!r}")
-    cur = repo_root
-    for part in rel_path.parts:
+def _check_age(val) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"invalid age: {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv) or fv < 0.0 or fv > 130.0:
+        raise ValueError(f"invalid or non-finite age: {val!r}")
+    return fv
+
+
+def assert_no_symlinks_in_relpath(base_root: Path, rel_path: str | Path) -> Path:
+    if Path(base_root).is_symlink():
+        raise ValueError(f"symlink forbidden: {base_root}")
+    root_res = Path(base_root).resolve(strict=False)
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative path: {rel_path!r}")
+    cur = root_res
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
         cur = cur / part
         if cur.is_symlink():
-            raise ValueError(f"symlink forbidden in profile path: {cur}")
-    resolved = (repo_root / rel_path).resolve(strict=False)
-    if resolved == repo_root or not resolved.is_relative_to(repo_root):
+            raise ValueError(f"symlink forbidden in patient path: {cur}")
+    resolved = cur.resolve(strict=False)
+    if resolved != root_res and not resolved.is_relative_to(root_res):
+        raise ValueError(f"path escapes root {root_res}: {rel_path!r}")
+    return resolved
+
+
+def _validate_rel_root_syntax(raw_root: str) -> str:
+    if not isinstance(raw_root, str) or not raw_root or "\0" in raw_root or "\\" in raw_root:
+        raise ValueError(f"invalid profile root: {raw_root!r}")
+    if raw_root == ".":
+        return "."
+    if raw_root.startswith("/") or raw_root.endswith("/"):
+        raise ValueError(f"unsafe profile root path: {raw_root!r}")
+    parts = raw_root.split("/")
+    if any(p in ("", ".", "..") or p.startswith(".") for p in parts):
+        raise ValueError(f"unsafe profile root path: {raw_root!r}")
+    if parts[0] in _RESERVED_TOP_DIRS:
+        raise ValueError(f"profile root cannot reside inside reserved directory {parts[0]!r}: {raw_root!r}")
+    return "/".join(parts)
+
+
+def resolve_rel_root(repo_root: Path, rel_root: str) -> Path:
+    if Path(repo_root).is_symlink():
+        raise ValueError(f"symlink forbidden for patient repo: {repo_root}")
+    root_res = Path(repo_root).resolve(strict=False)
+    norm = _validate_rel_root_syntax(rel_root)
+    if norm == ".":
+        return root_res
+    resolved = assert_no_symlinks_in_relpath(root_res, norm)
+    if resolved == root_res or not resolved.is_relative_to(root_res):
         raise ValueError(f"profile root escapes repository: {rel_root!r}")
     return resolved
 
@@ -83,24 +125,24 @@ def validate_manifest_data(data: dict, repo_root: Path | None = None) -> dict:
     if not isinstance(raw_profiles, dict):
         raise ValueError("profiles.json 'profiles' must be an object")
     seen_roots: dict[str, str] = {}
+    non_dot_paths: list[tuple[str, Path]] = []
     out_profiles: dict[str, dict] = {}
     for slug, entry in raw_profiles.items():
         validate_slug(slug)
         if not isinstance(entry, dict):
             raise ValueError(f"profile entry {slug!r} must be an object")
-        raw_root = entry.get("root")
-        if not isinstance(raw_root, str) or not raw_root:
-            raise ValueError(f"profile {slug!r} missing 'root'")
-        norm_root = "." if raw_root == "." else Path(raw_root).as_posix()
+        norm_root = _validate_rel_root_syntax(entry.get("root"))
         if repo_root is not None:
-            _resolve_inside_repo(repo_root, norm_root)
-        elif norm_root != ".":
-            p = Path(norm_root)
-            if p.is_absolute() or ".." in p.parts or "\\" in raw_root:
-                raise ValueError(f"unsafe profile root {raw_root!r}")
+            resolve_rel_root(repo_root, norm_root)
         if norm_root in seen_roots:
             raise ValueError(f"duplicate profile root {norm_root!r} between {seen_roots[norm_root]!r} and {slug!r}")
         seen_roots[norm_root] = slug
+        if norm_root != ".":
+            rp = Path(norm_root)
+            for other_slug, other_rp in non_dot_paths:
+                if rp.is_relative_to(other_rp) or other_rp.is_relative_to(rp):
+                    raise ValueError(f"overlapping profile roots between {other_slug!r} and {slug!r}")
+            non_dot_paths.append((slug, rp))
         ident = entry.get("identity") or {}
         if not isinstance(ident, dict):
             raise ValueError(f"profile {slug!r} 'identity' must be an object")
@@ -125,7 +167,9 @@ def validate_manifest_data(data: dict, repo_root: Path | None = None) -> dict:
             },
             "created_at": entry.get("created_at"),
         }
-    dflt = data.get("default_profile") or None
+    dflt = data.get("default_profile")
+    if dflt == "":
+        dflt = None
     if dflt is not None:
         validate_slug(dflt)
         if dflt not in out_profiles:
@@ -133,8 +177,34 @@ def validate_manifest_data(data: dict, repo_root: Path | None = None) -> dict:
     return {"schema": SCHEMA, "default_profile": dflt, "profiles": out_profiles}
 
 
+def verify_snapshot_profile(data: dict, expected_profile: str | None, source_desc: str = "records.json") -> dict:
+    if not isinstance(data, dict) or "commit" not in data or "files" not in data:
+        raise ValueError(f"malformed snapshot {source_desc}: missing commit or files")
+    if expected_profile is not None:
+        validate_slug(expected_profile)
+    if "profile" in data:
+        snap_prof = data["profile"]
+        if snap_prof is None:
+            raise ValueError(f"malformed snapshot {source_desc}: null profile field forbidden")
+        validate_slug(snap_prof)
+    else:
+        snap_prof = None
+    if snap_prof != expected_profile:
+        raise ValueError(
+            f"snapshot profile mismatch in {source_desc}: expected {expected_profile!r}, got {snap_prof!r}"
+        )
+    return data
+
+
+def _resolve_repo_root(repo_dir: str | Path, strict: bool = True) -> Path:
+    p = Path(repo_dir)
+    if p.is_symlink():
+        raise ValueError(f"symlink forbidden for patient repo: {p}")
+    return p.resolve(strict=strict)
+
+
 def load_manifest(repo_dir: str | Path) -> dict:
-    repo_root = Path(repo_dir).resolve(strict=True)
+    repo_root = _resolve_repo_root(repo_dir, strict=True)
     mf = repo_root / MANIFEST_FILENAME
     if mf.is_symlink():
         raise ValueError(f"symlink forbidden: {mf}")
@@ -144,19 +214,57 @@ def load_manifest(repo_dir: str | Path) -> dict:
     return validate_manifest_data(data, repo_root=repo_root)
 
 
-def resolve_profile(repo_dir: str | Path, profile: str | None = None) -> tuple[str | None, Path]:
-    repo_root = Path(repo_dir).resolve(strict=True)
+def load_manifest_from_git_tree(repo_root: Path, tree_or_commit: str, reject_untracked_disk_manifest: bool = False) -> dict:
+    ls_out = sync.git(repo_root, "ls-tree", tree_or_commit, "--", MANIFEST_FILENAME)
+    if not ls_out:
+        disk_mf = repo_root / MANIFEST_FILENAME
+        if reject_untracked_disk_manifest and (disk_mf.exists() or disk_mf.is_symlink()):
+            raise ValueError("untracked or ignored profiles.json on disk forbidden in strict Git mode")
+        return {"schema": SCHEMA, "default_profile": None, "profiles": {}}
+    if not ls_out.startswith(b"100644 blob "):
+        raise ValueError("profiles.json must be a regular non-executable Git blob")
+    blob = sync.git(repo_root, "show", f"{tree_or_commit}:{MANIFEST_FILENAME}")
+    if not blob or len(blob) > 512_000 or b"\0" in blob:
+        raise ValueError("invalid profiles.json blob")
+    s = blob.decode("utf-8")
+    if sync.SECRET_RE.search(s):
+        raise ValueError("possible credential, phone or identity number in profiles.json")
+    return validate_manifest_data(json.loads(s))
+
+
+def resolve_profile_in_git(
+    repo_dir: str | Path,
+    commit: str,
+    profile: str | None = None,
+    reject_untracked_disk_manifest: bool = False,
+) -> tuple[str | None, str]:
+    repo_root = _resolve_repo_root(repo_dir, strict=True)
+    manifest = load_manifest_from_git_tree(
+        repo_root, commit, reject_untracked_disk_manifest=reject_untracked_disk_manifest
+    )
     if profile is None or profile == "":
-        manifest = load_manifest(repo_root)
         dflt = manifest["default_profile"]
         if dflt:
-            return dflt, _resolve_inside_repo(repo_root, manifest["profiles"][dflt]["root"])
+            return dflt, manifest["profiles"][dflt]["root"]
+        return None, "."
+    validate_slug(profile)
+    if profile not in manifest["profiles"]:
+        raise ValueError(f"unknown profile {profile!r} in Git commit {commit[:12]}")
+    return profile, manifest["profiles"][profile]["root"]
+
+
+def resolve_profile(repo_dir: str | Path, profile: str | None = None) -> tuple[str | None, Path]:
+    repo_root = _resolve_repo_root(repo_dir, strict=True)
+    manifest = load_manifest(repo_root)
+    if profile is None or profile == "":
+        dflt = manifest["default_profile"]
+        if dflt:
+            return dflt, resolve_rel_root(repo_root, manifest["profiles"][dflt]["root"])
         return None, repo_root
     validate_slug(profile)
-    manifest = load_manifest(repo_root)
     if profile not in manifest["profiles"]:
         raise ValueError(f"unknown profile {profile!r} in {repo_root}")
-    return profile, _resolve_inside_repo(repo_root, manifest["profiles"][profile]["root"])
+    return profile, resolve_rel_root(repo_root, manifest["profiles"][profile]["root"])
 
 
 def resolve_profile_dir(repo_dir: str | Path, profile: str | None = None) -> Path:
@@ -164,27 +272,33 @@ def resolve_profile_dir(repo_dir: str | Path, profile: str | None = None) -> Pat
 
 
 def _file_status(pdir: Path) -> dict:
+    for base in ("records", "imaging"):
+        if (pdir / base).is_symlink():
+            raise ValueError(f"symlink forbidden in patient records: {pdir / base}")
     return {
         "dir_exists": pdir.is_dir(),
-        "labs_results_csv": (pdir / "records/labs/results.csv").is_file(),
-        "timeline_md": (pdir / "records/timeline.md").is_file(),
-        "medications_csv": (pdir / "records/medications.csv").is_file(),
-        "events_csv": (pdir / "records/events.csv").is_file(),
-        "vitals_io_csv": (pdir / "records/vitals_io.csv").is_file(),
-        "exams_csv": (pdir / "records/exams.csv").is_file(),
-        "imaging_index_csv": (pdir / "imaging/index.csv").is_file(),
-        "imaging_reports_md": (pdir / "imaging/reports.md").is_file(),
-        "core_complete": all((pdir / rel).is_file() for rel in sync.TRACKED),
+        "labs_results_csv": (pdir / "records/labs/results.csv").is_file() and not (pdir / "records/labs/results.csv").is_symlink(),
+        "timeline_md": (pdir / "records/timeline.md").is_file() and not (pdir / "records/timeline.md").is_symlink(),
+        "medications_csv": (pdir / "records/medications.csv").is_file() and not (pdir / "records/medications.csv").is_symlink(),
+        "events_csv": (pdir / "records/events.csv").is_file() and not (pdir / "records/events.csv").is_symlink(),
+        "vitals_io_csv": (pdir / "records/vitals_io.csv").is_file() and not (pdir / "records/vitals_io.csv").is_symlink(),
+        "exams_csv": (pdir / "records/exams.csv").is_file() and not (pdir / "records/exams.csv").is_symlink(),
+        "imaging_index_csv": (pdir / "imaging/index.csv").is_file() and not (pdir / "imaging/index.csv").is_symlink(),
+        "imaging_reports_md": (pdir / "imaging/reports.md").is_file() and not (pdir / "imaging/reports.md").is_symlink(),
+        "core_complete": all((pdir / rel).is_file() and not (pdir / rel).is_symlink() for rel in sync.TRACKED),
     }
 
 
 def list_profiles(repo_dir: str | Path) -> dict:
-    repo_root = Path(repo_dir).resolve(strict=True)
-    mf_exists = (repo_root / MANIFEST_FILENAME).is_file()
+    repo_root = _resolve_repo_root(repo_dir, strict=True)
+    mf = repo_root / MANIFEST_FILENAME
+    if mf.is_symlink():
+        raise ValueError(f"symlink forbidden: {mf}")
+    mf_exists = mf.is_file()
     manifest = load_manifest(repo_root)
     items = []
     for slug, entry in manifest["profiles"].items():
-        pdir = _resolve_inside_repo(repo_root, entry["root"])
+        pdir = resolve_rel_root(repo_root, entry["root"])
         items.append({
             "slug": slug,
             "root": entry["root"],
@@ -223,23 +337,34 @@ def init_profile(
         raise ValueError("profile identity name is required")
     norm_sex = normalize_sex(sex)
     norm_by = _check_year(birth_year, "birth_year") if birth_year is not None else None
-    repo_path = Path(repo_dir)
-    if repo_path.is_symlink():
-        raise ValueError(f"symlink forbidden for patient repo: {repo_path}")
-    repo_root = repo_path.resolve()
+    repo_root = _resolve_repo_root(repo_dir, strict=False)
     if repo_root.is_relative_to(ENGINE_ROOT):
         raise ValueError("create patient workspace outside the medcare program repository")
     repo_root.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    rel_root = f"profiles/{slug}" if (root is None or root == "") else ("." if root == "." else Path(root).as_posix())
-    target_dir = _resolve_inside_repo(repo_root, rel_root)
-
     manifest = load_manifest(repo_root)
+    prev = manifest["profiles"].get(slug)
+    if root is None or root == "":
+        rel_root = prev["root"] if prev else f"profiles/{slug}"
+    else:
+        rel_root = _validate_rel_root_syntax(root)
+    target_dir = resolve_rel_root(repo_root, rel_root)
+
     for other_slug, other_entry in manifest["profiles"].items():
         if other_slug != slug and other_entry["root"] == rel_root:
             raise ValueError(f"root {rel_root!r} already registered to profile {other_slug!r}")
         if other_slug == slug and other_entry["root"] != rel_root:
             raise ValueError(f"profile {slug!r} already registered with root {other_entry['root']!r}")
+
+    # Verify zero symlinks across all scaffold directories and files BEFORE reading or writing
+    check_dirs = ("records", "records/labs", "records/followup", "records/updates", "imaging")
+    for sub in check_dirs:
+        assert_no_symlinks_in_relpath(target_dir, sub)
+    for rel, _ in _SCAFFOLD_FILES:
+        assert_no_symlinks_in_relpath(target_dir, rel)
+    if rel_root != ".":
+        for p_sub in ("inbox", "raw", "state"):
+            assert_no_symlinks_in_relpath(target_dir, p_sub)
 
     created_files: list[str] = []
     skip_root_scaffold = (
@@ -248,32 +373,39 @@ def init_profile(
         and (target_dir / "imaging").is_dir()
         and all((target_dir / r).is_file() for r in sync.TRACKED)
     )
-    if not skip_root_scaffold:
+    if skip_root_scaffold:
+        sync.docs_on_disk(target_dir)
+    else:
         target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if rel_root != ".":
+            for p_sub in ("inbox", "raw", "state"):
+                (target_dir / p_sub).mkdir(mode=0o700, parents=True, exist_ok=True)
         for sub in ("records/labs", "records/followup", "records/updates", "imaging"):
             (target_dir / sub).mkdir(mode=0o755, parents=True, exist_ok=True)
         for rel, body in _SCAFFOLD_FILES:
-            dst = target_dir / rel
-            if dst.is_symlink():
-                raise ValueError(f"symlink forbidden in patient records: {dst}")
+            dst = assert_no_symlinks_in_relpath(target_dir, rel)
             if not dst.exists():
                 dst.write_text(body, encoding="utf-8")
                 created_files.append(rel)
 
-    prev = manifest["profiles"].get(slug)
     merged_aliases: list[str] = list(prev["identity"]["aliases"]) if prev else []
     for a in (aliases or []):
         ca = str(a).strip()
         if ca and ca not in merged_aliases:
             merged_aliases.append(ca)
+    eff_sex = norm_sex if norm_sex else (prev["identity"]["sex"] if prev else "")
+    eff_by = norm_by if norm_by is not None else (prev["identity"]["birth_year"] if prev else None)
+    clean_label = str(display_label).strip()
+    eff_label = clean_label if clean_label else (prev["display_label"] if prev else clean_name)
+
     now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     entry = {
         "root": rel_root,
-        "display_label": str(display_label).strip() or clean_name,
+        "display_label": eff_label,
         "identity": {
             "name": clean_name,
-            "sex": norm_sex,
-            "birth_year": norm_by,
+            "sex": eff_sex,
+            "birth_year": eff_by,
             "aliases": merged_aliases,
         },
         "created_at": prev["created_at"] if (prev and prev.get("created_at")) else now_iso,
@@ -284,6 +416,8 @@ def init_profile(
 
     validated = validate_manifest_data(manifest, repo_root=repo_root)
     mf_path = repo_root / MANIFEST_FILENAME
+    if mf_path.is_symlink():
+        raise ValueError(f"symlink forbidden: {mf_path}")
     with tempfile.NamedTemporaryFile(dir=repo_root, mode="w", encoding="utf-8", delete=False) as tf:
         json.dump(validated, tf, ensure_ascii=False, indent=2)
         tf.write("\n")
@@ -301,6 +435,17 @@ def init_profile(
     }
 
 
+def _age_consistent_with_birth_year(age_val: float, birth_yr: int, ref_yr: int) -> bool:
+    if ref_yr < birth_yr:
+        return False
+    span = ref_yr - birth_yr
+    if span == 0:
+        return age_val == 0.0 if age_val == int(age_val) else (0.0 <= age_val < 1.0)
+    if age_val == int(age_val):
+        return (span - 1) <= int(age_val) <= span
+    return float(span - 1) < age_val < float(span + 1)
+
+
 def triage_identity(
     repo_dir: str | Path,
     *,
@@ -315,15 +460,10 @@ def triage_identity(
         raise ValueError("name is required for identity triage")
     q_sex = normalize_sex(sex)
     q_by = _check_year(birth_year, "birth_year") if birth_year is not None else None
-    if age is not None:
-        if isinstance(age, bool) or float(age) < 0 or float(age) > 130:
-            raise ValueError(f"invalid age: {age!r}")
-        q_age = float(age)
-    else:
-        q_age = None
+    q_age = _check_age(age) if age is not None else None
     ref_year = _check_year(as_of_year, "as_of_year") if as_of_year is not None else datetime.date.today().year
 
-    repo_root = Path(repo_dir).resolve(strict=True)
+    repo_root = _resolve_repo_root(repo_dir, strict=True)
     manifest = load_manifest(repo_root)
 
     name_matches: list[str] = []
@@ -351,28 +491,30 @@ def triage_identity(
     for slug in name_matches:
         ident = manifest["profiles"][slug]["identity"]
         errs: list[str] = []
-        if q_by is not None and q_age is not None:
-            implied_self = ref_year - q_age
-            if abs(implied_self - q_by) > 2.0:
-                errs.append(
-                    f"internal birth_year/age contradiction on input: birth_year={q_by} vs age={age} in {ref_year}"
-                )
+        if q_age is not None:
+            max_valid_by = min(2100, ref_year)
+            if max_valid_by < 1900 or not any(
+                _age_consistent_with_birth_year(q_age, by_c, ref_year)
+                for by_c in range(max(1900, ref_year - int(q_age) - 1), max_valid_by + 1)
+            ):
+                errs.append(f"age {age} is impossible in reference year {ref_year}")
+        if q_by is not None and q_age is not None and not _age_consistent_with_birth_year(q_age, q_by, ref_year):
+            errs.append(
+                f"internal birth_year/age contradiction on input: birth_year={q_by} vs age={age} in {ref_year}"
+            )
         p_sex = normalize_sex(ident.get("sex", ""))
         if q_sex and p_sex and q_sex != p_sex:
             errs.append(f"sex mismatch for profile '{slug}': input {q_sex} != registered {p_sex}")
         p_by = ident.get("birth_year")
         if p_by is not None:
-            if q_by is not None and abs(q_by - int(p_by)) > 2:
+            if q_by is not None and q_by != int(p_by):
                 errs.append(
-                    f"birth_year mismatch >2 years for profile '{slug}': input {q_by} vs registered {p_by} (diff={abs(q_by - int(p_by))})"
+                    f"birth_year mismatch for profile '{slug}': input {q_by} != registered {p_by}"
                 )
-            if q_age is not None:
-                implied_by = ref_year - q_age
-                diff = abs(implied_by - int(p_by))
-                if diff > 2.0:
-                    errs.append(
-                        f"age mismatch >2 years for profile '{slug}': age {age} (as of {ref_year} -> ~{implied_by:.0f}) vs registered {p_by} (diff={diff:.1f})"
-                    )
+            if q_age is not None and not _age_consistent_with_birth_year(q_age, int(p_by), ref_year):
+                errs.append(
+                    f"age mismatch for profile '{slug}': age {age} (as of {ref_year}) incompatible with birth_year {p_by}"
+                )
         if errs:
             conflicted_slugs.append(slug)
             conflict_reasons.extend(errs)
@@ -381,7 +523,7 @@ def triage_identity(
 
     if len(compatible) == 1:
         matched = compatible[0]
-        rdir = _resolve_inside_repo(repo_root, manifest["profiles"][matched]["root"])
+        rdir = resolve_rel_root(repo_root, manifest["profiles"][matched]["root"])
         return {
             "status": "MATCHED",
             "verdict": "MATCHED",
