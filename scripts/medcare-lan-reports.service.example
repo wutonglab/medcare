@@ -19,7 +19,9 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadOnlyPaths=/var/lib/medcare/reports
+# Optional '-' prefix avoids namespace setup failure when the default path is absent;
+# when overriding MEDCARE_LAN_REPORTS_DIR, add ReadOnlyPaths=<custom_dir> in a drop-in.
+ReadOnlyPaths=-/var/lib/medcare/reports
 
 [Install]
 WantedBy=multi-user.target

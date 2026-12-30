@@ -2,6 +2,8 @@ import http.client
 import importlib.util
 import ipaddress
 import json
+import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -36,13 +38,16 @@ class LANReportsServerTests(unittest.TestCase):
         (self.reports_dir / "tool.py").write_text("print(1)\n", encoding="utf-8")
         (self.reports_dir / "escape.html").symlink_to(self.base / "outside.html")
         (self.reports_dir / "intra-link.html").symlink_to(self.reports_dir / "01-clinician-summary.html")
+        (self.reports_dir / "01-denied-link.html").symlink_to(self.base / "outside.html")
+        (self.reports_dir / "01-extless-link").symlink_to(self.base / "outside.html")
+        os.mkfifo(self.reports_dir / "01-fifo.html")
         ext_dir = self.base / "ext_dir"
         ext_dir.mkdir()
         (ext_dir / "leak.html").write_text("<p>leak</p>\n", encoding="utf-8")
         (self.reports_dir / "symdir").symlink_to(ext_dir)
 
-    def _start_server(self, aliases: dict[str, str] | None = None):
-        srv = lan_reports.create_server(self.reports_dir, bind="127.0.0.1", port=0, aliases=aliases)
+    def _start_server(self, aliases: dict[str, str] | None = None, reports_dir: Path | None = None):
+        srv = lan_reports.create_server(reports_dir or self.reports_dir, bind="127.0.0.1", port=0, aliases=aliases)
         client_ip = ["127.0.0.1"]
         orig_finish = srv.finish_request
         srv.finish_request = lambda req, addr: orig_finish(req, (client_ip[0], addr[1]))  # type: ignore[method-assign]
@@ -54,7 +59,7 @@ class LANReportsServerTests(unittest.TestCase):
         return srv, client_ip
 
     def _request(self, port: int, method: str, path: str) -> tuple[int, dict[str, str], bytes]:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         try:
             conn.request(method, path)
             resp = conn.getresponse()
@@ -63,6 +68,17 @@ class LANReportsServerTests(unittest.TestCase):
             return resp.status, headers, body
         finally:
             conn.close()
+
+    def _raw_exchange(self, port: int, wire_req: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(wire_req)
+            chunks: list[bytes] = []
+            while True:
+                buf = sock.recv(4096)
+                if not buf:
+                    break
+                chunks.append(buf)
+            return b"".join(chunks)
 
     def _assert_sec_headers(self, headers: dict[str, str]) -> None:
         self.assertIn("no-store", headers.get("cache-control", ""))
@@ -95,7 +111,15 @@ class LANReportsServerTests(unittest.TestCase):
         idx_txt = idx_body.decode("utf-8")
         self.assertIn("01-clinician-summary.html", idx_txt)
         self.assertIn("02-figure.svg", idx_txt)
-        for excluded in (".hidden.html", "escape.html", "intra-link.html", "tool.py", str(self.reports_dir)):
+        for excluded in (
+            ".hidden.html",
+            "escape.html",
+            "intra-link.html",
+            "01-denied-link.html",
+            "01-fifo.html",
+            "tool.py",
+            str(self.reports_dir),
+        ):
             self.assertNotIn(excluded, idx_txt)
         st_idx_h, _, idx_head = self._request(port, "HEAD", "/")
         self.assertEqual(st_idx_h, 200)
@@ -106,7 +130,7 @@ class LANReportsServerTests(unittest.TestCase):
         self.assertEqual(hdr_post.get("allow"), "GET, HEAD")
         self._assert_sec_headers(hdr_post)
 
-    def test_lan_ip_allowlist_and_non_lan_403(self) -> None:
+    def test_lan_ip_allowlist_non_lan_403_and_http09_rejection(self) -> None:
         for allowed in (
             "127.0.0.1",
             "::1",
@@ -140,13 +164,28 @@ class LANReportsServerTests(unittest.TestCase):
             self.assertFalse(lan_reports.is_lan_client(denied), denied)
 
         srv, client_ip = self._start_server()
+        port = srv.server_address[1]
+
+        raw_09 = self._raw_exchange(port, b"GET /01-clinician-summary.html\r\n")
+        self.assertTrue(raw_09.startswith(b"HTTP/1.1 400 "), raw_09[:40])
+        self.assertIn(b"no-store", raw_09.lower())
+        self.assertIn(b"nosniff", raw_09.lower())
+        self.assertNotIn(b"Synthetic Report", raw_09)
+
+        raw_09_explicit = self._raw_exchange(port, b"GET /01-clinician-summary.html HTTP/0.9\r\n\r\n")
+        self.assertTrue(raw_09_explicit.startswith(b"HTTP/1.1 505 "), raw_09_explicit[:40])
+        self.assertNotIn(b"Synthetic Report", raw_09_explicit)
+
         client_ip[0] = _v4(203, 0, 113, 9)
         for method, path in (("GET", "/01-clinician-summary.html"), ("GET", "/"), ("POST", "/")):
-            st, hdr, _ = self._request(srv.server_address[1], method, path)
+            st, hdr, _ = self._request(port, method, path)
             self.assertEqual(st, 403)
             self._assert_sec_headers(hdr)
+        raw_non_lan_09 = self._raw_exchange(port, b"GET /01-clinician-summary.html\r\n")
+        self.assertTrue(raw_non_lan_09.startswith(b"HTTP/1.1 403 "), raw_non_lan_09[:40])
+        self.assertNotIn(b"Synthetic Report", raw_non_lan_09)
 
-    def test_traversal_symlink_escape_and_disallowed_extension_404(self) -> None:
+    def test_traversal_symlink_fifo_denied_prefix_and_retained_root_fd(self) -> None:
         srv, _ = self._start_server(aliases={"evil.html": "../outside.html", "sym.html": "escape.html"})
         port = srv.server_address[1]
         for bad_path in (
@@ -158,15 +197,39 @@ class LANReportsServerTests(unittest.TestCase):
             "//01-clinician-summary.html",
             "/escape.html",
             "/intra-link.html",
+            "/01-denied-link.html",
+            "/01-extless-link",
+            "/01-fifo.html",
             "/symdir/leak.html",
             "/tool.py",
             "/01-clinician-summary.py",
             "/evil.html",
             "/sym.html",
         ):
-            st, hdr, _ = self._request(port, "GET", bad_path)
+            st, hdr, body = self._request(port, "GET", bad_path)
             self.assertEqual(st, 404, bad_path)
+            self.assertNotIn(b"Synthetic Report", body)
             self._assert_sec_headers(hdr)
+
+        st_fifo_h, _, _ = self._request(port, "HEAD", "/01-fifo.html")
+        self.assertEqual(st_fifo_h, 404)
+
+        mut_parent = self.base / "mutable"
+        mut_reports = mut_parent / "reports"
+        mut_reports.mkdir(parents=True)
+        (mut_reports / "01-pinned.html").write_text("<p>pinned</p>\n", encoding="utf-8")
+        srv_pin, _ = self._start_server(reports_dir=mut_reports)
+        self.assertGreaterEqual(srv_pin.root_fd, 0)
+        mut_reports.rename(mut_parent / "reports_moved")
+        mut_reports.symlink_to(self.base)
+        st_out, _, _ = self._request(srv_pin.server_address[1], "GET", "/outside.html")
+        self.assertEqual(st_out, 404)
+        st_pin, _, body_pin = self._request(srv_pin.server_address[1], "GET", "/01-pinned.html")
+        self.assertEqual(st_pin, 200)
+        self.assertEqual(body_pin, b"<p>pinned</p>\n")
+        srv_pin.shutdown()
+        srv_pin.server_close()
+        self.assertEqual(srv_pin.root_fd, -1)
 
     def test_aliases_file_prefix_fallback_cli_env_and_unit_template(self) -> None:
         (self.reports_dir / "04-first.html").write_text("<p>a</p>\n", encoding="utf-8")
@@ -192,6 +255,7 @@ class LANReportsServerTests(unittest.TestCase):
             {"x.html": "../outside.html"},
             {"../x.html": "01-clinician-summary.html"},
             {"x.html": "escape.html"},
+            {"x.html": "01-fifo.html"},
             {"x.html": "tool.py"},
         ):
             bad_f = self.base / "bad_aliases.json"
@@ -203,6 +267,11 @@ class LANReportsServerTests(unittest.TestCase):
         sym_aliases.symlink_to(aliases_path)
         with self.assertRaises(OSError):
             lan_reports.load_aliases(sym_aliases, reports_dir=self.reports_dir)
+
+        fifo_aliases = self.base / "fifo_aliases.json"
+        os.mkfifo(fifo_aliases)
+        with self.assertRaises(ValueError):
+            lan_reports.load_aliases(fifo_aliases, reports_dir=self.reports_dir)
 
         cfg = lan_reports.parse_config(
             [],
@@ -221,7 +290,14 @@ class LANReportsServerTests(unittest.TestCase):
         self.assertEqual((cfg_cli.port, cfg_cli.bind), (8090, "0.0.0.0"))
 
         unit_txt = (ENGINE_ROOT / "scripts/medcare-lan-reports.service.example").read_text(encoding="utf-8")
-        for directive in ("NoNewPrivileges=yes", "PrivateTmp=yes", "ProtectSystem=strict", "ReadOnlyPaths=", "EnvironmentFile=", "--aliases-file"):
+        for directive in (
+            "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
+            "ProtectSystem=strict",
+            "ReadOnlyPaths=-/var/lib/medcare/reports",
+            "EnvironmentFile=",
+            "--aliases-file",
+        ):
             self.assertIn(directive, unit_txt)
 
 

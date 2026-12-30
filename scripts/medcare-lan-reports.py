@@ -67,21 +67,46 @@ def _is_safe_segment(seg: str) -> bool:
     return bool(seg) and "/" not in seg and "\\" not in seg and "\x00" not in seg and not seg.startswith(".")
 
 
+def open_reports_root(raw_dir: str | Path) -> tuple[Path, int]:
+    raw_p = Path(raw_dir).expanduser()
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(raw_p), os.O_RDONLY | o_dir | o_nofollow | o_nonblock)
+    try:
+        st = os.fstat(fd)
+        root = Path(os.path.realpath(raw_p))
+        lst = os.lstat(root)
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
+            raise ValueError(f"reports path is not a directory: {raw_dir}")
+        return root, fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def resolve_reports_dir(raw_dir: str | Path) -> Path:
-    root = Path(raw_dir).expanduser().resolve(strict=True)
-    if not root.is_dir():
-        raise ValueError(f"reports path is not a directory: {raw_dir}")
+    root, fd = open_reports_root(raw_dir)
+    os.close(fd)
     return root
 
 
-def load_aliases(aliases_file: str | Path | None, reports_dir: Path | None = None) -> dict[str, str]:
+def load_aliases(
+    aliases_file: str | Path | None,
+    reports_dir: str | Path | None = None,
+    *,
+    root_fd: int | None = None,
+) -> dict[str, str]:
     if not aliases_file:
         return {}
     p = Path(aliases_file).expanduser()
-    fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(p), os.O_RDONLY | o_nofollow | o_nonblock)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"aliases path is not a regular file: {p}")
+        os.set_blocking(fd, True)
         with os.fdopen(fd, "rb") as f:
             fd = -1
             raw = json.loads(f.read().decode("utf-8"))
@@ -90,90 +115,118 @@ def load_aliases(aliases_file: str | Path | None, reports_dir: Path | None = Non
             os.close(fd)
     if not isinstance(raw, dict):
         raise ValueError("aliases JSON must be an object mapping alias -> filename")
-    root = resolve_reports_dir(reports_dir) if reports_dir is not None else None
-    out: dict[str, str] = {}
-    for alias, target in raw.items():
-        if not isinstance(alias, str) or not isinstance(target, str):
-            raise ValueError("aliases JSON keys and values must be strings")
-        if not _is_safe_segment(alias) or not _is_safe_segment(target):
-            raise ValueError(f"unsafe alias mapping rejected: {alias!r} -> {target!r}")
-        a_ext = Path(alias).suffix.lower()
-        t_ext = Path(target).suffix.lower()
-        if (a_ext and a_ext not in ALLOWED_CONTENT_TYPES) or t_ext not in ALLOWED_CONTENT_TYPES:
-            raise ValueError(f"disallowed extension in alias mapping: {alias!r} -> {target!r}")
-        if root is not None:
-            cand = root / target
-            if os.path.lexists(cand):
-                lst = os.lstat(cand)
-                if not stat.S_ISREG(lst.st_mode) or not Path(os.path.realpath(cand)).is_relative_to(root):
-                    raise ValueError(f"symlink or non-regular alias target rejected: {target!r}")
-        out[alias] = target
-    return out
+    owns_rfd = False
+    rfd = root_fd
+    if rfd is None and reports_dir is not None:
+        _, rfd = open_reports_root(reports_dir)
+        owns_rfd = True
+    try:
+        out: dict[str, str] = {}
+        for alias, target in raw.items():
+            if not isinstance(alias, str) or not isinstance(target, str):
+                raise ValueError("aliases JSON keys and values must be strings")
+            if not _is_safe_segment(alias) or not _is_safe_segment(target):
+                raise ValueError(f"unsafe alias mapping rejected: {alias!r} -> {target!r}")
+            a_ext = Path(alias).suffix.lower()
+            t_ext = Path(target).suffix.lower()
+            if (a_ext and a_ext not in ALLOWED_CONTENT_TYPES) or t_ext not in ALLOWED_CONTENT_TYPES:
+                raise ValueError(f"disallowed extension in alias mapping: {alias!r} -> {target!r}")
+            if rfd is not None:
+                try:
+                    lst = os.lstat(target, dir_fd=rfd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise ValueError(f"inaccessible alias target rejected: {target!r}") from exc
+                else:
+                    if not stat.S_ISREG(lst.st_mode):
+                        raise ValueError(f"symlink or non-regular alias target rejected: {target!r}")
+            out[alias] = target
+        return out
+    finally:
+        if owns_rfd and rfd is not None:
+            os.close(rfd)
 
 
-def _open_confined_file(reports_dir: Path, rel_parts: list[str], head_only: bool) -> tuple[bytes, int, str] | None:
+def _open_from_root_fd(
+    root_fd: int,
+    rel_parts: list[str],
+    head_only: bool,
+) -> tuple[str, tuple[bytes, int, str] | None]:
     if not rel_parts or not all(_is_safe_segment(s) for s in rel_parts):
-        return None
+        return "rejected", None
     ctype = ALLOWED_CONTENT_TYPES.get(Path(rel_parts[-1]).suffix.lower())
     if ctype is None:
-        return None
-    candidate = reports_dir.joinpath(*rel_parts)
-    real_cand = Path(os.path.realpath(candidate))
-    if not real_cand.is_relative_to(reports_dir) or real_cand == reports_dir:
-        return None
+        return "rejected", None
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_directory = getattr(os, "O_DIRECTORY", 0)
-    try:
-        dir_fd = os.open(str(reports_dir), os.O_RDONLY | o_directory | o_nofollow)
-    except OSError:
-        return None
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    cur_fd = root_fd
+    owns_cur = False
     file_fd = -1
     try:
         for seg in rel_parts[:-1]:
-            nxt = os.open(seg, os.O_RDONLY | o_directory | o_nofollow, dir_fd=dir_fd)
-            os.close(dir_fd)
-            dir_fd = nxt
-        file_fd = os.open(rel_parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+            nxt = os.open(seg, os.O_RDONLY | o_directory | o_nofollow | o_nonblock, dir_fd=cur_fd)
+            if owns_cur:
+                os.close(cur_fd)
+            cur_fd = nxt
+            owns_cur = True
+            if not stat.S_ISDIR(os.fstat(cur_fd).st_mode):
+                return "rejected", None
+        file_fd = os.open(rel_parts[-1], os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=cur_fd)
+    except FileNotFoundError:
+        return "absent", None
     except OSError:
-        return None
+        return "rejected", None
     finally:
-        os.close(dir_fd)
+        if owns_cur:
+            os.close(cur_fd)
     try:
         st = os.fstat(file_fd)
-        lst = os.lstat(real_cand)
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (lst.st_dev, lst.st_ino):
-            return None
+        if not stat.S_ISREG(st.st_mode):
+            return "rejected", None
         if head_only:
-            return b"", st.st_size, ctype
+            return "ok", (b"", st.st_size, ctype)
+        os.set_blocking(file_fd, True)
         with os.fdopen(file_fd, "rb") as f:
             file_fd = -1
             data = f.read()
-        return data, len(data), ctype
+        return "ok", (data, len(data), ctype)
     except OSError:
-        return None
+        return "rejected", None
     finally:
         if file_fd >= 0:
             os.close(file_fd)
 
 
-def _render_safe_index(reports_dir: Path) -> bytes:
+def _list_root_entries(root_fd: int) -> list[tuple[str, bool]]:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=root_fd)
+    try:
+        rows: list[tuple[str, bool]] = []
+        with os.scandir(scan_fd) as it:
+            for entry in it:
+                try:
+                    is_reg = entry.is_file(follow_symlinks=False)
+                except OSError:
+                    is_reg = False
+                rows.append((entry.name, is_reg))
+        rows.sort(key=lambda r: r[0])
+        return rows
+    finally:
+        os.close(scan_fd)
+
+
+def _render_safe_index(root_fd: int) -> bytes:
     items: list[str] = []
-    with os.scandir(reports_dir) as it:
-        entries = sorted(it, key=lambda e: e.name)
-    for entry in entries:
-        if entry.name.startswith(".") or not _is_safe_segment(entry.name):
+    for name, is_reg in _list_root_entries(root_fd):
+        if not is_reg or name.startswith(".") or not _is_safe_segment(name):
             continue
-        if Path(entry.name).suffix.lower() not in ALLOWED_CONTENT_TYPES:
+        if Path(name).suffix.lower() not in ALLOWED_CONTENT_TYPES:
             continue
-        try:
-            if not entry.is_file(follow_symlinks=False):
-                continue
-            if not Path(os.path.realpath(entry.path)).is_relative_to(reports_dir):
-                continue
-        except OSError:
-            continue
-        href = "/" + urllib.parse.quote(entry.name)
-        label = html.escape(entry.name, quote=True)
+        href = "/" + urllib.parse.quote(name)
+        label = html.escape(name, quote=True)
         items.append(f'<li><a href="{href}">{label}</a></li>')
     listing = "\n".join(items) if items else "<li>No reports available.</li>"
     doc = (
@@ -186,18 +239,18 @@ def _render_safe_index(reports_dir: Path) -> bytes:
     return doc.encode("utf-8")
 
 
-def resolve_response(
-    reports_dir: Path,
+def _resolve_from_fd(
+    root_fd: int,
     req_path: str,
     aliases: Mapping[str, str],
-    head_only: bool = False,
+    head_only: bool,
 ) -> tuple[bytes, int, str] | None:
     raw_path = req_path.split("?", 1)[0].split("#", 1)[0]
     unquoted = urllib.parse.unquote(raw_path)
     if not unquoted.startswith("/") or "\x00" in unquoted or "\\" in unquoted:
         return None
     if unquoted == "/":
-        body = _render_safe_index(reports_dir)
+        body = _render_safe_index(root_fd)
         return (b"" if head_only else body), len(body), "text/html; charset=utf-8"
     parts = unquoted[1:].split("/")
     if not parts or not all(_is_safe_segment(p) for p in parts):
@@ -209,42 +262,95 @@ def resolve_response(
         target = aliases[parts[0]]
         if not _is_safe_segment(target):
             return None
-        return _open_confined_file(reports_dir, [target], head_only=head_only)
+        st_alias, res_alias = _open_from_root_fd(root_fd, [target], head_only=head_only)
+        return res_alias if st_alias == "ok" else None
     if req_ext in ALLOWED_CONTENT_TYPES:
-        exact = _open_confined_file(reports_dir, parts, head_only=head_only)
-        if exact is not None:
-            return exact
+        st_exact, res_exact = _open_from_root_fd(root_fd, parts, head_only=head_only)
+        if st_exact == "ok":
+            return res_exact
+        if st_exact != "absent":
+            return None
+    else:
+        try:
+            os.lstat(parts[0], dir_fd=root_fd)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            return None
     if len(parts) == 1 and len(parts[0]) >= 3 and parts[0][:2].isdigit() and parts[0][2] == "-":
         prefix = parts[0][:3]
-        cands: list[str] = []
-        with os.scandir(reports_dir) as it:
-            for entry in it:
-                if entry.name.startswith(".") or not entry.name.startswith(prefix):
-                    continue
-                ext = Path(entry.name).suffix.lower()
-                if ext not in ALLOWED_CONTENT_TYPES or (req_ext and ext != req_ext):
-                    continue
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        cands.append(entry.name)
-                except OSError:
-                    continue
+        cands = [
+            name
+            for name, is_reg in _list_root_entries(root_fd)
+            if is_reg
+            and not name.startswith(".")
+            and name.startswith(prefix)
+            and Path(name).suffix.lower() in ALLOWED_CONTENT_TYPES
+            and (not req_ext or Path(name).suffix.lower() == req_ext)
+        ]
         if len(cands) == 1:
-            return _open_confined_file(reports_dir, [cands[0]], head_only=head_only)
+            st_fb, res_fb = _open_from_root_fd(root_fd, [cands[0]], head_only=head_only)
+            return res_fb if st_fb == "ok" else None
     return None
+
+
+def resolve_response(
+    reports_root: int | str | Path,
+    req_path: str,
+    aliases: Mapping[str, str],
+    head_only: bool = False,
+) -> tuple[bytes, int, str] | None:
+    if isinstance(reports_root, int):
+        return _resolve_from_fd(reports_root, req_path, aliases, head_only=head_only)
+    _, rfd = open_reports_root(reports_root)
+    try:
+        return _resolve_from_fd(rfd, req_path, aliases, head_only=head_only)
+    finally:
+        os.close(rfd)
 
 
 class LANReportsServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], reports_dir: Path, aliases: Mapping[str, str] | None = None):
-        self.reports_dir = resolve_reports_dir(reports_dir)
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        reports_dir: str | Path,
+        aliases: Mapping[str, str] | None = None,
+        *,
+        root_fd: int | None = None,
+    ):
+        if root_fd is None:
+            self.reports_dir, self.root_fd = open_reports_root(reports_dir)
+        else:
+            self.reports_dir = Path(reports_dir)
+            self.root_fd = root_fd
         self.aliases = dict(aliases or {})
-        super().__init__(server_address, LANReportsHandler)
+        try:
+            super().__init__(server_address, LANReportsHandler)
+        except Exception:
+            self._close_root_fd()
+            raise
+
+    def _close_root_fd(self) -> None:
+        fd = getattr(self, "root_fd", -1)
+        if fd >= 0:
+            self.root_fd = -1
+            os.close(fd)
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            self._close_root_fd()
 
 
 class LANReportsHandler(BaseHTTPRequestHandler):
     server_version = "MedCareLAN/1.0"
+    protocol_version = "HTTP/1.1"
+    default_request_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args: object) -> None:
         return
@@ -258,14 +364,33 @@ class LANReportsHandler(BaseHTTPRequestHandler):
 
     def parse_request(self) -> bool:
         self._sec_headers_added = False
-        if not super().parse_request():
+        line = str(self.raw_requestline, "iso-8859-1").rstrip("\r\n")
+        words = line.split()
+        if not words:
             return False
+        self.requestline = line
+        self.request_version = "HTTP/1.1"
+        self.close_connection = True
+        self.command = words[0]
         if not is_lan_client(self.client_address[0]):
             self.send_error(403, "LAN access only")
             return False
+        if len(words) != 3 or words[2] not in ("HTTP/1.0", "HTTP/1.1"):
+            code = 505 if (len(words) == 3 and words[2].startswith("HTTP/")) else 400
+            self.send_error(code, "HTTP/1.0 or HTTP/1.1 required")
+            return False
+        if not super().parse_request():
+            return False
+        if self.request_version not in ("HTTP/1.0", "HTTP/1.1"):
+            self.request_version = "HTTP/1.1"
+            self.close_connection = True
+            self.send_error(505, "HTTP/1.0 or HTTP/1.1 required")
+            return False
         if self.command not in ("GET", "HEAD"):
+            self.close_connection = True
             self.send_response(405, "Method Not Allowed")
             self.send_header("Allow", "GET, HEAD")
+            self.send_header("Connection", "close")
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             msg = b"405 Method Not Allowed: read-only server\n"
             self.send_header("Content-Length", str(len(msg)))
@@ -278,12 +403,14 @@ class LANReportsHandler(BaseHTTPRequestHandler):
         srv: LANReportsServer = self.server  # type: ignore[assignment]
         parts = self.requestline.split()
         req_target = parts[1] if len(parts) >= 2 else self.path
-        res = resolve_response(srv.reports_dir, req_target, srv.aliases, head_only=head_only)
+        res = _resolve_from_fd(srv.root_fd, req_target, srv.aliases, head_only=head_only)
         if res is None:
             self.send_error(404, "Report not found")
             return
         body, length, ctype = res
+        self.close_connection = True
         self.send_response(200)
+        self.send_header("Connection", "close")
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.end_headers()
@@ -305,13 +432,15 @@ def create_server(
     bind: str = DEFAULT_BIND,
     port: int = DEFAULT_PORT,
     aliases: Mapping[str, str] | None = None,
+    *,
+    root_fd: int | None = None,
 ) -> LANReportsServer:
     cls: type[LANReportsServer] = LANReportsServer
     if ":" in bind:
         class _IPv6LANReportsServer(LANReportsServer):
             address_family = socket.AF_INET6
         cls = _IPv6LANReportsServer
-    return cls((bind, port), resolve_reports_dir(reports_dir), aliases=aliases)
+    return cls((bind, port), reports_dir, aliases=aliases, root_fd=root_fd)
 
 
 def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> argparse.Namespace:
@@ -353,9 +482,16 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_config(argv)
-    reports_dir = resolve_reports_dir(args.reports_dir)
-    aliases = load_aliases(args.aliases_file, reports_dir=reports_dir)
-    with create_server(reports_dir, bind=args.bind, port=args.port, aliases=aliases) as srv:
+    reports_dir, root_fd = open_reports_root(args.reports_dir)
+    try:
+        aliases = load_aliases(args.aliases_file, root_fd=root_fd)
+        srv = create_server(reports_dir, bind=args.bind, port=args.port, aliases=aliases, root_fd=root_fd)
+        root_fd = -1
+    except Exception:
+        if root_fd >= 0:
+            os.close(root_fd)
+        raise
+    with srv:
         srv.serve_forever()
     return 0
 
