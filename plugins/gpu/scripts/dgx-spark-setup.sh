@@ -12,6 +12,38 @@ usage() {
   exit 2
 }
 
+encode_openssh_worker_cmd() {
+  python3 -c '
+import shlex, sys
+
+def openssh_opt_dequote(s: str, pos: int = 0):
+    if pos >= len(s) or s[pos] != "\"":
+        raise ValueError("missing opening quote")
+    pos += 1
+    out = []
+    while pos < len(s) and s[pos] != "\"":
+        if s[pos] == "\\" and pos + 1 < len(s) and s[pos + 1] == "\"":
+            pos += 1
+        out.append(s[pos])
+        pos += 1
+    if pos >= len(s) or s[pos] != "\"":
+        raise ValueError("missing end quote")
+    return "".join(out), pos + 1
+
+wp = sys.argv[1]
+if not wp or any(ch in wp for ch in ("\x00", "\r", "\n")) or "\\\"" in wp or wp.endswith("\\"):
+    raise ValueError(f"unsupported characters in worker path for OpenSSH ForceCommand: {wp!r}")
+cmd = shlex.quote(wp)
+if "\\\"" in cmd or cmd.endswith("\\"):
+    raise ValueError(f"unrepresentable OpenSSH ForceCommand: {wp!r}")
+enc = cmd.replace("\"", "\\\"")
+deq, end_i = openssh_opt_dequote("\"" + enc + "\"", 0)
+if end_i != len(enc) + 2 or deq != cmd or shlex.split(deq) != [wp]:
+    raise ValueError(f"OpenSSH opt_dequote round-trip mismatch for {wp!r}")
+sys.stdout.write(enc)
+' "$1"
+}
+
 resolve_gpu_setup_paths() {
   local user_mode=0
   if [[ "${1:-}" == "--user-mode" ]]; then
@@ -19,19 +51,20 @@ resolve_gpu_setup_paths() {
   fi
   local default_dest="/opt/medcare-gpu"
   if [[ $user_mode == 1 ]]; then
-    if [[ -z "${HOME:-}" || "${HOME:-}" == "/" ]]; then
+    if [[ -z "${HOME:-}" || "${HOME}" == "/" || "${HOME}" != /* ]]; then
       echo "Invalid HOME for --user-mode" >&2
       return 2
     fi
     default_dest="$HOME/medcare-gpu"
   fi
   local raw_dest="${MEDCARE_GPU_DEST:-$default_dest}"
-  DEST_DIR="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_dest")"
+  DEST_DIR="$(python3 -c 'import os, sys; sys.stdout.write(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_dest")"
+  encode_openssh_worker_cmd "$DEST_DIR/run-worker" >/dev/null
   local raw_ts_home="${TOTALSEG_HOME_DIR:-$DEST_DIR/totalseg-home}"
-  TOTALSEG_HOME_TARGET="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_ts_home")"
+  TOTALSEG_HOME_TARGET="$(python3 -c 'import os, sys; sys.stdout.write(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$raw_ts_home")"
   WEIGHTS_DIR="$DEST_DIR/weights"
   if [[ -n "${MEDCARE_MODEL_ROOT:-}" && -n "${MEDCARE_MODEL_ROOT//[[:space:]]/}" ]]; then
-    MODEL_ROOT_TARGET="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$MEDCARE_MODEL_ROOT")"
+    MODEL_ROOT_TARGET="$(python3 -c 'import os, sys; sys.stdout.write(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$MEDCARE_MODEL_ROOT")"
   else
     MODEL_ROOT_TARGET=""
   fi
@@ -124,10 +157,11 @@ install_authorized_key() {
   fi
   local self_ips
   self_ips="$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//' || true)"
+  local cmd_escaped
+  cmd_escaped="$(encode_openssh_worker_cmd "$DEST_DIR/run-worker")"
   if [[ $user_mode == 0 ]]; then
-    local pubkey_clean cmd_escaped
+    local pubkey_clean
     pubkey_clean="$(awk '{print $1, $2}' "$pubkey_file")"
-    cmd_escaped="$(python3 -c 'import shlex, sys; print(shlex.quote(sys.argv[1]).replace("\\", "\\\\").replace("\"", "\\\""))' "$DEST_DIR/run-worker")"
     printf 'restrict,from="%s%s",command="%s" %s\n' \
       "$caller_ip" "${self_ips:+,$self_ips}" "$cmd_escaped" "$pubkey_clean" > /var/lib/medcare-gpu-login/.ssh/authorized_keys
     chown root:medcare-gpu /var/lib/medcare-gpu-login/.ssh/authorized_keys
@@ -135,10 +169,43 @@ install_authorized_key() {
     return 0
   fi
 
+  # .authorized_keys.medcare.lock flock(LOCK_EX) guarantees zero lost updates across concurrent installer runs sharing this lock;
+  # concurrent external non-locking editors are best-effort detected via the adjacent pre-replace lstat snapshot check + retry.
   python3 -c '
 import errno, fcntl, ipaddress, os, re, shlex, stat, sys
 
-caller_ip, pubkey_file, self_ips, dest_dir = sys.argv[1:5]
+caller_ip, pubkey_file, self_ips, dest_dir, cmd_escaped = sys.argv[1:6]
+
+def openssh_opt_dequote(s: str, pos: int = 0):
+    if pos >= len(s) or s[pos] != "\"":
+        raise ValueError("missing opening quote")
+    pos += 1
+    out = []
+    while pos < len(s) and s[pos] != "\"":
+        if s[pos] == "\\" and pos + 1 < len(s) and s[pos + 1] == "\"":
+            pos += 1
+        out.append(s[pos])
+        pos += 1
+    if pos >= len(s) or s[pos] != "\"":
+        raise ValueError("missing end quote")
+    return "".join(out), pos + 1
+
+worker_path = os.path.join(dest_dir, "run-worker")
+expected_cmd = shlex.quote(worker_path)
+deq_check, end_idx = openssh_opt_dequote("\"" + cmd_escaped + "\"", 0)
+if end_idx != len(cmd_escaped) + 2 or deq_check != expected_cmd or shlex.split(deq_check) != [worker_path]:
+    raise ValueError(f"OpenSSH opt_dequote verification failed for {worker_path!r}")
+
+raw_env_home = os.environ.get("HOME", "")
+if not raw_env_home or any(ch in raw_env_home for ch in ("\x00", "\r", "\n")):
+    raise ValueError("invalid HOME for --user-mode")
+home_raw = os.path.normpath(raw_env_home)
+if not home_raw or home_raw == "/" or not os.path.isabs(home_raw):
+    raise ValueError("invalid HOME for --user-mode")
+home_st = os.lstat(home_raw)
+if stat.S_ISLNK(home_st.st_mode) or not stat.S_ISDIR(home_st.st_mode):
+    raise ValueError(f"HOME must be a non-symlink directory: {home_raw}")
+
 from_ips = []
 for raw_tok in [x.strip() for x in caller_ip.split(",") if x.strip()]:
     ipaddress.ip_network(raw_tok, strict=False)
@@ -178,17 +245,7 @@ pub_parts = pub_lines[0].split()
 if len(pub_parts) < 2 or not re.fullmatch(r"(?:ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-z0-9@._-]+", pub_parts[0]) or not re.fullmatch(r"[A-Za-z0-9+/=]+", pub_parts[1]):
     raise ValueError("malformed OpenSSH public key")
 key_type, key_b64 = pub_parts[0], pub_parts[1]
-
-shell_worker_cmd = shlex.quote(os.path.join(dest_dir, "run-worker"))
-cmd_escaped = shell_worker_cmd.replace("\\", "\\\\").replace("\"", "\\\"")
 entry = f"restrict,from=\"{chr(44).join(from_ips)}\",command=\"{cmd_escaped}\" {key_type} {key_b64} medcare-stateless-worker"
-
-home_raw = os.path.normpath(os.environ.get("HOME", "").strip())
-if not home_raw or home_raw == "/" or not os.path.isabs(home_raw):
-    raise ValueError("invalid HOME for --user-mode")
-home_st = os.lstat(home_raw)
-if stat.S_ISLNK(home_st.st_mode) or not stat.S_ISDIR(home_st.st_mode):
-    raise ValueError(f"HOME must be a non-symlink directory: {home_raw}")
 
 ssh_path = os.path.join(home_raw, ".ssh")
 try:
@@ -215,11 +272,11 @@ def _write_full_fsync(fd: int, data: bytes) -> None:
 def _is_medcare_worker_entry(stripped_line: str) -> bool:
     if not stripped_line.startswith("restrict,"):
         return False
-    m = re.search(r"command=\"((?:\\.|[^\"\\])*)\"", stripped_line)
-    if not m:
+    c_idx = stripped_line.find("command=\"")
+    if c_idx < 0:
         return False
-    raw_cmd = re.sub(r"\\(.)", r"\1", m.group(1))
     try:
+        raw_cmd, _ = openssh_opt_dequote(stripped_line, c_idx + len("command="))
         argv = shlex.split(raw_cmd)
     except ValueError:
         return False
@@ -340,6 +397,29 @@ try:
                     published = True
                     break
 
+                # Publish backup BEFORE the final lstat snapshot check so os.stat(authorized_keys) is immediately adjacent to os.replace!
+                try:
+                    bak_st = os.stat("authorized_keys.bak", dir_fd=dir_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(bak_st.st_mode):
+                        raise ValueError("symlink or non-regular file forbidden on ~/.ssh/authorized_keys.bak")
+                except FileNotFoundError:
+                    pass
+                try:
+                    pre_st = os.stat("authorized_keys", dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    _cleanup_tmps()
+                    if attempt < 3:
+                        continue
+                    raise RuntimeError("concurrent unlink detected on ~/.ssh/authorized_keys; refusing to clobber")
+                if not stat.S_ISREG(pre_st.st_mode):
+                    raise ValueError("symlink forbidden on ~/.ssh/authorized_keys")
+                if (pre_st.st_dev, pre_st.st_ino, pre_st.st_size, pre_st.st_mtime_ns) != orig_sig:
+                    _cleanup_tmps()
+                    if attempt < 3:
+                        continue
+                    raise RuntimeError("concurrent modification detected on ~/.ssh/authorized_keys; refusing to clobber")
+                os.replace(bak_tmp, "authorized_keys.bak", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
                 try:
                     cur_st = os.stat("authorized_keys", dir_fd=dir_fd, follow_symlinks=False)
                 except FileNotFoundError:
@@ -349,20 +429,11 @@ try:
                     raise RuntimeError("concurrent unlink detected on ~/.ssh/authorized_keys; refusing to clobber")
                 if not stat.S_ISREG(cur_st.st_mode):
                     raise ValueError("symlink forbidden on ~/.ssh/authorized_keys")
-                try:
-                    bak_st = os.stat("authorized_keys.bak", dir_fd=dir_fd, follow_symlinks=False)
-                    if not stat.S_ISREG(bak_st.st_mode):
-                        raise ValueError("symlink or non-regular file forbidden on ~/.ssh/authorized_keys.bak")
-                except FileNotFoundError:
-                    pass
-                cur_sig = (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns)
-                if cur_sig != orig_sig:
+                if (cur_st.st_dev, cur_st.st_ino, cur_st.st_size, cur_st.st_mtime_ns) != orig_sig:
                     _cleanup_tmps()
                     if attempt < 3:
                         continue
                     raise RuntimeError("concurrent modification detected on ~/.ssh/authorized_keys; refusing to clobber")
-
-                os.replace(bak_tmp, "authorized_keys.bak", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 os.replace(tmp_name, "authorized_keys", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 os.fsync(dir_fd)
                 published = True
@@ -379,7 +450,7 @@ try:
             os.close(lock_fd)
 finally:
     os.close(dir_fd)
-' "$caller_ip" "$pubkey_file" "$self_ips" "$DEST_DIR"
+' "$caller_ip" "$pubkey_file" "$self_ips" "$DEST_DIR" "$cmd_escaped"
 }
 
 run_prewarm_weights() {

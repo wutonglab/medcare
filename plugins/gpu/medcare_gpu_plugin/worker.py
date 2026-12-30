@@ -126,7 +126,7 @@ def require_worker_noncommercial_opt_in(action: str, caller_acknowledged: bool =
 
 def _assert_strict_dir_no_symlinks(raw_path: str | Path, *, allow_dev_shm: bool = False) -> Path:
     raw_s = str(raw_path or "")
-    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
+    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or (os.name == "nt" and "\\" in raw_s):
         raise ValueError(f"invalid directory path: {raw_path!r}")
     p = Path(raw_s).expanduser()
     if ".." in p.parts:

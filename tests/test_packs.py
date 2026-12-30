@@ -974,11 +974,40 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertEqual(no_flag.returncode, 2)
             self.assertIn("Usage:", no_flag.stdout + no_flag.stderr)
 
-        # (1a & 2) Default --user-mode (NO MEDCARE_MODEL_ROOT) on $HOME containing spaces + shell metacharacters:
-        #   - run-worker omits MEDCARE_MODEL_ROOT so legacy local .totalsegmentator/medcare_models_manifest.json resolves!
-        #   - authorized_keys command="..." unescapes cleanly and launches via `/bin/sh -c` with exit 0 (not 127)!
-        import fcntl, re
-        user_home = self.base / "spark's dev } home"
+        # (1a & 2) Default --user-mode (NO MEDCARE_MODEL_ROOT) on $HOME containing spaces + single quote + literal backslash:
+        #   - OpenSSH misc.c opt_dequote ONLY unescapes \" -> " (never \\ -> \); forced command launches via `/bin/sh -c` exit 0!
+        #   - $HOME with trailing space keeps DEST_DIR and ~/.ssh/authorized_keys matched verbatim!
+        #   - Unrepresentable worker path containing \" fails closed BEFORE any file write!
+        import fcntl
+
+        def _openssh_extract_command(ak_line: str) -> str:
+            pos = ak_line.index('command="') + len("command=") + 1
+            out = []
+            while pos < len(ak_line) and ak_line[pos] != '"':
+                if ak_line[pos] == "\\" and pos + 1 < len(ak_line) and ak_line[pos + 1] == '"':
+                    pos += 1
+                out.append(ak_line[pos])
+                pos += 1
+            self.assertLess(pos, len(ak_line))
+            return "".join(out)
+
+        bad_home = self.base / 'bad\\"home'
+        bad_home.mkdir()
+        bad_res = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; source "$1"; resolve_gpu_setup_paths --user-mode', "--", str(setup_path)],
+            env=dict(os.environ, HOME=str(bad_home)), capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertEqual(list(bad_home.iterdir()), [])
+        bad_ak_res = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; source "$1"; DEST_DIR="$HOME/medcare-gpu"; install_authorized_key 198.51.100.10 "$2" --user-mode',
+             "--", str(setup_path), f"{wk_key}.pub"],
+            env=dict(os.environ, HOME=str(bad_home)), capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(bad_ak_res.returncode, 0)
+        self.assertEqual(list(bad_home.iterdir()), [])
+
+        user_home = self.base / "spark's \\ dev } home "
         (user_home / ".ssh").mkdir(parents=True, mode=0o755)
         orig_ak = "# existing fleet key\n" + Path(f"{dev_key}.pub").read_text(encoding="utf-8")
         ak_path = user_home / ".ssh/authorized_keys"
@@ -1010,7 +1039,9 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             ],
             env=u_env, capture_output=True, text=True, check=True,
         )
-        exp_dest = (user_home / "medcare-gpu").resolve()
+        exp_dest = user_home / "medcare-gpu"
+        self.assertTrue((exp_dest / "run-worker").is_file())
+        self.assertFalse((self.base / str(user_home.name).strip()).exists())
         self.assertNotIn("MEDCARE_MODEL_ROOT", (exp_dest / "run-worker").read_text(encoding="utf-8"))
         self.assertEqual(
             (exp_dest / "pip-constraints.txt").read_text(encoding="utf-8").splitlines(),
@@ -1027,9 +1058,8 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
 
         ak_after_first = ak_path.read_text(encoding="utf-8")
         wk_line = next(ln for ln in ak_after_first.splitlines() if "medcare-stateless-worker" in ln)
-        m_cmd = re.search(r'command="((?:\\.|[^"\\])*)"', wk_line)
-        self.assertIsNotNone(m_cmd)
-        forced_shell_cmd = re.sub(r"\\(.)", r"\1", m_cmd.group(1))
+        forced_shell_cmd = _openssh_extract_command(wk_line)
+        self.assertEqual(shlex.split(forced_shell_cmd), [str(exp_dest / "run-worker")])
         pkt_body = io.BytesIO()
         gpu_worker.write_packet(pkt_body, {"action": "totalseg", "task": "body", "fast": False, "device": "cpu"}, b"NII")
         sh_env = dict(os.environ, PATH="/usr/bin:/bin", HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0",
@@ -1099,21 +1129,22 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertEqual(p1.returncode, 0)
         self.assertEqual(p2.returncode, 0)
 
-        # Simulate external non-locking writer mutating authorized_keys between initial read and os.replace via sitecustomize shim
+        # Simulate external non-locking writer mutating authorized_keys right after backup publish & before final adjacent lstat check
         race_site = self.base / "race_site"
         race_site.mkdir()
         marker_f = self.base / "race_once.flag"
         marker_f.write_text("1", encoding="utf-8")
         ext_pub_txt = Path(f"{ext_key}.pub").read_text(encoding="utf-8").strip() + "\n"
         (race_site / "sitecustomize.py").write_text(
-            f"import os\n_orig_open = os.open\n"
-            f"def _hook_open(path, flags, *a, **kw):\n"
-            f"    if isinstance(path, str) and path.startswith('.authorized_keys.tmp.') and os.path.exists({str(marker_f)!r}):\n"
+            f"import os\n_orig_replace = os.replace\n"
+            f"def _hook_replace(src, dst, *a, **kw):\n"
+            f"    res = _orig_replace(src, dst, *a, **kw)\n"
+            f"    if dst == 'authorized_keys.bak' and os.path.exists({str(marker_f)!r}):\n"
             f"        os.unlink({str(marker_f)!r})\n"
             f"        with open({str(ak_path)!r}, 'ab') as ef:\n"
             f"            ef.write({ext_pub_txt.encode('utf-8')!r}); ef.flush(); os.fsync(ef.fileno())\n"
-            f"    return _orig_open(path, flags, *a, **kw)\n"
-            f"os.open = _hook_open\n",
+            f"    return res\n"
+            f"os.replace = _hook_replace\n",
             encoding="utf-8",
         )
         wk_key4 = self.base / "wk_id4"
@@ -1125,6 +1156,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         merged_ak = ak_path.read_text(encoding="utf-8")
         for req_pub in (dev_key, wk_key, wk_key2, wk_key3, wk_key4, ext_key):
             self.assertIn(Path(f"{req_pub}.pub").read_text(encoding="utf-8").split()[1], merged_ak)
+        self.assertIn(Path(f"{ext_key}.pub").read_text(encoding="utf-8").split()[1], bak_path.read_text(encoding="utf-8"))
         self.assertEqual(list((user_home / ".ssh").glob(".authorized_keys*tmp*")), [])
 
         reuse_err = subprocess.run(["bash", "-c", ak_cmd, "--", str(setup_path), f"{dev_key}.pub"], env=u_env, capture_output=True, text=True, check=False)
