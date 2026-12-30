@@ -289,8 +289,10 @@ def _is_mutable_totalseg_runtime_file(rel_path: str | Path) -> bool:
     return norm in _MUTABLE_TOTALSEG_CONFIG_RELS or norm.endswith("/.totalsegmentator/config.json")
 
 
-def _hash_and_verify_artifact_nofollow(base_dir: Path, rel_path: str | Path) -> str | None:
-    """Open rel_path ONCE via O_RDONLY|O_NOFOLLOW and compute SHA-256 + (for .pth) PyTorch ZIP/CRC on that exact fd."""
+def _hash_and_verify_artifact_with_stat_nofollow(
+    base_dir: Path, rel_path: str | Path
+) -> tuple[str, tuple[int, int, int, int]] | None:
+    """Open rel_path ONCE via O_RDONLY|O_NOFOLLOW and compute SHA-256 + (for .pth) PyTorch ZIP/CRC + stat signature on that exact fd."""
     _assert_no_symlinks_rel(base_dir, rel_path)
     try:
         fd = _open_rel_nofollow_fd(base_dir, rel_path)
@@ -300,6 +302,7 @@ def _hash_and_verify_artifact_nofollow(base_dir: Path, rel_path: str | Path) -> 
         st_before = os.fstat(fobj.fileno())
         if not stat.S_ISREG(st_before.st_mode) or st_before.st_size <= 0:
             raise ValueError(f"model artifact must be a non-empty regular file: {base_dir / rel_path}")
+        sig_before = (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns)
         h = hashlib.sha256()
         total_read = 0
         while True:
@@ -326,11 +329,33 @@ def _hash_and_verify_artifact_nofollow(base_dir: Path, rel_path: str | Path) -> 
             except zipfile.BadZipFile as exc:
                 raise ValueError(f"corrupted PyTorch ZIP checkpoint {base_dir / rel_path}: {exc}") from exc
         st_after = os.fstat(fobj.fileno())
-        if (st_after.st_ino, st_after.st_size, st_after.st_mtime_ns) != (
-            st_before.st_ino, st_before.st_size, st_before.st_mtime_ns
-        ):
+        sig_after = (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns)
+        if sig_after != sig_before:
             raise ValueError(f"concurrent modification detected while verifying {base_dir / rel_path}")
-        return h.hexdigest()
+        return h.hexdigest(), sig_after
+
+
+def _hash_and_verify_artifact_nofollow(base_dir: Path, rel_path: str | Path) -> str | None:
+    res = _hash_and_verify_artifact_with_stat_nofollow(base_dir, rel_path)
+    return res[0] if res is not None else None
+
+
+def _assert_snapshot_entry_unchanged(base_dir: Path, rel_path: str, expected_sig: tuple[int, int, int, int]) -> None:
+    _assert_no_symlinks_rel(base_dir, rel_path)
+    target = base_dir / rel_path
+    try:
+        st = target.lstat()
+    except FileNotFoundError as exc:
+        raise ValueError(f"scanned model artifact {rel_path!r} disappeared before manifest publish") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"scanned model artifact {rel_path!r} is no longer a regular file")
+    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != expected_sig:
+        raise ValueError(f"scanned model artifact {rel_path!r} changed before manifest publish")
+
+
+def _verify_snapshot_unchanged(root: Path, stat_sigs: dict[str, tuple[int, int, int, int]]) -> None:
+    for rel_k, sig in sorted(stat_sigs.items()):
+        _assert_snapshot_entry_unchanged(root, rel_k, sig)
 
 
 def _load_existing_immutable_baseline(root: Path) -> dict[str, str] | None:
@@ -368,9 +393,10 @@ def verify_existing_models_manifest(root_dir: str | Path) -> dict[str, str] | No
     return baseline
 
 
-def _scan_worker_models_map(root: Path) -> dict[str, str]:
+def _scan_worker_models_snapshot(root: Path) -> tuple[dict[str, str], dict[str, tuple[int, int, int, int]]]:
     baseline = _load_existing_immutable_baseline(root)
     files_map: dict[str, str] = {}
+    stat_sigs: dict[str, tuple[int, int, int, int]] = {}
 
     def _walk(rel_dir: str):
         cur_p = _assert_no_symlinks_rel(root, rel_dir) if rel_dir else root
@@ -389,10 +415,10 @@ def _scan_worker_models_map(root: Path) -> dict[str, str]:
             if ent.is_dir(follow_symlinks=False):
                 _walk(child_rel)
             elif ent.is_file(follow_symlinks=False):
-                sha = _hash_and_verify_artifact_nofollow(root, child_rel)
-                if sha is None:
+                res = _hash_and_verify_artifact_with_stat_nofollow(root, child_rel)
+                if res is None:
                     raise ValueError(f"model file disappeared during scan: {root / child_rel}")
-                files_map[child_rel] = sha
+                files_map[child_rel], stat_sigs[child_rel] = res
 
     _walk("")
     if baseline is not None:
@@ -409,10 +435,18 @@ def _scan_worker_models_map(root: Path) -> dict[str, str]:
                 )
     if not files_map:
         raise ValueError(f"no non-empty model files found in {root}")
-    return files_map
+    return files_map, stat_sigs
 
 
-def _atomic_write_models_manifest(root: Path, files_map: dict[str, str]) -> dict:
+def _scan_worker_models_map(root: Path) -> dict[str, str]:
+    return _scan_worker_models_snapshot(root)[0]
+
+
+def _atomic_write_models_manifest(
+    root: Path,
+    files_map: dict[str, str],
+    stat_sigs: dict[str, tuple[int, int, int, int]] | None = None,
+) -> dict:
     payload = {
         "schema": MANIFEST_SCHEMA,
         "files": files_map,
@@ -421,18 +455,25 @@ def _atomic_write_models_manifest(root: Path, files_map: dict[str, str]) -> dict
     tmp_path = root / f".{MODELS_MANIFEST_FILENAME}.tmp.{os.getpid()}"
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o640)
     try:
-        os.write(fd, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, mf_path)
+        try:
+            os.write(fd, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        if stat_sigs is not None:
+            _verify_snapshot_unchanged(root, stat_sigs)
+        os.replace(tmp_path, mf_path)
+    except Exception:
+        with contextlib.suppress(FileNotFoundError):
+            tmp_path.unlink()
+        raise
     return payload
 
 
 def build_worker_models_manifest(root_dir: str | Path) -> dict:
     """Verify existing manifest digests + .pth ZIP integrity, then atomically write medcare_models_manifest.json (0640)."""
     root = _assert_strict_dir_no_symlinks(root_dir)
-    files_map = _scan_worker_models_map(root)
-    return _atomic_write_models_manifest(root, files_map)
+    files_map, stat_sigs = _scan_worker_models_snapshot(root)
+    return _atomic_write_models_manifest(root, files_map, stat_sigs=stat_sigs)
 
 
 def _enforce_allowed_roots(mroot: Path) -> None:
@@ -632,6 +673,80 @@ def resolve_monai_bundle_dir() -> tuple[Path, Path, Path] | None:
     return None
 
 
+def ensure_totalseg_runtime_config(
+    target_home_dir: str | Path,
+    legacy_weights_root: str | Path | None = None,
+) -> Path:
+    """Idempotently prepare $TOTALSEG_HOME_DIR/config.json (per TotalSegmentator v2.18.0 config.py).
+
+    - Never overwrites an already-existing target config.json.
+    - On upgrade, migrates legacy weights/.totalsegmentator/config.json (or weights/config.json) via O_NOFOLLOW,
+      preserving send_usage_stats, prediction_counter, license_number, and custom keys.
+    - On fresh install, initializes send_usage_stats=false so telemetry is never silently enabled.
+    """
+    t_raw = Path(target_home_dir).expanduser()
+    if not t_raw.exists() and t_raw.parent.is_dir() and not t_raw.parent.is_symlink() and os.access(t_raw.parent, os.W_OK | os.X_OK):
+        t_raw.mkdir(mode=0o700, exist_ok=True)
+    dst_dir = _assert_strict_dir_no_symlinks(t_raw)
+    dst_cfg = dst_dir / "config.json"
+    try:
+        dst_st = dst_cfg.lstat()
+    except FileNotFoundError:
+        dst_st = None
+    if dst_st is not None:
+        if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode):
+            raise ValueError(f"invalid TotalSegmentator config file: {dst_cfg}")
+        if dst_st.st_size > 0:
+            return dst_cfg
+
+    cfg_out: dict | None = None
+    if legacy_weights_root is not None:
+        try:
+            wroot = _assert_strict_dir_no_symlinks(legacy_weights_root)
+        except Exception:
+            wroot = None
+        if wroot is not None and wroot != dst_dir:
+            for rel_cand in (".totalsegmentator/config.json", "totalsegmentator/config.json", "config.json"):
+                try:
+                    raw_b = _read_rel_bytes_nofollow(wroot, rel_cand, max_bytes=65536)
+                except Exception:
+                    continue
+                if raw_b is None:
+                    continue
+                try:
+                    parsed = json.loads(raw_b.decode("utf-8"))
+                except Exception:
+                    continue
+                if isinstance(parsed, dict):
+                    cfg_out = dict(parsed)
+                    break
+
+    if cfg_out is None:
+        cfg_out = {}
+    cfg_out.setdefault("totalseg_id", "totalseg_MEDCARE0")
+    cfg_out.setdefault("send_usage_stats", False)
+    cfg_out.setdefault("prediction_counter", 0)
+    cfg_out.setdefault("statistics_disclaimer_shown", True)
+
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    if dst_st is None:
+        flags |= os.O_EXCL
+    else:
+        flags |= os.O_TRUNC
+    try:
+        fd = os.open(dst_cfg, flags, 0o600)
+    except FileExistsError:
+        check_st = dst_cfg.lstat()
+        if stat.S_ISLNK(check_st.st_mode) or not stat.S_ISREG(check_st.st_mode):
+            raise ValueError(f"invalid TotalSegmentator config file: {dst_cfg}")
+        return dst_cfg
+    try:
+        os.write(fd, (json.dumps(cfg_out, indent=4) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    return dst_cfg
+
+
 def _writable_totalseg_home(tmp_dir: Path) -> Path:
     env_home = os.environ.get("TOTALSEG_HOME_DIR", "").strip()
     mroot, _ = _shared_model_root_and_manifest()
@@ -649,20 +764,19 @@ def _writable_totalseg_home(tmp_dir: Path) -> Path:
             if not env_home and (p_res == wroot.resolve(strict=False) or p_res.is_relative_to(wroot.resolve(strict=False))):
                 continue
             if p.is_dir() and os.access(p, os.W_OK | os.X_OK):
-                return p.resolve(strict=True)
+                resolved_p = p.resolve(strict=True)
+                ensure_totalseg_runtime_config(resolved_p, wroot)
+                return resolved_p
             if env_home and not p.exists() and p.parent.is_dir() and not p.parent.is_symlink() and os.access(p.parent, os.W_OK | os.X_OK):
                 p.mkdir(mode=0o700, exist_ok=True)
-                return p.resolve(strict=True)
+                resolved_p = p.resolve(strict=True)
+                ensure_totalseg_runtime_config(resolved_p, wroot)
+                return resolved_p
         except Exception:
             continue
     shm_home = tmp_dir / ".totalseg_home"
     shm_home.mkdir(mode=0o700, exist_ok=True)
-    cfg_f = shm_home / "config.json"
-    if not cfg_f.exists():
-        cfg_f.write_text(
-            json.dumps({"totalseg_id": "totalseg_MEDCARE0", "send_usage_stats": False, "prediction_counter": 0}),
-            encoding="utf-8",
-        )
+    ensure_totalseg_runtime_config(shm_home, wroot)
     return shm_home
 
 
@@ -681,12 +795,16 @@ def _dataset_specs_present_in_results_dir(
     specs: list[tuple[int, str, str, str, tuple[int, ...] | None]],
     mf: dict[str, str],
     *,
-    preverified_mf: bool = False,
+    snapshot_sigs: dict[str, tuple[int, int, int, int]] | None = None,
 ) -> bool:
     def _has_verified(rel_f: str) -> bool:
-        if preverified_mf:
-            return Path(rel_f).as_posix() in mf
-        return _verify_file_in_root(base_root, rel_f, mf, True) is not None
+        norm = Path(rel_f).as_posix()
+        if snapshot_sigs is not None:
+            if norm not in mf:
+                return False
+            _assert_snapshot_entry_unchanged(base_root, norm, snapshot_sigs[norm])
+            return True
+        return _verify_file_in_root(base_root, norm, mf, True) is not None
 
     rdir = _assert_no_symlinks_rel(base_root, rel_results)
     if not rdir.is_dir():
@@ -735,21 +853,21 @@ def verify_open_totalseg_prewarm(
     rel_results: str = ".totalsegmentator/nnunet/results",
     tasks: tuple[str, ...] = OPEN_PREWARM_TOTALSEG_TASKS,
 ) -> dict:
-    """Verify existing manifest digests, PyTorch ZIP structure, and every open TotalSegmentator task on single-fd digests BEFORE writing."""
+    """Verify existing manifest digests, PyTorch ZIP structure, and every open TotalSegmentator task on single-fd snapshot BEFORE writing."""
     root = _assert_strict_dir_no_symlinks(weights_root)
-    candidate_mf = _scan_worker_models_map(root)
+    candidate_mf, stat_sigs = _scan_worker_models_snapshot(root)
     missing: list[str] = []
     for tname in tasks:
         modes = (False, True) if tname in FAST_ALLOWED_TASKS else (False,)
         for fast_flag in modes:
             specs = _required_specs_for_totalseg(tname, fast_flag, ["spleen"] if tname in ROI_SUBSET_ALLOWED_TASKS else None)
-            if not _dataset_specs_present_in_results_dir(root, rel_results, specs, candidate_mf, preverified_mf=True):
+            if not _dataset_specs_present_in_results_dir(root, rel_results, specs, candidate_mf, snapshot_sigs=stat_sigs):
                 missing.append(f"{tname}(fast={fast_flag})")
     if missing:
         raise RuntimeError(
             f"Prewarm incomplete: missing verified TotalSegmentator v2.18.0 checkpoint_final.pth for {', '.join(missing)}"
         )
-    _atomic_write_models_manifest(root, candidate_mf)
+    _atomic_write_models_manifest(root, candidate_mf, stat_sigs=stat_sigs)
     return {
         "verified_open_tasks": list(tasks),
         "not_prewarmed_licensed_tasks": sorted(LICENSED_TOTALSEG_TASKS),

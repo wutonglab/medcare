@@ -48,6 +48,10 @@ printf '"""Worker package."""\n' > "$DEST_DIR/medcare_gpu_plugin/__init__.py"
 chmod 0640 "$DEST_DIR/medcare_gpu_plugin/__init__.py"
 chgrp medcare-gpu "$DEST_DIR/medcare_gpu_plugin/__init__.py"
 install -m 0640 -g medcare-gpu "$PLUGIN_ROOT/medcare_gpu_plugin/worker.py" "$DEST_DIR/medcare_gpu_plugin/worker.py"
+sudo -u medcare-gpu PYTHONPATH="$DEST_DIR" "$DEST_DIR/venv/bin/python" -c "
+from medcare_gpu_plugin.worker import ensure_totalseg_runtime_config
+ensure_totalseg_runtime_config('$DEST_DIR/totalseg-home', '$DEST_DIR/weights')
+"
 
 cat > "$DEST_DIR/run-worker" <<EOF
 #!/bin/sh

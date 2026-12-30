@@ -619,7 +619,68 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertEqual(len(migrated_doc["files"]), 24 * 3)
         orig_mf_bytes = mf_file.read_bytes()
 
+        # Verify idempotent runtime config migration on upgrade ($DEST_DIR/weights/.totalsegmentator/config.json -> $DEST_DIR/totalseg-home/config.json):
+        # preserves send_usage_stats, prediction_counter, and license_number, never overwrites existing target config, and fresh install defaults telemetry off!
+        upg_node = self.base / "upgrade_gpu_node"
+        upg_weights = upg_node / "weights"
+        upg_home = upg_node / "totalseg-home"
+        (upg_weights / ".totalsegmentator").mkdir(parents=True)
+        upg_home.mkdir(parents=True)
+        (upg_weights / ".totalsegmentator/config.json").write_text(json.dumps({
+            "totalseg_id": "totalseg_LEGACY99",
+            "send_usage_stats": False,
+            "prediction_counter": 42,
+            "license_number": "aca_1234567890ABCD",
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {"HOME": str(upg_weights)}, clear=False):
+            os.environ.pop("TOTALSEG_HOME_DIR", None)
+            os.environ.pop("MEDCARE_MODEL_ROOT", None)
+            chosen_home = gpu_worker._writable_totalseg_home(self.base)
+        self.assertEqual(chosen_home, upg_home.resolve())
+        mig_cfg = json.loads((upg_home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(mig_cfg["totalseg_id"], "totalseg_LEGACY99")
+        self.assertIs(mig_cfg["send_usage_stats"], False)
+        self.assertEqual(mig_cfg["prediction_counter"], 42)
+        self.assertEqual(mig_cfg["license_number"], "aca_1234567890ABCD")
+
+        mig_cfg["prediction_counter"] = 99
+        (upg_home / "config.json").write_text(json.dumps(mig_cfg), encoding="utf-8")
+        gpu_worker.ensure_totalseg_runtime_config(upg_home, upg_weights)
+        self.assertEqual(json.loads((upg_home / "config.json").read_text(encoding="utf-8"))["prediction_counter"], 99)
+
+        fresh_home = self.base / "fresh_totalseg_home"
+        fresh_home.mkdir()
+        gpu_worker.ensure_totalseg_runtime_config(fresh_home, self.base / "nonexistent_weights")
+        self.assertIs(json.loads((fresh_home / "config.json").read_text(encoding="utf-8"))["send_usage_stats"], False)
+
+        # Verify pre-publish snapshot stability: if a scanned checkpoint disappears (directory still present) or mutates
+        # after single-fd scan and before task check / atomic publish, prewarm MUST fail closed and leave existing manifest untouched!
         ckpt_117 = next(pw_res.glob("Dataset117_*/**/checkpoint_final.pth"))
+        saved_117 = ckpt_117.read_bytes()
+        real_scan = gpu_worker._scan_worker_models_snapshot
+
+        def _scan_then_unlink(r):
+            res = real_scan(r)
+            ckpt_117.unlink()
+            return res
+
+        with patch.object(gpu_worker, "_scan_worker_models_snapshot", side_effect=_scan_then_unlink):
+            with self.assertRaises(ValueError):
+                gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)
+        ckpt_117.write_bytes(saved_117)
+
+        def _scan_then_mutate(r):
+            res = real_scan(r)
+            _write_valid_pth_zip(ckpt_117, b"POST_SCAN_MUTATION")
+            return res
+
+        with patch.object(gpu_worker, "_scan_worker_models_snapshot", side_effect=_scan_then_mutate):
+            with self.assertRaises(ValueError):
+                gpu_worker.verify_open_totalseg_prewarm(pw_root)
+        self.assertEqual(mf_file.read_bytes(), orig_mf_bytes)
+        ckpt_117.write_bytes(saved_117)
+
         ckpt_117.write_bytes(ckpt_117.read_bytes()[:20])  # non-empty truncated invalid ZIP!
         with self.assertRaises(ValueError):
             gpu_worker.verify_open_totalseg_prewarm(pw_root)
