@@ -391,7 +391,15 @@ def _shared_model_root_lock_if_present(root: Path):
         try:
             lfd = os.open(MODELS_LOCK_FILENAME, os.O_RDONLY | o_nofollow, dir_fd=r_dfd)
         except FileNotFoundError:
-            lfd = -1
+            try:
+                lfd = os.open(MODELS_LOCK_FILENAME, os.O_RDONLY | os.O_CREAT | o_nofollow, 0o644, dir_fd=r_dfd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"symlink forbidden at lock file: {root / MODELS_LOCK_FILENAME}") from exc
+                if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                    lfd = -1
+                else:
+                    raise
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ValueError(f"symlink forbidden at lock file: {root / MODELS_LOCK_FILENAME}") from exc
@@ -403,6 +411,8 @@ def _shared_model_root_lock_if_present(root: Path):
             st = os.fstat(lfd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"non-regular lock file forbidden: {root / MODELS_LOCK_FILENAME}")
+            if st.st_mode & 0o022:
+                raise ValueError(f"lock file must not be group/world writable: {root / MODELS_LOCK_FILENAME}")
             fcntl.flock(lfd, fcntl.LOCK_SH)
         try:
             yield
@@ -2829,8 +2839,8 @@ def install_pack(
                 try:
                     for drel, new_sha in sorted(incoming_map.items()):
                         if drel not in existing_files_map:
-                            _stage_rel_file_nofollow(in_stage_dir, drel, dst_root_dfd, drel, expected_sha256=new_sha)
                             written_rels.append(drel)
+                            _stage_rel_file_nofollow(in_stage_dir, drel, dst_root_dfd, drel, expected_sha256=new_sha)
                     manifest_attempted = True
                     mf_payload = write_models_manifest(checked_dst, pack_ids=merged_packs, _lock_held=True)
                     if mf_payload["files"] != expected_merged_files:

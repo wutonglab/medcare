@@ -1600,6 +1600,68 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             "INSTALLED",
         )
 
+        # Post-rename artifact parent-dir fsync(EIO) rollback cleans up the newly renamed file + parent dirs & allows retry!
+        def _eio_after_artifact_replace(fd: int) -> None:
+            fw_dir = tx_mroot / fw_sub
+            if fw_dir.is_dir() and os.fstat(fd).st_ino == fw_dir.stat().st_ino and (fw_dir / "model.bin").is_file():
+                raise OSError(errno.EIO, "simulated artifact parent dir fsync EIO after replace")
+            orig_fsync(fd)
+
+        with patch("os.fsync", side_effect=_eio_after_artifact_replace), self.assertRaises(OSError) as cm_art_eio:
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="Systran/faster-whisper-small", target_root=tx_mroot)
+        self.assertEqual(cm_art_eio.exception.errno, errno.EIO)
+        self.assertFalse((tx_mroot / fw_sub).exists())
+        self.assertEqual(packs.validate_model_root(tx_mroot, pack_id="voice-clinic-cpu"), str(tx_mroot.resolve()))
+        self.assertEqual(
+            packs.install_pack(ws, "voice-clinic-cpu", source_root=conc_src, model_filter="Systran/faster-whisper-small", target_root=tx_mroot)["status"],
+            "INSTALLED",
+        )
+
+        # 10) Legacy writable root (no pre-existing .medcare_models.lock) creates & holds LOCK_SH on first read so concurrent first install queues cleanly!
+        legacy_root = self.base / "legacy_writable_mroot"
+        (legacy_root / sv_sub).mkdir(parents=True)
+        (legacy_root / sv_sub / "model.pt").write_bytes(b"LEGACY_SV")
+        packs.write_models_manifest(legacy_root, pack_ids=["voice-clinic-cpu"])
+        (legacy_root / packs.MODELS_LOCK_FILENAME).unlink()
+        self.assertFalse((legacy_root / packs.MODELS_LOCK_FILENAME).exists())
+
+        # Read-only directory (0555) without lock file still validates cleanly without write permission
+        os.chmod(legacy_root, 0o555)
+        try:
+            self.assertEqual(packs.validate_model_root(legacy_root, pack_id="voice-clinic-cpu"), str(legacy_root.resolve()))
+            self.assertFalse((legacy_root / packs.MODELS_LOCK_FILENAME).exists())
+        finally:
+            os.chmod(legacy_root, 0o755)
+
+        orig_read_mf = packs._read_manifest_file_strict_perms
+        leg_errors: list[BaseException] = []
+        leg_install_res: list[dict] = []
+        leg_writer_threads: list[threading.Thread] = []
+
+        def _first_install_on_legacy() -> None:
+            try:
+                leg_install_res.append(packs.install_pack(conc_ws, "voice-clinic-cpu", source_root=conc_src, model_filter="Systran/faster-whisper-small", target_root=legacy_root))
+            except BaseException as exc:  # pragma: no cover
+                leg_errors.append(exc)
+
+        def _hooked_legacy_read_mf(root: Path, filename: str, **kw):
+            raw = orig_read_mf(root, filename, **kw)
+            if root.resolve() == legacy_root.resolve() and filename == packs.MODELS_MANIFEST_FILENAME and not leg_writer_threads:
+                wt = threading.Thread(target=_first_install_on_legacy)
+                leg_writer_threads.append(wt)
+                wt.start()
+                time.sleep(0.03)
+            return raw
+
+        with patch.object(packs, "_read_manifest_file_strict_perms", side_effect=_hooked_legacy_read_mf):
+            self.assertEqual(packs.validate_model_root(legacy_root, pack_id="voice-clinic-cpu"), str(legacy_root.resolve()))
+            for wt in leg_writer_threads:
+                wt.join(timeout=15)
+        self.assertEqual(leg_errors, [])
+        self.assertEqual([r["status"] for r in leg_install_res], ["INSTALLED"])
+        self.assertTrue((legacy_root / packs.MODELS_LOCK_FILENAME).is_file())
+        self.assertEqual(packs.validate_model_root(legacy_root, pack_id="voice-clinic-cpu"), str(legacy_root.resolve()))
+
     def test_pack_run_actions_gates_gpu_dispatch_and_isolated_cpu_subprocess(self):
         ws = self.base / "run_ws"
         cli.cmd_init(cli.argparse.Namespace(patient_dir=str(ws), orca_bot_dir="", server_name="medcare"))
