@@ -550,11 +550,46 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             os.listdir(dest_dir)
 
-        # Operator runs refresh.sh TWICE & check4 while vm_cfg and dest_dir are 0000 to operator (readable only via sudo -u mcview)
+        # Operator runs refresh.sh TWICE & check4 while vm_cfg and dest_dir are unreadable to operator (simulated 0750 root:mcview via op_py shim)
+        op_py = bin_shim / "op_python"
+        op_py.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, stat, sys\n"
+            f"DEST_INODE = {os.stat(dest_dir).st_ino!r}\n"
+            f"ACL_FILE = {str(acl_file)!r}\n"
+            "_orig_fstat, _orig_lstat = os.fstat, os.lstat\n"
+            "def _virt(st):\n"
+            "    if st.st_ino == DEST_INODE and stat.S_IMODE(st.st_mode) == 0:\n"
+            "        mode = json.loads(open(ACL_FILE, encoding='utf-8').read()).get("
+            f"{str(dest_dir)!r}, 0o750)\n"
+            "        vals = list(st)\n"
+            "        vals[stat.ST_MODE] = stat.S_IFDIR | mode\n"
+            "        vals[stat.ST_UID] = 0\n"
+            "        return os.stat_result(vals)\n"
+            "    return st\n"
+            "os.fstat = lambda fd: _virt(_orig_fstat(fd))\n"
+            "os.lstat = lambda p, *a, **k: _virt(_orig_lstat(p, *a, **k))\n"
+            "args = sys.argv[1:]\n"
+            "while args and args[0] == '-B': args = args[1:]\n"
+            "if args and args[0] == '-c':\n"
+            "    code = args[1]\n"
+            "    sys.argv = ['-c'] + args[2:]\n"
+            "    exec(compile(code, '<op_py>', 'exec'), {'__name__': '__main__'})\n"
+            "elif args and args[0] == '-m':\n"
+            "    import runpy\n"
+            "    mod = args[1]\n"
+            "    sys.argv = [mod] + args[2:]\n"
+            "    runpy.run_module(mod, run_name='__main__', alter_sys=True)\n"
+            "else:\n"
+            "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
+            encoding="utf-8",
+        )
+        op_py.chmod(0o755)
+        env_op = {**env_ref, "MEDCARE_PYTHON": str(op_py)}
         for _ in range(2):
             r_op = subprocess.run(
                 ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                env=env_ref, capture_output=True, text=True,
+                env=env_op, capture_output=True, text=True,
             )
             self.assertEqual(r_op.returncode, 0, r_op.stdout + r_op.stderr)
         with patch.dict(os.environ, {"PATH": env_ref["PATH"], "MEDCARE_VM_CONFIG": str(vm_cfg)}, clear=False):
@@ -576,7 +611,7 @@ class MultiProfileAndTriageTests(unittest.TestCase):
                     site_config.load_vm_config(unreadable_cfg, allow_privilege_escalation=True)
                 bad_ref = subprocess.run(
                     ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                    env={**env_ref, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
+                    env={**env_op, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
                     capture_output=True, text=True,
                 )
                 self.assertNotEqual(bad_ref.returncode, 0)
@@ -904,19 +939,76 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             finally:
                 os.chmod(dest_dir, 0o2750)
 
-        # Unreadable non-0750 leaf dir (O_PATH probe branch) MUST fail closed BEFORE VM config sudo lookup
-        os.chmod(dest_dir, 0o0100)
+        # Unreadable non-0750 leaf dirs (0100 and 0000, O_PATH probe branch) MUST fail closed BEFORE VM config sudo lookup
+        for bad_unreadable in (0o0100, 0o0000):
+            os.chmod(dest_dir, bad_unreadable)
+            os.chmod(vm_cfg, 0o0000)
+            try:
+                r_unreadable = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=env_ref, capture_output=True, text=True,
+                )
+                self.assertEqual(r_unreadable.returncode, 2, f"mode {oct(bad_unreadable)}: {r_unreadable.stdout}{r_unreadable.stderr}")
+                self.assertFalse(sudo_log.exists(), f"preflight must reject unreadable {oct(bad_unreadable)} leaf before sudo")
+            finally:
+                os.chmod(dest_dir, 0o2750)
+                os.chmod(vm_cfg, 0o0640)
+
+        # Symlink / FIFO routing file MUST also fail closed in preflight BEFORE VM config sudo lookup
+        saved_rt_pre = rt_f.read_bytes()
         os.chmod(vm_cfg, 0o0000)
         try:
-            r_unreadable = subprocess.run(
+            rt_f.unlink()
+            rt_f.symlink_to(self.base / "escaped_pre.json")
+            r_rt_sym = subprocess.run(
                 ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
                 env=env_ref, capture_output=True, text=True,
             )
-            self.assertEqual(r_unreadable.returncode, 2, r_unreadable.stdout + r_unreadable.stderr)
-            self.assertFalse(sudo_log.exists(), "preflight must reject unreadable bad-mode leaf before sudo")
+            self.assertEqual(r_rt_sym.returncode, 2, r_rt_sym.stdout + r_rt_sym.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject symlink active_profile.json before sudo")
+
+            rt_f.unlink()
+            os.mkfifo(rt_f)
+            r_rt_fifo = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rt_fifo.returncode, 2, r_rt_fifo.stdout + r_rt_fifo.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject FIFO active_profile.json before sudo")
         finally:
-            os.chmod(dest_dir, 0o2750)
+            if rt_f.exists() or rt_f.is_symlink():
+                rt_f.unlink()
+            rt_f.write_bytes(saved_rt_pre)
             os.chmod(vm_cfg, 0o0640)
+
+        # POSIX ACL enumeration failures (ENOENT/EACCES/EPERM/EBADF) MUST fail closed with exit 2 and zero sudo
+        acl_err_py = bin_shim / "acl_err_python"
+        acl_err_py.write_text(
+            f"#!{sys.executable}\n"
+            "import errno, os, sys\n"
+            "err = getattr(errno, os.environ['MEDCARE_TEST_XATTR_ERR'])\n"
+            "def _fail_xattr(target):\n"
+            "    raise OSError(err, os.strerror(err))\n"
+            "os.listxattr = _fail_xattr\n"
+            "args = sys.argv[1:]\n"
+            "while args and args[0] == '-B': args = args[1:]\n"
+            "if args and args[0] == '-c':\n"
+            "    code = args[1]\n"
+            "    sys.argv = ['-c'] + args[2:]\n"
+            "    exec(compile(code, '<acl_err_py>', 'exec'), {'__name__': '__main__'})\n"
+            "else:\n"
+            "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
+            encoding="utf-8",
+        )
+        acl_err_py.chmod(0o755)
+        for err_name in ("ENOENT", "EACCES", "EPERM", "EBADF"):
+            r_acl_err = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env={**env_ref, "MEDCARE_PYTHON": str(acl_err_py), "MEDCARE_TEST_XATTR_ERR": err_name},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_acl_err.returncode, 2, f"{err_name}: {r_acl_err.stdout}{r_acl_err.stderr}")
+            self.assertFalse(sudo_log.exists(), f"{err_name} must fail closed before sudo")
 
         # 5. Privileged fallback MUST require real root euid=0, reject unknown service user without writes, and enforce root:svc_gid on new content
         (repo / "records/timeline.md").write_text("# Fresh Commit For Privileged Fallback\n", encoding="utf-8")

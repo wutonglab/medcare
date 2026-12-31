@@ -200,7 +200,7 @@ def _open_pinned_dest(raw: str) -> tuple[int, str]:
                         finally:
                             if probe_fd >= 0:
                                 os.close(probe_fd)
-                        if pst_leaf is not None and not (pst_leaf.st_uid == euid and stat.S_IMODE(pst_leaf.st_mode) == 0):
+                        if pst_leaf is not None:
                             _check_dir_safety(pst_leaf, raw)
                     sys.exit(10)
                 sys.stderr.write(f"permission denied opening publish destination: {raw}\n")
@@ -263,7 +263,14 @@ def _read_routing_pinned(dir_fd: int) -> dict | None:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"malformed active_profile.json: {exc}\n")
         sys.exit(2)
-    if not isinstance(rt, dict) or rt.get("schema") != meta["schema"] or rt.get("mode") not in ("legacy", "profile"):
+    expected_schema = meta.get("schema")
+    if (
+        not isinstance(rt, dict)
+        or not isinstance(rt.get("schema"), str)
+        or not rt.get("schema")
+        or (expected_schema is not None and rt.get("schema") != expected_schema)
+        or rt.get("mode") not in ("legacy", "profile")
+    ):
         sys.stderr.write("malformed active_profile.json: invalid schema or mode\n")
         sys.exit(2)
     return rt
@@ -407,12 +414,17 @@ try:
     dest_fd, dest_norm = _open_pinned_dest(dest_raw)
     fst_dest = os.fstat(dest_fd)
     _check_dir_safety(fst_dest, dest_norm, fd=dest_fd)
+    _check_target_regular_or_missing(dest_fd, "active_profile.json")
+    _check_target_regular_or_missing(dest_fd, "records.json")
     if is_preflight:
+        chk_p, _ = _inspect_subdir(dest_fd, "profiles")
+        if chk_p is not None:
+            os.close(chk_p)
+        _read_routing_pinned(dest_fd)
         sys.exit(0)
     direct_ok = True if is_priv else _dir_direct_eligible(fst_dest, dest_norm, fd=dest_fd)
 
     # Pre-check existing targets and subdirs before reading/mutating so unsafe paths fail closed with exit 2.
-    _check_target_regular_or_missing(dest_fd, "active_profile.json")
     if eff:
         chk_p, p_ok = _inspect_subdir(dest_fd, "profiles")
         direct_ok = direct_ok and p_ok
