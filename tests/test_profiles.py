@@ -954,8 +954,10 @@ class MultiProfileAndTriageTests(unittest.TestCase):
                 os.chmod(dest_dir, 0o2750)
                 os.chmod(vm_cfg, 0o0640)
 
-        # Symlink / FIFO routing file MUST also fail closed in preflight BEFORE VM config sudo lookup
+        # Unsafe routing/records/profile targets MUST fail closed in preflight BEFORE VM config sudo lookup
         saved_rt_pre = rt_f.read_bytes()
+        saved_top_rec = (dest_dir / "records.json").read_bytes()
+        saved_prof_rec = prof_rec.read_bytes()
         os.chmod(vm_cfg, 0o0000)
         try:
             rt_f.unlink()
@@ -975,10 +977,77 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             )
             self.assertEqual(r_rt_fifo.returncode, 2, r_rt_fifo.stdout + r_rt_fifo.stderr)
             self.assertFalse(sudo_log.exists(), "preflight must reject FIFO active_profile.json before sudo")
+
+            rt_f.unlink()
+            rt_f.write_text("{bad json", encoding="utf-8")
+            r_rt_badjson = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rt_badjson.returncode, 2, r_rt_badjson.stdout + r_rt_badjson.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject corrupt active_profile.json before sudo")
+
+            rt_f.write_text(json.dumps({"schema": "medcare.active_profile.v999", "mode": "profile"}), encoding="utf-8")
+            r_rt_badschema = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rt_badschema.returncode, 2, r_rt_badschema.stdout + r_rt_badschema.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject unknown schema in active_profile.json before sudo")
+
+            rt_f.write_bytes(saved_rt_pre)
+            top_rec = dest_dir / "records.json"
+            top_rec.unlink()
+            top_rec.symlink_to(self.base / "escaped_top_rec.json")
+            r_top_sym = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_top_sym.returncode, 2, r_top_sym.stdout + r_top_sym.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject symlink records.json before sudo")
+            top_rec.unlink()
+            top_rec.write_bytes(saved_top_rec)
+
+            env_prof_pre = {**env_ref, "MEDCARE_PROFILE": "case-alpha"}
+            prof_rec.unlink()
+            prof_rec.symlink_to(self.base / "escaped_prof_rec.json")
+            r_prec_sym = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_prof_pre, capture_output=True, text=True,
+            )
+            self.assertEqual(r_prec_sym.returncode, 2, r_prec_sym.stdout + r_prec_sym.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject symlink profiles/<slug>/records.json before sudo")
+            prof_rec.unlink()
+            prof_rec.write_bytes(saved_prof_rec)
+
+            prof_dir = dest_dir / "profiles" / "case-alpha"
+            prof_backup = dest_dir / "profiles" / ".case-alpha.bak"
+            prof_dir.rename(prof_backup)
+            try:
+                prof_dir.symlink_to(self.base / "escaped_prof_dir")
+                r_pdir_sym = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=env_prof_pre, capture_output=True, text=True,
+                )
+                self.assertEqual(r_pdir_sym.returncode, 2, r_pdir_sym.stdout + r_pdir_sym.stderr)
+                self.assertFalse(sudo_log.exists(), "preflight must reject symlink profiles/<slug> before sudo")
+            finally:
+                if prof_dir.is_symlink():
+                    prof_dir.unlink()
+                prof_backup.rename(prof_dir)
         finally:
             if rt_f.exists() or rt_f.is_symlink():
                 rt_f.unlink()
             rt_f.write_bytes(saved_rt_pre)
+            top_rec = dest_dir / "records.json"
+            if top_rec.is_symlink():
+                top_rec.unlink()
+            if not top_rec.exists():
+                top_rec.write_bytes(saved_top_rec)
+            if prof_rec.is_symlink():
+                prof_rec.unlink()
+            if not prof_rec.exists():
+                prof_rec.write_bytes(saved_prof_rec)
             os.chmod(vm_cfg, 0o0640)
 
         # POSIX ACL enumeration failures (ENOENT/EACCES/EPERM/EBADF) MUST fail closed with exit 2 and zero sudo

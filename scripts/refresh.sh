@@ -24,7 +24,7 @@ import errno, grp, json, os, pwd, re, secrets, stat, sys
 mode, dest_raw, rec_src, meta_src, svc_user, reader_group = sys.argv[1:7]
 is_preflight = (mode == "preflight")
 is_priv = (mode == "privileged")
-meta = {} if is_preflight else json.loads(open(meta_src, "r", encoding="utf-8").read())
+meta = {"schema": rec_src, "profile": meta_src} if is_preflight else json.loads(open(meta_src, "r", encoding="utf-8").read())
 eff = meta.get("profile") or ""
 if eff and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", eff):
     sys.stderr.write(f"invalid effective profile slug: {eff}\n")
@@ -263,14 +263,7 @@ def _read_routing_pinned(dir_fd: int) -> dict | None:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"malformed active_profile.json: {exc}\n")
         sys.exit(2)
-    expected_schema = meta.get("schema")
-    if (
-        not isinstance(rt, dict)
-        or not isinstance(rt.get("schema"), str)
-        or not rt.get("schema")
-        or (expected_schema is not None and rt.get("schema") != expected_schema)
-        or rt.get("mode") not in ("legacy", "profile")
-    ):
+    if not isinstance(rt, dict) or rt.get("schema") != meta["schema"] or rt.get("mode") not in ("legacy", "profile"):
         sys.stderr.write("malformed active_profile.json: invalid schema or mode\n")
         sys.exit(2)
     return rt
@@ -419,7 +412,16 @@ try:
     if is_preflight:
         chk_p, _ = _inspect_subdir(dest_fd, "profiles")
         if chk_p is not None:
-            os.close(chk_p)
+            try:
+                if eff:
+                    chk_t, _ = _inspect_subdir(chk_p, eff)
+                    if chk_t is not None:
+                        try:
+                            _check_target_regular_or_missing(chk_t, "records.json")
+                        finally:
+                            os.close(chk_t)
+            finally:
+                os.close(chk_p)
         _read_routing_pinned(dest_fd)
         sys.exit(0)
     direct_ok = True if is_priv else _dir_direct_eligible(fst_dest, dest_norm, fd=dest_fd)
@@ -503,8 +505,9 @@ finally:
 PYEOF
 )
 
+ROUTING_SCHEMA="$(PYTHONPATH="$ROOT/src" "$PY" -B -c 'from medcare_engine import profiles; print(profiles.VM_ROUTING_SCHEMA)')"
 set +e
-"$PY" -B -c "$PUBLISH_PY" "preflight" "$DEST_DIR" "" "" "$SVC_USER" "$READER_GROUP"
+"$PY" -B -c "$PUBLISH_PY" "preflight" "$DEST_DIR" "$ROUTING_SCHEMA" "${MEDCARE_PROFILE:-}" "$SVC_USER" "$READER_GROUP"
 PRE_RC=$?
 set -e
 if [[ $PRE_RC != 0 && $PRE_RC != 10 ]]; then
