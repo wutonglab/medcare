@@ -1,6 +1,6 @@
 """MedCare reusable single-patient clinical record & quantitative DICOM MCP engine."""
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 __all__ = [
     "__version__",
@@ -17,5 +17,6 @@ __all__ = [
     "plotter",
     "planner",
     "checker",
+    "cards",
     "cli",
 ]

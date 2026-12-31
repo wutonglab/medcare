@@ -1,6 +1,6 @@
 ---
 name: medcare-autopilot
-description: Master 6-stage clinical pipeline orchestrator from isolated single-patient intake and conservation checks to specialty pack routing and verified dual-track Zero-Layer HTML reports.
+description: Master closed-loop clinical pipeline orchestrator (medcare plan / check C0-C9) from isolated single-patient intake and conservation checks to specialty pack routing, verified Zero-Layer HTML papers, and Zero-PHI mobile visit cards (build-cards).
 allowed-tools:
   - read
   - grep
@@ -8,9 +8,9 @@ allowed-tools:
   - exec
 ---
 
-# MedCare v2.0 Autopilot — 6-Stage Master Clinical Pipeline
+# MedCare v2.1 Autopilot — Closed-Loop Clinical Pipeline
 
-Use this master orchestrator whenever an end user, clinician, or engineer asks to onboard a patient case, evaluate cross-specialty records/DICOMs, or deliver dual-track clinical and family reports.
+Use this master orchestrator whenever an end user, clinician, or engineer asks to onboard a patient case, evaluate cross-specialty records/DICOMs, or deliver verified clinical papers and mobile visit cards.
 
 ## Three-Scenario Evaluation Standard (Select Entry Profile First)
 - **Scenario 1 — Complex Multi-Hospital Surgical / Hepatobiliary Case**: Multi-phase 16-bit CT/MR + longitudinal labs + post-op drains in an isolated case directory; runs all 36 CPU core tools plus optional `hepatobiliary-gpu` (only after explicit `--allow-noncommercial` confirmation) and delivers verified MDT + Family Zero-Layer papers.
@@ -39,8 +39,9 @@ Run `./bin/medcare plan <case_dir> --json --output <case_dir>/state/plan.json` (
 ## Stage 5 — Frontier LLM Clinical Synthesis (Strict 4-Way Evidence Separation)
 Follow `clinical-review` to strictly separate: (1) **Hospital verbatim reports** (`commit + file + line`, noting unconfirmed histology if unbiopsied), (2) **Patient/family observations**, (3) **Non-diagnostic 16-bit DICOM & model measurements** (`token + series + frame`, disclosing registration/seed/inter-model spread), and (4) **Questions for attending surgeons, radiologists, anesthesiologists & pathologists**. Redact caller-side PHI from any OCR text before it enters an online LLM/agent.
 
-## Stage 6 — Publication-Grade Dual-Track Zero-Layer Reports (`build-papers` + `verify-all`)
-Follow `medical-report-typesetting` to generate and gate both the **Clinician MDT Reference Brief** and **Family Plain-Language Guide** (`./bin/medcare build-papers <case_dir> --out-dir <case_dir>/reports --age <age> --sex <M|F>`, `./bin/medcare verify-all <case_dir> --reports-dir <case_dir>/reports --age <age> --sex <M|F>` `6/6 PASS`, and `./bin/medcare check-layout <case_dir>/reports --zero-layer --browser-cjk` `PASS`).
+## Stage 6 — Three-Track Deliverables: Zero-Layer Papers & Mobile Cards (`build-papers` + `verify-all` + `build-cards`)
+1. Follow `medical-report-typesetting` to generate and gate both the **Clinician MDT Reference Brief** and **Family Plain-Language Guide** (`./bin/medcare build-papers <case_dir> --out-dir <case_dir>/reports --age <age> --sex <M|F>`, `./bin/medcare verify-all <case_dir> --reports-dir <case_dir>/reports --age <age> --sex <M|F>` `6/6 PASS`, and `./bin/medcare check-layout <case_dir>/reports --zero-layer --browser-cjk` `PASS`).
+2. When mobile clinic/care cards are requested, compile a declarative JSON deck via `./bin/medcare build-cards <spec.json> --out <case_dir>/cards [--export-prompts <prompts.json>] [--render-png] --json` (enforcing `<= 2` baseline exams by default, `validate_illustration_prompt` Zero-PHI guards, offline SVG fallbacks, and `medcare check-layout <case_dir>/cards --zero-layer`).
 
 ## Final Gate — Bypass-Proof Soul-Searching Audit (`medcare check`)
 Run `./bin/medcare check <case_dir> --plan <case_dir>/state/plan.json --strict-clinical --json` (plus `--repo-audit` on engine changes). Require `overall_verdict: "PASS"` across all 10 hard gates (`C0` real clinical utility, `C1` non-vacuous numeric traceability, `C2` 4-way separation & zero dosage overreach, `C3` dirty-data honesty, `C4` Zero-PHI/secret redline, `C5` single-patient MCP isolation, `C6` license & capability honesty, `C7` zero FD leak, `C8` cleanroom skill/version parity, and `C9` anti-spoof plan/doc reconciliation). If any gate fails twice in a row, feed `calibration_feedback` back into Stage 0 (`medcare plan`) and pivot rather than retrying blindly.

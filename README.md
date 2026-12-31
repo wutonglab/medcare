@@ -2,7 +2,7 @@
 
 **English** | **[简体中文](README.zh-CN.md)** · **[System Architecture](docs/ARCHITECTURE.md)** · **[5-Min Quickstart](docs/QUICKSTART.md)** · **[Third-Party Citations](THIRD_PARTY_NOTICES.md)** · **License: Apache-2.0**
 
-**MedCare v2.0** is an open-source (`Apache-2.0`), **Zero-PHI**, **CPU-first** clinical record governance, specialty-aware model-pack orchestration (`N=7` packs · `24` distinct external models), and quantitative 16-bit 3D DICOM review **Model Context Protocol (MCP)** engine for clinicians, researchers, hospital IT/AI teams, and patient families working with AI Agents (**Devin, Cursor, Claude Code, Codex, Orca Bot**).
+**MedCare v2.1** is an open-source (`Apache-2.0`), **Zero-PHI**, **CPU-first** clinical record governance, specialty-aware model-pack orchestration (`N=7` packs · `24` distinct external models), and quantitative 16-bit 3D DICOM review **Model Context Protocol (MCP)** engine for clinicians, researchers, hospital IT/AI teams, and patient families working with AI Agents (**Devin, Cursor, Claude Code, Codex, Orca Bot**).
 
 ## Project Mission
 
@@ -15,13 +15,13 @@ MedCare is built on three explicit engineering and scientific commitments:
 |---|---|---|
 | **Clinical & 3D Core** | Peer-reviewed equations (`CKD-EPI 2021`, `MELD-Na`, `ALBI`, `ARISCAT`, `RCRI`, `Caprini`, `NRS-2002`, `ISGPS`, `IBSI`) & open libraries (`SimpleITK`, `pydicom`, `highdicom`, `OpenCV`, `mcp`). | **36 pure-CPU MCP tools**: `check1` conservation audit (`4` biochemical identity types + separate drain & optional cached Couinaud segment checks, verified via non-zero applicable counts), drug-lab washout rules, native 16-bit `HU/ADC/PDFF` physics, 3D B-spline respiratory registration, 360° vessel contact arcs, MPR/CPR, offline WebGL, `DICOM-SEG`, and `medcare ward` `0700` multi-bed isolation boards. |
 | **Specialty AI (`N=24`)** | **24 distinct upstream models** across **7 packs** (`TotalSegmentator`, `PANORAMA`*, `PANTHER`, `MONAI DiNTS`, `Merlin`, `TorchXRayVision`, `Qwen2.5-VL-3B`*, `RapidOCR`, `TotalSpineSeg`, `SpineNet`*, `DentalSegmentator`, `ToothFairy2`, `MedSAM`, `MedSAM2`*, `BiomedCLIP`, `SenseVoiceSmall`, `faster-whisper` `small`/`large-v3-turbo`, `MedCPT` `Query`/`Article`, `bge-m3`, `MedSigLIP-448`, `MedGemma` `4B`/`27B`). | Declarative **`medcare pack`** registry/recommender (`26` catalog entries), symlink-free `O_NOFOLLOW` checksum-verified `medcare_models_manifest.json`/`LEDGER.json` guards, dual non-commercial opt-in gates, restricted `OpenSSH ForceCommand` (`exit 126`), and stateless **+6 GPU MCP tools** (`42` total). |
-| **Agent & Delivery** | Agent CLI ecosystems (`Devin`, `Cursor`, `Claude Code`, `Codex`, `Orca`). | One-command `setup.sh` + synthetic `demo`, `medcare up` drop-in intake, **5 Agent Skills** (`templates/skills/`), `check1..check6` SHA-256 provenance manifests, and zero-tab/zero-modal **Clinician MDT Briefs + Family Guides** (`verify-all`, `check-layout --zero-layer`). |
+| **Agent & Delivery** | Agent CLI ecosystems (`Devin`, `Cursor`, `Claude Code`, `Codex`, `Orca`). | One-command `setup.sh` + synthetic `demo`, `medcare up` drop-in intake (including offline scanned-PDF page-rasterized OCR fallback), `medcare plan` ↔ `medcare check` (`C0`–`C9`) closed-loop audit, **5 Agent Skills** (`templates/skills/`), `check1..check6` (`tol=0.0` lab parity, temporal causality & delta-check guards), and three-track **Clinician MDT Briefs + Family Guides + Zero-PHI Mobile Visit Cards** (`build-papers`, `verify-all`, `build-cards`). |
 
 ### End-to-End Clinical & AI-Clinician Journey
-1. **Digital Hospital Intake**: Drop hospital PDFs, lab slip photos, outpatient audio notes, cloud-film `.dcm` exports, or DICOM CDs into an isolated workspace outside this repo (`inbox/` & `raw/`).
-2. **Agent-Driven Pure-CPU Base Setup**: `medcare up` extracts local drafts offline, builds de-identified 16-bit 3D spatial indexes, and activates **36 deterministic CPU MCP tools** (`core-cpu`, **0 GPU required**).
+1. **Digital Hospital Intake**: Drop hospital PDFs (embedded text or scanned PDFs via local page-rasterized OCR), lab slip photos, outpatient audio notes, cloud-film `.dcm` exports, or DICOM CDs into an isolated workspace outside this repo (`inbox/` & `raw/`).
+2. **Agent-Driven Pure-CPU Base Setup & Planning**: `medcare up` extracts local drafts offline, builds de-identified 16-bit 3D spatial indexes, and activates **36 deterministic CPU MCP tools** (`core-cpu`, **0 GPU required**); `medcare plan` inspects `P1`–`P8` readiness.
 3. **Specialty- & Hardware-Aware On-Demand Packs**: `medcare pack recommend` inspects case modalities and hardware (`cpu | gpu-16g | gpu-24g | uma-128g`) to output advisory pack suggestions (never bypassing license gates or auto-loading weights); `medcare pack enable` records pack state in `state/packs.json` (optional `--model-root` checksum preflight, mandatory `--allow-noncommercial` on non-commercial packs).
-4. **Standardized Dual-Track Reference Reports**: Generates SHA-256 checksum-verified (`check1..check6`) **Clinician MDT Reference Briefs** alongside **Patient/Family Plain-Language Guides** with strict cell-level claim verification (`verify-all`).
+4. **Three-Track Verified Deliverables & `C0`–`C9` Audit**: Generates SHA-256 checksum-verified (`check1..check6`, `tol=0.0` exact lab parity) **Clinician MDT Reference Briefs**, **Patient/Family Plain-Language Guides** (`verify-all`), and **v4 3-tier Mobile Clinic/Care Cards** (`medcare build-cards`, enforcing Zero-PHI illustration prompts and `<= 2` baseline exams), gated end-to-end by `medcare check` (`C0`–`C9`).
 
 ![MedCare v2.0 Three-Tier Decoupled Architecture and 7-Pack Workflow](docs/assets/medcare-architecture-en.png)
 
@@ -71,12 +71,15 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # full examples: docs/ARCHITECTURE.md
 ./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial --accept-gated-terms   # only after accepting upstream gated terms
 
-# 5. Auto-generate standardized dual-track Zero-Layer Family & Clinician Reference Papers + full verification:
+# 5. Generate verified Zero-Layer Family & Clinician Reference Papers, Mobile Visit Cards, and C0-C9 closed-loop check:
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ./bin/medcare verify-all ~/medcare-cases/case-01 --reports-dir ~/medcare-cases/case-01/reports --age 70 --sex F
+./bin/medcare build-cards ~/medcare-cases/case-01/cards-spec.json --out ~/medcare-cases/case-01/cards --json
+./bin/medcare plan ~/medcare-cases/case-01 --output ~/medcare-cases/case-01/state/plan.json
+./bin/medcare check ~/medcare-cases/case-01 --plan ~/medcare-cases/case-01/state/plan.json
 ```
 
-`medcare up` extracts local `inbox/` drafts recursively (note `pdftotext` reads embedded PDF text layers only and does not OCR scanned PDF pages; scanned/blank PDFs or files missing `pdftotext`/`rapidocr-onnxruntime`/`tesseract-ocr` are surfaced in `inbox_skipped` separately from MCP `READY`), detects `DICOMDIR` CDs vs. exported `.dcm` folders, builds de-identified 3D spatial indexes, merges MCP config (`.mcp.json`, `.devin/mcp_config.local.json`, `.cursor/mcp.json`, `.codex/config.toml`, or the `orca-bot/` scaffold), installs all 5 built-in Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) per file via `O_NOFOLLOW`, and probes MCP registration plus representative tool calls across all 36 (or 42) tools.
+`medcare up` extracts local `inbox/` drafts recursively (note `pdftotext` reads embedded PDF text layers only and does not OCR scanned PDF pages; scanned PDFs fall back to bounded offline `pdftoppm`/`sips` + `RapidOCR`/`Tesseract` page OCR as `needs_human_review`, and files missing backends are surfaced in `inbox_skipped` separately from MCP `READY`), detects `DICOMDIR` CDs vs. exported `.dcm` folders, builds de-identified 3D spatial indexes, merges MCP config (`.mcp.json`, `.devin/mcp_config.local.json`, `.cursor/mcp.json`, `.codex/config.toml`, or the `orca-bot/` scaffold), installs all 5 built-in Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) per file via `O_NOFOLLOW`, and probes MCP registration plus representative tool calls across all 36 (or 42) tools.
 
 ### Declarative Specialty & Modality Model Packs (`medcare pack` · `N=7` Packs, `26` Catalog Entries → `24` Models)
 

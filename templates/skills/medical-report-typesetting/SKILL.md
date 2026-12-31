@@ -1,6 +1,6 @@
 ---
 name: medical-report-typesetting
-description: Zero-Layer Flat Academic Paper HTML typesetting, full-clarity inline medical figures, and real-CJK DOM/SVG collision inspection gate.
+description: Zero-Layer Flat Academic Paper HTML typesetting, 4-stage Zero-PHI mobile visit/care card workflow (medcare build-cards), full-clarity inline medical figures, and real-CJK DOM/SVG collision inspection gate.
 allowed-tools:
   - read
   - grep
@@ -65,4 +65,19 @@ allowed-tools:
    # 2) 重刷不可变快照签名并跑通六原则全量对账（6/6 PASS）：
    ~/medcare/bin/medcare render-reports <patient_dir> --reports-dir <reports_dir> --records-json <records.json> --imaging-token <token>
    ~/medcare/bin/medcare reconcile all <patient_dir> --reports-dir <reports_dir> ...
+   ```
+
+---
+
+## 四、手机端看诊与居家照护卡四阶段闭环（`medcare build-cards`）
+
+面向患者与家属在诊间手持手机快速查看的场景，严禁直接把提示词丢给生图模型硬画中文海报（会导致小字糊团、中文错别字、满屏粗体 AI 廉价感、隐私外泄及检查项选择过载），必须走确定性四阶段流水线：
+
+1. **阶段 1｜临床信息精炼与减选择过载（`<= 2` 项核心检查）**：将看诊要点拆为 `route | script | exams | notes | care` 单主题卡片 JSON；患者在门诊处于低选择带宽状态，`kind: "exams"` 默认严格限制 **`<= 2` 项核心基础检查**（超限默认阻断，仅显式传 `--allow-extra-exams` 才放行并在 `manifest.json` 记录告警），进阶检查留待首轮结果回报后由主诊医师决定。
+2. **阶段 2｜Zero-PHI 纯场景配图提示词（`validate_illustration_prompt`）**：真实患者文案 100% 留在本地结构化 JSON/HTML；导出外部生图提示词（`--export-prompts`）前，代码强制拦截患者姓名（`patient_display`）、日期（`YYYY-MM-DD` / `YYYY年M月D日`）、手机/证件号及化验数值单位，并自动追加 `zero text, no words, no numbers, no watermark`。
+3. **阶段 3｜`medcare build-cards` v4 三级视觉层级排版**：确定性输出 `1080px` 宽独立单卡（`card-01-<slug>.html`）与单文件自包含手机画廊（`index.html`）：`62px` 主标题 `<h1>`、右侧 `300px` 紧凑插画槽（`object-fit: contain`，缺省自动回退内置零依赖清洁 SVG 图标，保障正文占约 `87%` 面积）、彩色粗体 `42px` 独立 **L1 行动标题行**、常规字重 `400` `35px` 深灰蓝 **L2 正文**、稀疏暖琥珀色 **L3 重点高亮**（`==关键词==`），高度紧贴内容零留白。
+4. **阶段 4｜可选 `@2x` 紧致高度渲染与 DOM 硬门禁**：配置 `--image-studio <cli>`（或 `MEDCARE_IMAGE_STUDIO_CLI`）并加 `--render-png` 时，自动两遍渲染（先 `lint` 取 `canvas.h + 8` 紧致高度，再 `render --width 1080 --height <tight_h> --scale 2 --lint --json` 校验零孤字/零溢出并内嵌 Base64 PNG 至 `index.html`）；未配置渲染器时诚实返回 `render_status: "html_only"`：
+   ```bash
+   ~/medcare/bin/medcare build-cards <spec.json> --out <cards_dir> --export-prompts <prompts.json> --render-png --json
+   ~/medcare/bin/medcare check-layout <cards_dir> --zero-layer
    ```

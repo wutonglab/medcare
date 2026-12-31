@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medcare-engine"
-version = "2.0.0"
+version = "2.1.0"
 description = "Zero-PHI single-patient & department-grade clinical record governance and quantitative 3D DICOM surgical review MCP engine (Pure VM Core + Optional Stateless GPU Plugin)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
