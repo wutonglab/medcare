@@ -1,4 +1,4 @@
-import contextlib, io, json, os, shutil, subprocess, tempfile, tomllib, unittest
+import contextlib, hashlib, io, json, os, shutil, subprocess, tempfile, threading, tomllib, unittest
 from pathlib import Path
 from unittest.mock import patch
 from PIL import Image
@@ -320,12 +320,59 @@ class ColleagueWorkflowTests(unittest.TestCase):
                 cli.cmd_up(cli.argparse.Namespace(patient_dir=str(base / "clean-case"), agent="cursor", agent_dir=str(sym_agent_root), server_name="medcare"))
 
     def test_pinned_root_fd_orca_rebind_codex_merge_and_inbox_skipped(self):
+        def _tree_digests(root: Path) -> dict[str, str]:
+            return {
+                p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(root.rglob("*")) if p.is_file()
+            }
+
+        # 1a) REAL unstubbed cmd_up: swapping the PATIENT ROOT directory itself during intake/index MUST fail closed & leave other_case untouched!
+        with tempfile.TemporaryDirectory() as rtmp:
+            rbase = Path(rtmp)
+            case_orig = rbase / "case-orig"
+            case_other = rbase / "case-other"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(case_orig), orca_bot_dir="", server_name="medcare"))
+            (case_orig / "inbox/orig.txt").write_text("AST  55  U/L 0-40\n", encoding="utf-8")
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(case_other), orca_bot_dir="", server_name="medcare"))
+            (case_other / "records/timeline.md").write_text("# Other Patient Untouched\n", encoding="utf-8")
+            (case_other / "inbox/other.txt").write_text("DO NOT EXTRACT\n", encoding="utf-8")
+            other_before = _tree_digests(case_other)
+
+            orig_extract = cli.intake_local.extract_inbox
+
+            def _swap_patient_root_during_intake(*a, **kw):
+                res_e = orig_extract(*a, **kw)
+                os.rename(case_orig, rbase / "case-orig-displaced")
+                os.rename(case_other, case_orig)
+                return res_e
+
+            with patch.object(cli.intake_local, "extract_inbox", side_effect=_swap_patient_root_during_intake):
+                with self.assertRaises(ValueError):
+                    cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_orig), agent="claude", agent_dir="", server_name="medcare"))
+            self.assertEqual(_tree_digests(case_orig), other_before)
+
+            # Also verify child MCP server in REAL probe rejects a patient root swap occurring right before stdio spawn!
+            os.rename(case_orig, case_other)
+            os.rename(rbase / "case-orig-displaced", case_orig)
+            orig_probe_fn = cli.probe.probe
+
+            async def _swap_before_mcp_spawn(*pa, **pkw):
+                os.rename(case_orig, rbase / "case-orig-displaced-2")
+                os.rename(case_other, case_orig)
+                return await orig_probe_fn(*pa, **pkw)
+
+            with patch.object(cli.probe, "probe", side_effect=_swap_before_mcp_spawn):
+                with self.assertRaises(RuntimeError) as cm_prb:
+                    cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_orig), agent="claude", agent_dir="", server_name="medcare"))
+            self.assertIn("patient workspace root identity changed", str(cm_prb.exception))
+            self.assertEqual(_tree_digests(case_orig), other_before)
+
         with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "cmd_probe", return_value={"core_tools": 36, "tools": 36}):
             base = Path(tmp)
             victim = base / "victim"
             victim.mkdir(mode=0o700)
 
-            # 1) Pinned root_fd lifetime: swapping agent_dir pathname to a symlink mid-provisioning never touches victim
+            # 1b) Pinned agent root_fd + world-writable rejection
             agent_ws = base / "mutable-agent-ws"
             agent_ws.mkdir(mode=0o700)
             moved_ws = base / "moved-real-ws"
@@ -351,7 +398,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
             finally:
                 os.chmod(ww_dir, 0o700)
 
-            # 2) Orca cross-case rebind refusal + same-case unrelated MCP server preservation
+            # 2) Cross-case guard across ALL MedCare server names (JSON + Codex + Orca), custom skill preservation & concurrent flock safety
             shared_orca = base / "shared-orca"
             case1, case2 = base / "orca-c1", base / "orca-c2"
             cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case1), agent="orca", agent_dir=str(shared_orca), server_name="medcare"))
@@ -366,39 +413,108 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertIn("other_srv", merged_orca["mcpServers"])
 
             with self.assertRaises(ValueError):
-                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case2), agent="orca", agent_dir=str(shared_orca), server_name="medcare"))
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case2), agent="orca", agent_dir=str(shared_orca), server_name="medcare_alt"))
             self.assertIn(str(case1.resolve()), (shared_orca / "SOUL.md").read_text(encoding="utf-8"))
             self.assertEqual(
                 json.loads(mcp_f.read_text(encoding="utf-8"))["mcpServers"]["medcare"]["env"]["MEDCARE_PATIENT_DIR"],
                 str(case1.resolve()),
             )
 
-            # 3) Codex .codex/config.toml lossless merge + cross-case refusal
+            ide_claude = base / "shared-claude-ide"
+            (ide_claude / ".claude/skills/user-custom").mkdir(parents=True, mode=0o700)
+            (ide_claude / ".claude/skills/user-custom/SKILL.md").write_text("custom", encoding="utf-8")
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case1), agent="claude", agent_dir=str(ide_claude), server_name="medcare_a"))
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case2), agent="claude", agent_dir=str(ide_claude), server_name="medcare_b"))
+            self.assertEqual((ide_claude / ".claude/skills/user-custom/SKILL.md").read_text(encoding="utf-8"), "custom")
+            self.assertEqual(set(json.loads((ide_claude / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]), {"medcare_a"})
+
+            # Concurrent Orca provisioning race: flock(LOCK_EX) guarantees 1 winner, 1 ValueError, and zero SOUL/MCP split-brain!
+            race_orca = base / "race-orca"
+            race_orca.mkdir(mode=0o700)
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(case2), orca_bot_dir="", server_name="medcare"))
+            barrier = threading.Barrier(2, timeout=10)
+            outcomes: list[str] = []
+
+            def _race_worker(cdir: Path, sname: str) -> None:
+                barrier.wait()
+                try:
+                    with cli._pinned_dir_nofollow(race_orca, mode=0o700) as (bd, bfd):
+                        cli._provision_orca_scaffold_at_fd(bfd, bd, cdir.resolve(), server_name=sname)
+                    outcomes.append(f"ok:{cdir.name}")
+                except ValueError:
+                    outcomes.append(f"rejected:{cdir.name}")
+
+            t1 = threading.Thread(target=_race_worker, args=(case1, "medcare_1"))
+            t2 = threading.Thread(target=_race_worker, args=(case2, "medcare_2"))
+            t1.start(); t2.start(); t1.join(10); t2.join(10)
+            self.assertEqual(sum(x.startswith("ok:") for x in outcomes), 1)
+            self.assertEqual(sum(x.startswith("rejected:") for x in outcomes), 1)
+            winner_dir = str((case1 if "ok:orca-c1" in outcomes else case2).resolve())
+            self.assertIn(winner_dir, (race_orca / "SOUL.md").read_text(encoding="utf-8"))
+            race_servers = json.loads((race_orca / ".devin/mcp_config.local.json").read_text(encoding="utf-8"))["mcpServers"]
+            self.assertEqual([v["env"]["MEDCARE_PATIENT_DIR"] for v in race_servers.values()], [winner_dir])
+
+            # 3) Codex .codex/config.toml refresh preserves operator enabled=false, disabled_tools, custom env & comments
             codex_ws = base / "codex-case"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(codex_ws), orca_bot_dir="", server_name="medcare"))
             (codex_ws / ".codex").mkdir(parents=True, mode=0o700)
             (codex_ws / ".codex/config.toml").write_text(
                 '# user codex config\nmodel = "gpt-5-codex"\napproval_policy = "never"\n\n'
-                '[features]\nunified_exec = true\n\n[mcp_servers.other]\ncommand = "true"\nargs = []\n',
+                '[features]\nunified_exec = true\n\n[mcp_servers.other]\ncommand = "true"\nargs = []\n\n'
+                '[mcp_servers.medcare]\n# operator safety lock\nenabled = false\ndisabled_tools = ["export_dicom_seg"]\n'
+                'startup_timeout_sec = 45\ncommand = "/stale/python"\nargs = ["-m", "stale"]\n\n'
+                f'[mcp_servers.medcare.env]\n# custom operator env\nCUSTOM_OP = "keep"\nMEDCARE_PATIENT_DIR = {json.dumps(str(codex_ws.resolve()))}\n',
                 encoding="utf-8",
             )
             cli.cmd_up(cli.argparse.Namespace(patient_dir=str(codex_ws), agent="codex", agent_dir="", server_name="medcare"))
             raw_toml = (codex_ws / ".codex/config.toml").read_text(encoding="utf-8")
             parsed_toml = tomllib.loads(raw_toml)
-            self.assertIn("# user codex config", raw_toml)
+            for cmt in ("# user codex config", "# operator safety lock", "# custom operator env"):
+                self.assertIn(cmt, raw_toml)
             self.assertEqual(parsed_toml["model"], "gpt-5-codex")
             self.assertTrue(parsed_toml["features"]["unified_exec"])
             self.assertEqual(parsed_toml["mcp_servers"]["other"]["command"], "true")
-            self.assertEqual(parsed_toml["mcp_servers"]["medcare"]["env"]["MEDCARE_PATIENT_DIR"], str(codex_ws.resolve()))
+            mc_srv = parsed_toml["mcp_servers"]["medcare"]
+            self.assertFalse(mc_srv["enabled"])
+            self.assertEqual(mc_srv["disabled_tools"], ["export_dicom_seg"])
+            self.assertEqual(mc_srv["startup_timeout_sec"], 45)
+            self.assertNotEqual(mc_srv["command"], "/stale/python")
+            self.assertEqual(mc_srv["env"]["CUSTOM_OP"], "keep")
+            self.assertEqual(mc_srv["env"]["MEDCARE_PATIENT_DIR"], str(codex_ws.resolve()))
             if shutil.which("codex"):
                 ch = base / "codex-home"
                 ch.mkdir(mode=0o700)
                 (ch / "config.toml").write_text(f'[projects.{json.dumps(str(codex_ws.resolve()))}]\ntrust_level = "trusted"\n', encoding="utf-8")
                 disc = subprocess.run(["codex", "mcp", "list", "--json"], cwd=codex_ws, env={**os.environ, "CODEX_HOME": str(ch)}, capture_output=True, text=True, timeout=20, check=True)
-                self.assertEqual({s["name"] for s in json.loads(disc.stdout)}, {"medcare", "other"})
+                by_name = {s["name"]: s for s in json.loads(disc.stdout)}
+                self.assertEqual(set(by_name), {"medcare", "other"})
+                self.assertFalse(by_name["medcare"]["enabled"])
             with self.assertRaises(ValueError):
-                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case2), agent="codex", agent_dir=str(codex_ws), server_name="medcare"))
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case2), agent="codex", agent_dir=str(codex_ws), server_name="medcare_second"))
 
-            # 4) Explicit inbox_skipped reporting when local OCR/PDF backends are absent
+            # 4) Nested-only inbox scan + scanned/blank image-only PDF skip + missing OCR/PDF backend skip
+            nested_ws = base / "nested-inbox-case"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(nested_ws), orca_bot_dir="", server_name="medcare"))
+            (nested_ws / "inbox/2026-12/sub").mkdir(parents=True)
+            (nested_ws / "inbox/2026-12/sub/note.txt").write_text("ALT  42  U/L 0-40\n", encoding="utf-8")
+            up_nested = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(nested_ws), agent="none", agent_dir="", server_name="medcare"))
+            self.assertEqual(up_nested["intake_status"], "EXTRACTED")
+            self.assertEqual(up_nested["inbox_extracted"], 1)
+            self.assertEqual(up_nested["inbox_skipped"], 0)
+
+            if shutil.which("pdftotext"):
+                scan_pdf_ws = base / "scanned-pdf-case"
+                cli.cmd_init(cli.argparse.Namespace(patient_dir=str(scan_pdf_ws), orca_bot_dir="", server_name="medcare"))
+                pdf_buf = io.BytesIO()
+                Image.new("RGB", (64, 64), (255, 255, 255)).save(pdf_buf, format="PDF")
+                (scan_pdf_ws / "inbox/scanned_only.pdf").write_bytes(pdf_buf.getvalue())
+                up_scan = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(scan_pdf_ws), agent="none", agent_dir="", server_name="medcare"))
+                self.assertEqual(up_scan["intake_status"], "PARTIAL_SKIPPED")
+                self.assertEqual(up_scan["inbox_extracted"], 0)
+                self.assertEqual(up_scan["inbox_skipped"], 1)
+                self.assertIn("pdf_no_embedded_text_layer_needs_ocr", up_scan["inbox_skipped_files"][0]["reason"])
+
             skip_ws = base / "skip-case"
             cli.cmd_init(cli.argparse.Namespace(patient_dir=str(skip_ws), orca_bot_dir="", server_name="medcare"))
             (skip_ws / "inbox/note.txt").write_text("ALT  42  U/L 0-40\n", encoding="utf-8")

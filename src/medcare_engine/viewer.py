@@ -16,12 +16,27 @@ def digest(data):
 
 
 def home():
-    h = Path(os.environ.get("MEDCARE_HOME", Path.home() / ".local/share/medcare")).resolve()
+    raw_h = Path(os.environ.get("MEDCARE_HOME", Path.home() / ".local/share/medcare"))
+    exp_st = os.environ.get("MEDCARE_EXPECTED_STATE_ID", "").strip()
+    if exp_st:
+        d_s, sep, i_s = exp_st.partition(":")
+        if not sep:
+            raise ValueError("malformed MEDCARE_EXPECTED_STATE_ID")
+        st0 = os.lstat(raw_h)
+        if os.path.islink(raw_h) or not os.path.isdir(raw_h) or (st0.st_dev, st0.st_ino) != (int(d_s), int(i_s)):
+            raise ValueError(f"state directory identity changed during operation: {raw_h}")
+    if raw_h.is_symlink():
+        raise ValueError(f"symlink forbidden for MEDCARE_HOME: {raw_h}")
+    h = raw_h.resolve()
     if h.is_relative_to(ENGINE_ROOT):
         raise ValueError("store patient state outside engine repository")
     h.mkdir(mode=0o700, parents=True, exist_ok=True)
     if h.stat().st_uid != os.getuid() or h.stat().st_mode & 0o077:
         raise PermissionError("private directory (0700) required")
+    if exp_st:
+        st1 = os.lstat(h)
+        if (st1.st_dev, st1.st_ino) != (int(d_s), int(i_s)):
+            raise ValueError(f"state directory identity changed after resolve: {h}")
     return h
 
 

@@ -32,7 +32,7 @@ When a user hands you the `medcare` repository and asks you to deploy it, verify
    - **`~/medcare-cases/case-01/inbox/`**: Drop PDF discharge notes, lab slip photos, or text notes here.
    - **`~/medcare-cases/case-01/raw/<StudyName>/`**: Drop hospital DICOM CDs (`DICOMDIR` + `DICOM/`) or plain exported `.dcm` folders here.
 4. Re-run `./bin/medcare up ~/medcare-cases/case-01 --agent devin`:
-   - Extracts `inbox/` into `state/drafts/` offline and surfaces `inbox_skipped` / `inbox_skipped_files` if optional PDF (`poppler-utils` `pdftotext`) or image OCR (`rapidocr-onnxruntime` / `tesseract-ocr`) backends are missing;
+   - Recursively extracts `inbox/` into `state/drafts/` offline (`pdftotext` extracts embedded PDF text layers only and does not OCR scanned PDF pages; scanned/empty PDFs or files missing `poppler-utils`/`rapidocr-onnxruntime`/`tesseract-ocr` are surfaced in `inbox_skipped` / `inbox_skipped_files`);
    - Automatically detects `DICOMDIR` vs plain `.dcm` folders (grouping loose `raw/*.dcm` files into `raw/imported_study/`) to build de-identified `state/catalog.json`;
    - Merges MCP config (`.codex/config.toml` for Codex; `orca-bot/` scaffold for Orca), installs all 5 Skills via per-file `O_NOFOLLOW` replacement, publishes `state/records.json`, and runs `probe` across MCP registration + representative calls.
 

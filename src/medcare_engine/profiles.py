@@ -87,8 +87,23 @@ def _check_age(val) -> float:
     return fv
 
 
-def assert_no_symlinks_in_relpath(base_root: Path, rel_path: str | Path) -> Path:
-    if Path(base_root).is_symlink():
+def verify_dir_identity(path: str | Path, expected_dev_ino: tuple[int, int]) -> None:
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"symlink or non-directory forbidden: {path}")
+    if (st.st_dev, st.st_ino) != expected_dev_ino:
+        raise ValueError(f"workspace directory identity changed during operation: {path}")
+
+
+def assert_no_symlinks_in_relpath(
+    base_root: Path,
+    rel_path: str | Path,
+    *,
+    expected_root_id: tuple[int, int] | None = None,
+) -> Path:
+    if expected_root_id is not None:
+        verify_dir_identity(base_root, expected_root_id)
+    elif Path(base_root).is_symlink():
         raise ValueError(f"symlink forbidden: {base_root}")
     root_res = Path(base_root).resolve(strict=False)
     rel = Path(rel_path)

@@ -256,6 +256,16 @@ def local_client(patient_dir, python_executable=None, server_name="medcare", pro
     }
 
 
+MEDCARE_MANAGED_ENV_KEYS = (
+    "PYTHONPATH",
+    "MEDCARE_PATIENT_DIR",
+    "MEDCARE_HOME",
+    "MEDCARE_RECORDS",
+    "MEDCARE_SERVER_NAME",
+    "MEDCARE_PROFILE",
+)
+
+
 def to_codex_toml(config, server_name="medcare"):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", str(server_name)):
         raise ValueError(f"invalid Codex MCP server_name: {server_name!r}")
@@ -274,13 +284,58 @@ def to_codex_toml(config, server_name="medcare"):
     return "\n".join(lines)
 
 
+def _is_medcare_mcp_entry(sname: str, sdef: dict, *, target_server_name: str) -> bool:
+    if sname == target_server_name:
+        return True
+    s_env = sdef.get("env") if isinstance(sdef.get("env"), dict) else {}
+    if any(str(k).startswith("MEDCARE_") for k in s_env):
+        return True
+    s_args = sdef.get("args") if isinstance(sdef.get("args"), list) else []
+    arg_blob = " ".join(str(a) for a in s_args)
+    return "medcare_engine.server" in arg_blob or "/medcare/serve" in arg_blob
+
+
+def _validate_existing_medcare_servers(
+    servers: dict,
+    *,
+    target_server_name: str,
+    expected_patient_dir: str | Path | None,
+) -> None:
+    if not expected_patient_dir:
+        return
+    exp_p = Path(expected_patient_dir).resolve(strict=False)
+    exp_s = str(exp_p)
+    for sname, sdef in servers.items():
+        if not isinstance(sdef, dict) or not _is_medcare_mcp_entry(sname, sdef, target_server_name=target_server_name):
+            continue
+        s_env = sdef.get("env") if isinstance(sdef.get("env"), dict) else {}
+        bound = s_env.get("MEDCARE_PATIENT_DIR")
+        if bound:
+            if str(Path(str(bound)).resolve(strict=False)) != exp_s:
+                raise ValueError(
+                    f"MCP server {sname!r} is already bound to another case ({bound} != {exp_s}); refusing to expose multiple cases"
+                )
+            continue
+        h_dir = s_env.get("MEDCARE_HOME") or s_env.get("MEDCARE_RECORDS")
+        if h_dir:
+            hp = Path(str(h_dir)).resolve(strict=False)
+            if hp != exp_p and not hp.is_relative_to(exp_p):
+                raise ValueError(
+                    f"MCP server {sname!r} state ({h_dir}) belongs to another case outside {exp_s}; refusing to rebind"
+                )
+        elif sname != target_server_name:
+            raise ValueError(
+                f"MCP server {sname!r} is an existing unscoped/remote MedCare entry; refusing to bind a second case {exp_s}"
+            )
+
+
 def merge_json_mcp_config(
     existing_bytes: bytes | None,
     new_cfg: dict,
     *,
     server_name: str = "medcare",
     expected_patient_dir: str | Path | None = None,
-    strict_any_medcare_server: bool = False,
+    strict_any_medcare_server: bool = True,
 ) -> bytes:
     if existing_bytes is None or not existing_bytes.strip():
         return (json.dumps(new_cfg, indent=2) + "\n").encode("utf-8")
@@ -293,20 +348,24 @@ def merge_json_mcp_config(
     servers = doc.get("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError("existing mcpServers field must be a JSON object")
-    exp_pdir = str(Path(expected_patient_dir).resolve(strict=False)) if expected_patient_dir else None
-    if exp_pdir:
-        for sname, sdef in servers.items():
-            if not isinstance(sdef, dict):
-                continue
-            s_env = sdef.get("env") if isinstance(sdef.get("env"), dict) else {}
-            bound = s_env.get("MEDCARE_PATIENT_DIR")
-            if bound and (sname == server_name or strict_any_medcare_server):
-                if str(Path(str(bound)).resolve(strict=False)) != exp_pdir:
-                    raise ValueError(
-                        f"MCP config server {sname!r} is already bound to another case ({bound} != {exp_pdir}); refusing to rebind"
-                    )
+    _validate_existing_medcare_servers(servers, target_server_name=server_name, expected_patient_dir=expected_patient_dir)
+    new_spec = new_cfg["mcpServers"][server_name]
+    old_spec = servers.get(server_name)
+    if isinstance(old_spec, dict):
+        merged_entry = dict(old_spec)
+        merged_entry["command"] = new_spec["command"]
+        merged_entry["args"] = new_spec["args"]
+        if new_spec.get("env") or isinstance(old_spec.get("env"), dict):
+            old_env = {
+                k: v for k, v in (old_spec.get("env") if isinstance(old_spec.get("env"), dict) else {}).items()
+                if k not in MEDCARE_MANAGED_ENV_KEYS
+            }
+            old_env.update(new_spec.get("env") or {})
+            merged_entry["env"] = old_env
+    else:
+        merged_entry = new_spec
     merged_servers = dict(servers)
-    merged_servers[server_name] = new_cfg["mcpServers"][server_name]
+    merged_servers[server_name] = merged_entry
     merged_doc = dict(doc)
     merged_doc["mcpServers"] = merged_servers
     return (json.dumps(merged_doc, indent=2) + "\n").encode("utf-8")
@@ -328,44 +387,10 @@ def _toml_scalar(v) -> str:
     if isinstance(v, (datetime.datetime, datetime.date, datetime.time)):
         return v.isoformat()
     if isinstance(v, list):
-        if v and all(isinstance(x, dict) for x in v):
-            raise TypeError("array of tables handled at table level")
         return "[" + ", ".join(_toml_scalar(x) for x in v) + "]"
     if isinstance(v, dict):
         return "{ " + ", ".join(f"{_toml_key(ik)} = {_toml_scalar(iv)}" for ik, iv in v.items()) + " }"
     raise TypeError(f"unsupported TOML value type: {type(v)!r}")
-
-
-def _dump_toml_doc(data: dict) -> str:
-    out: list[str] = []
-
-    def _emit_table(prefix: list[str], tbl: dict) -> None:
-        scalars, subtables, aot = [], [], []
-        for k, v in tbl.items():
-            if isinstance(v, dict):
-                subtables.append((k, v))
-            elif isinstance(v, list) and v and all(isinstance(x, dict) for x in v):
-                aot.append((k, v))
-            else:
-                scalars.append((k, v))
-        if prefix and (scalars or (not subtables and not aot)):
-            if out:
-                out.append("")
-            out.append("[" + ".".join(_toml_key(p) for p in prefix) + "]")
-        for k, v in scalars:
-            out.append(f"{_toml_key(k)} = {_toml_scalar(v)}")
-        for k, v in subtables:
-            _emit_table([*prefix, k], v)
-        for k, items in aot:
-            hdr = "[[" + ".".join(_toml_key(p) for p in [*prefix, k]) + "]]"
-            for item in items:
-                if out:
-                    out.append("")
-                out.append(hdr)
-                _emit_table([], item)
-
-    _emit_table([], data)
-    return "\n".join(out) + "\n"
 
 
 def _header_key_path(line: str) -> list[str] | None:
@@ -388,6 +413,138 @@ def _header_key_path(line: str) -> list[str] | None:
     return path or None
 
 
+def _advance_toml_lex(line: str, state: dict) -> tuple[int | None, int | None]:
+    """Advance multiline-string & bracket state across `line`; return (eq_idx, comment_idx) at top-level depth."""
+    i, n = 0, len(line)
+    eq_idx: int | None = None
+    comment_idx: int | None = None
+    while i < n:
+        ml = state["ml"]
+        if ml is not None:
+            if ml == '"""':
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line.startswith('"""', i):
+                    j = i + 3
+                    while j < n and line[j] == '"' and (j - i) < 5:
+                        j += 1
+                    state["ml"] = None
+                    i = j
+                    continue
+            else:
+                if line.startswith("'''", i):
+                    j = i + 3
+                    while j < n and line[j] == "'" and (j - i) < 5:
+                        j += 1
+                    state["ml"] = None
+                    i = j
+                    continue
+            i += 1
+            continue
+
+        ch = line[i]
+        if line.startswith('"""', i):
+            state["ml"] = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            state["ml"] = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n and line[i] != "'":
+                i += 1
+            i += 1
+            continue
+        if ch == "#":
+            if state["depth"] == 0 and comment_idx is None:
+                comment_idx = i
+            break
+        if ch in "[{":
+            state["depth"] += 1
+        elif ch in "]}" and state["depth"] > 0:
+            state["depth"] -= 1
+        elif ch == "=" and state["depth"] == 0 and eq_idx is None:
+            eq_idx = i
+        i += 1
+    return eq_idx, comment_idx
+
+
+def _parse_lhs_key_path(lhs: str) -> list[str]:
+    parsed = tomllib.loads(f"{lhs} = 0\n")
+    path: list[str] = []
+    cur = parsed
+    while isinstance(cur, dict) and len(cur) == 1:
+        k, cur = next(iter(cur.items()))
+        path.append(k)
+    return path
+
+
+def _scan_toml_sections(txt: str) -> list[dict]:
+    raw_lines = txt.splitlines(keepends=True)
+    sections: list[dict] = [{"header_path": [], "header_line": "", "items": []}]
+    state = {"ml": None, "depth": 0}
+    idx = 0
+    while idx < len(raw_lines):
+        line = raw_lines[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            sections[-1]["items"].append({"kind": "raw", "lines": [line]})
+            idx += 1
+            continue
+        if stripped.startswith("["):
+            hpath = _header_key_path(line)
+            if hpath is not None:
+                sections.append({"header_path": hpath, "header_line": line, "items": []})
+                idx += 1
+                continue
+        eq_idx, comment_idx = _advance_toml_lex(line, state)
+        stmt_lines = [line]
+        last_comment_idx = comment_idx
+        idx += 1
+        while idx < len(raw_lines) and (state["ml"] is not None or state["depth"] > 0):
+            nxt = raw_lines[idx]
+            _, c_idx = _advance_toml_lex(nxt, state)
+            stmt_lines.append(nxt)
+            last_comment_idx = c_idx
+            idx += 1
+        kpath = _parse_lhs_key_path(line[:eq_idx].strip()) if eq_idx is not None else []
+        inline_comment = ""
+        if last_comment_idx is not None and state["ml"] is None and state["depth"] == 0:
+            inline_comment = stmt_lines[-1][last_comment_idx:].rstrip("\r\n")
+        sections[-1]["items"].append({
+            "kind": "kv",
+            "key_path": kpath,
+            "lines": stmt_lines,
+            "inline_comment": inline_comment,
+        })
+    return sections
+
+
+def _insert_items_before_trailing_blanks(items: list[dict], new_lines: list[str]) -> None:
+    if not new_lines:
+        return
+    pos = len(items)
+    while pos > 0 and items[pos - 1]["kind"] == "raw" and not items[pos - 1]["lines"][0].strip():
+        pos -= 1
+    for ln in new_lines:
+        items.insert(pos, {"kind": "raw", "lines": [ln]})
+        pos += 1
+
+
 def merge_codex_config_toml(
     existing_bytes: bytes | None,
     new_cfg: dict,
@@ -396,7 +553,7 @@ def merge_codex_config_toml(
     expected_patient_dir: str | Path | None = None,
 ) -> bytes:
     block = to_codex_toml(new_cfg, server_name=server_name)
-    new_srv_doc = tomllib.loads(block + "\n")["mcp_servers"][server_name]
+    spec = new_cfg["mcpServers"][server_name]
     if existing_bytes is None or not existing_bytes.strip():
         return (block + "\n").encode("utf-8")
     try:
@@ -404,37 +561,144 @@ def merge_codex_config_toml(
         before = tomllib.loads(existing_txt)
     except Exception as exc:
         raise ValueError(f"malformed existing .codex/config.toml: {exc}") from exc
-    exp_pdir = str(Path(expected_patient_dir).resolve(strict=False)) if expected_patient_dir else None
+
     mcp_tbl = before.get("mcp_servers")
     if mcp_tbl is not None and not isinstance(mcp_tbl, dict):
         raise ValueError("existing .codex/config.toml mcp_servers must be a table")
-    if exp_pdir and isinstance(mcp_tbl, dict):
-        old_srv = mcp_tbl.get(server_name)
-        if isinstance(old_srv, dict) and isinstance(old_srv.get("env"), dict):
-            bound = old_srv["env"].get("MEDCARE_PATIENT_DIR")
-            if bound and str(Path(str(bound)).resolve(strict=False)) != exp_pdir:
-                raise ValueError(
-                    f".codex/config.toml mcp_servers.{server_name} is already bound to another case ({bound} != {exp_pdir}); refusing to rebind"
-                )
-    expected_after = copy.deepcopy(before)
-    expected_after.setdefault("mcp_servers", {})[server_name] = new_srv_doc
+    if isinstance(mcp_tbl, dict):
+        _validate_existing_medcare_servers(mcp_tbl, target_server_name=server_name, expected_patient_dir=expected_patient_dir)
 
-    kept_lines: list[str] = []
-    skip_section = False
-    for raw_line in existing_txt.splitlines():
-        hpath = _header_key_path(raw_line)
-        if hpath is not None:
-            skip_section = len(hpath) >= 2 and hpath[0] == "mcp_servers" and hpath[1] == server_name
-        if not skip_section:
-            kept_lines.append(raw_line)
-    prefix_txt = "\n".join(kept_lines).rstrip()
-    candidate = (f"{prefix_txt}\n\n{block}\n" if prefix_txt else f"{block}\n")
+    old_srv = copy.deepcopy((mcp_tbl or {}).get(server_name)) if isinstance((mcp_tbl or {}).get(server_name), dict) else {}
+    old_env = old_srv.get("env") if isinstance(old_srv.get("env"), dict) else {}
+    desired_env = {k: v for k, v in old_env.items() if k not in MEDCARE_MANAGED_ENV_KEYS}
+    desired_env.update(spec.get("env") or {})
+
+    expected_srv = dict(old_srv)
+    expected_srv["command"] = spec["command"]
+    expected_srv["args"] = spec["args"]
+    expected_srv.setdefault("startup_timeout_sec", 30)
+    expected_srv.setdefault("tool_timeout_sec", 180)
+    if desired_env:
+        expected_srv["env"] = desired_env
+    else:
+        expected_srv.pop("env", None)
+    expected_after = copy.deepcopy(before)
+    expected_after.setdefault("mcp_servers", {})[server_name] = expected_srv
+
+    nl = "\r\n" if "\r\n" in existing_txt else "\n"
+    sections = _scan_toml_sections(existing_txt)
+    srv_path = ["mcp_servers", server_name]
+    env_path = ["mcp_servers", server_name, "env"]
+
+    # Strip any dotted/inline definitions of mcp_servers.<server_name> outside dedicated [mcp_servers.<server_name>] sections
+    for sec in sections:
+        hp = sec["header_path"]
+        if hp in ([], ["mcp_servers"]):
+            filtered = []
+            for it in sec["items"]:
+                if it["kind"] == "kv":
+                    full_kp = [*hp, *it["key_path"]]
+                    if full_kp[:2] == srv_path:
+                        continue
+                filtered.append(it)
+            sec["items"] = filtered
+
+    srv_sec = next((s for s in sections if s["header_path"] == srv_path), None)
+    env_sec = next((s for s in sections if s["header_path"] == env_path), None)
+
+    def _fmt_kv(k: str, val, comment: str = "") -> str:
+        sfx = f"  {comment}" if comment else ""
+        return f"{_toml_key(k)} = {_toml_scalar(val)}{sfx}{nl}"
+
+    if srv_sec is not None:
+        seen_main: set[str] = set()
+        new_items: list[dict] = []
+        for it in srv_sec["items"]:
+            if it["kind"] != "kv":
+                new_items.append(it)
+                continue
+            kp = it["key_path"]
+            if kp and kp[0] == "env":
+                continue
+            if len(kp) == 1 and kp[0] in ("command", "args"):
+                seen_main.add(kp[0])
+                new_items.append({"kind": "raw", "lines": [_fmt_kv(kp[0], expected_srv[kp[0]], it["inline_comment"])]})
+            else:
+                if len(kp) == 1:
+                    seen_main.add(kp[0])
+                new_items.append(it)
+        srv_sec["items"] = new_items
+        missing_main = []
+        for req_k in ("command", "args", "startup_timeout_sec", "tool_timeout_sec"):
+            if req_k not in seen_main:
+                missing_main.append(_fmt_kv(req_k, expected_srv[req_k]))
+        for extra_k, extra_v in expected_srv.items():
+            if extra_k != "env" and extra_k not in seen_main and extra_k not in ("command", "args", "startup_timeout_sec", "tool_timeout_sec"):
+                missing_main.append(_fmt_kv(extra_k, extra_v))
+        _insert_items_before_trailing_blanks(srv_sec["items"], missing_main)
+    else:
+        srv_lines = [_fmt_kv("command", expected_srv["command"]), _fmt_kv("args", expected_srv["args"])]
+        for k in ("startup_timeout_sec", "tool_timeout_sec"):
+            srv_lines.append(_fmt_kv(k, expected_srv[k]))
+        for extra_k, extra_v in expected_srv.items():
+            if extra_k not in ("command", "args", "startup_timeout_sec", "tool_timeout_sec", "env"):
+                srv_lines.append(_fmt_kv(extra_k, extra_v))
+        if sections and (sections[-1]["header_line"] or sections[-1]["items"]):
+            sections[-1]["items"].append({"kind": "raw", "lines": [nl]})
+        srv_sec = {
+            "header_path": srv_path,
+            "header_line": f"[mcp_servers.{_toml_key(server_name)}]{nl}",
+            "items": [{"kind": "raw", "lines": [ln]} for ln in srv_lines],
+        }
+        sections.append(srv_sec)
+
+    if desired_env:
+        if env_sec is not None:
+            seen_env: set[str] = set()
+            new_env_items: list[dict] = []
+            for it in env_sec["items"]:
+                if it["kind"] != "kv":
+                    new_env_items.append(it)
+                    continue
+                kp = it["key_path"]
+                if len(kp) == 1 and kp[0] in MEDCARE_MANAGED_ENV_KEYS:
+                    if kp[0] in desired_env:
+                        seen_env.add(kp[0])
+                        new_env_items.append({"kind": "raw", "lines": [_fmt_kv(kp[0], desired_env[kp[0]], it["inline_comment"])]})
+                else:
+                    if len(kp) == 1:
+                        seen_env.add(kp[0])
+                    new_env_items.append(it)
+            env_sec["items"] = new_env_items
+            missing_env = [_fmt_kv(ek, desired_env[ek]) for ek in sorted(desired_env) if ek not in seen_env]
+            _insert_items_before_trailing_blanks(env_sec["items"], missing_env)
+        else:
+            srv_idx = sections.index(srv_sec)
+            srv_sec["items"].append({"kind": "raw", "lines": [nl]})
+            env_sec = {
+                "header_path": env_path,
+                "header_line": f"[mcp_servers.{_toml_key(server_name)}.env]{nl}",
+                "items": [{"kind": "raw", "lines": [_fmt_kv(ek, desired_env[ek])]} for ek in sorted(desired_env)],
+            }
+            sections.insert(srv_idx + 1, env_sec)
+    elif env_sec is not None:
+        sections.remove(env_sec)
+
+    out_chunks: list[str] = []
+    for sec in sections:
+        if sec["header_line"]:
+            if out_chunks and not out_chunks[-1].endswith(("\n", "\r")):
+                out_chunks.append(nl)
+            out_chunks.append(sec["header_line"])
+        for it in sec["items"]:
+            out_chunks.extend(it["lines"])
+    merged_txt = "".join(out_chunks)
+    if not merged_txt.endswith(("\n", "\r")):
+        merged_txt += nl
     try:
-        if tomllib.loads(candidate) == expected_after:
-            return candidate.encode("utf-8")
-    except Exception:
-        pass
-    fallback = _dump_toml_doc(expected_after)
-    if tomllib.loads(fallback) != expected_after:
-        raise RuntimeError("Codex TOML merge verification failed")
-    return fallback.encode("utf-8")
+        after = tomllib.loads(merged_txt)
+    except Exception as exc:
+        raise ValueError(f"unable to merge .codex/config.toml safely without stripping comments: {exc}") from exc
+    if after != expected_after:
+        raise ValueError("Codex .codex/config.toml merge post-condition mismatch (unsupported inline/dotted table layout)")
+    return merged_txt.encode("utf-8")

@@ -1,6 +1,6 @@
 """Offline local inbox extractor (PDF via pdftotext, images via RapidOCR ONNX row-layout or tesseract fallback)
 with heuristic lab-row candidate pre-parsing and 1:1 original-slip row-strip visual verification HTML."""
-import base64, hashlib, html as html_lib, io, json, os, re, shutil, statistics, subprocess
+import base64, errno, hashlib, html as html_lib, io, json, os, re, secrets, shutil, stat, statistics, subprocess
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -226,8 +226,8 @@ def classify_and_extract_clinical_doc(text: str) -> dict:
     return {"document_type": doc_type, "structured_fields": extracted}
 
 
-def _rapidocr_table_lines_with_boxes(engine, img_path: Path) -> tuple[str | None, list[dict], dict]:
-    raw_bytes = img_path.read_bytes()
+def _rapidocr_table_lines_with_boxes(engine, img_source: Path | bytes) -> tuple[str | None, list[dict], dict]:
+    raw_bytes = img_source if isinstance(img_source, (bytes, bytearray)) else img_source.read_bytes()
     clean_bytes, prep_info = preprocess_document_image(raw_bytes)
     im = Image.open(io.BytesIO(clean_bytes)).convert("RGB")
     res, _ = engine(np.array(im))
@@ -249,6 +249,8 @@ def build_visual_verification_html(
     row_boxes: list[dict],
     out_html_path: Path,
     source_relpath: str = "slip.png",
+    *,
+    dir_fd: int | None = None,
 ) -> dict:
     """Generate a self-contained side-by-side 1:1 original-image row-strip verification HTML with 1-click 11-column CSV export."""
     im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
@@ -346,107 +348,253 @@ function exportCsv() {{
   a.click();
 }}
 </script></body></html>"""
-    out = Path(out_html_path).resolve()
-    out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    out.write_text(page, encoding="utf-8")
-    os.chmod(out, 0o600)
+    out = Path(out_html_path).resolve(strict=False)
+    if dir_fd is not None:
+        _write_file_in_dir_fd(dir_fd, out.name, page.encode("utf-8"), mode=0o600)
+    else:
+        out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        out.write_text(page, encoding="utf-8")
+        os.chmod(out, 0o600)
     return dict(verification_html=str(out), total_ocr_rows=len(row_boxes), prefilled_candidates=cand_count, flagged_for_attention=flagged_count)
 
 
-def extract_inbox(patient_dir: Path, state_dir: Path | None = None) -> dict:
+def _write_file_in_dir_fd(dfd: int, name: str, data: bytes, *, mode: int = 0o600) -> None:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"symlink or non-regular draft file forbidden: {name}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, mode, dir_fd=dfd)
+    try:
+        os.fchmod(tfd, mode)
+        mv = memoryview(data)
+        while mv:
+            mv = mv[os.write(tfd, mv):]
+        os.fsync(tfd)
+        os.close(tfd)
+        tfd = -1
+        os.replace(tmp_name, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        os.fsync(dfd)
+    except BaseException:
+        if tfd >= 0:
+            os.close(tfd)
+        try:
+            os.unlink(tmp_name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _collect_inbox_files_at_fd(inbox_fd: int, inbox_label: Path) -> list[tuple[str, bytes]]:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    collected: list[tuple[str, bytes]] = []
+
+    def _walk(cur_dfd: int, rel_prefix: str) -> None:
+        with os.scandir(os.dup(cur_dfd)) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for ent in entries:
+            if ent.name.startswith("."):
+                continue
+            rel = f"{rel_prefix}/{ent.name}" if rel_prefix else ent.name
+            if ent.is_symlink():
+                raise ValueError(f"symlink forbidden in inbox: {inbox_label / rel}")
+            if ent.is_dir(follow_symlinks=False):
+                sfd = os.open(ent.name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_dfd)
+                try:
+                    _walk(sfd, rel)
+                finally:
+                    os.close(sfd)
+            elif ent.is_file(follow_symlinks=False):
+                ffd = os.open(ent.name, os.O_RDONLY | o_nofollow, dir_fd=cur_dfd)
+                try:
+                    st = os.fstat(ffd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"non-regular file forbidden in inbox: {inbox_label / rel}")
+                    chunks, rem = [], st.st_size
+                    while rem > 0:
+                        b = os.read(ffd, min(65536, rem))
+                        if not b:
+                            break
+                        chunks.append(b)
+                        rem -= len(b)
+                    collected.append((rel, b"".join(chunks)))
+                finally:
+                    os.close(ffd)
+
+    _walk(inbox_fd, "")
+    return collected
+
+
+def extract_inbox(
+    patient_dir: Path,
+    state_dir: Path | None = None,
+    *,
+    root_fd: int | None = None,
+    state_fd: int | None = None,
+) -> dict:
     from . import profiles as prof_mod, sync
-    pdir = sync.patient_root(patient_dir)
-    inbox = prof_mod.assert_no_symlinks_in_relpath(pdir, "inbox")
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    exp_id = (os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino) if root_fd is not None else None
+    pdir = sync.patient_root(patient_dir, expected_root_id=exp_id)
+    inbox = prof_mod.assert_no_symlinks_in_relpath(pdir, "inbox", expected_root_id=exp_id)
     if state_dir is not None:
         st_in = Path(state_dir)
         if st_in.is_symlink():
             raise ValueError(f"symlink forbidden for state_dir: {st_in}")
         st_root = st_in.resolve()
     else:
-        st_root = prof_mod.assert_no_symlinks_in_relpath(pdir, "state")
-    st_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    drafts = prof_mod.assert_no_symlinks_in_relpath(st_root, "drafts")
-    drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(drafts.parent, 0o700)
-    os.chmod(drafts, 0o700)
-    if not inbox.is_dir():
-        return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
-    has_pdf = bool(shutil.which("pdftotext"))
-    has_ocr = bool(shutil.which("tesseract"))
-    rapid_engine = _load_rapidocr()
-    processed, skipped, items = 0, 0, []
-    for src in sorted(inbox.rglob("*")):
-        if src.is_symlink() or not src.is_file() or src.name.startswith("."):
-            continue
-        ext = src.suffix.lower()
-        raw = src.read_bytes()
-        sha = hashlib.sha256(raw).hexdigest()
-        rel = src.relative_to(inbox).as_posix()
-        text = None
-        method = None
-        row_boxes = []
-        if ext in TEXT_EXTS:
-            text = raw.decode("utf-8", errors="replace")
-            method = "utf8_text"
-        elif ext == ".pdf" and has_pdf:
-            out = subprocess.run(["pdftotext", "-layout", str(src), "-"], check=False, capture_output=True, timeout=60)
-            if out.returncode == 0:
-                text = out.stdout.decode("utf-8", errors="replace")
-                method = "pdftotext"
-        elif ext in IMAGE_EXTS:
+        st_root = prof_mod.assert_no_symlinks_in_relpath(pdir, "state", expected_root_id=exp_id)
+    if state_fd is not None:
+        st_l = os.lstat(st_root)
+        st_f = os.fstat(state_fd)
+        if (st_l.st_dev, st_l.st_ino) != (st_f.st_dev, st_f.st_ino):
+            raise ValueError(f"state directory identity changed before inbox extraction: {st_root}")
+        os.fchmod(state_fd, 0o700)
+        try:
+            os.mkdir("drafts", 0o700, dir_fd=state_fd)
+        except FileExistsError:
+            pass
+        drafts_fd = os.open("drafts", os.O_RDONLY | o_dir | o_nofollow, dir_fd=state_fd)
+        os.fchmod(drafts_fd, 0o700)
+        drafts = st_root / "drafts"
+    else:
+        st_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        drafts = prof_mod.assert_no_symlinks_in_relpath(st_root, "drafts")
+        drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(drafts.parent, 0o700)
+        os.chmod(drafts, 0o700)
+        drafts_fd = os.open(str(drafts), os.O_RDONLY | o_dir | o_nofollow)
+
+    try:
+        inbox_fd = None
+        try:
+            if root_fd is not None:
+                inbox_fd = os.open("inbox", os.O_RDONLY | o_dir | o_nofollow, dir_fd=root_fd)
+            elif inbox.exists() or inbox.is_symlink():
+                inbox_fd = os.open(str(inbox), os.O_RDONLY | o_dir | o_nofollow)
+        except FileNotFoundError:
+            return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"symlink or non-directory forbidden for inbox: {inbox}") from exc
+            raise
+        if inbox_fd is None:
+            return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
+        try:
+            file_entries = _collect_inbox_files_at_fd(inbox_fd, inbox)
+        finally:
+            os.close(inbox_fd)
+
+        if not file_entries:
+            return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
+
+        has_pdf = bool(shutil.which("pdftotext"))
+        has_ocr = bool(shutil.which("tesseract"))
+        rapid_loaded = False
+        rapid_engine = None
+        processed, skipped, items = 0, 0, []
+
+        for rel, raw in file_entries:
+            src_name = Path(rel)
+            ext = src_name.suffix.lower()
+            sha = hashlib.sha256(raw).hexdigest()
+            text = None
+            method = None
+            row_boxes = []
             layout_meta = {}
             vis_bytes = raw
-            if rapid_engine is not None:
-                try:
-                    text, row_boxes, layout_meta = _rapidocr_table_lines_with_boxes(rapid_engine, src)
-                    vis_bytes = layout_meta.pop("clean_bytes", raw)
-                    method = "rapidocr_opencv_column_aware"
-                except Exception:
-                    text, row_boxes = None, []
-            if text is None and has_ocr:
-                clean_b, layout_meta = preprocess_document_image(raw)
-                out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"], input=clean_b, check=False, capture_output=True, timeout=90)
-                if out.returncode == 0:
-                    text = out.stdout.decode("utf-8", errors="replace")
-                    method = "tesseract_opencv_chi_sim_eng"
-        else:
-            layout_meta = {}
-            vis_bytes = raw
-        if text is None:
-            skipped += 1
-            if ext == ".pdf":
-                reason = "missing_pdf_backend (install poppler-utils for pdftotext)" if not has_pdf else "pdftotext_extraction_failed"
+            skip_status = "skipped_missing_tool_or_unsupported"
+            skip_reason = f"unsupported_inbox_extension ({ext or 'no_ext'})"
+
+            if ext in TEXT_EXTS:
+                decoded = raw.decode("utf-8", errors="replace")
+                if decoded.strip():
+                    text = decoded
+                    method = "utf8_text"
+                else:
+                    skip_status = "skipped_empty_text_needs_review"
+                    skip_reason = "empty_text_file_needs_review (file contains no non-whitespace text)"
+            elif ext == ".pdf":
+                if not has_pdf:
+                    skip_reason = "missing_pdf_backend (install poppler-utils for pdftotext; extracts embedded text layers only)"
+                else:
+                    out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw, check=False, capture_output=True, timeout=60)
+                    if out.returncode != 0:
+                        skip_reason = "pdftotext_extraction_failed"
+                    else:
+                        pdf_txt = out.stdout.decode("utf-8", errors="replace")
+                        if pdf_txt.strip():
+                            text = pdf_txt
+                            method = "pdftotext"
+                        else:
+                            skip_status = "skipped_needs_ocr_or_review"
+                            skip_reason = (
+                                "pdf_no_embedded_text_layer_needs_ocr "
+                                "(scanned/image-only or blank PDF; pdftotext extracts embedded text layers only and does not OCR scanned pages)"
+                            )
             elif ext in IMAGE_EXTS:
-                reason = (
-                    "missing_image_ocr_backend (install rapidocr-onnxruntime or tesseract-ocr + tesseract-ocr-chi-sim)"
-                    if (rapid_engine is None and not has_ocr)
-                    else "image_ocr_extraction_failed"
+                if not rapid_loaded:
+                    rapid_engine = _load_rapidocr()
+                    rapid_loaded = True
+                if rapid_engine is not None:
+                    try:
+                        text, row_boxes, layout_meta = _rapidocr_table_lines_with_boxes(rapid_engine, raw)
+                        vis_bytes = layout_meta.pop("clean_bytes", raw)
+                        method = "rapidocr_opencv_column_aware"
+                    except Exception:
+                        text, row_boxes = None, []
+                if (text is None or not text.strip()) and has_ocr:
+                    clean_b, layout_meta = preprocess_document_image(raw)
+                    out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"], input=clean_b, check=False, capture_output=True, timeout=90)
+                    if out.returncode == 0:
+                        text = out.stdout.decode("utf-8", errors="replace")
+                        method = "tesseract_opencv_chi_sim_eng"
+                if text is None:
+                    skip_reason = (
+                        "missing_image_ocr_backend (install rapidocr-onnxruntime or tesseract-ocr + tesseract-ocr-chi-sim)"
+                        if (rapid_engine is None and not has_ocr)
+                        else "image_ocr_extraction_failed"
+                    )
+                elif not text.strip():
+                    text = None
+                    skip_status = "skipped_empty_text_needs_review"
+                    skip_reason = "image_ocr_empty_text_needs_review (no readable text detected in image)"
+
+            if text is None:
+                skipped += 1
+                items.append({"file": rel, "sha256": sha[:16], "status": skip_status, "reason": skip_reason})
+                continue
+
+            out_name = f"{sha[:16]}-{src_name.stem}.json"
+            out_path = drafts / out_name
+            cands = extract_candidate_lab_rows(text)
+            doc_cls = classify_and_extract_clinical_doc(text)
+            verify_info = None
+            if ext in IMAGE_EXTS and row_boxes:
+                verify_html = drafts / f"{sha[:16]}-{src_name.stem}-verify.html"
+                verify_info = build_visual_verification_html(
+                    vis_bytes, row_boxes, verify_html, source_relpath=rel, dir_fd=drafts_fd
                 )
-            else:
-                reason = f"unsupported_inbox_extension ({ext or 'no_ext'})"
-            items.append({"file": rel, "sha256": sha[:16], "status": "skipped_missing_tool_or_unsupported", "reason": reason})
-            continue
-        out_path = drafts / f"{sha[:16]}-{src.stem}.json"
-        cands = extract_candidate_lab_rows(text)
-        doc_cls = classify_and_extract_clinical_doc(text)
-        verify_info = None
-        if ext in IMAGE_EXTS and row_boxes:
-            verify_html = drafts / f"{sha[:16]}-{src.stem}-verify.html"
-            verify_info = build_visual_verification_html(vis_bytes, row_boxes, verify_html, source_relpath=rel)
-        payload = {
-            "source_relpath": rel,
-            "sha256": sha,
-            "method": method,
-            "document_classification": doc_cls,
-            "layout_preprocessing": layout_meta if ext in IMAGE_EXTS else None,
-            "candidate_lab_rows_count": len(cands),
-            "candidate_lab_rows": cands,
-            "visual_verification": verify_info,
-            "review_required": "Verify patient identity, sampling timestamps, specimen, units and reference ranges against original before writing to records/.",
-            "extracted_text": text,
-        }
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(out_path, 0o600)
-        processed += 1
-        items.append({"file": rel, "sha256": sha[:16], "method": method, "draft": str(out_path)})
-    return {"processed": processed, "skipped": skipped, "drafts_dir": str(drafts), "items": items}
+            payload = {
+                "source_relpath": rel,
+                "sha256": sha,
+                "method": method,
+                "document_classification": doc_cls,
+                "layout_preprocessing": layout_meta if ext in IMAGE_EXTS else None,
+                "candidate_lab_rows_count": len(cands),
+                "candidate_lab_rows": cands,
+                "visual_verification": verify_info,
+                "review_required": "Verify patient identity, sampling timestamps, specimen, units and reference ranges against original before writing to records/.",
+                "extracted_text": text,
+            }
+            _write_file_in_dir_fd(drafts_fd, out_name, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), mode=0o600)
+            processed += 1
+            items.append({"file": rel, "sha256": sha[:16], "method": method, "draft": str(out_path)})
+        return {"processed": processed, "skipped": skipped, "drafts_dir": str(drafts), "items": items}
+    finally:
+        os.close(drafts_fd)

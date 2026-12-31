@@ -13,7 +13,7 @@ MedCare 立足三大工程与科研准则：
 
 | 维度 | 我们致谢引用的上游成果（零捆绑分发权重） | 我们自主构建的确定性底座（`wutonglab/medcare` · `Apache-2.0`） |
 |---|---|---|
-| **临床与三维核心** | 同行评议临床公式（`CKD-EPI 2021`、`MELD-Na`、`ALBI`、`ARISCAT`、`RCRI`、`Caprini`、`NRS-2002`、`ISGPS`、`IBSI`）与开源标准库（`SimpleITK`、`pydicom`、`highdicom`、`OpenCV`、`mcp`）。 | **36 项纯 CPU MCP 工具**：12 组内生生化恒等式、慢病药洗脱冲突、16-bit `HU/ADC/PDFF` 物理值、`SimpleITK` 三维弹性配准、360° 血管接触角、MPR/CPR、离线 WebGL、`DICOM-SEG` 及 `medcare ward` `0700` 多床位隔离看板。 |
+| **临床与三维核心** | 同行评议临床公式（`CKD-EPI 2021`、`MELD-Na`、`ALBI`、`ARISCAT`、`RCRI`、`Caprini`、`NRS-2002`、`ISGPS`、`IBSI`）与开源标准库（`SimpleITK`、`pydicom`、`highdicom`、`OpenCV`、`mcp`）。 | **36 项纯 CPU MCP 工具**：`check1` 守恒对账（`4` 类生化恒等式 + 独立引流非负校验 + 可选缓存肝段和校验，须核对适用计数非零）、慢病药洗脱冲突、16-bit `HU/ADC/PDFF` 物理值、`SimpleITK` 三维弹性配准、360° 血管接触角、MPR/CPR、离线 WebGL、`DICOM-SEG` 及 `medcare ward` `0700` 多床位隔离看板。 |
 | **跨专科模型（`N=24`）** | **7 大包共 24 款独立外部模型**（`TotalSegmentator`、`PANORAMA`*、`PANTHER`、`MONAI DiNTS`、`Merlin`、`TorchXRayVision`、`Qwen2.5-VL-3B`*、`RapidOCR`、`TotalSpineSeg`、`SpineNet`*、`DentalSegmentator`、`ToothFairy2`、`MedSAM`、`MedSAM2`*、`BiomedCLIP`、`SenseVoiceSmall`、`faster-whisper` `small`/`large-v3-turbo`、`MedCPT` 双编码器、`bge-m3`、`MedSigLIP-448`、`MedGemma` `4B`/`27B`）。 | **`medcare pack` 声明式注册与硬件适配引擎**（`26` 条目录项）、`O_NOFOLLOW` 无软链 `medcare_models_manifest.json`/`LEDGER.json` 哈希校验、非商用双层门禁、受限 `OpenSSH ForceCommand`（`exit 126`）与 **+6 项无状态 GPU MCP 工具**（合计 `42` 项）。 |
 | **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集、**5 大内置 Skill**（`templates/skills/`）、`check1..check6` 哈希校验清单及零页签/零弹窗**《临床医生 MDT 参考简报》+《家属门诊沟通单》**（`verify-all` 全单元格验账）。 |
 
@@ -35,7 +35,7 @@ MedCare 立足三大工程与科研准则：
 
 | 直接用通用大模型聊病历的三大痛点 | MedCare 的核心工程与医学解决原理 | 医生与患者家属直接拿到的成果 |
 |---|---|---|
-| **1. 医学算术幻觉与跨院单位错乱**<br>大模型心算 `MELD-Na / ALBI / eGFR` 易出错，常漏看跨院单位跳变（`g/L ↔ mg/L`）或慢病药术前停药窗口（如达格列净酮症风险）。 | **本地确定性临床公式与守恒对账引擎（36项CPU工具）**<br>所有生理量表、12 组内生生化恒等式（如 `TBil = DBil + IBil`）、药检冲突与术后胰瘘/哨兵出血规则均由确定性 Python 代码实算——**零大模型心算**。 | 经过恒等式验账的住院 HIS 式纵向化验总表、`ARISCAT / RCRI / Caprini / NRS-2002` 风险卡及家属门诊大字手写单。 |
+| **1. 医学算术幻觉与跨院单位错乱**<br>大模型心算 `MELD-Na / ALBI / eGFR` 易出错，常漏看跨院单位跳变（`g/L ↔ mg/L`）或慢病药术前停药窗口（如达格列净酮症风险）。 | **本地确定性临床公式与守恒对账引擎（36项CPU工具）**<br>所有生理量表、`check1` 守恒核验（`4` 类内生生化恒等式：`TBil = DBil + IBil`、`TP = Alb + Glb`、`A/G`、`WBC` 五分类和，零适用项 `PASS` 不代表已核验化验；另含独立引流与可选缓存肝段校验）、药检冲突与术后胰瘘/哨兵出血规则均由确定性 Python 代码实算——**零大模型心算**。 | 经过恒等式验账的住院 HIS 式纵向化验总表、`ARISCAT / RCRI / Caprini / NRS-2002` 风险卡及家属门诊大字手写单。 |
 | **2. 普通截图丢失 16-bit 物理值与三维空间**<br>截图丢失原始 `HU / ADC / PDFF` 定量，多期增强存在屏气错层，无法测算肿瘤与胰周血管的三维净距和接触弧度。 | **16-bit 原像素物理测绘 + 可选跨模态 3D AI 互证**<br>直读原始 DICOM 体素，用 `SimpleITK` 做三维呼吸弹性配准与 360° 血管接触角扫描，并融合 CT（`PANORAMA`）与 MR（`PANTHER`）生成**外科切缘不确定性警戒环**。 | 零层平铺 Paper 级外科主任简报（**附医院 PACS 精确序列与层号**）、免插件 360° 可旋转 **3D WebGL 模型**与标准 **`DICOM-SEG`**。 |
 | **3. 上传原始光盘与拍单泄露患者隐私**<br>带姓名的住院单上传公有云 OCR 或把整套光盘发到公网会导致严重隐私泄露。 | **本地只读专卷 + 无状态短进程 GPU 协处理**<br>三维工具在内存剥离 DICOM 身份标签后传输匿名体素流（优先使用可写 `/dev/shm` `0700` 临时目录，不可写时回退系统 `tempdir`）；拍单可走本机纯 CPU `RapidOCR` 零出机，或走受控内网双路核对并在外发在线大模型前由调用方完成脱敏。 | 原始影像只读防篡改、不出内网，每份交付件均带不可变 Git 提交与 `SHA-256` 哈希对账清单（`check1..check6`）。 |
 

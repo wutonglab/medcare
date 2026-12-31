@@ -37,14 +37,33 @@ SECRET_RE = re.compile(
 )
 
 
-def patient_root(path=None):
-    target = path or os.environ.get("MEDCARE_PATIENT_DIR")
+def patient_root(path=None, *, expected_root_id: tuple[int, int] | None = None):
+    env_pdir = os.environ.get("MEDCARE_PATIENT_DIR")
+    target = path or env_pdir
     if not target:
         raise ValueError("patient directory required (pass path or set MEDCARE_PATIENT_DIR)")
     p = Path(target)
     if p.is_symlink():
         raise ValueError(f"symlink forbidden in patient records: {p}")
-    return p.resolve(strict=True)
+    eff_exp_id = expected_root_id
+    if eff_exp_id is None:
+        exp_env = os.environ.get("MEDCARE_EXPECTED_ROOT_ID", "").strip()
+        if exp_env and (path is None or (env_pdir and str(p.resolve(strict=False)) == str(Path(env_pdir).resolve(strict=False)))):
+            d_s, sep, i_s = exp_env.partition(":")
+            if not sep:
+                raise ValueError("malformed MEDCARE_EXPECTED_ROOT_ID")
+            eff_exp_id = (int(d_s), int(i_s))
+    st0 = os.lstat(p)
+    if not os.path.isdir(p) or os.path.islink(p):
+        raise ValueError(f"patient directory missing or symlink: {p}")
+    if eff_exp_id is not None and (st0.st_dev, st0.st_ino) != eff_exp_id:
+        raise ValueError(f"patient workspace root identity changed during operation: {p}")
+    resolved = p.resolve(strict=True)
+    if eff_exp_id is not None:
+        st1 = os.lstat(resolved)
+        if (st1.st_dev, st1.st_ino) != eff_exp_id:
+            raise ValueError(f"patient workspace root identity changed after resolve: {resolved}")
+    return resolved
 
 
 def allowed(path):
@@ -306,14 +325,77 @@ def push(root, approval, expected_repo=None, message="Update reviewed patient re
     return commit
 
 
-def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: str | None = None):
+def _docs_from_dir_fd(prof_fd: int) -> dict[str, bytes]:
+    import errno, stat
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    blobs: dict[str, bytes] = {}
+
+    def _walk_sub(cur_dfd: int, rel_prefix: str) -> None:
+        with os.scandir(os.dup(cur_dfd)) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for ent in entries:
+            rel = f"{rel_prefix}/{ent.name}"
+            if ent.is_symlink():
+                raise ValueError(f"symlink forbidden in patient records: {rel}")
+            if ent.is_dir(follow_symlinks=False):
+                sfd = os.open(ent.name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_dfd)
+                try:
+                    _walk_sub(sfd, rel)
+                finally:
+                    os.close(sfd)
+            elif ent.is_file(follow_symlinks=False) and snapshot_eligible(rel):
+                ffd = os.open(ent.name, os.O_RDONLY | o_nofollow, dir_fd=cur_dfd)
+                try:
+                    st = os.fstat(ffd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"non-regular file forbidden in patient records: {rel}")
+                    chunks, rem = [], st.st_size
+                    while rem > 0:
+                        b = os.read(ffd, min(65536, rem))
+                        if not b:
+                            break
+                        chunks.append(b)
+                        rem -= len(b)
+                    blobs[rel] = b"".join(chunks)
+                finally:
+                    os.close(ffd)
+
+    for base in ("records", "imaging"):
+        try:
+            bfd = os.open(base, os.O_RDONLY | o_dir | o_nofollow, dir_fd=prof_fd)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"symlink or non-directory forbidden in patient records: {base}") from exc
+            raise
+        try:
+            _walk_sub(bfd, base)
+        finally:
+            os.close(bfd)
+    return dict(sorted(blobs.items()))
+
+
+def publish_snapshot(
+    root,
+    dest,
+    strict_git=False,
+    expected_repo=None,
+    profile: str | None = None,
+    *,
+    expected_root_id: tuple[int, int] | None = None,
+    prof_fd: int | None = None,
+    state_fd: int | None = None,
+):
     from . import profiles as prof_mod
-    repo_root = patient_root(root)
+    repo_root = patient_root(root, expected_root_id=expected_root_id)
     raw_dest = Path(dest)
     if raw_dest.is_symlink() or raw_dest.parent.is_symlink():
         raise ValueError(f"symlink forbidden for snapshot destination: {dest}")
     dest = raw_dest.resolve()
-    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if state_fd is None:
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if strict_git:
         commit = head(repo_root)
         if fetch(repo_root, expected_repo) != commit or git(repo_root, "status", "--porcelain", "-z"):
@@ -341,15 +423,23 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
     else:
         eff_profile, pdir = prof_mod.resolve_profile(repo_root, profile)
         rel_root = "." if pdir == repo_root else pdir.relative_to(repo_root).as_posix()
-        paths = docs_on_disk(pdir)
+        if prof_fd is not None:
+            st_p = os.lstat(pdir)
+            st_fd = os.fstat(prof_fd)
+            if (st_p.st_dev, st_p.st_ino) != (st_fd.st_dev, st_fd.st_ino):
+                raise ValueError(f"profile directory identity changed during snapshot: {pdir}")
+            raw_blobs = _docs_from_dir_fd(prof_fd)
+            paths = list(raw_blobs.keys())
+        else:
+            paths = docs_on_disk(pdir)
+            raw_blobs = None
         if not TRACKED.issubset(paths):
             missing = sorted(TRACKED - set(paths))
             raise ValueError(f"missing required patient record files: {missing}")
         records = {}
         h = hashlib.sha256()
         for p in paths:
-            fp = prof_mod.assert_no_symlinks_in_relpath(pdir, p)
-            blob = fp.read_bytes()
+            blob = raw_blobs[p] if raw_blobs is not None else prof_mod.assert_no_symlinks_in_relpath(pdir, p).read_bytes()
             if allowed(p):
                 validate(p, blob)
             else:
@@ -359,8 +449,10 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
             records[p] = blob.decode("utf-8")
             h.update(p.encode() + b"\0" + blob + b"\0")
         commit = "local-" + h.hexdigest()[:34]
-        if (repo_root / ".git").exists():
+        if (repo_root / ".git").exists() and not (repo_root / ".git").is_symlink():
             try:
+                if expected_root_id is not None:
+                    prof_mod.verify_dir_identity(repo_root, expected_root_id)
                 if not git(repo_root, "status", "--porcelain", "-z"):
                     git_commit = head(repo_root)
                     g_prof, g_rel_root = prof_mod.resolve_profile_in_git(
@@ -382,10 +474,44 @@ def publish_snapshot(root, dest, strict_git=False, expected_repo=None, profile: 
         payload["profile"] = eff_profile
         payload["profile_root"] = rel_root
         payload["workspace_id"] = prof_mod.workspace_id_for(repo_root)
-    with tempfile.NamedTemporaryFile(dir=dest.parent, mode="w", encoding="utf-8", delete=False) as f:
-        json.dump(payload, f, ensure_ascii=False)
-    os.chmod(f.name, 0o600)
-    os.replace(f.name, dest)
+    payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if state_fd is not None and dest.parent == Path(os.readlink(f"/proc/self/fd/{state_fd}") if Path(f"/proc/self/fd/{state_fd}").exists() else dest.parent):
+        import secrets, stat
+        st_parent = os.lstat(dest.parent)
+        st_sfd = os.fstat(state_fd)
+        if (st_parent.st_dev, st_parent.st_ino) != (st_sfd.st_dev, st_sfd.st_ino):
+            raise ValueError(f"state directory identity changed before writing snapshot: {dest.parent}")
+        try:
+            est = os.stat(dest.name, dir_fd=state_fd, follow_symlinks=False)
+            if not stat.S_ISREG(est.st_mode):
+                raise ValueError(f"symlink or non-regular snapshot target forbidden: {dest}")
+        except FileNotFoundError:
+            pass
+        tmp_n = f".{dest.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        tfd = os.open(tmp_n, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=state_fd)
+        try:
+            os.fchmod(tfd, 0o600)
+            mv = memoryview(payload_bytes)
+            while mv:
+                mv = mv[os.write(tfd, mv):]
+            os.fsync(tfd)
+            os.close(tfd)
+            tfd = -1
+            os.replace(tmp_n, dest.name, src_dir_fd=state_fd, dst_dir_fd=state_fd)
+            os.fsync(state_fd)
+        except BaseException:
+            if tfd >= 0:
+                os.close(tfd)
+            try:
+                os.unlink(tmp_n, dir_fd=state_fd)
+            except FileNotFoundError:
+                pass
+            raise
+    else:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, mode="wb", delete=False) as f:
+            f.write(payload_bytes)
+        os.chmod(f.name, 0o600)
+        os.replace(f.name, dest)
     out = dict(commit=commit, files=len(paths), snapshot=str(dest))
     if eff_profile is not None:
         out["profile"] = eff_profile
