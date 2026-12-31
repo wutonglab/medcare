@@ -23,10 +23,21 @@ def _minimal_png_bytes() -> bytes:
 
 
 def _sample_deck_spec(*, exam_items: int = 2, prompt: str | None = None, illustration: str = "") -> dict:
-    exams = [
-        {"action": f"核心复查项 {i}", "body": f"空腹采血核对第 {i} 项基础指标，报告出来后再请医生定下一步", "highlights": ["空腹采血"]}
-        for i in range(1, exam_items + 1)
+    base_exams = [
+        {
+            "action": "呈交外院旧片与原始报告供医生核验",
+            "body": "带齐基层医院既往光盘与化验原单，请接诊医生看片判断清晰度与序列是否达标、==是否需要重拍==。",
+        },
+        {
+            "action": "请教面诊后需完善的检查项目",
+            "body": "请接诊医生结合查体决定今日需要开具的检查方案，并确认检查前 ==是否需要空腹==。",
+        },
+        {
+            "action": "请教复诊看结果的时间安排",
+            "body": "询问各项报告预计出具时间以及下次当面复诊评估的挂号窗口。",
+        },
     ]
+    exams = [base_exams[(i - 1) % len(base_exams)] for i in range(1, exam_items + 1)]
     return {
         "deck_title": "合成门诊看诊与照护卡组",
         "subtitle": "零隐私合成演示数据",
@@ -36,8 +47,8 @@ def _sample_deck_spec(*, exam_items: int = 2, prompt: str | None = None, illustr
                 "kind": "route",
                 "slug": "clinic-route",
                 "title": "到院先做三件事",
-                "subtitle": "减少来回跑动",
-                "callout": "先测基础生命体征，再进诊室出示整理单。",
+                "subtitle": "带齐既有客观资料",
+                "callout": "先测基础生命体征并备好既往光盘与原单，再进诊室请医生看片判断。",
                 "illustration": illustration,
                 **({"illustration_prompt": prompt} if prompt is not None else {}),
                 "items": [
@@ -45,8 +56,15 @@ def _sample_deck_spec(*, exam_items: int = 2, prompt: str | None = None, illustr
                     {"action": "备好原装药盒", "body": "未获主诊医师当面确认前切勿自行停改日常用药。", "highlights": ["原装药盒"]},
                 ],
             },
-            {"kind": "script", "title": "进诊室照念三句话", "items": ["第一问：请教主任首轮复查结果出来后是否需要加做影像？"]},
-            {"kind": "exams", "title": "今日精简核心检查", "items": exams},
+            {
+                "kind": "script",
+                "title": "面诊请教医生的三个问题",
+                "items": [
+                    "第一问：外院带来的旧片清晰度与序列是否够用，是否需要在本院重拍核磁或加做检查？",
+                    "第二问：结合今日查体与既往化验，目前还需要补充哪几项检查来明确评估？",
+                ],
+            },
+            {"kind": "exams", "title": "既有资料核对与检查请示", "items": exams},
             {"kind": "notes", "title": "当面医嘱手写确认", "items": ["复诊时间：请医生确认下次复查窗口并记录。"]},
             {"kind": "care", "title": "回家日常观察要点", "items": ["每日记录：早晚固定时间记录体温与饮水进食情况。"]},
         ],
@@ -87,6 +105,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         self.assertEqual(manifest["cards_count"], 5)
         self.assertEqual(manifest["png_files"], [])
         self.assertEqual(manifest["warnings"], [])
+        self.assertTrue(manifest["clinical_humility_verified"])
+        self.assertEqual(manifest["mandatory_disclaimer"], cards.MANDATORY_CLINICAL_DISCLAIMER)
         self.assertTrue((out_dir / "manifest.json").is_file())
 
         c1_html = (out_dir / "card-01-clinic-route.html").read_text(encoding="utf-8")
@@ -98,10 +118,12 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         self.assertIn('<mark class="l3-hl">身高体重</mark>', c1_html)
         self.assertIn('<mark class="l3-hl">原装药盒</mark>', c1_html)
         self.assertIn("<svg ", c1_html)
+        self.assertIn(cards.MANDATORY_CLINICAL_DISCLAIMER, c1_html)
 
         gallery_html = (out_dir / "index.html").read_text(encoding="utf-8")
         self.assertIn('download="card-01-clinic-route.html"', gallery_html)
         self.assertIn("data:text/html;base64,", gallery_html)
+        self.assertIn(cards.MANDATORY_CLINICAL_DISCLAIMER, gallery_html)
 
         prompts_doc = json.loads(prompts_path.read_text(encoding="utf-8"))
         self.assertTrue(prompts_doc["zero_phi_verified"])
@@ -162,6 +184,44 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         self.assertEqual(len(res["warnings"]), 1)
         self.assertEqual(res["warnings"][0]["code"], "EXAM_CHOICE_OVERLOAD")
         self.assertEqual(res["warnings"][0]["exam_count"], 3)
+
+    def test_clinical_humility_guardrail_blocks_exam_prescribing_and_repeat_scan_veto(self):
+        humble_lines = [
+            "带齐外院影像光盘与化验单，请接诊医生看片判断清晰度与序列是否达标",
+            "请教医生：基层医院旧片是否够用，是否需要在本院重拍核磁或补做增强CT？",
+            "本卡仅做客观病历整理与面诊提问参考",
+        ]
+        for hl in humble_lines:
+            cards.validate_card_clinical_humility(hl)
+
+        forbidden_lines = [
+            "已有外院片子，不用重复拍核磁",
+            "旧片带了就不用重拍",
+            "今天门诊不必重拍CT",
+            "无需重拍磁共振",
+            "先只拍站立位X光即可",
+            "只需拍一张普通平片",
+            "必查1：肝肾功能全套",
+            "必查2：上腹部彩超",
+            "门诊必开这两项化验",
+            "进诊室必须开单做增强核磁",
+            "只请医生先开这2项检查",
+            "请医生只开基础血常规",
+            "No need to repeat MRI at this visit",
+            "Only order standing X-ray today",
+            "明日起立即停用阿司匹林",
+        ]
+        for bad in forbidden_lines:
+            with self.subTest(line=bad), self.assertRaises(cards.ClinicalCardOverreachError):
+                cards.validate_card_clinical_humility(bad)
+
+        bad_spec = _sample_deck_spec()
+        bad_spec["cards"][2]["items"][0]["body"] = "已有基层医院旧片，不用重复拍核磁，只拍站立位X光。"
+        bad_path = self.base / "overreach.json"
+        bad_path.write_text(json.dumps(bad_spec, ensure_ascii=False), encoding="utf-8")
+        rc, stdout, _ = self._run_cli(["build-cards", str(bad_path), "--out", str(self.base / "overreach-out"), "--json"])
+        self.assertEqual(rc, 1)
+        self.assertIn("clinical humility violation", json.loads(stdout)["error"])
 
     def test_pluggable_image_studio_renderer_and_honest_html_only_fallback(self):
         illus_png = self.base / "icon.png"

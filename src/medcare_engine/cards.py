@@ -16,13 +16,17 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import __version__, planner
+from . import __version__, checker, planner
 
 CARDS_SCHEMA = "medcare.cards.v1"
 PROMPTS_SCHEMA = "medcare.card_prompts.v1"
 CARD_KINDS = ("route", "script", "exams", "notes", "care")
 DEFAULT_MAX_ESSENTIAL_EXAMS = 2
 REQUIRED_NO_TEXT_SUFFIX = "zero text, no words, no numbers, no watermark"
+MANDATORY_CLINICAL_DISCLAIMER = (
+    "客观免责边界：本卡仅整理既有客观病历资料与面诊请示问题，不替代接诊医生看片与查体；"
+    "外院旧片清晰度或序列是否合格、是否需重拍核磁/CT或加做检查，均须完全由接诊医生当面判断决定。"
+)
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
@@ -53,14 +57,14 @@ _KIND_META: dict[str, dict[str, str]] = {
         ),
     },
     "exams": {
-        "zh": "核心检查",
+        "zh": "资料与检查请示",
         "accent": "#047857",
         "soft": "#ECFDF5",
         "border": "#A7F3D0",
         "canvas_bg": "#F3F8F5",
         "default_prompt": (
-            "Clean minimal flat medical vector illustration of two neat diagnostic sample tubes beside a modern "
-            "medical imaging ring icon, soft emerald green and ivory background, geometric simplicity"
+            "Clean minimal flat medical vector illustration of a medical film envelope and organized record folder "
+            "beside a calm consultation desk, soft emerald green and ivory background, geometric simplicity"
         ),
     },
     "notes": {
@@ -200,6 +204,40 @@ _LAB_OR_UNIT_RES = (
 _INLINE_HL_RE = re.compile(r"==([^=\r\n]{1,48})==")
 _CJK_TAIL_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{3,4}[。！？!?；;，,、）》”’)\]]*)$")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
+_CARD_EXAM_OVERREACH_RES = (
+    re.compile(
+        r"(?:不用|不必|无需|无须|不需要|没必要|免于|免得|无需再|不用再|不必再|别再|不要再)\s*"
+        r"(?:再\s*|重新\s*|重复\s*)?"
+        r"(?:重拍|重复拍(?:片|摄)?|重复检查|重复做|重复查|重复扫(?:描)?|重复化验|重做检查|重查|"
+        r"(?:拍|照|做|查|扫|开(?:具|单)?)\s*[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{0,12}?"
+        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|增强|造影|内镜|胃镜|肠镜|PET|活检|穿刺|片子|影像|检查))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:只(?:需|要|用|管)?|仅(?:需|要)?)\s*"
+        r"(?:请[A-Za-z0-9\u4e00-\u9fff]{0,8}?)?\s*(?:先\s*|再\s*)?"
+        r"(?:拍|照|扫|查|开(?:具|单)?|加开|复查|做(?!记录|整理|汇总|参考|备忘|客观))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:只|仅|就)\s*(?:先\s*)?(?:开|拍|查|做)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:必查|必开|必拍|必检|"
+        r"(?:必须|务必|一定要|务请|要求(?:接诊|主诊|门诊)?(?:医生|医师|主任)?)\s*(?:先\s*|当面\s*)?"
+        r"(?:开单|开具|开这|加开|重拍|拍片|拍核磁|拍CT|拍X\s*[光线]|做核磁|做CT|做检查))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:no\s+need\s+to\s+(?:repeat|retake|redo|re-?scan)|"
+        r"(?:do\s+not|don't|never)\s+(?:repeat|retake|redo)\s+(?:the\s+|any\s+|prior\s+)?(?:mri|ct|x-?ray|ultrasound|scan|imaging|tests?|exams?)|"
+        r"only\s+(?:order|take|shoot|perform|request)\s+(?:a\s+|an\s+|the\s+|standing\s+|these\s+|two\s+|\d+\s+)?(?:x-?ray|mri|ct|ultrasound|scan|tests?|exams?|labs?|items?)|"
+        r"ask\s+(?:the\s+|your\s+)?(?:doctor|physician|clinician)\s+to\s+only\s+order|"
+        r"(?:mandatory|must-?order|must-?check)\s+(?:exam|test|scan|lab)s?\b)",
+        re.IGNORECASE,
+    ),
+)
 
 
 class ZeroPhiPromptError(ValueError):
@@ -208,6 +246,28 @@ class ZeroPhiPromptError(ValueError):
 
 class ChoiceOverloadError(ValueError):
     """Raised when an `exams` card exceeds `max_essential_exams` without `--allow-extra-exams`."""
+
+
+class ClinicalCardOverreachError(ValueError):
+    """Raised when card copy prescribes/vetoes medical exams or overrides physician judgment."""
+
+
+def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> None:
+    """Reject subjective exam-ordering or repeat-scan-veto directives that usurp physician judgment."""
+    if not text or not text.strip():
+        return
+    plain = _INLINE_HL_RE.sub(r"\1", text)
+    nfkc = unicodedata.normalize("NFKC", plain)
+    for rx in _CARD_EXAM_OVERREACH_RES:
+        m = rx.search(nfkc)
+        if m:
+            raise ClinicalCardOverreachError(
+                f"clinical humility violation in {field_label}: subjective exam/imaging directive {m.group(0)!r} "
+                "is forbidden (bring objective prior records and let the attending physician decide whether to repeat or order exams)"
+            )
+    overreach = checker.find_clinical_overreach(nfkc, field_label)
+    if overreach:
+        raise ClinicalCardOverreachError(f"clinical safety violation in {field_label}: {overreach[0]}")
 
 
 def _candidate_name_tokens(patient_display: str, extra_blocked: Sequence[str] = ()) -> list[str]:
@@ -408,6 +468,11 @@ def render_card_html(
     sub_html = f'<p class="hero-sub">{_keep_cjk_tail(html.escape(sub_text))}</p>' if sub_text else ""
 
     callout_raw = card.get("callout")
+    if not callout_raw and kind == "exams":
+        callout_raw = {
+            "label": "面诊定位",
+            "text": "先呈交既有客观资料供医生看片核验，再提 2–3 个问题请接诊医生当面决定检查方案。",
+        }
     callout_html = ""
     if isinstance(callout_raw, dict):
         c_lbl = str(callout_raw.get("label") or "重点提醒").strip()
@@ -611,15 +676,25 @@ def render_card_html(
       white-space: nowrap;
     }}
     .tail-keep {{ white-space: nowrap; }}
+    .disclaimer-box {{
+      margin-top: 22px;
+      padding: 16px 22px;
+      border-radius: 16px;
+      background: #F8FAFC;
+      border: 1.5px solid #CBD5E1;
+      font-size: 26px;
+      line-height: 1.48;
+      color: #475569;
+    }}
     .card-foot {{
-      margin-top: 24px;
-      padding-top: 16px;
+      margin-top: 14px;
+      padding-top: 12px;
       border-top: 1.5px solid #CBD5E1;
       display: flex;
       justify-content: space-between;
       align-items: center;
       gap: 20px;
-      font-size: 26px;
+      font-size: 25px;
       color: #64748B;
     }}
     .foot-brand {{
@@ -648,6 +723,9 @@ def render_card_html(
     <section class="items-stack">
       {items_joined}
     </section>
+    <aside class="disclaimer-box caption" data-role="caption" data-lint-ignore="orphan-line,sparse-container">
+      {html.escape(MANDATORY_CLINICAL_DISCLAIMER)}
+    </aside>
     <footer class="card-foot caption" data-role="caption" data-lint-ignore="orphan-line">
       <span>{html.escape(safety_footer)}</span>
       <span class="foot-brand">MedCare v{html.escape(__version__)} · {idx_badge}</span>
@@ -844,7 +922,7 @@ def render_gallery_html(
       {f'<p class="deck-sub">{html.escape(hdr_sub)}</p>' if hdr_sub else ""}
     </header>
     {cards_joined}
-    <footer class="safety-note">{html.escape(safety_footer)}</footer>
+    <footer class="safety-note">{html.escape(MANDATORY_CLINICAL_DISCLAIMER)}<br />{html.escape(safety_footer)}</footer>
   </main>
 </body>
 </html>
@@ -983,8 +1061,11 @@ def build_cards(
     extra_blocked = [str(x) for x in (spec.get("patient_aliases") or []) if str(x).strip()]
     safety_footer = str(
         spec.get("safety_footer")
-        or "非诊断性参考 · 具体诊疗与用药请遵主诊医师当面医嘱"
+        or "非诊断性参考 · 具体检查开单、旧片复核与用药方案请遵接诊医师当面医嘱"
     ).strip()
+    validate_card_clinical_humility(deck_title, field_label="deck_title")
+    validate_card_clinical_humility(deck_subtitle, field_label="subtitle")
+    validate_card_clinical_humility(safety_footer, field_label="safety_footer")
 
     raw_cards = spec.get("cards")
     if not isinstance(raw_cards, list) or not raw_cards:
@@ -1019,12 +1100,28 @@ def build_cards(
 
         slug = _slugify(str(rc.get("slug") or rc.get("id") or ""), kind)
         card_id = f"card-{idx:02d}-{slug}"
+        card_sub = str(rc.get("subtitle") or "").strip()
+        validate_card_clinical_humility(title, field_label=f"{card_id}.title")
+        validate_card_clinical_humility(card_sub, field_label=f"{card_id}.subtitle")
+        callout_v = rc.get("callout")
+        if isinstance(callout_v, dict):
+            validate_card_clinical_humility(str(callout_v.get("label") or ""), field_label=f"{card_id}.callout.label")
+            validate_card_clinical_humility(
+                str(callout_v.get("text") or callout_v.get("body") or ""), field_label=f"{card_id}.callout.text"
+            )
+        elif isinstance(callout_v, str):
+            validate_card_clinical_humility(callout_v, field_label=f"{card_id}.callout")
+        for j, it in enumerate(items, 1):
+            validate_card_clinical_humility(it["action"], field_label=f"{card_id}.items[{j}].action")
+            validate_card_clinical_humility(it["body"], field_label=f"{card_id}.items[{j}].body")
+            for hl in it["highlights"]:
+                validate_card_clinical_humility(hl, field_label=f"{card_id}.items[{j}].highlights")
 
         if kind == "exams" and len(items) > max_essential_exams:
             overload_cards.append(card_id)
             msg = (
-                f"{card_id} contains {len(items)} exam items (> max_essential_exams={max_essential_exams}); "
-                "default clinic cards keep <= 2 core baseline exams so doctors decide follow-ups after results"
+                f"{card_id} contains {len(items)} items (> max_essential_exams={max_essential_exams}); "
+                "keep clinic exam-consultation cards concise (bring objective prior records + ask the physician to decide)"
             )
             if not allow_extra_exams:
                 raise ChoiceOverloadError(f"{msg} (pass --allow-extra-exams to override)")
@@ -1164,6 +1261,8 @@ def build_cards(
             "html_files": [str(out_canon / c["html_file"]) for c in compiled_cards],
             "png_files": png_files,
             "prompts_exported": str(Path(export_prompts).expanduser().resolve(strict=False)) if export_prompts else None,
+            "clinical_humility_verified": True,
+            "mandatory_disclaimer": MANDATORY_CLINICAL_DISCLAIMER,
             "exam_choice_guard": {
                 "max_essential_exams": max_essential_exams,
                 "allow_extra_exams": bool(allow_extra_exams),

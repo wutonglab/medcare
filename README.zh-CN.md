@@ -21,7 +21,7 @@ MedCare 立足三大工程与科研准则：
 1. **数字病历与云胶片/光盘统一归集**：将医院电子/扫描版 PDF 报告（`pdftotext` 仅提取内嵌文本层、不对扫描件做 OCR，扫描件自动走本地 `pdftoppm`/`sips` + `RapidOCR`/`Tesseract` 分页光栅化并标 `needs_human_review`）、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
 2. **Agent 驱动纯 CPU 零门槛建库与问题规划**：`medcare up` 离线解析草稿、构建去标识 16-bit 三维空间索引，零 GPU 启用 **36 项确定性核心工具（`core-cpu`）**；`medcare plan` 自动巡检 `P1`–`P8` 状态。
 3. **`medcare pack` 专科与算力按需登记**：`medcare pack recommend` 检测病例模态与硬件档位（`cpu | gpu-16g | gpu-24g | uma-128g`）输出硬件适配建议（不绕过许可证门禁、不自动加载权重）；`medcare pack enable` 写入 `state/packs.json` 状态（可选 `--model-root` 哈希清单预检，非商用包强制 `--allow-noncommercial`）。
-4. **三轨标准交付与 `C0`–`C9` 终审门禁**：输出经 `check1..check6`（`tol=0.0` 精确验账）核验的**《临床医生 MDT 参考简报》**、**《患者及家属门诊沟通单》**（`verify-all`）与 **v4 三级视觉层级手机看诊/照护卡**（`medcare build-cards`，强制 Zero-PHI 配图提示词边界与默认 `<= 2` 项核心基础检查防过载），最终经 `medcare check`（`C0`–`C9`）全门禁验收。
+4. **三轨标准交付与 `C0`–`C9` 终审门禁**：输出经 `check1..check6`（`tol=0.0` 精确验账）核验的**《临床医生 MDT 参考简报》**、**《患者及家属门诊沟通单》**（`verify-all`）与 **v4 三级视觉层级手机看诊/照护卡**（`medcare build-cards`，聚焦带齐既有客观资料与面诊提问请示，强制拦截替医生下开单或否决重拍指令、Zero-PHI 配图提示词边界及默认 `<= 2` 项精简请示防过载），最终经 `medcare check`（`C0`–`C9`）全门禁验收。
 
 ![MedCare v2.0 三层解耦拓扑与 7 包按需架构图](docs/assets/medcare-architecture-zh.png)
 
