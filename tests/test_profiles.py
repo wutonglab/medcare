@@ -259,7 +259,9 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         sha_leg = _git_init_and_commit(repo, "legacy alpha")
 
         dest_dir = self.base / "opt_medcare"
-        dest_dir.mkdir()
+        dest_dir.mkdir(mode=0o750)
+        os.chmod(self.base, 0o755)
+        os.chmod(dest_dir, 0o750)
         # Seed stale legacy Alpha records.json in $DEST_DIR AND legacy medcare.json WITHOUT "profile"
         sync.publish_snapshot(repo, dest_dir / "records.json")
         vm_cfg = self.base / "medcare_legacy.json"
@@ -279,12 +281,49 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         bin_shim = self.base / "shim"
         bin_shim.mkdir()
         sudo_shim = bin_shim / "sudo"
+        vroot_runner = (
+            "def _run_vroot(cmd, log_p=''):\n"
+            "    ci = cmd.index('-c')\n"
+            "    code, c_args = cmd[ci + 1], cmd[ci + 2:]\n"
+            "    wrap = (\n"
+            "        \"import json, os, sys\\n\"\n"
+            "        \"lp, code = sys.argv[1], sys.argv[2]; sys.argv = ['-c', *sys.argv[3:]]\\n\"\n"
+            "        \"ofstat, ofchown, omkdir = os.fstat, os.fchown, os.mkdir; vown, ev = {}, []\\n\"\n"
+            "        \"os.geteuid = lambda: 0\\n\"\n"
+            "        \"def vmkdir(p, mode=0o777, *, dir_fd=None):\\n\"\n"
+            "        \"    omkdir(p, mode, dir_fd=dir_fd)\\n\"\n"
+            "        \"    st = os.lstat(p, dir_fd=dir_fd); vown[(st.st_dev, st.st_ino)] = (0, st.st_gid)\\n\"\n"
+            "        \"def vfchown(fd, u, g):\\n\"\n"
+            "        \"    st = ofstat(fd); k = (st.st_dev, st.st_ino)\\n\"\n"
+            "        \"    cu, cg = vown.get(k, (st.st_uid, st.st_gid))\\n\"\n"
+            "        \"    nu, ng = (cu if u < 0 else u), (cg if g < 0 else g)\\n\"\n"
+            "        \"    vown[k] = (nu, ng); ev.append({'ino': st.st_ino, 'uid': nu, 'gid': ng})\\n\"\n"
+            "        \"def vfstat(fd):\\n\"\n"
+            "        \"    st = ofstat(fd); k = (st.st_dev, st.st_ino)\\n\"\n"
+            "        \"    if k in vown:\\n\"\n"
+            "        \"        l = list(st); l[4], l[5] = vown[k]; return os.stat_result(l)\\n\"\n"
+            "        \"    return st\\n\"\n"
+            "        \"os.mkdir, os.fchown, os.fstat = vmkdir, vfchown, vfstat\\n\"\n"
+            "        \"try:\\n\"\n"
+            "        \"    exec(compile(code, '<vroot>', 'exec'), {'__name__': '__main__'})\\n\"\n"
+            "        \"finally:\\n\"\n"
+            "        \"    if lp: open(lp, 'w', encoding='utf-8').write(json.dumps(ev))\\n\"\n"
+            "    )\n"
+            "    return subprocess.call([sys.executable, '-c', wrap, log_p, code, *c_args])\n"
+        )
         sudo_shim.write_text(
-            "#!/usr/bin/env bash\n"
-            "if [[ \"$1\" == \"-u\" ]]; then shift 2; [[ \"$1\" == \"--\" ]] && shift; exec \"$@\";\n"
-            "elif [[ \"$1\" == \"install\" && \"$2\" == \"-d\" ]]; then shift 2; while [[ \"$1\" == -* ]]; do shift 2; done; mkdir -p \"$@\";\n"
-            "elif [[ \"$1\" == \"install\" ]]; then shift; while [[ \"$1\" == -* ]]; do shift 2; done; cp \"$1\" \"$2\";\n"
-            "elif [[ \"$1\" == \"mv\" ]]; then shift; mv \"$@\"; fi\n",
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            + vroot_runner
+            + "args = sys.argv[1:]\n"
+            "while args and args[0] == '-n': args = args[1:]\n"
+            "if args[:2] == ['-u', 'mcview']:\n"
+            "    cmd = args[2:]\n"
+            "    if cmd and cmd[0] == '--': cmd = cmd[1:]\n"
+            "    sys.exit(subprocess.call(cmd))\n"
+            "elif args and args[0] == '--':\n"
+            "    sys.exit(_run_vroot(args[1:]))\n"
+            "sys.exit(2)\n",
             encoding="utf-8",
         )
         sudo_shim.chmod(0o755)
@@ -318,12 +357,19 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         serve_bin.write_bytes((ENGINE_ROOT / "scripts/serve.sh").read_bytes())
         serve_bin.chmod(0o755)
 
+        import pwd
+        svc_user_for_test = "mcview"
+        try:
+            pwd.getpwnam("mcview")
+        except KeyError:
+            svc_user_for_test = pwd.getpwuid(os.getuid()).pw_name
         env_ref = {
             **os.environ,
             "PATH": f"{bin_shim}:{os.environ.get('PATH', '')}",
             "MEDCARE_PYTHON": sys.executable,
             "MEDCARE_INSTALL_DEST": str(dest_dir),
             "MEDCARE_VM_CONFIG": str(vm_cfg),
+            "MEDCARE_SERVICE_USER": svc_user_for_test,
         }
         env_ref.pop("MEDCARE_PROFILE", None)
         ref_run = subprocess.run(
@@ -444,7 +490,8 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         strict_sudo.write_text(
             f"#!{sys.executable}\n"
             "import json, os, shutil, subprocess, sys\n"
-            f"ACL = {str(acl_file)!r}\n"
+            + vroot_runner
+            + f"ACL = {str(acl_file)!r}\n"
             "acl = json.loads(open(ACL, encoding='utf-8').read())\n"
             "def unlock():\n"
             "    for k in sorted(acl, key=lambda s: (s.count('/'), len(s))):\n"
@@ -461,6 +508,12 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             "        cmd = args[2:]\n"
             "        if cmd and cmd[0] == '--': cmd = cmd[1:]\n"
             "        rc = subprocess.call(cmd)\n"
+            "    elif args and args[0] == '--':\n"
+            "        rc = _run_vroot(args[1:])\n"
+            f"        for root, dirs, files in os.walk({str(dest_dir)!r}):\n"
+            "            acl.setdefault(os.path.abspath(root), 0o750)\n"
+            "            for d in dirs: acl.setdefault(os.path.abspath(os.path.join(root, d)), 0o750)\n"
+            "            for f in files: acl.setdefault(os.path.abspath(os.path.join(root, f)), 0o640)\n"
             "    elif args and args[0] == 'install':\n"
             "        is_dir = '-d' in args\n"
             "        mode = 0o750 if is_dir else 0o640\n"
@@ -497,11 +550,46 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             os.listdir(dest_dir)
 
-        # Operator runs refresh.sh TWICE & check4 while vm_cfg and dest_dir are 0000 to operator (readable only via sudo -u mcview)
+        # Operator runs refresh.sh TWICE & check4 while vm_cfg and dest_dir are unreadable to operator (simulated 0750 root:mcview via op_py shim)
+        op_py = bin_shim / "op_python"
+        op_py.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, stat, sys\n"
+            f"DEST_INODE = {os.stat(dest_dir).st_ino!r}\n"
+            f"ACL_FILE = {str(acl_file)!r}\n"
+            "_orig_fstat, _orig_lstat = os.fstat, os.lstat\n"
+            "def _virt(st):\n"
+            "    if st.st_ino == DEST_INODE and stat.S_IMODE(st.st_mode) == 0:\n"
+            "        mode = json.loads(open(ACL_FILE, encoding='utf-8').read()).get("
+            f"{str(dest_dir)!r}, 0o750)\n"
+            "        vals = list(st)\n"
+            "        vals[stat.ST_MODE] = stat.S_IFDIR | mode\n"
+            "        vals[stat.ST_UID] = 0\n"
+            "        return os.stat_result(vals)\n"
+            "    return st\n"
+            "os.fstat = lambda fd: _virt(_orig_fstat(fd))\n"
+            "os.lstat = lambda p, *a, **k: _virt(_orig_lstat(p, *a, **k))\n"
+            "args = sys.argv[1:]\n"
+            "while args and args[0] == '-B': args = args[1:]\n"
+            "if args and args[0] == '-c':\n"
+            "    code = args[1]\n"
+            "    sys.argv = ['-c'] + args[2:]\n"
+            "    exec(compile(code, '<op_py>', 'exec'), {'__name__': '__main__'})\n"
+            "elif args and args[0] == '-m':\n"
+            "    import runpy\n"
+            "    mod = args[1]\n"
+            "    sys.argv = [mod] + args[2:]\n"
+            "    runpy.run_module(mod, run_name='__main__', alter_sys=True)\n"
+            "else:\n"
+            "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
+            encoding="utf-8",
+        )
+        op_py.chmod(0o755)
+        env_op = {**env_ref, "MEDCARE_PYTHON": str(op_py)}
         for _ in range(2):
             r_op = subprocess.run(
                 ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                env=env_ref, capture_output=True, text=True,
+                env=env_op, capture_output=True, text=True,
             )
             self.assertEqual(r_op.returncode, 0, r_op.stdout + r_op.stderr)
         with patch.dict(os.environ, {"PATH": env_ref["PATH"], "MEDCARE_VM_CONFIG": str(vm_cfg)}, clear=False):
@@ -523,7 +611,7 @@ class MultiProfileAndTriageTests(unittest.TestCase):
                     site_config.load_vm_config(unreadable_cfg, allow_privilege_escalation=True)
                 bad_ref = subprocess.run(
                     ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                    env={**env_ref, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
+                    env={**env_op, "MEDCARE_VM_CONFIG": str(unreadable_cfg)},
                     capture_output=True, text=True,
                 )
                 self.assertNotEqual(bad_ref.returncode, 0)
@@ -654,3 +742,487 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         (p_link / "labs").symlink_to(outside)
         with self.assertRaises(ValueError):
             profiles.init_profile(repo, "case-link", name="CaseLink")
+
+    def test_refresh_sh_direct_publish_without_sudo_and_symlink_guard(self):
+        repo = self.base / "nosudo_repo"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(repo), orca_bot_dir="", server_name="medcare"))
+        (repo / "records/timeline.md").write_text("# Direct No-Sudo Legacy\n", encoding="utf-8")
+        sha_leg = _git_init_and_commit(repo, "legacy commit")
+        bare = self.base / "nosudo_origin.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/org/synth.git"], cwd=repo, check=True)
+        subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        bin_shim = self.base / "nosudo_shim"
+        bin_shim.mkdir()
+        sudo_log = self.base / "sudo_called.log"
+        sudo_shim = bin_shim / "sudo"
+        sudo_shim.write_text(
+            f"#!/usr/bin/env bash\necho \"$*\" >> {str(sudo_log)!r}\nexit 99\n",
+            encoding="utf-8",
+        )
+        sudo_shim.chmod(0o755)
+        gh_shim = bin_shim / "gh"
+        gh_shim.write_text("#!/usr/bin/env bash\necho 'org/synth true'\n", encoding="utf-8")
+        gh_shim.chmod(0o755)
+        git_shim = bin_shim / "git"
+        git_shim.write_text(
+            f"#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do\n"
+            f"  if [[ \"$a\" == \"origin\" && \" $* \" == *\" fetch \"* ]]; then args+=(\"{bare}\"); else args+=(\"$a\"); fi\n"
+            f"done\nexec /usr/bin/git \"${{args[@]}}\"\n",
+            encoding="utf-8",
+        )
+        git_shim.chmod(0o755)
+
+        import grp, pwd
+
+        dest_dir = self.base / "owned_dest"
+        dest_dir.mkdir(mode=0o750)
+        os.chmod(dest_dir, 0o2750)
+        dest_gid = os.lstat(dest_dir).st_gid
+        dest_group_name = grp.getgrgid(dest_gid).gr_name
+        cur_user_name = pwd.getpwuid(os.getuid()).pw_name
+        other_groups = [g for g in grp.getgrall() if g.gr_gid != dest_gid and cur_user_name not in g.gr_mem]
+        self.assertTrue(other_groups, "need a distinct system group for mismatch check")
+        other_group_name = other_groups[0].gr_name
+        self.assertNotEqual(other_groups[0].gr_gid, dest_gid)
+        vm_cfg = self.base / "owned_vm.json"
+        vm_cfg.write_text(json.dumps({"source": "storage:/exp", "mount": str(self.base / "mnt")}), encoding="utf-8")
+        vm_cfg.chmod(0o640)
+        env_ref = {
+            **os.environ,
+            "PATH": f"{bin_shim}:{os.environ.get('PATH', '')}",
+            "MEDCARE_PYTHON": sys.executable,
+            "MEDCARE_INSTALL_DEST": str(dest_dir),
+            "MEDCARE_VM_CONFIG": str(vm_cfg),
+            "MEDCARE_SERVICE_USER": cur_user_name,
+            "MEDCARE_READER_GROUP": dest_group_name,
+        }
+        env_ref.pop("MEDCARE_PROFILE", None)
+
+        # 1. Legacy single-profile refresh on owner-writable 2750 dest MUST invoke zero sudo
+        r1 = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env=env_ref, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertFalse(sudo_log.exists(), "sudo must not be invoked for owner-writable dest")
+        rec_f = dest_dir / "records.json"
+        rt_f = dest_dir / "active_profile.json"
+        self.assertEqual(json.loads(rec_f.read_text(encoding="utf-8"))["commit"], sha_leg)
+        self.assertEqual(os.lstat(rec_f).st_mode & 0o777, 0o640)
+        self.assertEqual(os.lstat(rt_f).st_mode & 0o777, 0o640)
+        self.assertEqual(os.lstat(rec_f).st_gid, dest_gid)
+        self.assertEqual(os.lstat(rt_f).st_gid, dest_gid)
+
+        # 2. Multi-profile refresh MUST invoke zero sudo and preserve exact 2750 on both subdirs + 0640/gid on files
+        profiles.init_profile(repo, "case-alpha", name="CaseAlpha", root=".")
+        sha_p = _git_init_and_commit(repo, "enable profile")
+        subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        r2 = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env=env_ref, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertFalse(sudo_log.exists(), "sudo must not be invoked for profile refresh on owner-writable dest")
+        prof_rec = dest_dir / "profiles/case-alpha/records.json"
+        self.assertEqual(json.loads(prof_rec.read_text(encoding="utf-8"))["commit"], sha_p)
+        self.assertEqual(os.lstat(prof_rec).st_mode & 0o777, 0o640)
+        self.assertEqual(os.lstat(prof_rec).st_gid, dest_gid)
+        self.assertEqual(os.lstat(rt_f).st_gid, dest_gid)
+        self.assertEqual(os.lstat(dest_dir / "profiles").st_mode & 0o7777, 0o2750)
+        self.assertEqual(os.lstat(dest_dir / "profiles/case-alpha").st_mode & 0o7777, 0o2750)
+
+        # 3. Symlink dest (including trailing slash & symlink ancestor), symlink targets, FIFO, and corrupt routing MUST exit 2 with zero sudo
+        sym_dest = self.base / "sym_dest"
+        sym_dest.symlink_to(dest_dir)
+        for bad_dest in (str(sym_dest), str(sym_dest) + "/", str(sym_dest / "profiles")):
+            r_sym = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env={**env_ref, "MEDCARE_INSTALL_DEST": bad_dest}, capture_output=True, text=True,
+            )
+            self.assertEqual(r_sym.returncode, 2, f"{bad_dest}: {r_sym.stdout}{r_sym.stderr}")
+            self.assertFalse(sudo_log.exists())
+
+        rec_saved = prof_rec.read_bytes()
+        prof_rec.unlink()
+        prof_rec.symlink_to(self.base / "outside_records.json")
+        try:
+            for check_env in (env_ref, {**env_ref, "MEDCARE_READER_GROUP": other_group_name}):
+                r_sym_rec = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=check_env, capture_output=True, text=True,
+                )
+                self.assertEqual(r_sym_rec.returncode, 2, r_sym_rec.stdout + r_sym_rec.stderr)
+                self.assertFalse(sudo_log.exists())
+                self.assertFalse((self.base / "outside_records.json").exists())
+        finally:
+            prof_rec.unlink()
+            prof_rec.write_bytes(rec_saved)
+
+        rt_saved = rt_f.read_bytes()
+        rt_f.unlink()
+        rt_f.symlink_to(self.base / "outside_target.json")
+        try:
+            r_sym_rt = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_sym_rt.returncode, 2, r_sym_rt.stdout + r_sym_rt.stderr)
+            self.assertFalse(sudo_log.exists())
+            self.assertFalse((self.base / "outside_target.json").exists())
+        finally:
+            rt_f.unlink()
+            rt_f.write_bytes(rt_saved)
+
+        rt_f.unlink()
+        os.mkfifo(rt_f)
+        try:
+            r_fifo = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_fifo.returncode, 2, r_fifo.stdout + r_fifo.stderr)
+            self.assertFalse(sudo_log.exists())
+        finally:
+            rt_f.unlink()
+            rt_f.write_bytes(rt_saved)
+
+        for corrupt_body in (b"{broken", json.dumps({"schema": profiles.VM_ROUTING_SCHEMA, "mode": "bogus"}).encode("utf-8")):
+            rt_f.write_bytes(corrupt_body)
+            try:
+                r_bad_rt = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=env_ref, capture_output=True, text=True,
+                )
+                self.assertEqual(r_bad_rt.returncode, 2, r_bad_rt.stdout + r_bad_rt.stderr)
+                self.assertEqual(rt_f.read_bytes(), corrupt_body)
+                self.assertFalse(sudo_log.exists())
+            finally:
+                rt_f.write_bytes(rt_saved)
+
+        # 4. Unsafe/unreadable directory modes (2770, 0700 even with wrong group), root/top-level/double-slash dest, and untraversable ancestor MUST fail closed (exit 2, zero sudo)
+        for bad_dest in ("/", "//", "/opt"):
+            r_top = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env={**env_ref, "MEDCARE_INSTALL_DEST": bad_dest}, capture_output=True, text=True,
+            )
+            self.assertEqual(r_top.returncode, 2, f"{bad_dest}: {r_top.stdout}{r_top.stderr}")
+            self.assertFalse(sudo_log.exists())
+
+        other_users = [u for u in pwd.getpwall() if u.pw_uid not in (0, os.getuid())]
+        if other_users:
+            untrav_parent = self.base / "private_0700"
+            untrav_parent.mkdir(mode=0o700)
+            os.chmod(untrav_parent, 0o700)
+            untrav_dest = untrav_parent / "deploy"
+            untrav_dest.mkdir(mode=0o750)
+            os.chmod(untrav_dest, 0o2750)
+            r_anc = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env={**env_ref, "MEDCARE_INSTALL_DEST": str(untrav_dest), "MEDCARE_SERVICE_USER": other_users[0].pw_name, "MEDCARE_READER_GROUP": ""},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_anc.returncode, 2, r_anc.stdout + r_anc.stderr)
+            self.assertFalse(sudo_log.exists())
+
+        for bad_mode in (0o2770, 0o0700):
+            os.chmod(dest_dir, bad_mode)
+            try:
+                for check_env in (env_ref, {**env_ref, "MEDCARE_READER_GROUP": other_group_name}):
+                    r_mode = subprocess.run(
+                        ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                        env=check_env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(r_mode.returncode, 2, f"mode {oct(bad_mode)}: {r_mode.stdout}{r_mode.stderr}")
+                    self.assertFalse(sudo_log.exists())
+            finally:
+                os.chmod(dest_dir, 0o2750)
+
+        # Unreadable non-0750 leaf dirs (0100 and 0000, O_PATH probe branch) MUST fail closed BEFORE VM config sudo lookup
+        for bad_unreadable in (0o0100, 0o0000):
+            os.chmod(dest_dir, bad_unreadable)
+            os.chmod(vm_cfg, 0o0000)
+            try:
+                r_unreadable = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=env_ref, capture_output=True, text=True,
+                )
+                self.assertEqual(r_unreadable.returncode, 2, f"mode {oct(bad_unreadable)}: {r_unreadable.stdout}{r_unreadable.stderr}")
+                self.assertFalse(sudo_log.exists(), f"preflight must reject unreadable {oct(bad_unreadable)} leaf before sudo")
+            finally:
+                os.chmod(dest_dir, 0o2750)
+                os.chmod(vm_cfg, 0o0640)
+
+        # Unsafe routing/records/profile targets MUST fail closed in preflight BEFORE VM config sudo lookup
+        saved_rt_pre = rt_f.read_bytes()
+        saved_top_rec = (dest_dir / "records.json").read_bytes()
+        saved_prof_rec = prof_rec.read_bytes()
+        os.chmod(vm_cfg, 0o0000)
+        try:
+            rt_f.unlink()
+            rt_f.symlink_to(self.base / "escaped_pre.json")
+            r_rt_sym = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rt_sym.returncode, 2, r_rt_sym.stdout + r_rt_sym.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject symlink active_profile.json before sudo")
+
+            rt_f.unlink()
+            os.mkfifo(rt_f)
+            r_rt_fifo = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rt_fifo.returncode, 2, r_rt_fifo.stdout + r_rt_fifo.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject FIFO active_profile.json before sudo")
+
+            rt_f.unlink()
+            rt_f.write_text("{bad json", encoding="utf-8")
+            r_rt_badjson = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rt_badjson.returncode, 2, r_rt_badjson.stdout + r_rt_badjson.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject corrupt active_profile.json before sudo")
+
+            rt_f.write_text(json.dumps({"schema": "medcare.active_profile.v999", "mode": "profile"}), encoding="utf-8")
+            r_rt_badschema = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_rt_badschema.returncode, 2, r_rt_badschema.stdout + r_rt_badschema.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject unknown schema in active_profile.json before sudo")
+
+            rt_f.write_bytes(saved_rt_pre)
+            top_rec = dest_dir / "records.json"
+            top_rec.unlink()
+            top_rec.symlink_to(self.base / "escaped_top_rec.json")
+            r_top_sym = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_top_sym.returncode, 2, r_top_sym.stdout + r_top_sym.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject symlink records.json before sudo")
+            top_rec.unlink()
+            top_rec.write_bytes(saved_top_rec)
+
+            env_prof_pre = {**env_ref, "MEDCARE_PROFILE": "case-alpha"}
+            prof_rec.unlink()
+            prof_rec.symlink_to(self.base / "escaped_prof_rec.json")
+            r_prec_sym = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_prof_pre, capture_output=True, text=True,
+            )
+            self.assertEqual(r_prec_sym.returncode, 2, r_prec_sym.stdout + r_prec_sym.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject symlink profiles/<slug>/records.json before sudo")
+            prof_rec.unlink()
+            prof_rec.write_bytes(saved_prof_rec)
+
+            # Unreadable-but-searchable profiles/<slug> (O_RDONLY -> EACCES, O_PATH succeeds) MUST still catch POSIX ACL and symlink records.json before sudo
+            if hasattr(os, "O_PATH") and hasattr(os, "listxattr"):
+                opath_py = bin_shim / "opath_subdir_python"
+                opath_py.write_text(
+                    f"#!{sys.executable}\n"
+                    "import errno, os, sys\n"
+                    "_orig_open = os.open\n"
+                    "_orig_listxattr = os.listxattr\n"
+                    "o_path = getattr(os, 'O_PATH', 0)\n"
+                    "def _wrap_open(path, flags, *a, **k):\n"
+                    "    if path == 'case-alpha' and not (o_path and (flags & o_path)):\n"
+                    "        raise PermissionError(errno.EACCES, 'simulated unreadable subdir')\n"
+                    "    return _orig_open(path, flags, *a, **k)\n"
+                    "os.open = _wrap_open\n"
+                    "if os.environ.get('MEDCARE_TEST_INJECT_OPATH_ACL') == '1':\n"
+                    "    def _wrap_xattr(target):\n"
+                    "        if isinstance(target, str) and target.startswith('/proc/self/fd/'):\n"
+                    "            fd = int(target.rsplit('/', 1)[1])\n"
+                    f"            if os.fstat(fd).st_ino == {os.stat(dest_dir / 'profiles' / 'case-alpha').st_ino!r}:\n"
+                    "                return ['system.posix_acl_access']\n"
+                    "        return _orig_listxattr(target)\n"
+                    "    os.listxattr = _wrap_xattr\n"
+                    "args = sys.argv[1:]\n"
+                    "while args and args[0] == '-B': args = args[1:]\n"
+                    "if args and args[0] == '-c':\n"
+                    "    code = args[1]\n"
+                    "    sys.argv = ['-c'] + args[2:]\n"
+                    "    exec(compile(code, '<opath_py>', 'exec'), {'__name__': '__main__'})\n"
+                    "else:\n"
+                    "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
+                    encoding="utf-8",
+                )
+                opath_py.chmod(0o755)
+                r_opath_acl = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env={**env_prof_pre, "MEDCARE_PYTHON": str(opath_py), "MEDCARE_TEST_INJECT_OPATH_ACL": "1"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_opath_acl.returncode, 2, r_opath_acl.stdout + r_opath_acl.stderr)
+                self.assertIn("POSIX ACL", r_opath_acl.stderr)
+                self.assertFalse(sudo_log.exists(), "preflight must reject POSIX ACL on unreadable profiles/<slug> via O_PATH before sudo")
+
+                prof_rec.unlink()
+                prof_rec.symlink_to(self.base / "escaped_prof_rec_opath.json")
+                r_opath_sym = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env={**env_prof_pre, "MEDCARE_PYTHON": str(opath_py)},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_opath_sym.returncode, 2, r_opath_sym.stdout + r_opath_sym.stderr)
+                self.assertIn("symlink or non-regular target file", r_opath_sym.stderr)
+                self.assertFalse(sudo_log.exists(), "preflight must reject symlink records.json under unreadable profiles/<slug> via O_PATH before sudo")
+                prof_rec.unlink()
+                prof_rec.write_bytes(saved_prof_rec)
+
+            prof_dir = dest_dir / "profiles" / "case-alpha"
+            prof_backup = dest_dir / "profiles" / ".case-alpha.bak"
+            prof_dir.rename(prof_backup)
+            try:
+                prof_dir.symlink_to(self.base / "escaped_prof_dir")
+                r_pdir_sym = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=env_prof_pre, capture_output=True, text=True,
+                )
+                self.assertEqual(r_pdir_sym.returncode, 2, r_pdir_sym.stdout + r_pdir_sym.stderr)
+                self.assertFalse(sudo_log.exists(), "preflight must reject symlink profiles/<slug> before sudo")
+            finally:
+                if prof_dir.is_symlink():
+                    prof_dir.unlink()
+                prof_backup.rename(prof_dir)
+        finally:
+            if rt_f.exists() or rt_f.is_symlink():
+                rt_f.unlink()
+            rt_f.write_bytes(saved_rt_pre)
+            top_rec = dest_dir / "records.json"
+            if top_rec.is_symlink():
+                top_rec.unlink()
+            if not top_rec.exists():
+                top_rec.write_bytes(saved_top_rec)
+            if prof_rec.is_symlink():
+                prof_rec.unlink()
+            if not prof_rec.exists():
+                prof_rec.write_bytes(saved_prof_rec)
+            os.chmod(vm_cfg, 0o0640)
+
+        # POSIX ACL enumeration failures (ENOENT/EACCES/EPERM/EBADF) MUST fail closed with exit 2 and zero sudo
+        if hasattr(os, "listxattr"):
+            acl_err_py = bin_shim / "acl_err_python"
+            acl_err_py.write_text(
+                f"#!{sys.executable}\n"
+                "import errno, os, sys\n"
+                "err = getattr(errno, os.environ['MEDCARE_TEST_XATTR_ERR'])\n"
+                "def _fail_xattr(target):\n"
+                "    raise OSError(err, os.strerror(err))\n"
+                "os.listxattr = _fail_xattr\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0] == '-B': args = args[1:]\n"
+                "if args and args[0] == '-c':\n"
+                "    code = args[1]\n"
+                "    sys.argv = ['-c'] + args[2:]\n"
+                "    exec(compile(code, '<acl_err_py>', 'exec'), {'__name__': '__main__'})\n"
+                "else:\n"
+                "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
+                encoding="utf-8",
+            )
+            acl_err_py.chmod(0o755)
+            for err_name in ("ENOENT", "EACCES", "EPERM", "EBADF"):
+                r_acl_err = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env={**env_ref, "MEDCARE_PYTHON": str(acl_err_py), "MEDCARE_TEST_XATTR_ERR": err_name},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_acl_err.returncode, 2, f"{err_name}: {r_acl_err.stdout}{r_acl_err.stderr}")
+                self.assertIn("failed checking extended attributes", r_acl_err.stderr)
+                self.assertFalse(sudo_log.exists(), f"{err_name} must fail closed before sudo")
+
+        # 5. Privileged fallback MUST require real root euid=0, reject unknown service user without writes, and enforce root:svc_gid on new content
+        (repo / "records/timeline.md").write_text("# Fresh Commit For Privileged Fallback\n", encoding="utf-8")
+        sha_p2 = _git_init_and_commit(repo, "second profile commit")
+        subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # 5a. Non-root sudo shim MUST fail closed (exit 2) and NOT publish sha_p2
+        sudo_shim.write_text(
+            f"#!/usr/bin/env bash\necho \"$*\" >> {str(sudo_log)!r}\n"
+            "if [[ \"$1\" == \"--\" ]]; then shift; exec \"$@\"; fi\nexit 99\n",
+            encoding="utf-8",
+        )
+        sudo_shim.chmod(0o755)
+        r_nonroot = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env={**env_ref, "MEDCARE_READER_GROUP": other_group_name}, capture_output=True, text=True,
+        )
+        self.assertEqual(r_nonroot.returncode, 2, r_nonroot.stdout + r_nonroot.stderr)
+        self.assertTrue(sudo_log.exists())
+        self.assertEqual(json.loads(prof_rec.read_text(encoding="utf-8"))["commit"], sha_p)
+
+        # 5b. Virtual-root sudo shim: unknown service user fails closed (exit 2, zero writes); valid service user publishes NEW sha_p2 with raw fchown(0, svc_primary_gid)
+        cur_svc_primary_gid = pwd.getpwnam(cur_user_name).pw_gid
+        chown_log = self.base / "vroot_chown.json"
+        sudo_shim.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\n"
+            "def _run_vroot(cmd, log_p):\n"
+            "    ci = cmd.index('-c')\n"
+            "    code, c_args = cmd[ci + 1], cmd[ci + 2:]\n"
+            "    wrap = (\n"
+            "        \"import json, os, sys\\n\"\n"
+            "        \"lp, code = sys.argv[1], sys.argv[2]; sys.argv = ['-c', *sys.argv[3:]]\\n\"\n"
+            "        \"ofstat, ofchown = os.fstat, os.fchown; vown, ev = {}, []\\n\"\n"
+            "        \"os.geteuid = lambda: 0\\n\"\n"
+            "        \"def vfchown(fd, u, g):\\n\"\n"
+            "        \"    st = ofstat(fd); k = (st.st_dev, st.st_ino)\\n\"\n"
+            "        \"    cu, cg = vown.get(k, (st.st_uid, st.st_gid))\\n\"\n"
+            "        \"    nu, ng = (cu if u < 0 else u), (cg if g < 0 else g)\\n\"\n"
+            "        \"    vown[k] = (nu, ng); ev.append({'ino': st.st_ino, 'raw_uid': u, 'raw_gid': g, 'uid': nu, 'gid': ng})\\n\"\n"
+            "        \"def vfstat(fd):\\n\"\n"
+            "        \"    st = ofstat(fd); k = (st.st_dev, st.st_ino)\\n\"\n"
+            "        \"    if k in vown:\\n\"\n"
+            "        \"        l = list(st); l[4], l[5] = vown[k]; return os.stat_result(l)\\n\"\n"
+            "        \"    return st\\n\"\n"
+            "        \"os.fchown, os.fstat = vfchown, vfstat\\n\"\n"
+            "        \"try:\\n\"\n"
+            "        \"    exec(compile(code, '<vroot>', 'exec'), {'__name__': '__main__'})\\n\"\n"
+            "        \"finally:\\n\"\n"
+            "        \"    open(lp, 'w', encoding='utf-8').write(json.dumps(ev))\\n\"\n"
+            "    )\n"
+            "    return subprocess.call([sys.executable, '-c', wrap, log_p, code, *c_args])\n"
+            "args = sys.argv[1:]\n"
+            "while args and args[0] == '-n': args = args[1:]\n"
+            f"if args and args[0] == '--': sys.exit(_run_vroot(args[1:], {str(chown_log)!r}))\n"
+            "sys.exit(99)\n",
+            encoding="utf-8",
+        )
+        sudo_shim.chmod(0o755)
+        def _tree_snapshot(root: Path):
+            rst = os.lstat(root)
+            entries = [(".", rst.st_mode, rst.st_uid, rst.st_gid, None)]
+            for p in sorted(root.rglob("*")):
+                st = os.lstat(p)
+                body = p.read_bytes() if p.is_file() and not p.is_symlink() else None
+                entries.append((str(p.relative_to(root)), st.st_mode, st.st_uid, st.st_gid, body))
+            return entries
+
+        pre_state = _tree_snapshot(dest_dir)
+        r_nouser = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env={**env_ref, "MEDCARE_SERVICE_USER": "__medcare_no_such_user__", "MEDCARE_READER_GROUP": ""},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_nouser.returncode, 2, r_nouser.stdout + r_nouser.stderr)
+        self.assertEqual(_tree_snapshot(dest_dir), pre_state)
+        self.assertEqual(json.loads(chown_log.read_text(encoding="utf-8")), [])
+
+        r_grp = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env={**env_ref, "MEDCARE_READER_GROUP": other_group_name}, capture_output=True, text=True,
+        )
+        self.assertEqual(r_grp.returncode, 0, r_grp.stdout + r_grp.stderr)
+        self.assertEqual(json.loads(prof_rec.read_text(encoding="utf-8"))["commit"], sha_p2)
+        self.assertEqual(os.lstat(prof_rec).st_mode & 0o777, 0o640)
+        self.assertEqual(os.lstat(rt_f).st_mode & 0o777, 0o640)
+        chown_events = json.loads(chown_log.read_text(encoding="utf-8"))
+        self.assertTrue(chown_events)
+        self.assertTrue(all(e["raw_uid"] == 0 and e["raw_gid"] == cur_svc_primary_gid for e in chown_events))
+        self.assertIn(os.lstat(prof_rec).st_ino, {e["ino"] for e in chown_events})
+        self.assertIn(os.lstat(rt_f).st_ino, {e["ino"] for e in chown_events})
