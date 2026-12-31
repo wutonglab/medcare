@@ -3,7 +3,7 @@ import contextlib, gzip, hashlib, io, json, os, stat, subprocess, tarfile, tempf
 from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
-from medcare_engine import compute3d, evidence, intake_local, packs, profiles, site_config, sync, viewer
+from medcare_engine import compute3d, evidence, intake_local, packs, plugin_loader, profiles, site_config, sync, viewer
 from . import worker
 
 
@@ -11,15 +11,7 @@ class GpuWorkerProtocolError(RuntimeError):
     """Raised when the remote GPU SSH transport or packet framing/JSON reply fails."""
 
 
-def resolve_gpu_config(plugin_cfg: dict | None = None) -> dict:
-    p = dict(plugin_cfg or {})
-    return {
-        "ssh": os.environ.get("MEDCARE_GPU_SSH", p.get("ssh", "")).strip(),
-        "ssh_key": os.environ.get("MEDCARE_GPU_SSH_KEY", p.get("ssh_key", "")).strip(),
-        "known_hosts": os.environ.get("MEDCARE_GPU_KNOWN_HOSTS", p.get("known_hosts", "")).strip(),
-        "ssh_port": str(os.environ.get("MEDCARE_GPU_SSH_PORT", p.get("ssh_port", ""))).strip(),
-        "remote_cmd": os.environ.get("MEDCARE_GPU_REMOTE_CMD", p.get("remote_cmd", "")).strip(),
-    }
+resolve_gpu_config = plugin_loader.resolve_gpu_config
 
 
 def _ssh_call(gcfg: dict, header: dict, payload: bytes = b"", timeout: int = 600) -> tuple[dict, bytes]:
@@ -973,8 +965,8 @@ def dispatch_pack_gpu_run(
             os.environ.pop("MEDCARE_PROFILE", None)
         if verified_model_root:
             os.environ["MEDCARE_MODEL_ROOT"] = verified_model_root
-        plg_state = plugin_loader.read_plugin_config()
-        gcfg = resolve_gpu_config((plg_state.get("configs") or {}).get("gpu"))
+        gpu_target = plugin_loader.resolve_effective_gpu_target()
+        gcfg = gpu_target["gpu_config"]
 
         if dispatch["mode"] == "gpu_worker":
             act = dispatch["action"]
@@ -983,7 +975,7 @@ def dispatch_pack_gpu_run(
                 or model_entry.get("license_classification") == "non_commercial_research_only"
                 or act in worker.NONCOMMERCIAL_WORKER_ACTIONS
             )
-            is_remote = bool(gcfg["ssh"])
+            is_remote = bool(gpu_target["is_remote_ssh"])
             upstream_loader_actions = {"merlin_3d", "xray_18", "ocr"}
             remote_ping_meta: dict = {}
 

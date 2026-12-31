@@ -886,6 +886,30 @@ def main(argv=None):
     s_demo = sub.add_parser("demo", help="Run a 5-second zero-PHI synthetic 3D DICOM & clinical showcase across all 36 core MCP tools")
     s_demo.add_argument("target_dir", nargs="?", default="", help="Optional directory to persist synthetic demo workspace")
 
+    s_plan = sub.add_parser("plan", help="Deterministic read-only Planner (medcare.planner.v1): diagnose P1..P8 clinical/engineering problems & invariants")
+    s_plan.add_argument("workspace", nargs="?", default="", help="Optional patient workspace directory to inspect")
+    s_plan.add_argument("--repo-audit", action="store_true", help="Include engine repository cleanroom & architecture readiness")
+    s_plan.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    s_plan.add_argument("--agent-dir", default="", help="Optional external Agent/Orca config directory to inspect for MCP/Skill isolation")
+    s_plan.add_argument("--reports-dir", default="", help="Optional override directory containing generated HTML reports")
+    s_plan.add_argument("--age", type=float, default=None, help="Optional patient age in years for score ledger reconciliation")
+    s_plan.add_argument("--sex", default="", help="Optional patient biological sex (M/F) for score ledger reconciliation")
+    s_plan.add_argument("--json", action="store_true", help="Emit machine-readable medcare.planner.v1 JSON output")
+    s_plan.add_argument("--output", default="", help="Optional file path outside engine repo to atomically write plan JSON (0600)")
+
+    s_check = sub.add_parser("check", help="Bypass-proof 10-gate Soul-Searching Checker (medcare.checker.v1, C0..C9; non-zero exit on FAIL)")
+    s_check.add_argument("workspace", nargs="?", default="", help="Optional patient workspace directory to audit")
+    s_check.add_argument("--plan", default="", help="Optional path to plan.json from `medcare plan` for C9 cross-verification")
+    s_check.add_argument("--repo-audit", action="store_true", help="Run full Zero-PHI, zero-GPU, MCP registry & doc-drift engine audit")
+    s_check.add_argument("--strict-clinical", action="store_true", help="Require non-empty real clinical evidence, >0 applicable check1 panels & verified dual-track reports")
+    s_check.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    s_check.add_argument("--agent-dir", default="", help="Optional external Agent/Orca config directory to audit for MCP/Skill isolation")
+    s_check.add_argument("--reports-dir", default="", help="Optional override directory containing generated HTML reports")
+    s_check.add_argument("--age", type=float, default=None, help="Optional patient age in years for score ledger reconciliation")
+    s_check.add_argument("--sex", default="", help="Optional patient biological sex (M/F) for score ledger reconciliation")
+    s_check.add_argument("--json", action="store_true", help="Emit machine-readable medcare.checker.v1 JSON output")
+    s_check.add_argument("--report-out", default="", help="Optional file path outside engine repo to atomically write checker JSON report (0600)")
+
     s_up = sub.add_parser("up", help="One-command Golden Path: init workspace, install 5 Agent Skills, extract inbox, index raw DICOMs, wire MCP & probe")
     s_up.add_argument("patient_dir")
     s_up.add_argument("--agent", choices=["orca", "devin", "claude", "cursor", "codex", "none"], default="devin")
@@ -1198,6 +1222,64 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.cmd == "demo":
         res = cmd_demo(args)
+    elif args.cmd == "plan":
+        from . import planner
+        try:
+            if args.output:
+                planner.validate_output_path_nofollow(args.output)
+            plan_obj = planner.generate_plan(
+                args.workspace or None,
+                repo_audit=args.repo_audit,
+                profile=getattr(args, "profile", None),
+                reports_dir=args.reports_dir or None,
+                agent_dir=args.agent_dir or None,
+                age=args.age,
+                sex=args.sex,
+            )
+            if args.output:
+                planner.write_json_output_nofollow(args.output, plan_obj)
+        except (ValueError, TypeError, KeyError, FileNotFoundError, PermissionError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"schema": planner.PLANNER_SCHEMA, "status": "ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"medcare plan: error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.json:
+            res = plan_obj
+        else:
+            print(planner.format_plan_text(plan_obj))
+            res = None
+    elif args.cmd == "check":
+        from . import checker, planner
+        try:
+            if args.report_out:
+                planner.validate_output_path_nofollow(args.report_out)
+            chk_obj = checker.run_check(
+                args.workspace or None,
+                plan_path=args.plan or None,
+                repo_audit=args.repo_audit,
+                strict_clinical=args.strict_clinical,
+                profile=getattr(args, "profile", None),
+                reports_dir=args.reports_dir or None,
+                agent_dir=args.agent_dir or None,
+                age=args.age,
+                sex=args.sex,
+            )
+            if args.report_out:
+                planner.write_json_output_nofollow(args.report_out, chk_obj)
+        except (ValueError, TypeError, KeyError, FileNotFoundError, PermissionError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"schema": checker.CHECKER_SCHEMA, "overall_verdict": "FAIL", "status": "ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"medcare check: error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.json:
+            print(json.dumps(chk_obj, ensure_ascii=False, indent=2))
+        else:
+            print(checker.format_check_text(chk_obj))
+        if chk_obj["overall_verdict"] != "PASS":
+            sys.exit(1)
+        res = None
     elif args.cmd == "up":
         res = cmd_up(args)
     elif args.cmd == "init":

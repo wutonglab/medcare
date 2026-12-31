@@ -36,9 +36,30 @@ def build_family_care_pack(
         for a in alerts[:5]
     ) or "<li>就诊或入院时请把所有平时吃的药盒拍照或带给主管医生逐一核对停用/替代方案。</li>"
 
-    tbil_txt = f"{albi.get('tbil_umol_L', '—')} μmol/L" if albi.get("tbil_umol_L") else "持续监测中"
-    alb_txt = f"{albi.get('alb_g_L', '—')} g/L" if albi.get("alb_g_L") else "持续监测中"
-    egfr_txt = f"{renal.get('ckd_epi_2021_egfr_ml_min_173m2', '—')}"
+    rows_fc = clinical.load_all_labs(files)
+    by_canon_fc: dict[str, list[dict]] = {}
+    for r_fc in rows_fc:
+        if r_fc["canonical"] and r_fc["value"] is not None:
+            by_canon_fc.setdefault(r_fc["canonical"], []).append(r_fc)
+    tbil_latest = by_canon_fc.get("tbil", [None])[-1]
+    alb_latest = by_canon_fc.get("alb", [None])[-1]
+    tbil_html = (
+        f'<strong data-mc-claim="lab_latest:tbil" data-mc-val="{reconcile._extract_source_decimal(tbil_latest["result_as_recorded"], tbil_latest["value"])}" '
+        f'data-mc-src="{html_lib.escape(tbil_latest["record"])}" data-mc-unit="{html_lib.escape(tbil_latest["unit"])}">'
+        f'{html_lib.escape(tbil_latest["result_as_recorded"])} {html_lib.escape(tbil_latest["unit"])}</strong>'
+        if tbil_latest is not None else "<strong>持续监测中</strong>"
+    )
+    alb_html = (
+        f'<strong data-mc-claim="lab_latest:alb" data-mc-val="{reconcile._extract_source_decimal(alb_latest["result_as_recorded"], alb_latest["value"])}" '
+        f'data-mc-src="{html_lib.escape(alb_latest["record"])}" data-mc-unit="{html_lib.escape(alb_latest["unit"])}">'
+        f'{html_lib.escape(alb_latest["result_as_recorded"])} {html_lib.escape(alb_latest["unit"])}</strong>'
+        if alb_latest is not None else "持续监测中"
+    )
+    egfr_fc_v = renal.get("ckd_epi_2021_egfr_ml_min_173m2")
+    egfr_fc_html = (
+        f'<strong data-mc-claim="score:egfr" data-mc-claim-kind="derived" data-mc-val="{egfr_fc_v}">{egfr_fc_v}</strong> mL/min/1.73m²'
+        if egfr_fc_v is not None else "<strong>待补实算</strong>"
+    )
 
     card_html = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -64,8 +85,8 @@ def build_family_care_pack(
   <div class="sec good">
     <h2 style="color:#065f46">一、目前已经稳住的好消息（家人先宽心）</h2>
     <ul>
-      <li><strong>胆道减黄通道在起效</strong>：最近一次总胆红素为 <strong>{html_lib.escape(tbil_txt)}</strong>，说明引流正在帮肝脏卸下淤积负担。</li>
-      <li><strong>肾脏底子很好</strong>：估算肾小球滤过率 <strong>{html_lib.escape(egfr_txt)} mL/min</strong>，为增强检查与围术期用药提供了良好余量。</li>
+      <li><strong>胆道减黄通道在起效</strong>：最近一次总胆红素为 {tbil_html}，说明引流正在帮肝脏卸下淤积负担。</li>
+      <li><strong>肾脏底子很好</strong>：估算肾小球滤过率 {egfr_fc_html}，为增强检查与围术期用药提供了良好余量。</li>
       <li><strong>身体肌肉结实、肝脏无明显脂肪变</strong>：三维影像测量显示腰背部核心肌肉紧实，有利于术后尽早扶坐和下床恢复。</li>
     </ul>
   </div>
@@ -76,7 +97,7 @@ def build_family_care_pack(
       <li><strong>1. 平时吃的慢病药务必请医生核对停换时间</strong>：
         <ul>{med_items}</ul>
       </li>
-      <li><strong>2. 把流掉的营养补回来（白蛋白当前 {html_lib.escape(alb_txt)}）</strong>：引流胆汁后蛋白质消耗快，营养风险筛查 <code>NRS-2002 = {nutr['nrs2002_score']} 分</code>。请医生开具适合血糖控制的肠内营养粉（参考目标：每天每公斤体重 <code>{espen['energy_rule'].split()[0]}</code> 热量、<code>{espen['protein_rule']}</code> 优质蛋白），少量多餐。</li>
+      <li><strong>2. 把流掉的营养补回来（白蛋白当前 {alb_html}）</strong>：引流胆汁后蛋白质消耗快，营养风险筛查 <code>NRS-2002 = <span data-mc-claim="score:nrs2002" data-mc-claim-kind="derived" data-mc-val="{nutr['nrs2002_score']}">{nutr['nrs2002_score']}</span> 分</code>。请医生开具适合血糖控制的肠内营养粉（参考目标：每天每公斤体重 <code>{espen['energy_rule'].split()[0]}</code> 热量、<code>{espen['protein_rule']}</code> 优质蛋白），少量多餐。</li>
       <li><strong>3. 护好身上的引流管 + 多练深呼吸咳嗽</strong>：睡觉翻身防止管子折弯或拽脱；每天分次练习深吸气屏气 3 秒再慢呼气、散步活动小腿预防血栓。<strong>一旦出现寒战发烧（&ge;38.2℃）、引流液变暗红/鲜红血性或突然一滴不出，立即联系医院！</strong></li>
     </ul>
   </div>
@@ -310,15 +331,39 @@ def build_zero_layer_papers(
         if r["canonical"] and r["value"] is not None:
             by_canon.setdefault(r["canonical"], []).append(r)
 
+    from . import profiles as prof_mod
+    eff_ws_id = workspace_id
+    eff_prof_root = profile_root
+    if eff_ws_id is None or eff_prof_root is None:
+        cand_roots = []
+        if state_dir:
+            st_p = Path(state_dir).resolve(strict=False)
+            if st_p.name == "state":
+                if profile and len(st_p.parents) >= 3 and st_p.parents[1].name == "profiles":
+                    cand_roots.append(st_p.parents[2])
+                cand_roots.append(st_p.parent)
+        cand_roots.append(odir.parent)
+        for cr in cand_roots:
+            if (cr / "records").is_dir() or (cr / "profiles.json").is_file():
+                if eff_ws_id is None:
+                    eff_ws_id = prof_mod.workspace_id_for(cr)
+                if eff_prof_root is None:
+                    eff_prof_root = "."
+                break
+
     def _cell(canon: str, dt: str) -> str:
         matches = [r for r in by_canon.get(canon, []) if r["date"] == dt]
         if not matches:
             return "<td>—</td>"
         r = matches[-1]
         cls = ' class="up"' if r["flag"] == "↑" else (' class="down"' if r["flag"] == "↓" else "")
+        dec_v = reconcile._extract_source_decimal(r["result_as_recorded"], r["value"])
+        extra_attrs = f' data-mc-unit="{html_lib.escape(r["unit"])}" data-mc-flag="{html_lib.escape(r["flag"])}"'
+        if r.get("ref_range"):
+            extra_attrs += f' data-mc-ref="{html_lib.escape(r["ref_range"])}"'
         return (
             f'<td{cls} data-mc-claim="lab:{canon}:{dt}" '
-            f'data-mc-val="{r["value"]}" data-mc-src="{html_lib.escape(r["record"])}">'
+            f'data-mc-val="{dec_v}" data-mc-src="{html_lib.escape(r["record"])}"{extra_attrs}>'
             f'{html_lib.escape(r["result_as_recorded"])}</td>'
         )
 
@@ -350,16 +395,21 @@ def build_zero_layer_papers(
     renal = cov["calculators"].get("renal_and_dosing") or {}
     egfr_v = renal.get("ckd_epi_2021_egfr_ml_min_173m2")
     egfr_span = (
-        f'<strong data-mc-claim="score:egfr" data-mc-val="{egfr_v}">{egfr_v}</strong> mL/min/1.73m²'
+        f'<strong data-mc-claim="score:egfr" data-mc-claim-kind="derived" data-mc-val="{egfr_v}">{egfr_v}</strong> mL/min/1.73m²'
         if egfr_v is not None else "待补年龄/性别/肌酐实算"
     )
     nrs_v = prc["nrs2002_and_espen_nutrition"]["nrs2002_score"]
     cap_v = prc["caprini_vte_risk"]["score"]
     ari_v = prc["ariscat_pulmonary_risk"]["score"]
 
+    has_tbil = "tbil" in by_canon
     tbil_pk = max((r["value"] for r in by_canon.get("tbil", [])), default=100.0)
-    tbil_cur = by_canon["tbil"][-1]["value"] if "tbil" in by_canon else 0.0
+    tbil_cur = by_canon["tbil"][-1]["value"] if has_tbil else 0.0
     cur_pct = min(100, int(round((tbil_cur / max(tbil_pk, 1.0)) * 100)))
+    tbil_pct_html = (
+        f'总胆红素当前相当于峰值 <span data-mc-claim="derived:tbil_pct_of_peak" data-mc-claim-kind="derived" data-mc-val="{cur_pct}">{cur_pct}</span>% 水位'
+        if has_tbil else "按日观察记录引流液颜色与清亮度"
+    )
 
     paper_css = """
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -394,7 +444,7 @@ def build_zero_layer_papers(
 """
 
     cdate_txt = html_lib.escape(clinic_date or "下次门诊")
-    f01_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>门诊看诊实战指南与手写记录单</title><style>{paper_css}</style></head>
+    f01_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="medcare-track" content="family_guide"><title>门诊看诊实战指南与手写记录单</title><style>{paper_css}</style></head>
 <body><article class="paper" style="font-size:15px;">
   <header class="paper-head">
     <div><h1>门诊看诊实战指南与手写记录单</h1><div style="font-size:13.5px;color:#64748b;margin-top:4px;">零层平铺大字直读版 · 所有医疗决定以主管医师当面医嘱为准</div></div>
@@ -411,11 +461,11 @@ def build_zero_layer_papers(
   <div class="sec-head"><h2>1. 诊室核心沟通提问与医嘱手写区</h2><span class="sec-sub">蓝框白话可直接照念，下方横线记录医嘱</span></div>
   <div class="say-box"><strong>第 1 问（慢病药停换与电解质）：</strong>“大夫，这是目前在吃的原装药盒，术前哪天开始停、用什么过渡？今天抽血要不要注意补钾？”</div>
   <div style="border:1px dashed #94a3b8;padding:10px 14px;border-radius:5px;margin-bottom:14px;">停药日期与过渡方案：__________________________________________</div>
-  <div class="say-box"><strong>第 2 问（营养与护管）：</strong>“当前营养筛查 NRS-2002 为 <strong data-mc-claim="score:nrs2002" data-mc-val="{nrs_v}">{nrs_v}</strong> 分，在家能加哪种肠内营养粉？引流管护理注意什么？”</div>
+  <div class="say-box"><strong>第 2 问（营养与护管）：</strong>“当前营养筛查 NRS-2002 为 <strong data-mc-claim="score:nrs2002" data-mc-claim-kind="derived" data-mc-val="{nrs_v}">{nrs_v}</strong> 分，在家能加哪种肠内营养粉？引流管护理注意什么？”</div>
   <div style="border:1px dashed #94a3b8;padding:10px 14px;border-radius:5px;">营养与护管医嘱：______________________________________________</div>
   <div class="sec-head"><h2>2. 关键化验对比与现场手填表</h2><span class="sec-sub">历史数值均已绑定受控台账行号核验</span></div>
   <table data-mc-lab-table="strict"><thead><tr><th>检查项目（单位）</th>{date_ths}<th>今日手填</th></tr></thead><tbody>{''.join(lab_trs_01)}</tbody></table>
-  <div class="sec-head"><h2>3. 居家引流液颜色直观比色卡与紧急就医红线</h2><span class="sec-sub">总胆红素当前相当于峰值 {cur_pct}% 水位</span></div>
+  <div class="sec-head"><h2>3. 居家引流液颜色直观比色卡与紧急就医红线</h2><span class="sec-sub">{tbil_pct_html}</span></div>
   <div class="swatch-grid">
     <div class="swatch" style="background:#f0fdf4;border-color:#86efac;"><div style="height:18px;background:linear-gradient(90deg,#ca8a04,#3f6212);border-radius:4px;margin-bottom:6px;"></div><strong>正常：金黄/墨绿清亮</strong><br>记录每日24h总量即可</div>
     <div class="swatch" style="background:#fffbeb;border-color:#fcd34d;"><div style="height:18px;background:#a8a29e;border-radius:4px;margin-bottom:6px;"></div><strong>警惕：浑浊絮状/骤停</strong><br>排查折管，伴腹胀发热联系医院</div>
@@ -427,11 +477,16 @@ def build_zero_layer_papers(
     cat_rows = []
     if state_dir and (Path(state_dir) / "catalog.json").is_file():
         cat = json.loads((Path(state_dir) / "catalog.json").read_text(encoding="utf-8"))
-        for s in cat.get("series", [])[:8]:
+        raw_cat = cat.get("catalog") or cat.get("series") or []
+        cat_list = list(raw_cat.values()) if isinstance(raw_cat, dict) else list(raw_cat)
+        for s in cat_list[:8]:
+            if not isinstance(s, dict):
+                continue
+            th_s = f"{s['slice_thickness_mm']}mm" if s.get("slice_thickness_mm") is not None else "—"
             cat_rows.append(
                 f"<tr><td>{html_lib.escape(str(s.get('study_date','')))}</td><td>{html_lib.escape(str(s.get('modality','')))}</td>"
                 f"<td>Se{html_lib.escape(str(s.get('series_number','')))} · {html_lib.escape(str(s.get('description','')))}</td>"
-                f"<td data-mc-slice=\"{s.get('series','')}:{s.get('frames',1)}\">{s.get('frames',0)} 帧 ({s.get('slice_thickness_mm','—')}mm)</td></tr>"
+                f"<td data-mc-slice=\"{s.get('series','')}:{s.get('frames',1)}\">{s.get('frames',0)} 帧 ({th_s})</td></tr>"
             )
     dicom_tbl = (
         "<table><thead><tr><th>检查日期</th><th>模态</th><th>序列描述</th><th>物理层数与层厚</th></tr></thead><tbody>"
@@ -439,18 +494,75 @@ def build_zero_layer_papers(
         + "</tbody></table>"
     )
 
-    f02_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>多学科病例摘要与定量复核简报</title><style>{paper_css}</style></head>
+    hosp_src_ref = ""
+    hosp_quote = ""
+    for cand_hp in ("imaging/reports.md", "records/labs/results.csv"):
+        raw_hp = files.get(cand_hp, "")
+        if not raw_hp.strip():
+            continue
+        for idx_ln, ln_s in enumerate(raw_hp.splitlines(), 1):
+            clean_ln = ln_s.strip()
+            if not clean_ln or clean_ln.startswith("#") or any(t in clean_ln for t in ("待录入", "YYYY-MM-DD", "example-slip-01")):
+                continue
+            if cand_hp.endswith(".csv") and idx_ln == 1:
+                continue
+            hosp_src_ref = f"{cand_hp}#L{idx_ln}"
+            hosp_quote = clean_ln
+            break
+        if hosp_quote:
+            break
+
+    obs_src_ref = ""
+    obs_snippet = "居家体征、饮食及引流观察单独归类，与医院正式检验报告严格隔离。"
+    for cand_ob in ("records/timeline.md", "records/vitals_io.csv"):
+        raw_ob = files.get(cand_ob, "")
+        if not raw_ob.strip():
+            continue
+        for idx_ln, ln_s in enumerate(raw_ob.splitlines(), 1):
+            clean_ln = ln_s.strip()
+            if not clean_ln or clean_ln.startswith("#") or any(t in clean_ln for t in ("待录入", "example-note")):
+                continue
+            if cand_ob.endswith(".csv") and idx_ln == 1:
+                continue
+            obs_src_ref = f"{cand_ob}#L{idx_ln}"
+            obs_snippet = f"病程与居家观察记录归档（{html_lib.escape(cand_ob)}），与院方签发检验影像原文严格隔离。"
+            break
+        if obs_src_ref:
+            break
+
+    hosp_src_attr = f' data-mc-src="{html_lib.escape(hosp_src_ref)}"' if hosp_src_ref else ""
+    obs_src_attr = f' data-mc-src="{html_lib.escape(obs_src_ref)}"' if obs_src_ref else ""
+    hosp_quote_html = (
+        f'原文摘录：<q data-mc-verbatim="true">{html_lib.escape(hosp_quote)}</q>（<code>commit={html_lib.escape(commit[:12])}</code>）。'
+        if hosp_quote
+        else f'检验与影像文字引自受控病历快照（<code>commit={html_lib.escape(commit[:12])}</code>），未获病理金标准前不作定性分期。'
+    )
+    ev4_block = (
+        '<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:16px 0;">'
+        f'<div style="border:1px solid #cbd5e1;border-left:4px solid #0f3a61;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="hospital_verbatim"{hosp_src_attr}>'
+        f'<strong>【一、院方书面原文】</strong> {hosp_quote_html}</div>'
+        f'<div style="border:1px solid #cbd5e1;border-left:4px solid #0284c7;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="family_observation"{obs_src_attr}>'
+        f'<strong>【二、患者与家属观察】</strong> {obs_snippet}</div>'
+        '<div style="border:1px solid #cbd5e1;border-left:4px solid #0f766e;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="quantitative_model">'
+        f'<strong>【三、非诊断性物理定量与评分】</strong> 16-bit 原始序列空间测量与本地确定性评分（NRS-2002=<span data-mc-claim="score:nrs2002" data-mc-claim-kind="derived" data-mc-val="{nrs_v}">{nrs_v}</span>）仅供非诊断性量化参考。</div>'
+        '<div style="border:1px solid #cbd5e1;border-left:4px solid #b45309;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="physician_review_questions">'
+        '<strong>【四、待主诊医师复核问题】</strong> 请主诊外科、麻醉及放射科医师当面确认：围术期慢病药停换时机、营养支持方案及复查安排如何制定？</div>'
+        '</div>'
+    )
+
+    f02_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="medcare-track" content="clinician_mdt"><title>多学科病例摘要与定量复核简报</title><style>{paper_css}</style></head>
 <body><article class="paper" style="font-size:14px;">
   <header class="paper-head">
-    <div><h1>多学科术前病例摘要与定量复核简报（零层平铺临床长卷）</h1><div style="font-size:13px;color:#64748b;margin-top:4px;">严格区分：院方报告原文 / 原片物理测量 / 确定性生理评分 / 待主诊医师终审项</div></div>
-    <div style="text-align:right;font-size:12.5px;white-space:nowrap;">总检验行数：{lov['total_rows']} 行<br>姓名/病案号：____________</div>
+    <div><h1>多学科术前病例摘要与定量复核简报（零层平铺临床长卷）</h1><div style="font-size:13px;color:#64748b;margin-top:4px;">严格区分：院方报告原文 / 家属观察记录 / 非诊断性物理测量与确定性评分 / 待主诊医师终审项</div></div>
+    <div style="text-align:right;font-size:12.5px;white-space:nowrap;">总检验行数：<strong data-mc-claim="derived:labs_total_rows" data-mc-claim-kind="derived" data-mc-val="{lov['total_rows']}">{lov['total_rows']}</strong> 行<br>姓名/病案号：____________</div>
   </header>
+  {ev4_block}
   <div class="sec-head" style="margin-top:6px;"><h2>1. 确定性生理与围术期风险量化速览</h2><span class="sec-sub">全部指标由本地确定性公式实算并与源表双向核验</span></div>
   <table><thead><tr><th>评估维度</th><th>实算数值（带台账核验锚点）</th><th>围术期临床关注要点</th></tr></thead><tbody>
     <tr><td><strong>肾小球滤过率 (CKD-EPI 2021)</strong></td><td>{egfr_span}</td><td>评估对比剂排泄与围术期抗感染/化疗肾功余量</td></tr>
-    <tr><td><strong>营养风险筛查 (NRS-2002)</strong></td><td><strong data-mc-claim="score:nrs2002" data-mc-val="{nrs_v}">{nrs_v}</strong> 分</td><td>≥3 分提示需制定围术期个体化肠内/肠外营养支持计划</td></tr>
-    <tr><td><strong>静脉血栓风险 (Caprini 已知基线)</strong></td><td>≥ <strong data-mc-claim="score:caprini" data-mc-val="{cap_v}">{cap_v}</strong> 分</td><td>结合 D-二聚体动态评估下肢深静脉彩超与机械/药物预防</td></tr>
-    <tr><td><strong>术后肺部并发症评分 (ARISCAT)</strong></td><td>≥ <strong data-mc-claim="score:ariscat" data-mc-val="{ari_v}">{ari_v}</strong> 分</td><td>门诊补齐静息 SpO₂，强化术前深吸气呼吸肌训练</td></tr>
+    <tr><td><strong>营养风险筛查 (NRS-2002)</strong></td><td><strong data-mc-claim="score:nrs2002" data-mc-claim-kind="derived" data-mc-val="{nrs_v}">{nrs_v}</strong> 分</td><td>≥3 分提示需制定围术期个体化肠内/肠外营养支持计划</td></tr>
+    <tr><td><strong>静脉血栓风险 (Caprini 已知基线)</strong></td><td>≥ <strong data-mc-claim="score:caprini" data-mc-claim-kind="derived" data-mc-val="{cap_v}">{cap_v}</strong> 分</td><td>结合 D-二聚体动态评估下肢深静脉彩超与机械/药物预防</td></tr>
+    <tr><td><strong>术后肺部并发症评分 (ARISCAT)</strong></td><td>≥ <strong data-mc-claim="score:ariscat" data-mc-claim-kind="derived" data-mc-val="{ari_v}">{ari_v}</strong> 分</td><td>门诊补齐静息 SpO₂，强化术前深吸气呼吸肌训练</td></tr>
   </tbody></table>
   <div class="sec-head"><h2>2. 纵向检验趋势矩阵（HIS 标准三线表）</h2><span class="sec-sub">每个单元格均嵌入 data-mc-claim 对账签名</span></div>
   <table data-mc-lab-table="strict"><thead><tr><th>检验项目</th><th>单位</th>{date_ths}</tr></thead><tbody>{''.join(lab_trs_02)}</tbody></table>
@@ -475,7 +587,7 @@ def build_zero_layer_papers(
             mf = reconcile.stamp_html_report_manifest(
                 hp, report_id=hp.stem, records_commit=commit, imaging_token=imaging_token,
                 files=files, age=age, sex=sex, state_dir=state_dir,
-                profile=profile, profile_root=profile_root, workspace_id=workspace_id,
+                profile=profile, profile_root=eff_prof_root, workspace_id=eff_ws_id,
             )
             stamped.append(dict(file=hp.name, claims_verified=mf["claims_verified_count"], manifest_sha256=mf["manifest_sha256"][:16]))
 

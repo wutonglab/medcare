@@ -3,8 +3,18 @@
 Default runtime is 100% VM/CPU self-contained (36 core tools).
 Optional plugins (e.g. `plugins/gpu`) are dynamically registered ONLY when enabled.
 """
-import json, os, re
+import json, os, re, sys
 from pathlib import Path
+
+
+def _emit_config_probe() -> None:
+    print(json.dumps({"sys_path": list(sys.path), "origin": __file__, "argv": list(sys.argv)}))
+
+
+if __name__ == "__main__" and os.environ.get("_MEDCARE_MCP_CONFIG_PROBE") == "1":
+    _emit_config_probe()
+    raise SystemExit(0)
+
 from mcp.server.fastmcp import FastMCP, Image
 from . import clinical, compute3d, dicom_seg, evidence, family, multimodal, oncology_icu, periop, plugin_loader, radiomics, reconcile, rounds, sync, viewer
 
@@ -558,10 +568,16 @@ def build_mcp_server() -> FastMCP:
     return srv
 
 
-mcp = build_mcp_server()
+def __getattr__(name: str):
+    if name == "mcp":
+        return build_mcp_server()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main():
+    if os.environ.get("_MEDCARE_MCP_CONFIG_PROBE") == "1":
+        _emit_config_probe()
+        return
     os.umask(0o077)
     build_mcp_server().run(transport="stdio")
 

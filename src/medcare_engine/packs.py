@@ -384,7 +384,7 @@ def _flock_in_dir_fd(dir_fd: int, lock_filename: str, *, mode: int = 0o600):
 
 
 @contextlib.contextmanager
-def _shared_model_root_lock_if_present(root: Path):
+def _shared_model_root_lock_if_present(root: Path, *, create_lock: bool = True):
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     r_dfd = _open_dir_fd_strict_nofollow(root, create=False)
     lfd = -1
@@ -392,15 +392,18 @@ def _shared_model_root_lock_if_present(root: Path):
         try:
             lfd = os.open(MODELS_LOCK_FILENAME, os.O_RDONLY | o_nofollow, dir_fd=r_dfd)
         except FileNotFoundError:
-            try:
-                lfd = os.open(MODELS_LOCK_FILENAME, os.O_RDONLY | os.O_CREAT | o_nofollow, 0o644, dir_fd=r_dfd)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise ValueError(f"symlink forbidden at lock file: {root / MODELS_LOCK_FILENAME}") from exc
-                if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-                    lfd = -1
-                else:
-                    raise
+            if create_lock:
+                try:
+                    lfd = os.open(MODELS_LOCK_FILENAME, os.O_RDONLY | os.O_CREAT | o_nofollow, 0o644, dir_fd=r_dfd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ValueError(f"symlink forbidden at lock file: {root / MODELS_LOCK_FILENAME}") from exc
+                    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                        lfd = -1
+                    else:
+                        raise
+            else:
+                lfd = -1
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise ValueError(f"symlink forbidden at lock file: {root / MODELS_LOCK_FILENAME}") from exc
@@ -534,8 +537,14 @@ def _read_manifest_file_strict_perms(root: Path, filename: str, *, max_bytes: in
         os.close(fd)
 
 
-def verify_model_root_manifest(root: Path, pack_id: str | None = None, *, _lock_held: bool = False) -> dict:
-    with (contextlib.nullcontext() if _lock_held else _shared_model_root_lock_if_present(root)):
+def verify_model_root_manifest(
+    root: Path,
+    pack_id: str | None = None,
+    *,
+    _lock_held: bool = False,
+    create_lock: bool = True,
+) -> dict:
+    with (contextlib.nullcontext() if _lock_held else _shared_model_root_lock_if_present(root, create_lock=create_lock)):
         return _verify_model_root_manifest_unlocked(root, pack_id=pack_id)
 
 
@@ -721,6 +730,7 @@ def validate_model_root(
     *,
     pack_id: str | None = None,
     _lock_held: bool = False,
+    create_lock: bool = True,
 ) -> str | None:
     if model_root is None or model_root == "":
         return None
@@ -732,7 +742,7 @@ def validate_model_root(
         allowed_roots = [assert_strict_dir_no_symlinks(x.strip()) for x in allowed_env.split(":") if x.strip()]
         if not allowed_roots or not any(resolved == ar or resolved.is_relative_to(ar) for ar in allowed_roots):
             raise ValueError(f"--model-root {resolved} is outside approved MEDCARE_ALLOWED_MODEL_ROOTS")
-    verify_model_root_manifest(resolved, pack_id=pack_id, _lock_held=_lock_held)
+    verify_model_root_manifest(resolved, pack_id=pack_id, _lock_held=_lock_held, create_lock=create_lock)
     return str(resolved)
 
 

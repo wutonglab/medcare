@@ -30,48 +30,51 @@ def discover_plugins() -> dict[str, dict]:
     return found
 
 
+def resolve_gpu_config(plugin_cfg: dict | None = None) -> dict:
+    p = dict(plugin_cfg or {})
+    return {
+        "ssh": os.environ.get("MEDCARE_GPU_SSH", p.get("ssh", "")).strip(),
+        "ssh_key": os.environ.get("MEDCARE_GPU_SSH_KEY", p.get("ssh_key", "")).strip(),
+        "known_hosts": os.environ.get("MEDCARE_GPU_KNOWN_HOSTS", p.get("known_hosts", "")).strip(),
+        "ssh_port": str(os.environ.get("MEDCARE_GPU_SSH_PORT", p.get("ssh_port", ""))).strip(),
+        "remote_cmd": os.environ.get("MEDCARE_GPU_REMOTE_CMD", p.get("remote_cmd", "")).strip(),
+    }
+
+
+_UNSET = object()
+
+
 def _local_plugin_state_file() -> Path:
     return viewer.home() / "plugins.json"
 
 
-def read_plugin_config() -> dict:
+def merge_plugin_config(state_plugins_obj: dict | None = None) -> dict:
     enabled: list[str] = []
     configs: dict[str, dict] = {}
+    if isinstance(state_plugins_obj, dict):
+        for n in state_plugins_obj.get("enabled") or []:
+            if PLUGIN_NAME_RE.fullmatch(str(n)) and str(n) not in enabled:
+                enabled.append(str(n))
+        for k, v in (state_plugins_obj.get("configs") or {}).items():
+            if isinstance(v, dict):
+                configs[str(k)] = dict(v)
 
-    # 1. Local patient workspace state (<MEDCARE_HOME>/plugins.json)
-    try:
-        sf = _local_plugin_state_file()
-        if sf.is_file():
-            st = json.loads(sf.read_text(encoding="utf-8"))
-            for n in st.get("enabled", []):
-                if PLUGIN_NAME_RE.fullmatch(str(n)) and n not in enabled:
-                    enabled.append(str(n))
-            for k, v in (st.get("configs") or {}).items():
-                if isinstance(v, dict):
-                    configs[str(k)] = dict(v)
-    except Exception:
-        pass
-
-    # 2. Dedicated VM system config (/etc/medcare.json via MEDCARE_VM_CONFIG)
+    vc: dict | None = None
     vm_cfg_path = os.environ.get("MEDCARE_VM_CONFIG", "").strip()
     if vm_cfg_path and Path(vm_cfg_path).is_file():
         try:
-            vc = json.loads(Path(vm_cfg_path).read_text(encoding="utf-8"))
-            for n in vc.get("plugins", []):
-                if PLUGIN_NAME_RE.fullmatch(str(n)) and n not in enabled:
-                    enabled.append(str(n))
-            for k, v in (vc.get("plugin_configs") or {}).items():
-                if isinstance(v, dict):
-                    configs.setdefault(str(k), {}).update(v)
-            if "gpu_ssh" in vc and "gpu" in enabled:
-                gcfg = configs.setdefault("gpu", {})
-                for fk, tk in [("gpu_ssh", "ssh"), ("gpu_ssh_key", "ssh_key"), ("gpu_known_hosts", "known_hosts"), ("gpu_ssh_port", "ssh_port"), ("gpu_remote_cmd", "remote_cmd")]:
-                    if vc.get(fk):
-                        gcfg.setdefault(tk, str(vc[fk]))
+            loaded = json.loads(Path(vm_cfg_path).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                vc = loaded
+                for n in vc.get("plugins") or []:
+                    if PLUGIN_NAME_RE.fullmatch(str(n)) and str(n) not in enabled:
+                        enabled.append(str(n))
+                for k, v in (vc.get("plugin_configs") or {}).items():
+                    if isinstance(v, dict):
+                        configs.setdefault(str(k), {}).update(v)
         except Exception:
-            pass
+            vc = None
 
-    # 3. Explicit environment override (MEDCARE_PLUGINS="gpu,...")
     env_p = os.environ.get("MEDCARE_PLUGINS", "").strip()
     if env_p:
         if env_p.lower() in ("none", "off", "0"):
@@ -81,7 +84,51 @@ def read_plugin_config() -> dict:
                 if PLUGIN_NAME_RE.fullmatch(tok) and tok not in enabled:
                     enabled.append(tok)
 
-    return {"enabled": enabled, "configs": configs}
+    if vc is not None and "gpu_ssh" in vc and "gpu" in enabled:
+        g_vc = configs.setdefault("gpu", {})
+        for fk, tk in (
+            ("gpu_ssh", "ssh"),
+            ("gpu_ssh_key", "ssh_key"),
+            ("gpu_known_hosts", "known_hosts"),
+            ("gpu_ssh_port", "ssh_port"),
+            ("gpu_remote_cmd", "remote_cmd"),
+        ):
+            if vc.get(fk):
+                g_vc.setdefault(tk, str(vc[fk]))
+
+    active_configs = {k: v for k, v in configs.items() if k in enabled}
+    return {"enabled": enabled, "configs": active_configs}
+
+
+def read_plugin_config() -> dict:
+    st: dict | None = None
+    try:
+        sf = _local_plugin_state_file()
+        if not sf.is_symlink() and sf.is_file():
+            parsed = json.loads(sf.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                st = parsed
+    except Exception:
+        st = None
+    return merge_plugin_config(st)
+
+
+def resolve_effective_gpu_target(state_plugins_obj: object = _UNSET) -> dict:
+    merged = (
+        read_plugin_config()
+        if state_plugins_obj is _UNSET
+        else merge_plugin_config(state_plugins_obj if isinstance(state_plugins_obj, dict) else None)
+    )
+    avail = discover_plugins()
+    has_gpu_dir = "gpu" in avail
+    gcfg = resolve_gpu_config((merged.get("configs") or {}).get("gpu"))
+    return {
+        "plugin_dir_present": has_gpu_dir,
+        "plugin_enabled": "gpu" in merged["enabled"],
+        "gpu_config": gcfg,
+        "ssh_target": gcfg["ssh"],
+        "is_remote_ssh": bool(has_gpu_dir and gcfg["ssh"]),
+    }
 
 
 def set_workspace_plugin(patient_state_dir: Path, name: str, enable: bool, plugin_cfg: dict | None = None) -> dict:

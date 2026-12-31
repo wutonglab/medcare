@@ -213,6 +213,54 @@ def safe_scale(d):
     return "; ".join(parts)
 
 
+def classify_audit_row_for_catalog(row: dict) -> str:
+    kind = row.get("kind")
+    if kind == "instance":
+        if row.get("modality") == "SR":
+            return "sr"
+        if row.get("frames"):
+            return "volume"
+        return "skip_zero_frame_instance"
+    if kind == "duplicate":
+        return "skip_duplicate"
+    return "skip_non_instance"
+
+
+def classify_unindexed_raw_dicom_header(
+    hdr: dict,
+    file_sha256: str,
+    *,
+    indexed_uid_to_sha: dict[str, str],
+    indexed_identities: set[tuple[str, str, str, str]],
+) -> str:
+    uid = str(hdr.get("uid") or "")
+    sop_cls = str(hdr.get("sop_class_uid") or "")
+    meta_uid = str(hdr.get("meta_uid") or uid)
+    meta_cls = str(hdr.get("meta_class_uid") or sop_cls)
+    syntax = str(hdr.get("transfer_syntax_uid") or pydicom.uid.ImplicitVRLittleEndian)
+    study_uid = str(hdr.get("study_uid") or "")
+    series_uid = str(hdr.get("series_uid") or "")
+    ident = hdr.get("patient_identity")
+    if (
+        not uid
+        or uid != meta_uid
+        or not sop_cls
+        or sop_cls != meta_cls
+        or not study_uid
+        or not series_uid
+        or not ident
+        or not ident[0]
+    ):
+        return "invalid_dicom"
+    if not all(pydicom.uid.UID(v).is_valid for v in (uid, sop_cls, syntax, study_uid, series_uid)):
+        return "invalid_uid"
+    if indexed_identities and ident not in indexed_identities:
+        return "foreign_identity"
+    if uid in indexed_uid_to_sha:
+        return "duplicate" if indexed_uid_to_sha[uid] == file_sha256 else "uid_conflict"
+    return "unindexed_instance"
+
+
 def build(token, profile: str | None = None, *, raw_fd: int | None = None, state_fd: int | None = None):
     if len(token) != 64 or not all(c in "0123456789abcdef" for c in token):
         raise ValueError("invalid approval")
@@ -240,7 +288,8 @@ def build(token, profile: str | None = None, *, raw_fd: int | None = None, state
     catalog = {}
     sr_docs = []
     for row in r["rows"]:
-        if row["kind"] == "instance" and row.get("modality") == "SR":
+        role_cls = classify_audit_row_for_catalog(row)
+        if role_cls == "sr":
             raw_dcm = _checked_at_raw_fd(raw_fd, row) if raw_fd is not None else checked(root, row)
             d = pydicom.dcmread(io.BytesIO(raw_dcm), stop_before_pixels=True)
             sr_docs.append(dict(study=digest(row["study"].encode())[:24],
@@ -248,7 +297,7 @@ def build(token, profile: str | None = None, *, raw_fd: int | None = None, state
                 description=row["description"], sop_name=d.SOPClassUID.name,
                 path=row["path"], sha256=row["sha256"]))
             continue
-        if row["kind"] != "instance" or not row["frames"]:
+        if role_cls != "volume":
             continue
         raw_dcm = _checked_at_raw_fd(raw_fd, row) if raw_fd is not None else checked(root, row)
         d = pydicom.dcmread(io.BytesIO(raw_dcm), stop_before_pixels=True)
