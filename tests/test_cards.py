@@ -252,6 +252,9 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "先只拍站立位X光即可",
             "只需拍一张普通平片",
             "只拍站立位X光，请问医生几点出结果？",
+            "先做腹部CT并请问医生是否需要空腹？",
+            "先拍站立位X光再问医生要不要复查？",
+            "今天直接开核磁请问医生可以吗？",
             "本次复诊先做血常规和肝功，下午再拍腹部CT。",
             "今天门诊安排做增强核磁共振。",
             "请医生开具上腹部增强CT与肝功。",
@@ -261,6 +264,7 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "只请医生先开这2项检查",
             "请医生只开基础血常规",
             "Prior MRI is already sufficient, do not rescan today.",
+            "Do an abdominal CT first and ask the doctor whether fasting is needed?",
             "No need to repeat MRI at this visit",
             "Only order standing X-ray today",
             "明日起立即停用阿司匹林",
@@ -271,6 +275,7 @@ class TestMobileCardsWorkflow(unittest.TestCase):
 
         for field_mut in (
             lambda d: d["cards"][1].__setitem__("subtitle", "旧片已经够用，本次复诊不考虑复扫。"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "先做腹部CT并请问医生是否需要空腹？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "老家拍过不用再拍"),
             lambda d: d["cards"][2].__setitem__("items", [{"action": "今日安排", "body": "本次复诊先做血常规，下午再拍CT。"}]),
             lambda d: d.__setitem__("patient_display", "示例甲（不用重拍核磁）"),
@@ -327,7 +332,11 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                     else:
                         shutil.copyfile({str(png_2x_file)!r}, out_arg)
                     rep = {{"ok": True, "render": {{"out": out_arg}}}}
-                    if mode != "no_lint":
+                    if mode == "null_err_count":
+                        rep["lint"] = {{"passed": True, "error_count": None, "errors": []}}
+                    elif mode == "bool_err_count":
+                        rep["lint"] = {{"passed": True, "error_count": False, "errors": []}}
+                    elif mode != "no_lint":
                         rep["lint"] = {{"passed": True, "error_count": 0, "errors": []}}
                     print(json.dumps(rep))
                 """),
@@ -352,8 +361,16 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertIn("ILLUSTRATION_FALLBACK_SVG", {w["code"] for w in res_m["warnings"]})
 
             png_out = self.base / "png-out"
+            png_out.mkdir(mode=0o700)
+            in_dir_spec = png_out / "deck-source.json"
+            in_dir_note = png_out / "unrelated-note.txt"
+            (png_out / "icon.png").write_bytes(_minimal_png_bytes(64, 64))
+            in_dir_spec.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
+            note_bytes = "用户自有备注文件，重建不得删除\n".encode("utf-8")
+            in_dir_note.write_bytes(note_bytes)
+
             rc_p, stdout_p, stderr_p = self._run_cli([
-                "build-cards", str(spec_path), "--out", str(png_out),
+                "build-cards", str(in_dir_spec), "--out", str(png_out),
                 "--render-png", "--image-studio", str(mock_cli), "--json",
             ])
             self.assertEqual(rc_p, 0, stderr_p)
@@ -362,6 +379,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(res_p["render_status"], "rendered_png")
             self.assertEqual(res_p["cards"][0]["tight_height_px"], 1128)
             self.assertEqual((png_out / "card-01-clinic-route.png").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(in_dir_note.read_bytes(), note_bytes)
+            self.assertTrue(in_dir_spec.is_file())
 
             calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(calls[-1]["stage_mode"], 0o700)
@@ -370,14 +389,15 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             snap_v1 = {p.name: p.read_bytes() for p in sorted(png_out.iterdir())}
             for bad_export in (png_out / "manifest.json", png_out / "index.html", png_out):
                 rc_ov, out_ov, _ = self._run_cli([
-                    "build-cards", str(spec_path), "--out", str(png_out),
+                    "build-cards", str(in_dir_spec), "--out", str(png_out),
                     "--export-prompts", str(bad_export), "--json",
                 ])
                 self.assertEqual(rc_ov, 1, out_ov)
             self.assertEqual({p.name: p.read_bytes() for p in sorted(png_out.iterdir())}, snap_v1)
 
             spec_doc["cards"][0]["title"] = "第二版更新标题"
-            spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
+            in_dir_spec.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
+            snap_v1["deck-source.json"] = in_dir_spec.read_bytes()
             real_commit = cards._commit_staged_file
 
             def _fail_on_manifest(src_fd: int, dst_fd: int, filename: str) -> None:
@@ -389,29 +409,50 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             os.environ["MOCK_RENDER_MODE"] = "crash"
             with mock.patch.object(cards, "_commit_staged_file", side_effect=_fail_on_manifest):
                 rc_rb, _, _ = self._run_cli([
-                    "build-cards", str(spec_path), "--out", str(png_out),
+                    "build-cards", str(in_dir_spec), "--out", str(png_out),
                     "--render-png", "--image-studio", str(mock_cli), "--json",
                 ])
             self.assertEqual(rc_rb, 1)
             self.assertEqual(planner.count_open_fds(), fds_before)
             self.assertEqual({p.name: p.read_bytes() for p in sorted(png_out.iterdir())}, snap_v1)
 
-            for bad_mode in ("no_lint", "tiny_1x1", "truncated", "crash"):
+            if hasattr(os, "fork"):
+                pid = os.fork()
+                if pid == 0:
+                    def _hard_exit_before_manifest(src_fd: int, dst_fd: int, filename: str) -> None:
+                        if filename == "manifest.json":
+                            os._exit(99)
+                        real_commit(src_fd, dst_fd, filename)
+
+                    with mock.patch.object(cards, "_commit_staged_file", side_effect=_hard_exit_before_manifest):
+                        cards.build_cards(in_dir_spec, png_out, render_png=False)
+                    os._exit(0)
+                _, wstatus = os.waitpid(pid, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(wstatus), 99)
+                self.assertTrue((png_out / "manifest.json").is_file())
+                self.assertEqual(in_dir_note.read_bytes(), note_bytes)
+                self.assertTrue(any(p.name.startswith(".backup.") for p in png_out.iterdir()))
+
+            for bad_mode in ("null_err_count", "bool_err_count", "no_lint", "tiny_1x1", "truncated", "crash"):
                 os.environ["MOCK_RENDER_MODE"] = bad_mode
-                rc_f, stdout_f, _ = self._run_cli([
-                    "build-cards", str(spec_path), "--out", str(png_out),
+                rc_f, stdout_f, stderr_f = self._run_cli([
+                    "build-cards", str(in_dir_spec), "--out", str(png_out),
                     "--render-png", "--image-studio", str(mock_cli), "--json",
                 ])
-                self.assertEqual(rc_f, 0)
+                self.assertEqual(rc_f, 0, stderr_f)
                 res_f = json.loads(stdout_f)
                 self.assertEqual(res_f["status"], "DEGRADED")
                 self.assertEqual(res_f["render_status"], "fallback_svg_html")
                 self.assertEqual(res_f["png_files"], [])
-                self.assertEqual(list(png_out.glob("*.png")), [])
+                self.assertEqual(in_dir_note.read_bytes(), note_bytes)
+                self.assertTrue(in_dir_spec.is_file())
+                self.assertFalse(any(p.name.startswith(".") for p in png_out.iterdir()))
+                self.assertEqual([p.name for p in png_out.glob("card-*.png")], [])
                 disk_mf = json.loads((png_out / "manifest.json").read_text(encoding="utf-8"))
                 html_b = (png_out / "card-01-clinic-route.html").read_bytes()
                 self.assertEqual(disk_mf["cards"][0]["html_sha256"], hashlib.sha256(html_b).hexdigest())
                 self.assertEqual(disk_mf["gallery_sha256"], hashlib.sha256((png_out / "index.html").read_bytes()).hexdigest())
+            self.assertEqual(planner.count_open_fds(), fds_before)
         finally:
             os.environ.pop("MOCK_RENDER_MODE", None)
             os.umask(old_umask)
