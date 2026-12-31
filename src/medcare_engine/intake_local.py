@@ -388,13 +388,14 @@ def _write_file_in_dir_fd(dfd: int, name: str, data: bytes, *, mode: int = 0o600
         raise
 
 
-def _collect_inbox_files_at_fd(inbox_fd: int, inbox_label: Path) -> list[tuple[str, bytes]]:
+def _list_inbox_relpaths_at_fd(inbox_fd: int, inbox_label: Path) -> list[str]:
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    collected: list[tuple[str, bytes]] = []
+    relpaths: list[str] = []
 
     def _walk(cur_dfd: int, rel_prefix: str) -> None:
-        with os.scandir(os.dup(cur_dfd)) as it:
+        os.lseek(cur_dfd, 0, os.SEEK_SET)
+        with os.scandir(cur_dfd) as it:
             entries = sorted(it, key=lambda e: e.name)
         for ent in entries:
             if ent.name.startswith("."):
@@ -409,24 +410,39 @@ def _collect_inbox_files_at_fd(inbox_fd: int, inbox_label: Path) -> list[tuple[s
                 finally:
                     os.close(sfd)
             elif ent.is_file(follow_symlinks=False):
-                ffd = os.open(ent.name, os.O_RDONLY | o_nofollow, dir_fd=cur_dfd)
-                try:
-                    st = os.fstat(ffd)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise ValueError(f"non-regular file forbidden in inbox: {inbox_label / rel}")
-                    chunks, rem = [], st.st_size
-                    while rem > 0:
-                        b = os.read(ffd, min(65536, rem))
-                        if not b:
-                            break
-                        chunks.append(b)
-                        rem -= len(b)
-                    collected.append((rel, b"".join(chunks)))
-                finally:
-                    os.close(ffd)
+                relpaths.append(rel)
 
     _walk(inbox_fd, "")
-    return collected
+    return sorted(relpaths)
+
+
+def _read_inbox_file_at_fd(inbox_fd: int, inbox_label: Path, rel_path: str) -> bytes:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    parts = [pt for pt in Path(rel_path).parts if pt not in ("", ".")]
+    dfd = os.dup(inbox_fd)
+    try:
+        for seg in parts[:-1]:
+            nfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        ffd = os.open(parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dfd)
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"non-regular file forbidden in inbox: {inbox_label / rel_path}")
+            chunks, rem = [], st.st_size
+            while rem > 0:
+                b = os.read(ffd, min(65536, rem))
+                if not b:
+                    break
+                chunks.append(b)
+                rem -= len(b)
+            return b"".join(chunks)
+        finally:
+            os.close(ffd)
+    finally:
+        os.close(dfd)
 
 
 def extract_inbox(
@@ -486,115 +502,118 @@ def extract_inbox(
         if inbox_fd is None:
             return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
         try:
-            file_entries = _collect_inbox_files_at_fd(inbox_fd, inbox)
+            relpaths = _list_inbox_relpaths_at_fd(inbox_fd, inbox)
+            if not relpaths:
+                return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
+
+            has_pdf = bool(shutil.which("pdftotext"))
+            has_ocr = bool(shutil.which("tesseract"))
+            rapid_loaded = False
+            rapid_engine = None
+            processed, skipped, items = 0, 0, []
+
+            for rel in relpaths:
+                raw = _read_inbox_file_at_fd(inbox_fd, inbox, rel)
+                src_name = Path(rel)
+                ext = src_name.suffix.lower()
+                sha = hashlib.sha256(raw).hexdigest()
+                text = None
+                method = None
+                row_boxes = []
+                layout_meta = {}
+                vis_bytes = raw
+                skip_status = "skipped_missing_tool_or_unsupported"
+                skip_reason = f"unsupported_inbox_extension ({ext or 'no_ext'})"
+
+                if ext in TEXT_EXTS:
+                    decoded = raw.decode("utf-8", errors="replace")
+                    if decoded.strip():
+                        text = decoded
+                        method = "utf8_text"
+                    else:
+                        skip_status = "skipped_empty_text_needs_review"
+                        skip_reason = "empty_text_file_needs_review (file contains no non-whitespace text)"
+                elif ext == ".pdf":
+                    if not has_pdf:
+                        skip_reason = "missing_pdf_backend (install poppler-utils for pdftotext; extracts embedded text layers only)"
+                    else:
+                        out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw, check=False, capture_output=True, timeout=60)
+                        if out.returncode != 0:
+                            skip_reason = "pdftotext_extraction_failed"
+                        else:
+                            pdf_txt = out.stdout.decode("utf-8", errors="replace")
+                            if pdf_txt.strip():
+                                text = pdf_txt
+                                method = "pdftotext"
+                            else:
+                                skip_status = "skipped_needs_ocr_or_review"
+                                skip_reason = (
+                                    "pdf_no_embedded_text_layer_needs_ocr "
+                                    "(scanned/image-only or blank PDF; pdftotext extracts embedded text layers only and does not OCR scanned pages)"
+                                )
+                elif ext in IMAGE_EXTS:
+                    if not rapid_loaded:
+                        rapid_engine = _load_rapidocr()
+                        rapid_loaded = True
+                    if rapid_engine is not None:
+                        try:
+                            text, row_boxes, layout_meta = _rapidocr_table_lines_with_boxes(rapid_engine, raw)
+                            vis_bytes = layout_meta.pop("clean_bytes", raw)
+                            method = "rapidocr_opencv_column_aware"
+                        except Exception:
+                            text, row_boxes = None, []
+                    if (text is None or not text.strip()) and has_ocr:
+                        clean_b, layout_meta = preprocess_document_image(raw)
+                        out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"], input=clean_b, check=False, capture_output=True, timeout=90)
+                        if out.returncode == 0:
+                            text = out.stdout.decode("utf-8", errors="replace")
+                            method = "tesseract_opencv_chi_sim_eng"
+                    if text is None:
+                        skip_reason = (
+                            "missing_image_ocr_backend (install rapidocr-onnxruntime or tesseract-ocr + tesseract-ocr-chi-sim)"
+                            if (rapid_engine is None and not has_ocr)
+                            else "image_ocr_extraction_failed"
+                        )
+                    elif not text.strip():
+                        text = None
+                        skip_status = "skipped_empty_text_needs_review"
+                        skip_reason = "image_ocr_empty_text_needs_review (no readable text detected in image)"
+
+                raw = b""
+                if text is None:
+                    vis_bytes = b""
+                    skipped += 1
+                    items.append({"file": rel, "sha256": sha[:16], "status": skip_status, "reason": skip_reason})
+                    continue
+
+                out_name = f"{sha[:16]}-{src_name.stem}.json"
+                out_path = drafts / out_name
+                cands = extract_candidate_lab_rows(text)
+                doc_cls = classify_and_extract_clinical_doc(text)
+                verify_info = None
+                if ext in IMAGE_EXTS and row_boxes:
+                    verify_html = drafts / f"{sha[:16]}-{src_name.stem}-verify.html"
+                    verify_info = build_visual_verification_html(
+                        vis_bytes, row_boxes, verify_html, source_relpath=rel, dir_fd=drafts_fd
+                    )
+                vis_bytes = b""
+                payload = {
+                    "source_relpath": rel,
+                    "sha256": sha,
+                    "method": method,
+                    "document_classification": doc_cls,
+                    "layout_preprocessing": layout_meta if ext in IMAGE_EXTS else None,
+                    "candidate_lab_rows_count": len(cands),
+                    "candidate_lab_rows": cands,
+                    "visual_verification": verify_info,
+                    "review_required": "Verify patient identity, sampling timestamps, specimen, units and reference ranges against original before writing to records/.",
+                    "extracted_text": text,
+                }
+                _write_file_in_dir_fd(drafts_fd, out_name, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), mode=0o600)
+                processed += 1
+                items.append({"file": rel, "sha256": sha[:16], "method": method, "draft": str(out_path)})
+            return {"processed": processed, "skipped": skipped, "drafts_dir": str(drafts), "items": items}
         finally:
             os.close(inbox_fd)
-
-        if not file_entries:
-            return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
-
-        has_pdf = bool(shutil.which("pdftotext"))
-        has_ocr = bool(shutil.which("tesseract"))
-        rapid_loaded = False
-        rapid_engine = None
-        processed, skipped, items = 0, 0, []
-
-        for rel, raw in file_entries:
-            src_name = Path(rel)
-            ext = src_name.suffix.lower()
-            sha = hashlib.sha256(raw).hexdigest()
-            text = None
-            method = None
-            row_boxes = []
-            layout_meta = {}
-            vis_bytes = raw
-            skip_status = "skipped_missing_tool_or_unsupported"
-            skip_reason = f"unsupported_inbox_extension ({ext or 'no_ext'})"
-
-            if ext in TEXT_EXTS:
-                decoded = raw.decode("utf-8", errors="replace")
-                if decoded.strip():
-                    text = decoded
-                    method = "utf8_text"
-                else:
-                    skip_status = "skipped_empty_text_needs_review"
-                    skip_reason = "empty_text_file_needs_review (file contains no non-whitespace text)"
-            elif ext == ".pdf":
-                if not has_pdf:
-                    skip_reason = "missing_pdf_backend (install poppler-utils for pdftotext; extracts embedded text layers only)"
-                else:
-                    out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw, check=False, capture_output=True, timeout=60)
-                    if out.returncode != 0:
-                        skip_reason = "pdftotext_extraction_failed"
-                    else:
-                        pdf_txt = out.stdout.decode("utf-8", errors="replace")
-                        if pdf_txt.strip():
-                            text = pdf_txt
-                            method = "pdftotext"
-                        else:
-                            skip_status = "skipped_needs_ocr_or_review"
-                            skip_reason = (
-                                "pdf_no_embedded_text_layer_needs_ocr "
-                                "(scanned/image-only or blank PDF; pdftotext extracts embedded text layers only and does not OCR scanned pages)"
-                            )
-            elif ext in IMAGE_EXTS:
-                if not rapid_loaded:
-                    rapid_engine = _load_rapidocr()
-                    rapid_loaded = True
-                if rapid_engine is not None:
-                    try:
-                        text, row_boxes, layout_meta = _rapidocr_table_lines_with_boxes(rapid_engine, raw)
-                        vis_bytes = layout_meta.pop("clean_bytes", raw)
-                        method = "rapidocr_opencv_column_aware"
-                    except Exception:
-                        text, row_boxes = None, []
-                if (text is None or not text.strip()) and has_ocr:
-                    clean_b, layout_meta = preprocess_document_image(raw)
-                    out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"], input=clean_b, check=False, capture_output=True, timeout=90)
-                    if out.returncode == 0:
-                        text = out.stdout.decode("utf-8", errors="replace")
-                        method = "tesseract_opencv_chi_sim_eng"
-                if text is None:
-                    skip_reason = (
-                        "missing_image_ocr_backend (install rapidocr-onnxruntime or tesseract-ocr + tesseract-ocr-chi-sim)"
-                        if (rapid_engine is None and not has_ocr)
-                        else "image_ocr_extraction_failed"
-                    )
-                elif not text.strip():
-                    text = None
-                    skip_status = "skipped_empty_text_needs_review"
-                    skip_reason = "image_ocr_empty_text_needs_review (no readable text detected in image)"
-
-            if text is None:
-                skipped += 1
-                items.append({"file": rel, "sha256": sha[:16], "status": skip_status, "reason": skip_reason})
-                continue
-
-            out_name = f"{sha[:16]}-{src_name.stem}.json"
-            out_path = drafts / out_name
-            cands = extract_candidate_lab_rows(text)
-            doc_cls = classify_and_extract_clinical_doc(text)
-            verify_info = None
-            if ext in IMAGE_EXTS and row_boxes:
-                verify_html = drafts / f"{sha[:16]}-{src_name.stem}-verify.html"
-                verify_info = build_visual_verification_html(
-                    vis_bytes, row_boxes, verify_html, source_relpath=rel, dir_fd=drafts_fd
-                )
-            payload = {
-                "source_relpath": rel,
-                "sha256": sha,
-                "method": method,
-                "document_classification": doc_cls,
-                "layout_preprocessing": layout_meta if ext in IMAGE_EXTS else None,
-                "candidate_lab_rows_count": len(cands),
-                "candidate_lab_rows": cands,
-                "visual_verification": verify_info,
-                "review_required": "Verify patient identity, sampling timestamps, specimen, units and reference ranges against original before writing to records/.",
-                "extracted_text": text,
-            }
-            _write_file_in_dir_fd(drafts_fd, out_name, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), mode=0o600)
-            processed += 1
-            items.append({"file": rel, "sha256": sha[:16], "method": method, "draft": str(out_path)})
-        return {"processed": processed, "skipped": skipped, "drafts_dir": str(drafts), "items": items}
     finally:
         os.close(drafts_fd)

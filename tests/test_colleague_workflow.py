@@ -1,4 +1,4 @@
-import contextlib, hashlib, io, json, os, shutil, subprocess, tempfile, threading, tomllib, unittest
+import contextlib, gc, hashlib, io, json, os, shutil, subprocess, tempfile, threading, tomllib, tracemalloc, unittest
 from pathlib import Path
 from unittest.mock import patch
 from PIL import Image
@@ -410,15 +410,19 @@ class ColleagueWorkflowTests(unittest.TestCase):
 
             os.rename(case_orig, case_other)
             os.rename(rbase / "case-orig-displaced-snap", case_orig)
-            orig_collect_disc = cli.viewer.pipeline._collect_disc_blobs_at_fd
+            orig_read_rel_dcm = cli.viewer.pipeline._read_rel_bytes_at_fd
+            swapped_once = False
 
-            def _swap_mid_dicom_index(dfd):
-                res_d = orig_collect_disc(dfd)
-                os.rename(case_orig, rbase / "case-orig-displaced-idx")
-                os.rename(case_other, case_orig)
-                return res_d
+            def _swap_mid_dicom_index(bfd, rpath):
+                nonlocal swapped_once
+                blob = orig_read_rel_dcm(bfd, rpath)
+                if not swapped_once and rpath.endswith("im_02.dcm"):
+                    swapped_once = True
+                    os.rename(case_orig, rbase / "case-orig-displaced-idx")
+                    os.rename(case_other, case_orig)
+                return blob
 
-            with patch.object(cli.viewer.pipeline, "_collect_disc_blobs_at_fd", side_effect=_swap_mid_dicom_index):
+            with patch.object(cli.viewer.pipeline, "_read_rel_bytes_at_fd", side_effect=_swap_mid_dicom_index):
                 with self.assertRaises(ValueError):
                     cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_orig), agent="none", agent_dir="", server_name="medcare"))
             self.assertEqual(_tree_digests(case_orig), other_before)
@@ -640,3 +644,59 @@ class ColleagueWorkflowTests(unittest.TestCase):
             up_dd = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(dd_ws), agent="none", agent_dir="", server_name="medcare"))
             self.assertTrue(up_dd["imaging"]["indexed"])
             self.assertEqual(up_dd["imaging"]["frames"], 2)
+
+            # 6) Bounded O(1-slice) memory & zero open-FD leak on multi-slice 16-bit CT (>16 MiB volume)
+            mem_ws = base / "bounded-mem-ct"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(mem_ws), orca_bot_dir="", server_name="medcare"))
+            ct32_dir = mem_ws / "raw/CT32"
+            ct32_dir.mkdir(parents=True)
+            m_st, m_se, m_rf = generate_uid(), generate_uid(), generate_uid()
+            slice_payload = bytes([120, 4] * (512 * 512))  # 512 KiB per slice -> >16 MiB across 32 slices
+            for idx_m in range(32):
+                dm = Dataset()
+                dm.file_meta = FileMetaDataset()
+                dm.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                dm.SOPClassUID = dm.file_meta.MediaStorageSOPClassUID = CTImageStorage
+                dm.SOPInstanceUID = dm.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+                dm.PatientID, dm.PatientName = "MEM_PT", "Bounded^CT"
+                dm.StudyInstanceUID, dm.SeriesInstanceUID, dm.FrameOfReferenceUID = m_st, m_se, m_rf
+                dm.StudyDate, dm.StudyTime, dm.StudyID = "20261201", "110000", "1"
+                dm.Modality, dm.SeriesNumber, dm.InstanceNumber = "CT", 1, idx_m + 1
+                dm.Rows = dm.Columns = 512
+                dm.PixelSpacing = [0.7, 0.7]
+                dm.SamplesPerPixel, dm.PhotometricInterpretation = 1, "MONOCHROME2"
+                dm.BitsAllocated = dm.BitsStored = 16
+                dm.HighBit, dm.PixelRepresentation = 15, 0
+                dm.RescaleSlope, dm.RescaleIntercept, dm.RescaleType = 1.0, -1000.0, "HU"
+                dm.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+                dm.ImagePositionPatient = [0, 0, float(idx_m * 1.5)]
+                dm.PixelData = slice_payload
+                dm.save_as(ct32_dir / f"im_{idx_m + 1:03d}.dcm", enforce_file_format=True)
+            del slice_payload
+            gc.collect()
+
+            has_proc_fd = Path("/proc/self/fd").is_dir()
+            raw_root_p = mem_ws / "raw"
+            rfd = os.open(str(raw_root_p), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                fds_pre_scan = set(os.listdir("/proc/self/fd")) if has_proc_fd else set()
+                tracemalloc.start()
+                try:
+                    tracemalloc.reset_peak()
+                    scan_res = cli.viewer.pipeline.scan(raw_root_p, allow_unindexed=True, raw_fd=rfd)
+                    _, peak_alloc = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                fds_post_scan = set(os.listdir("/proc/self/fd")) if has_proc_fd else set()
+            finally:
+                os.close(rfd)
+            self.assertEqual(scan_res["summary"]["frames"], 32)
+            self.assertGreater(scan_res["summary"]["bytes"], 16 * 1024 * 1024)
+            self.assertLess(peak_alloc, 5 * 1024 * 1024)
+            if has_proc_fd:
+                self.assertEqual(fds_post_scan, fds_pre_scan)
+                fds_pre_up = set(os.listdir("/proc/self/fd"))
+                up_mem = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mem_ws), agent="claude", agent_dir="", server_name="medcare"))
+                fds_post_up = set(os.listdir("/proc/self/fd"))
+                self.assertEqual(up_mem["imaging"]["frames"], 32)
+                self.assertEqual(fds_post_up, fds_pre_up)

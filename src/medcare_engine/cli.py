@@ -510,7 +510,8 @@ def cmd_prepare(args):
             st_rf = os.fstat(eff_raw_fd)
             if not stat.S_ISDIR(st_rl.st_mode) or (st_rl.st_dev, st_rl.st_ino) != (st_rf.st_dev, st_rf.st_ino):
                 raise ValueError(f"raw directory identity changed before DICOM audit: {raw_dir}")
-            with os.scandir(os.dup(eff_raw_fd)) as it:
+            os.lseek(eff_raw_fd, 0, os.SEEK_SET)
+            with os.scandir(eff_raw_fd) as it:
                 has_raw_subdirs = any(not e.name.startswith(".") and not e.is_symlink() and e.is_dir(follow_symlinks=False) for e in it)
         else:
             has_raw_subdirs = raw_dir.is_dir() and any(x.is_dir() and not x.name.startswith(".") for x in raw_dir.iterdir())
@@ -665,7 +666,8 @@ def _group_loose_dicoms_and_detect_folder_mode_at_fd(prof_fd: int, prof_dir: Pat
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     raw_fd = _walk_parent_at_fd(prof_fd, prof_dir, ["raw"], create_dirs=True, dir_mode=0o700)
     try:
-        with os.scandir(os.dup(raw_fd)) as it:
+        os.lseek(raw_fd, 0, os.SEEK_SET)
+        with os.scandir(raw_fd) as it:
             entries = sorted(it, key=lambda e: e.name)
         loose_names: list[str] = []
         subdir_names: list[str] = []

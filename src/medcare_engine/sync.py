@@ -332,7 +332,8 @@ def _docs_from_dir_fd(prof_fd: int) -> dict[str, bytes]:
     blobs: dict[str, bytes] = {}
 
     def _walk_sub(cur_dfd: int, rel_prefix: str) -> None:
-        with os.scandir(os.dup(cur_dfd)) as it:
+        os.lseek(cur_dfd, 0, os.SEEK_SET)
+        with os.scandir(cur_dfd) as it:
             entries = sorted(it, key=lambda e: e.name)
         for ent in entries:
             rel = f"{rel_prefix}/{ent.name}"
