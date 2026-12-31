@@ -1,5 +1,5 @@
 """Deterministic pure VM-Core clinical & engineering problem planner (`medcare.planner.v1`)."""
-import contextlib, csv, datetime, errno, hashlib, importlib.util, io, json, os, re, shutil, stat, subprocess, sys, tomllib, tracemalloc
+import contextlib, copy, csv, datetime, errno, hashlib, importlib.util, io, json, logging, os, re, shutil, stat, subprocess, sys, tomllib, tracemalloc, zlib
 from pathlib import Path
 from . import __version__, clinical, intake_local, packs, plugin_loader, probe, profiles, reconcile, site_config, sync
 from .viewer import ENGINE_ROOT
@@ -1523,56 +1523,234 @@ def _open_rel_file_stream_nofollow(root_fd: int, root_label: Path, rel_path: str
         os.close(dfd)
 
 
+_PIXEL_TAG_PREFIXES = (
+    b"\xe0\x7f\x10\x00",
+    b"\xe0\x7f\x08\x00",
+    b"\xe0\x7f\x09\x00",
+    b"\x7f\xe0\x00\x10",
+    b"\x7f\xe0\x00\x08",
+    b"\x7f\xe0\x00\x09",
+)
+
+
+class _InflatingDicomStream(io.RawIOBase):
+    def __init__(self, raw_fobj: io.BufferedReader | io.BytesIO, body_start: int, prefix_bytes: bytes) -> None:
+        self._raw = raw_fobj
+        self._body_start = body_start
+        self._prefix = prefix_bytes
+        self._plen = len(prefix_bytes)
+        self._pos = 0
+        self._window_cap = 2 * 1024 * 1024
+        self._reset_inflater()
+
+    def _reset_inflater(self) -> None:
+        self._raw.seek(self._body_start)
+        self._decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+        self._buf = bytearray()
+        self._buf_start = self._plen
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_SET:
+            target = offset
+        else:
+            raise io.UnsupportedOperation("SEEK_END unsupported on deflated DICOM stream")
+        if target < 0:
+            raise ValueError("negative seek")
+        self._pos = target
+        return self._pos
+
+    def _fill_until(self, end_pos: int) -> None:
+        if end_pos <= self._plen:
+            return
+        if self._pos < self._buf_start and self._pos >= self._plen:
+            self._reset_inflater()
+        while not self._eof and (self._buf_start + len(self._buf)) < end_pos:
+            if self._decomp.unconsumed_tail:
+                chunk = self._decomp.decompress(self._decomp.unconsumed_tail, 65536)
+            else:
+                comp = self._raw.read(65536)
+                if not comp:
+                    chunk = self._decomp.flush()
+                    if not self._decomp.eof:
+                        raise zlib.error("incomplete or truncated deflated DICOM stream")
+                    self._eof = True
+                else:
+                    chunk = self._decomp.decompress(comp, 65536)
+            if chunk:
+                self._buf.extend(chunk)
+                keep_floor = max(self._plen, self._pos - 65536)
+                if len(self._buf) > self._window_cap and keep_floor > self._buf_start:
+                    drop = min(len(self._buf) - self._window_cap, keep_floor - self._buf_start)
+                    if drop > 0:
+                        del self._buf[:drop]
+                        self._buf_start += drop
+            if self._decomp.eof:
+                self._eof = True
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        out = bytearray()
+        if self._pos < self._plen:
+            take = self._plen - self._pos if size < 0 else min(size, self._plen - self._pos)
+            out.extend(self._prefix[self._pos:self._pos + take])
+            self._pos += take
+            if size >= 0:
+                size -= take
+                if size == 0:
+                    return bytes(out)
+        if size < 0:
+            while not self._eof or self._pos < (self._buf_start + len(self._buf)):
+                self._fill_until(self._pos + 65536)
+                avail = (self._buf_start + len(self._buf)) - self._pos
+                if avail <= 0:
+                    break
+                rel = self._pos - self._buf_start
+                out.extend(self._buf[rel:rel + avail])
+                self._pos += avail
+            return bytes(out)
+        self._fill_until(self._pos + size)
+        avail = max(0, min(size, (self._buf_start + len(self._buf)) - self._pos))
+        if avail > 0:
+            rel = self._pos - self._buf_start
+            out.extend(self._buf[rel:rel + avail])
+            self._pos += avail
+        return bytes(out)
+
+
+def _open_dicom_pixel_stream(fobj: io.BufferedReader | io.BytesIO):
+    from pydicom.filebase import DicomBytesIO
+    from pydicom.filereader import _read_command_set_elements, _read_file_meta_info, read_preamble
+    from pydicom.filewriter import write_file_meta_info
+    from pydicom.uid import DeflatedExplicitVRLittleEndian, ExplicitVRLittleEndian
+
+    fobj.seek(0)
+    read_preamble(fobj, force=True)
+    fmeta = _read_file_meta_info(fobj)
+    _read_command_set_elements(fobj)
+    body_off = fobj.tell()
+    orig_meta = copy.deepcopy(fmeta)
+    if str(orig_meta.get("TransferSyntaxUID", "")) == str(DeflatedExplicitVRLittleEndian):
+        fm_copy = copy.deepcopy(fmeta)
+        fm_copy.TransferSyntaxUID = ExplicitVRLittleEndian
+        mbuf = DicomBytesIO()
+        mbuf.is_little_endian = True
+        mbuf.is_implicit_VR = False
+        mbuf.write(b"\x00" * 128 + b"DICM")
+        write_file_meta_info(mbuf, fm_copy, enforce_standard=True)
+        return _InflatingDicomStream(fobj, body_off, mbuf.getvalue()), orig_meta
+    fobj.seek(0)
+    return fobj, orig_meta
+
+
 def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path | None = None) -> dict:
     import pydicom
     from pydicom import Dataset, FileMetaDataset
     from pydicom.pixels import iter_pixels
-    from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
+    from pydicom.uid import CTImageStorage, ExplicitVRBigEndian, ExplicitVRLittleEndian, ImplicitVRLittleEndian, generate_uid
 
     fds_pre = count_open_fds()
-    dcm_cand_relpaths: list[str] = []
+    raw_cand_relpaths: list[str] = []
     if prof_fd is not None and prof_dir is not None:
         raw_reg, _, _ = scan_tree_at_fd(prof_fd, "raw")
         for rpath in raw_reg:
-            low_r = rpath.lower()
-            if low_r.endswith((".dcm", ".ima")) or ("/dicom/" in low_r and not low_r.endswith("/dicomdir")):
-                dcm_cand_relpaths.append(rpath)
+            p_obj = Path(rpath)
+            if p_obj.name.startswith(".") or p_obj.name.upper() == "DICOMDIR":
+                continue
+            raw_cand_relpaths.append(rpath)
 
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:
         tracemalloc.start()
     try:
         tracemalloc.reset_peak()
-        frames_streamed = 0
+        workspace_frames_streamed = 0
+        workspace_pixel_candidates = 0
         pixel_files_probed = 0
-        if dcm_cand_relpaths and prof_fd is not None and prof_dir is not None:
-            for rpath in dcm_cand_relpaths:
-                with contextlib.suppress(Exception), _open_rel_file_stream_nofollow(prof_fd, prof_dir, rpath) as fobj:
-                    hdr = pydicom.dcmread(fobj, stop_before_pixels=True)
-                    next_grp = fobj.read(2)
-                    has_px = (
-                        next_grp in (b"\xe0\x7f", b"\x7f\xe0")
-                        and int(hdr.get("Rows", 0) or 0) > 0
-                        and int(hdr.get("Columns", 0) or 0) > 0
-                        and int(hdr.get("NumberOfFrames", 1) or 0) >= 1
-                        and str(hdr.get("Modality", "")).upper() != "SR"
-                    )
-                    del hdr
-                    if not has_px:
-                        continue
-                    fobj.seek(0)
-                    file_frames = 0
-                    for frame_arr in iter_pixels(fobj):
-                        frames_streamed += 1
-                        file_frames += 1
-                        del frame_arr
-                        if file_frames >= 4:
+        pixel_decode_failures = 0
+        dicom_header_failures = 0
+        if raw_cand_relpaths and prof_fd is not None and prof_dir is not None:
+            for rpath in raw_cand_relpaths:
+                low_r = rpath.lower()
+                by_name = low_r.endswith((".dcm", ".ima")) or "/dicom/" in low_r
+                try:
+                    with _open_rel_file_stream_nofollow(prof_fd, prof_dir, rpath) as fobj:
+                        if not by_name:
+                            fobj.seek(128)
+                            if fobj.read(4) != b"DICM":
+                                continue
+                        stream, orig_meta = _open_dicom_pixel_stream(fobj)
+                        hdr = pydicom.dcmread(stream, stop_before_pixels=True)
+                        has_px_tag = stream.read(4) in _PIXEL_TAG_PREFIXES
+                        sop_name = hdr.SOPClassUID.name if "SOPClassUID" in hdr else ""
+                        rows_n = int(hdr.get("Rows", 0) or 0)
+                        cols_n = int(hdr.get("Columns", 0) or 0)
+                        mod_s = str(hdr.get("Modality", "")).upper()
+                        is_px_image = has_px_tag or ("Image Storage" in sop_name) or rows_n > 0 or cols_n > 0
+                        if not is_px_image:
+                            del hdr
+                            continue
+                        workspace_pixel_candidates += 1
+                        if pixel_files_probed >= 8:
+                            del hdr
                             break
-                    if file_frames > 0:
-                        pixel_files_probed += 1
-                        if pixel_files_probed >= 4:
-                            break
-        if frames_streamed == 0:
+                        n_frames = int(hdr.get("NumberOfFrames", 1) or 0)
+                        extra_kw: dict = {}
+                        if "TransferSyntaxUID" not in orig_meta:
+                            extra_kw["transfer_syntax_uid"] = (
+                                ExplicitVRLittleEndian
+                                if (not hdr.is_implicit_VR and hdr.is_little_endian)
+                                else (ExplicitVRBigEndian if not hdr.is_little_endian else ImplicitVRLittleEndian)
+                            )
+                        del hdr
+                        if not has_px_tag or rows_n <= 0 or cols_n <= 0 or n_frames < 1 or mod_s == "SR":
+                            pixel_decode_failures += 1
+                            continue
+                        pydicom_log = logging.getLogger("pydicom")
+                        prev_log_lvl = pydicom_log.level
+                        pydicom_log.setLevel(logging.CRITICAL)
+                        try:
+                            stream.seek(0)
+                            file_frames = 0
+                            with contextlib.closing(iter_pixels(stream, **extra_kw)) as px_iter:
+                                for frame_arr in px_iter:
+                                    if getattr(frame_arr, "size", 0) <= 0:
+                                        raise ValueError("empty pixel frame")
+                                    workspace_frames_streamed += 1
+                                    file_frames += 1
+                                    del frame_arr
+                                    if file_frames >= 4:
+                                        break
+                            if file_frames < 1:
+                                pixel_decode_failures += 1
+                            else:
+                                pixel_files_probed += 1
+                        except Exception:
+                            pixel_decode_failures += 1
+                        finally:
+                            pydicom_log.setLevel(prev_log_lvl)
+                except Exception:
+                    dicom_header_failures += 1
+
+        has_ws_imaging = workspace_pixel_candidates > 0 or dicom_header_failures > 0
+        if has_ws_imaging:
+            probe_source = "workspace"
+            frames_streamed = workspace_frames_streamed
+        else:
+            probe_source = "synthetic_repo_probe" if prof_fd is None else "synthetic_zero_pixel_workspace"
+            frames_streamed = 0
             st_u, se_u = generate_uid(), generate_uid()
             for _ in range(4):
                 ds = Dataset()
@@ -1595,9 +1773,10 @@ def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path 
                 _ = str(hdr.get("Modality", ""))
                 del hdr
                 buf.seek(0)
-                for frame_arr in iter_pixels(buf):
-                    frames_streamed += 1
-                    del frame_arr
+                with contextlib.closing(iter_pixels(buf)) as syn_iter:
+                    for frame_arr in syn_iter:
+                        frames_streamed += 1
+                        del frame_arr
                 buf.close()
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
@@ -1606,10 +1785,22 @@ def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path 
 
     fds_post = count_open_fds()
     probe_fd_delta = len(fds_post - fds_pre)
-    bounded_ok = peak_bytes < 32 * 1024 * 1024 and frames_streamed >= 1 and probe_fd_delta == 0
+    bounded_ok = (
+        peak_bytes < 32 * 1024 * 1024
+        and frames_streamed >= 1
+        and pixel_decode_failures == 0
+        and dicom_header_failures == 0
+        and probe_fd_delta == 0
+        and (not has_ws_imaging or workspace_frames_streamed >= 1)
+    )
     return {
         "bounded_ok": bounded_ok,
         "frames_streamed": frames_streamed,
+        "workspace_pixel_candidates": workspace_pixel_candidates,
+        "workspace_frames_streamed": workspace_frames_streamed,
+        "pixel_decode_failures": pixel_decode_failures,
+        "dicom_header_failures": dicom_header_failures,
+        "probe_source": probe_source,
         "probe_fd_delta": probe_fd_delta,
         "peak_under_32mib": peak_bytes < 32 * 1024 * 1024,
     }
@@ -1989,9 +2180,9 @@ def _verify_raw_dicom_member_stream(
                     break
                 h.update(chunk)
             fobj.seek(0)
-            ds = pydicom.dcmread(fobj, stop_before_pixels=True)
-            has_px_tag = fobj.read(2) in (b"\xe0\x7f", b"\x7f\xe0")
-            meta = getattr(ds, "file_meta", None)
+            stream, meta = _open_dicom_pixel_stream(fobj)
+            ds = pydicom.dcmread(stream, stop_before_pixels=True)
+            has_px_tag = stream.read(4) in _PIXEL_TAG_PREFIXES
             uid_s = str(ds.get("SOPInstanceUID", ""))
             cls_s = str(ds.get("SOPClassUID", ""))
             orient = viewer.vec(ds, "ImageOrientationPatient")

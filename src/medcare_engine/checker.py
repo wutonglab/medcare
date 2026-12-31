@@ -396,19 +396,53 @@ _CSV_PURE_META_COLS = frozenset({
 _FAMILY_BEDSIDE_SRC_PREFIXES = ("家属床旁打卡", "家属居家记录", "患者居家自测", "family_bedside_log")
 
 
+_REPORT_ID_FIELD_LABEL_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_:：\-/.#+~@])(?:"
+    r"(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order|case|doc|document)"
+    r"(?:[\s_-]+(?:id|no\.?|num|number|code|ref)|#)?|"
+    r"(?:ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]*(?:report[\s_-]*)?(?:id|no\.?|num|number|ref|#)|"
+    r"reportid|examid|studyid|no\.?"
+    r")"
+    r"|(?:报告|检查|检验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编)(?:单|据|编)?号"
+    r"|(?:报告|检查|影像|申请)编号"
+    r")\s*$",
+    re.IGNORECASE,
+)
+_PURE_DIGIT_ID_CUE_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_:：\-/.#+~@])(?:"
+    r"(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order)"
+    r"(?:[\s_-]*(?:id|no\.?|num|number|code|#))?|"
+    r"(?:ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]*(?:report[\s_-]*)?(?:id|no\.?|num|number|ref|#)|"
+    r"(?:id|no\.?)(?=\s*[:：=#.])"
+    r")"
+    r"|(?:报告|检查|检验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编)(?:单|据|编)?号"
+    r"|(?:报告|检查|影像|申请)编号"
+    r")\s*(?:[:：=#.][\s:：=#.]*|\s+)$",
+    re.IGNORECASE,
+)
+_FOLLOWING_MEAS_UNIT_RE = re.compile(
+    r"^\s*(?:hu|mm|cm|ml|l|mg|g|kg|ug|μg|ng|pg|mmol|μmol|umol|iu|u/l|bpm|mmhg|kpa|%|℃|°c|岁|天|日|月|年|次|分|秒|行|帧|层)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _norm_rid_colons(val: str) -> str:
+    return (val or "").replace("：", ":")
+
+
 def _contains_exact_report_id_token(text: str, rid: str) -> bool:
     if not text or not rid or re.fullmatch(r"(?:se|im)\d+", rid, re.IGNORECASE):
         return False
     if not any(ch.isdigit() for ch in rid):
         return False
-    if (
-        (rid.isdigit() and len(rid) < 4)
-        or re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?|\d+\.\d+", rid)
-    ):
+    if re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[:：]\d{2}(?:[:：]\d{2})?|\d+\.\d+", rid):
         return False
     id_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-    join_chars = set("-_./:#+~@")
-    for m in re.finditer(re.escape(rid), text):
+    join_chars = set("-_./:#+~@：－／")
+    pat_rid = "[:：]".join(re.escape(seg) for seg in re.split(r"[:：]", rid))
+    for m in re.finditer(pat_rid, text):
         s_i, e_i = m.start(), m.end()
         if s_i > 0:
             if text[s_i - 1] in id_chars:
@@ -417,7 +451,13 @@ def _contains_exact_report_id_token(text: str, rid: str) -> bool:
             while j >= 0 and text[j] in join_chars:
                 j -= 1
             if j < s_i - 1 and j >= 0 and text[j] in id_chars:
-                continue
+                delim_slice = text[j + 1:s_i]
+                is_field_delim = bool(
+                    re.fullmatch(r"[:：=#.]+", delim_slice)
+                    and _REPORT_ID_FIELD_LABEL_RE.search(text[:j + 1])
+                )
+                if not is_field_delim:
+                    continue
             if "\u4e00" <= rid[0] <= "\u9fff" and "\u4e00" <= text[s_i - 1] <= "\u9fff":
                 continue
         if e_i < len(text):
@@ -429,6 +469,15 @@ def _contains_exact_report_id_token(text: str, rid: str) -> bool:
             if k > e_i and k < len(text) and text[k] in id_chars:
                 continue
             if "\u4e00" <= rid[-1] <= "\u9fff" and "\u4e00" <= text[e_i] <= "\u9fff":
+                continue
+        if rid.isdigit():
+            if _FOLLOWING_MEAS_UNIT_RE.match(text[e_i:]):
+                continue
+            has_id_cue = bool(
+                _PURE_DIGIT_ID_CUE_RE.search(text[:s_i])
+                or re.match(r"^\s*[,，]\s*(?:Se|Series|Im|Img)\s*\d+", text[e_i:], re.IGNORECASE)
+            )
+            if not has_id_cue:
                 continue
         return True
     return False
@@ -607,14 +656,16 @@ def _verify_csv_source_reference(
         return None
 
     if not has_source_col and "report_id" in row and not sep_f and not dig:
-        if any(src_val != vid and src_val in vid for vid in verified_img_ids):
+        norm_src_id = _norm_rid_colons(src_val)
+        norm_vids = {_norm_rid_colons(vid) for vid in verified_img_ids}
+        if any(norm_src_id != nvid and norm_src_id in nvid for nvid in norm_vids):
             if not (
                 _contains_exact_report_id_token(img_rep_txt, src_val)
                 or any(_contains_exact_report_id_token(dt, src_val) for dt in draft_texts)
             ):
                 return f"{rel}#row{row_idx}: partial/truncated report_id {src_val!r} does not match full verified identifier"
         if (
-            src_val in verified_img_ids
+            norm_src_id in norm_vids
             or _contains_exact_report_id_token(img_rep_txt, src_val)
             or any(_contains_exact_report_id_token(dt, src_val) for dt in draft_texts)
         ):
@@ -1779,7 +1830,10 @@ def run_check(
     q7 = "Did the audit maintain open_fd_delta == 0 and pass bounded streaming micro-probe & static call-site checks (within audit-process scope)?"
     c7_ev = [
         f"open_fd_delta={fd_delta}, microprobe_bounded_ok={strm_res['microprobe']['bounded_ok']}, "
-        f"frames_streamed={strm_res['microprobe']['frames_streamed']}, leaked_shm_scratch={len(strm_res['leaked_shm_scratch'])}",
+        f"probe_source={strm_res['microprobe'].get('probe_source', 'unknown')}, "
+        f"frames_streamed={strm_res['microprobe']['frames_streamed']}, "
+        f"workspace_frames_streamed={strm_res['microprobe'].get('workspace_frames_streamed', 0)}, "
+        f"leaked_shm_scratch={len(strm_res['leaked_shm_scratch'])}",
         "verification_mode=audit_process_fd_delta_and_bounded_stream_microprobe (verifies audit FD closure and pydicom iter_pixels micro-probe; does not prove external C-allocator peak RSS across arbitrary multi-GB volumes)",
     ]
     c7_ev.extend(c7_issues[:10])

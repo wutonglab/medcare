@@ -3,7 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 import pydicom
 from pydicom import Dataset, FileMetaDataset
-from pydicom.uid import CTImageStorage, EncapsulatedPDFStorage, ExplicitVRLittleEndian, generate_uid
+from pydicom.uid import CTImageStorage, DeflatedExplicitVRLittleEndian, EncapsulatedPDFStorage, ExplicitVRLittleEndian, JPEG2000Lossless, generate_uid
 from medcare_engine import checker, cli, family, packs, planner, plugin_loader, reconcile, server, site_config, ward
 from medcare_engine.viewer import ENGINE_ROOT
 
@@ -1447,6 +1447,225 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         _make_encap_pdf(generate_uid()).save_as(doc_new, enforce_file_format=True)
         self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "PARTIAL")
         doc_new.unlink()
+        self.assertEqual(planner.count_open_fds(), fds0)
+
+    def test_round6_c0_c1_explicit_analyte_group_and_comma_clause_parity(self):
+        ws = self.base / "case-r6-c01"
+        _provision_golden_workspace(ws)
+        labs_f = ws / "records/labs/results.csv"
+        slip_txt = (ws / "inbox/clinic-slip.txt").read_text(encoding="utf-8")
+        slip_ref = f"inbox/clinic-slip.txt@{hashlib.sha256(slip_txt.encode('utf-8')).hexdigest()[:16]}"
+        labs_f.write_text(
+            labs_f.read_text(encoding="utf-8")
+            + f"2026-02-10,08:00,血液,电解质,血钾,mmol/L,4.7,3.5-5.3,原单核对,{slip_ref},row9\n"
+            + f"2026-02-10,08:00,血液,电解质,血钠,mmol/L,140.0,137-147,原单核对,{slip_ref},row10\n",
+            encoding="utf-8",
+        )
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files = ward._load_case_files(ws)
+        ledger = reconcile.build_ground_truth_ledger(files, commit, age=65.0, sex="F", state_dir=ws / "state")
+        k_span = '<strong data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.7">4.7 mmol/L</strong>'
+        na_span = '<strong data-mc-claim="lab:na:2026-02-10" data-mc-src="records/labs/results.csv#row11" data-mc-val="140.0">140.0 mmol/L</strong>'
+
+        for good_html, exp_n in (
+            (f"<p>血钾 {k_span}，血钠 {na_span}</p>", 2),
+            (f"<figure><figcaption>血钾 {k_span}，血钠 {na_span}</figcaption></figure>", 2),
+            (f"<p>{k_span} 血钾，{na_span} 血钠</p>", 2),
+            (f"<p>{k_span}（血钾/K+）</p>", 1),
+        ):
+            ver_g, errs_g = reconcile.verify_html_claims_against_ledger(good_html, ledger)
+            self.assertEqual(errs_g, [], good_html)
+            self.assertEqual(len(ver_g), exp_n, good_html)
+
+        mdt_p = ws / "reports/02-clinician-mdt-review-paper.html"
+        orig_mdt = mdt_p.read_text(encoding="utf-8")
+        for bad_html in (
+            f"<p>血钾 {k_span}，检验项目：血钠</p>",
+            f"<figure><figcaption>血钾 {k_span}，检验项目：血钠</figcaption></figure>",
+            f"<p>{k_span}（血钾/血钠）</p>",
+            f"<figure><figcaption>{k_span}（血钾/血钠）</figcaption></figure>",
+            f"<p>{k_span}（血钠/血钾）</p>",
+            f"<p>血钾 {k_span}，检验项目：血钠，血钠 {na_span}</p>",
+        ):
+            ver_b, errs_b = reconcile.verify_html_claims_against_ledger(bad_html, ledger)
+            self.assertTrue(errs_b, bad_html)
+            self.assertLess(len(ver_b), 2 if na_span in bad_html else 1, bad_html)
+            mdt_p.write_text(orig_mdt.replace("</article>", f"{bad_html}</article>", 1), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                reconcile.stamp_html_report_manifest(
+                    mdt_p, report_id="02-clinician-mdt-review-paper", records_commit=commit, files=files, age=65.0, sex="F", state_dir=ws / "state"
+                )
+            chk_b = checker.run_check(ws, strict_clinical=True)
+            self.assertEqual(next(c for c in chk_b["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL", bad_html)
+            self.assertEqual(next(c for c in chk_b["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL", bad_html)
+
+    def test_round6_c2_fullwidth_colon_nospace_field_delim_and_short_report_id(self):
+        ws = self.base / "case-r6-c2"
+        _provision_golden_workspace(ws)
+        ex_f = ws / "records/exams.csv"
+
+        def _apply_case_rid(slip_line: str, rep_line: str, idx_rid: str) -> None:
+            slip = f"Synthetic header\n总胆红素 20.0 μmol/L\n{slip_line}\n"
+            (ws / "inbox/clinic-slip.txt").write_text(slip, encoding="utf-8")
+            sha16 = hashlib.sha256(slip.encode("utf-8")).hexdigest()[:16]
+            cli.intake_local.extract_inbox(ws)
+            for csv_rel in ("records/events.csv", "records/vitals_io.csv", "records/labs/results.csv"):
+                p = ws / csv_rel
+                p.write_text(
+                    "\n".join(
+                        (ln.split("inbox/clinic-slip.txt@")[0] + f"inbox/clinic-slip.txt@{sha16}," + ln.split("inbox/clinic-slip.txt@")[1].split(",", 1)[1])
+                        if "inbox/clinic-slip.txt@" in ln else ln
+                        for ln in p.read_text(encoding="utf-8").splitlines()
+                    ) + "\n",
+                    encoding="utf-8",
+                )
+            (ws / "imaging/index.csv").write_text(
+                f"report_id,modality,region,report_date,reported_locator,local_study_alias,status\n{idx_rid},CT,Upper Abdomen,2026-02-10,Se2 Im2,Study01,matched_raw_dicom\n",
+                encoding="utf-8",
+            )
+            (ws / "imaging/reports.md").write_text(f"# Synthetic Imaging Report\n- {rep_line}\n", encoding="utf-8")
+            cli.cmd_prepare(cli.argparse.Namespace(
+                patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+                allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+            ))
+            c_r, f_r = ward._load_case_files(ws)
+            family.build_zero_layer_papers(f_r, c_r, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+
+        for slip_ln, rep_ln, ok_rid, bad_rids in (
+            (
+                "报告号：RAD：20260314：731",
+                "Verbatim hospital CT note (RAD：20260314：731, Se2 Im2): focal region 18.0 mm (1250 HU) for review.",
+                "RAD：20260314：731",
+                ("RAD：20260314", "20260314：731", "RAD:20260314", "20260314:731", "731", "1250"),
+            ),
+            (
+                "Report ID:RAD:20260314:731",
+                "Verbatim hospital CT note (Report ID:RAD:20260314:731, Se2 Im2): focal region 18.0 mm (45 HU) for review.",
+                "RAD:20260314:731",
+                ("RAD:20260314", "20260314:731", "731", "45"),
+            ),
+            (
+                "Report ID: 731",
+                "Verbatim hospital CT note (Report ID: 731, Se2 Im2): focal region 18.0 mm (45 HU) for review.",
+                "731",
+                ("73", "31", "45", "18"),
+            ),
+        ):
+            _apply_case_rid(slip_ln, rep_ln, ok_rid)
+            ex_f.write_text(
+                f"date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{ok_rid},原单核对\n",
+                encoding="utf-8",
+            )
+            c2_pass = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")
+            self.assertEqual(c2_pass["status"], "PASS", (ok_rid, c2_pass["evidence"]))
+            for b_rid in bad_rids:
+                ex_f.write_text(
+                    f"date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{b_rid},原单核对\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL", b_rid)
+
+    def test_round6_c7_p3_deflated_dicom_workspace_stream_and_honest_decode_fail(self):
+        fds0 = planner.count_open_fds()
+        ws = self.base / "case-r6-c7"
+        _provision_golden_workspace(ws)
+        shutil.rmtree(ws / "raw/Study01")
+        st_dir = ws / "raw/Study01"
+        st_dir.mkdir(parents=True)
+        st_uid, se_img, se_doc = generate_uid(), generate_uid(), generate_uid()
+
+        doc_ds = Dataset()
+        doc_ds.file_meta = FileMetaDataset()
+        doc_ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        doc_ds.SOPClassUID = doc_ds.file_meta.MediaStorageSOPClassUID = EncapsulatedPDFStorage
+        doc_ds.SOPInstanceUID = doc_ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        doc_ds.PatientID, doc_ds.PatientName = "SYNTH01", "Synthetic^Case"
+        doc_ds.StudyInstanceUID, doc_ds.SeriesInstanceUID = st_uid, se_doc
+        doc_ds.Modality, doc_ds.SeriesNumber, doc_ds.InstanceNumber = "DOC", 1, 1
+        doc_ds.MIMETypeOfEncapsulatedDocument, doc_ds.EncapsulatedDocument = "application/pdf", b"%PDF-1.4\n%%EOF\n"
+        doc0 = st_dir / "00_doc_orig.dcm"
+        doc_ds.save_as(doc0, enforce_file_format=True)
+        for idx_dup in range(5):
+            shutil.copyfile(doc0, st_dir / f"00_doc_dup_{idx_dup}.dcm")
+
+        with planner.open_dir_nofollow_ctx(ws) as wfd:
+            mp_doc_only = planner.run_bounded_streaming_microprobe(prof_fd=wfd, prof_dir=ws)
+        self.assertTrue(mp_doc_only["bounded_ok"], mp_doc_only)
+        self.assertEqual(mp_doc_only["workspace_pixel_candidates"], 0)
+        self.assertEqual(mp_doc_only["probe_source"], "synthetic_zero_pixel_workspace")
+
+        img_ds = Dataset()
+        img_ds.file_meta = FileMetaDataset()
+        img_ds.file_meta.TransferSyntaxUID = DeflatedExplicitVRLittleEndian
+        img_ds.SOPClassUID = img_ds.file_meta.MediaStorageSOPClassUID = CTImageStorage
+        img_ds.SOPInstanceUID = img_ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        img_ds.PatientID, img_ds.PatientName = "SYNTH01", "Synthetic^Case"
+        img_ds.StudyInstanceUID, img_ds.SeriesInstanceUID, img_ds.FrameOfReferenceUID = st_uid, se_img, generate_uid()
+        img_ds.StudyDate, img_ds.StudyTime, img_ds.StudyID = "20260210", "090000", "1"
+        img_ds.Modality, img_ds.SeriesNumber, img_ds.InstanceNumber = "CT", 2, 1
+        img_ds.Rows = img_ds.Columns = 8
+        img_ds.PixelSpacing = [0.8, 0.8]
+        img_ds.SamplesPerPixel, img_ds.PhotometricInterpretation = 1, "MONOCHROME2"
+        img_ds.BitsAllocated = img_ds.BitsStored = 16
+        img_ds.HighBit, img_ds.PixelRepresentation = 15, 0
+        img_ds.RescaleSlope, img_ds.RescaleIntercept, img_ds.RescaleType = 1.0, -1000.0, "HU"
+        img_ds.ImageOrientationPatient, img_ds.ImagePositionPatient = [1, 0, 0, 0, 1, 0], [0.0, 0.0, 0.0]
+        img_ds.PixelData = bytes([77, 1] * 64)
+        img_path = st_dir / "zz_deflated_ct.dcm"
+        img_ds.save_as(img_path, enforce_file_format=True)
+        for rel_loc in ("records/timeline.md", "imaging/index.csv", "imaging/reports.md"):
+            p_loc = ws / rel_loc
+            p_loc.write_text(p_loc.read_text(encoding="utf-8").replace("Se2 Im2", "Se2 Im1"), encoding="utf-8")
+
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files = ward._load_case_files(ws)
+        family.build_zero_layer_papers(files, commit, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+
+        import pydicom.pixels as pydicom_px
+        real_iter_px = pydicom_px.iter_pixels
+        decoded_shapes: list[tuple[int, ...]] = []
+
+        def _spy_iter_px(src, *a, **kw):
+            for arr in real_iter_px(src, *a, **kw):
+                decoded_shapes.append(tuple(arr.shape))
+                yield arr
+
+        with patch.object(pydicom_px, "iter_pixels", side_effect=_spy_iter_px):
+            pl_ok = planner.generate_plan(ws, repo_audit=True)
+            chk_ok = checker.run_check(ws, plan_data=pl_ok, repo_audit=True, strict_clinical=True)
+        self.assertEqual(next(p for p in pl_ok["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "RESOLVED")
+        self.assertEqual(chk_ok["overall_verdict"], "PASS", chk_ok["checks"])
+        self.assertTrue(decoded_shapes and all(sh == (8, 8) for sh in decoded_shapes), decoded_shapes)
+
+        with patch.object(pydicom_px, "iter_pixels", side_effect=lambda *_a, **_k: iter(())):
+            chk_zero_dec = checker.run_check(ws)
+        self.assertEqual(next(c for c in chk_zero_dec["checks"] if c["id"] == "C7_resource_and_fd_bounds")["status"], "FAIL")
+
+        bad_px = copy.deepcopy(img_ds)
+        bad_px.file_meta.TransferSyntaxUID = JPEG2000Lossless
+        bad_px.PixelData = pydicom.encaps.encapsulate([b"corrupt_j2k_bitstream"])
+        bad_px["PixelData"].is_undefined_length = True
+        bad_px.save_as(img_path, enforce_file_format=True)
+        fail_calls: list[type] = []
+
+        def _spy_fail_px(src, *a, **kw):
+            fail_calls.append(type(src))
+            return real_iter_px(src, *a, **kw)
+
+        with patch.object(pydicom_px, "iter_pixels", side_effect=_spy_fail_px):
+            pl_fail = planner.generate_plan(ws)
+            chk_fail = checker.run_check(ws)
+        self.assertNotIn(io.BytesIO, fail_calls)
+        self.assertEqual(next(p for p in pl_fail["problems"] if p["id"] == "P6_streaming_memory_and_fd_bounds")["status"], "OPEN")
+        c7_fail = next(c for c in chk_fail["checks"] if c["id"] == "C7_resource_and_fd_bounds")
+        self.assertEqual(c7_fail["status"], "FAIL", c7_fail["evidence"])
+        self.assertEqual(chk_fail["overall_verdict"], "FAIL")
         self.assertEqual(planner.count_open_fds(), fds0)
 
 
