@@ -1668,6 +1668,156 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         self.assertEqual(chk_fail["overall_verdict"], "FAIL")
         self.assertEqual(planner.count_open_fds(), fds0)
 
+    def test_round7_c0_c1_item_name_field_paren_note_and_cell_conflict_rejection(self):
+        ws = self.base / "case-r7-c01"
+        _provision_golden_workspace(ws)
+        labs_f = ws / "records/labs/results.csv"
+        slip_txt = (ws / "inbox/clinic-slip.txt").read_text(encoding="utf-8")
+        slip_ref = f"inbox/clinic-slip.txt@{hashlib.sha256(slip_txt.encode('utf-8')).hexdigest()[:16]}"
+        labs_f.write_text(
+            labs_f.read_text(encoding="utf-8")
+            + f"2026-02-10,08:00,血液,电解质,血钾,mmol/L,4.7,3.5-5.3,原单核对,{slip_ref},row9\n"
+            + f"2026-02-10,08:00,血液,电解质,血钠,mmol/L,140.0,137-147,原单核对,{slip_ref},row10\n",
+            encoding="utf-8",
+        )
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files, eff_prof, rel_root, ws_id, _ = ward._load_case_context(ws)
+        family.build_zero_layer_papers(files, commit, ws / "reports", age=65.0, sex="F", state_dir=ws / "state", profile=eff_prof, profile_root=rel_root, workspace_id=ws_id)
+        ledger = reconcile.build_ground_truth_ledger(files, commit, age=65.0, sex="F", state_dir=ws / "state")
+        k_span = '<strong data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.7">4.7 mmol/L</strong>'
+        k_num = '<strong data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.7">4.7</strong>'
+        na_span = '<strong data-mc-claim="lab:na:2026-02-10" data-mc-src="records/labs/results.csv#row11" data-mc-val="140.0">140.0 mmol/L</strong>'
+
+        mdt_p = ws / "reports/02-clinician-mdt-review-paper.html"
+        orig_mdt = mdt_p.read_text(encoding="utf-8")
+        for good_html, exp_n in (
+            (f"<figure><figcaption>血钾 {k_span}，血钠 {na_span}</figcaption></figure>", 2),
+            (f"<figure><figcaption>血钾 {k_span}（清晨空腹，检验项目名称：血钾/K+）</figcaption></figure>", 1),
+            (f"<p>{k_span}，检验项目名称：血钾</p>", 1),
+            (f"<table><tr><th>检验项目</th><th>结果</th></tr><tr><td>血钾</td><td>{k_span}（复核说明，检验项目：血钾）</td></tr></table>", 1),
+        ):
+            ver_g, errs_g = reconcile.verify_html_claims_against_ledger(good_html, ledger)
+            self.assertEqual(errs_g, [], good_html)
+            self.assertEqual(len(ver_g), exp_n, good_html)
+
+        mdt_p.write_text(orig_mdt.replace("</article>", f"<figure><figcaption>血钾 {k_span}（清晨空腹，检验项目名称：血钾/K+）</figcaption></figure></article>", 1), encoding="utf-8")
+        reconcile.stamp_html_report_manifest(
+            mdt_p, report_id=mdt_p.stem, records_commit=commit, files=files, age=65.0, sex="F", state_dir=ws / "state", profile=eff_prof, profile_root=rel_root, workspace_id=ws_id
+        )
+        self.assertEqual(checker.run_check(ws, repo_audit=True, strict_clinical=True)["overall_verdict"], "PASS")
+
+        for bad_html in (
+            f"<figure><figcaption>血钾 {k_span}，检验项目名称：血钠</figcaption></figure>",
+            f"<figure><figcaption>血钾 {k_span}（复核说明，检验项目：血钠）</figcaption></figure>",
+            f"<figure><figcaption>血钾 {k_span}（清晨复查，检验项目名称为血钾/血钠）</figcaption></figure>",
+            f"<figure><figcaption>血钾 {k_span}，检验项目名称：结合珠蛋白</figcaption></figure>",
+            f"<figure><figcaption>血钾 {k_span}（复查样本，检验项目 血钠）</figcaption></figure>",
+            f"<table><tr><th>检验项目</th><th>结果</th></tr><tr><td>血钾</td><td>{k_span}，检验项目名称：血钠</td></tr></table>",
+            f"<table><tr><th>检验项目</th><th>结果</th></tr><tr><td>血钾</td><td>{k_span}（复核说明，检验项目：血钠）</td></tr></table>",
+            f'<table data-mc-lab-table="strict"><tr><th>检验项目</th><th>单位</th><th>2026-02-10</th></tr><tr><td>血钾（复核说明，检验项目名称：血钠）</td><td>mmol/L</td><td>{k_num}</td></tr></table>',
+        ):
+            ver_b, errs_b = reconcile.verify_html_claims_against_ledger(bad_html, ledger)
+            self.assertEqual(ver_b, [], bad_html)
+            self.assertTrue(errs_b, bad_html)
+            mdt_p.write_text(orig_mdt.replace("</article>", f"{bad_html}</article>", 1), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                reconcile.stamp_html_report_manifest(
+                    mdt_p, report_id=mdt_p.stem, records_commit=commit, files=files, age=65.0, sex="F", state_dir=ws / "state", profile=eff_prof, profile_root=rel_root, workspace_id=ws_id
+                )
+            chk_b = checker.run_check(ws, strict_clinical=True)
+            self.assertEqual(next(c for c in chk_b["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL", bad_html)
+            self.assertEqual(next(c for c in chk_b["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL", bad_html)
+            self.assertEqual(chk_b["overall_verdict"], "FAIL", bad_html)
+
+    def test_round7_c2_cjk_prefix_suffix_report_id_full_token_boundary(self):
+        ws = self.base / "case-r7-c2"
+        _provision_golden_workspace(ws)
+        ex_f = ws / "records/exams.csv"
+
+        def _setup_rids(slip_lines: str, rep_lines: str, idx_rid: str, exam_rid: str) -> None:
+            slip = f"Synthetic header\n总胆红素 20.0 μmol/L\n{slip_lines}\n"
+            (ws / "inbox/clinic-slip.txt").write_text(slip, encoding="utf-8")
+            sha16 = hashlib.sha256(slip.encode("utf-8")).hexdigest()[:16]
+            shutil.rmtree(ws / "state/drafts", ignore_errors=True)
+            cli.intake_local.extract_inbox(ws)
+            for csv_rel in ("records/events.csv", "records/vitals_io.csv", "records/labs/results.csv"):
+                p = ws / csv_rel
+                p.write_text(
+                    "\n".join(
+                        (ln.split("inbox/clinic-slip.txt@")[0] + f"inbox/clinic-slip.txt@{sha16}," + ln.split("inbox/clinic-slip.txt@")[1].split(",", 1)[1])
+                        if "inbox/clinic-slip.txt@" in ln else ln
+                        for ln in p.read_text(encoding="utf-8").splitlines()
+                    ) + "\n",
+                    encoding="utf-8",
+                )
+            (ws / "imaging/index.csv").write_text(
+                f"report_id,modality,region,report_date,reported_locator,local_study_alias,status\n{idx_rid},CT,Upper Abdomen,2026-02-10,Se2 Im2,Study01,matched_raw_dicom\n",
+                encoding="utf-8",
+            )
+            (ws / "imaging/reports.md").write_text(f"# Synthetic Imaging Report\n{rep_lines}\n", encoding="utf-8")
+            ex_f.write_text(
+                f"date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{exam_rid},原单核对\n",
+                encoding="utf-8",
+            )
+            cli.cmd_prepare(cli.argparse.Namespace(
+                patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+                allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+            ))
+            c_r, f_r = ward._load_case_files(ws)
+            family.build_zero_layer_papers(f_r, c_r, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+
+        for slip_lns, rep_lns, idx_id, ok_rids, bad_rids in (
+            (
+                "报告号：影像甲：20260314：731",
+                "- Verbatim hospital CT note (影像甲：20260314：731, Se2 Im2): focal region 18.0 mm (45 HU) for review.",
+                "影像甲：20260314：731",
+                ("影像甲：20260314：731", "影像甲:20260314:731"),
+                ("20260314:731", "20260314：731", "影像甲：20260314", "731", "影像乙：20260314：731"),
+            ),
+            (
+                "检验单号：20261223-急诊生化",
+                "- Verbatim hospital CT note (20261223-急诊生化, Se2 Im2): focal region 18.0 mm (45 HU) for review.",
+                "20261223-急诊生化",
+                ("20261223-急诊生化", "20261223－急诊生化"),
+                ("20261223", "20261223-急诊", "急诊生化", "20261223-门诊生化"),
+            ),
+            (
+                "检验单号：急诊生化-20261223",
+                "- Verbatim hospital CT note (急诊生化-20261223, Se2 Im2): focal region 18.0 mm (45 HU) for review.",
+                "急诊生化-20261223",
+                ("急诊生化-20261223", "急诊生化－20261223"),
+                ("20261223", "生化-20261223", "急诊生化", "门诊生化-20261223"),
+            ),
+            (
+                "报告号：影像甲：20260314：731\n报告号：影像乙：20260314：731",
+                "- Note A (影像甲：20260314：731, Se2 Im2): focal region 18.0 mm (45 HU).\n- Note B (影像乙：20260314：731, Se2 Im2): stable.",
+                "影像甲：20260314：731",
+                ("影像甲：20260314：731", "影像乙：20260314：731"),
+                ("20260314:731", "20260314：731", "影像丙：20260314：731", "731"),
+            ),
+        ):
+            for ok_id in ok_rids:
+                _setup_rids(slip_lns, rep_lns, idx_id, ok_id)
+                chk_ok = checker.run_check(ws, strict_clinical=True)
+                self.assertEqual(next(c for c in chk_ok["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "PASS", ok_id)
+                self.assertEqual(chk_ok["overall_verdict"], "PASS", chk_ok["checks"])
+            _setup_rids(slip_lns, rep_lns, idx_id, bad_rids[0])
+            chk_b0 = checker.run_check(ws, strict_clinical=True)
+            self.assertEqual(next(c for c in chk_b0["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "PASS", bad_rids[0])
+            self.assertEqual(next(c for c in chk_b0["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL", bad_rids[0])
+            self.assertEqual(chk_b0["overall_verdict"], "FAIL", bad_rids[0])
+            for bad_id in bad_rids[1:]:
+                ex_f.write_text(
+                    f"date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{bad_id},原单核对\n",
+                    encoding="utf-8",
+                )
+                chk_bad = checker.run_check(ws, strict_clinical=True)
+                self.assertEqual(next(c for c in chk_bad["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL", bad_id)
+                self.assertEqual(chk_bad["overall_verdict"], "FAIL", bad_id)
+
 
 if __name__ == "__main__":
     unittest.main()

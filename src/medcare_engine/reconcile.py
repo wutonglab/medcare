@@ -494,21 +494,48 @@ _NEXT_PRE_TAIL_RE = re.compile(
     r"(?:[≈~>=<≥≤＞＜]+\s*)?$",
     re.IGNORECASE,
 )
+_ZH_ITEM_FIELD_NOUN = (
+    r"(?:(?:(?:检验|检查|化验|检测|测定|实验室|生化|临床|血常规|凝血|免疫|所属|对应|目标|实测|复核|复查|原单|报告|本项|该项)\s*)+"
+    r"(?:项目|指标|科目|标注|标签|分析物|检测物|被测物|测定项|检验项|检查项|化验项|评分项|评分|名称|名|全称|简称|代码|代号|编码)"
+    r"(?:\s*(?:名称|名|全称|简称|代码|代号|编码))?"
+    r"|(?:项目|指标|科目|标注|标签|分析物|检测物|被测物|测定项|检验项|检查项|化验项|评分项)"
+    r"(?:\s*(?:名称|名|全称|简称|代码|代号|编码)))"
+)
+_EN_ITEM_FIELD_NOUN = (
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:(?:lab(?:oratory)?|clinical|target|source|bound|corresponding|measured|reported|assay)\s+)*"
+    r"(?:analyte|biomarker|assay)(?:\s+(?:name|label|code|id|title|symbol|abbr(?:eviation)?))?s?|"
+    r"(?:(?:lab(?:oratory)?|clinical|target|source|bound|corresponding|measured|reported|assay)\s+)+"
+    r"(?:test|item|metric|parameter|indicator|marker|label)(?:\s+(?:name|label|code|id|title|symbol|abbr(?:eviation)?))?s?|"
+    r"(?:test|item|metric|parameter|indicator|marker|label)\s+(?:name|label|code|title|symbol|abbr(?:eviation)?)s?"
+    r")(?![A-Za-z0-9_])"
+)
+_ANY_ITEM_FIELD_NOUN = (
+    rf"(?:{_ZH_ITEM_FIELD_NOUN}|{_EN_ITEM_FIELD_NOUN}"
+    r"|(?:项目|指标|科目|标注|标签)"
+    r"|(?<![A-Za-z0-9_])(?:test|item|metric|parameter|label)s?(?![A-Za-z0-9_]))"
+)
+_STRONG_ITEM_FIELD_CUE_RE = re.compile(
+    rf"(?:{_ZH_ITEM_FIELD_NOUN}|{_EN_ITEM_FIELD_NOUN})\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)\s*"
+    r"|(?:项目|科目|标注|标签)\s*(?:[:：=＝]|为|是|系)\s*"
+    r"|(?<![A-Za-z0-9_])(?:test|item|analyte|parameter|label)s?\s*[:=＝]\s*",
+    re.IGNORECASE,
+)
+_BROAD_ITEM_FIELD_CUE_RE = re.compile(
+    rf"(?:{_ZH_ITEM_FIELD_NOUN}|{_EN_ITEM_FIELD_NOUN})\s*(?:(?:[:：=＝]|为|是|系|指|即|\bis\b)\s*)?"
+    rf"|(?:(?:项目|指标|科目|标注|标签)|(?<![A-Za-z0-9_])(?:test|item|metric|parameter|label)s?(?![A-Za-z0-9_]))\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)\s*"
+    r"|(?:^|[,，;；:：|\-—（(\[【〔])\s*(?:即|系|实为|对应|属)\s*[:：=＝]?\s*",
+    re.IGNORECASE,
+)
 _DIRECT_POST_GAP_RE = re.compile(
-    r"^\s*(?:[（(\[【]\s*)?(?:[:：=\-—·/、]\s*)?"
-    r"(?:(?:(?:检验|检查|化验|检测|测定|实验室|所属|对应)\s*(?:项目|指标|名称|科目)?"
-    r"|(?:项目|指标|科目|标注|标签)(?:\s*名称)?"
-    r"|(?:analyte|test\s*name|lab\s*test|test|item|metric|parameter|label)s?)"
-    r"\s*(?:[:：=]|为|是|系|\bis\b)?\s*)?$",
+    r"^\s*(?:[（(\[【〔]\s*)?(?:[:：=＝\-—·/、]\s*)?"
+    rf"(?:{_ANY_ITEM_FIELD_NOUN}\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)?\s*)?$",
     re.IGNORECASE,
 )
 _EXPLICIT_POST_CUE_RE = re.compile(
-    r"^(?:\s*[（(\[【][^()（）\[\]【】]{0,24}[)）\]】])?\s*[,，;；。:：|\-—]+\s*"
-    r"(?:[（(\[【]\s*)?"
-    r"(?:(?:(?:检验|检查|化验|检测|测定|实验室|所属|对应)\s*(?:项目|指标|名称|科目)?"
-    r"|(?:项目|指标|科目|标注|标签)(?:\s*名称)?"
-    r"|(?:analyte|test\s*name|lab\s*test|test|item|metric|parameter|label)s?)"
-    r"\s*(?:[:：=]|为|是|系|\bis\b)|(?:即|系|实为|对应|为|是|属))\s*$",
+    r"^(?:\s*[（(\[【〔][^()（）\[\]【】〔〕]*[)）\]】〕])*\s*[,，;；。:：|\-—]+\s*"
+    r"(?:[（(\[【〔]\s*)?"
+    rf"(?:{_ANY_ITEM_FIELD_NOUN}\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)|(?:即|系|实为|对应|为|是|属))\s*$",
     re.IGNORECASE,
 )
 
@@ -529,6 +556,148 @@ def _collect_trailing_label_group(norm_txt: str, matches: list[re.Match]) -> lis
     return grp
 
 
+def _collect_forward_label_group(norm_txt: str, matches: list[re.Match], start_idx: int = 0) -> list[re.Match]:
+    if start_idx >= len(matches):
+        return []
+    grp = [matches[start_idx]]
+    for mi in matches[start_idx + 1:]:
+        igap = norm_txt[grp[-1].end():mi.start()]
+        before_mi = norm_txt[:mi.start()]
+        in_open_p = sum(before_mi.count(c) for c in "(（[【") > sum(before_mi.count(c) for c in ")）]】")
+        igap_after_close = re.sub(r"^[\s)）\]】]+", "", igap)
+        if (
+            _POST_LABEL_GROUP_JOIN_RE.match(igap)
+            or (in_open_p and re.match(r"^\s*[,，;；:：]\s*$", igap))
+            or (igap_after_close and _EXPLICIT_POST_CUE_RE.match(igap_after_close))
+        ):
+            grp.append(mi)
+        else:
+            break
+    return grp
+
+
+def _resolve_exact_segment_label(seg: str) -> tuple[str, str] | None:
+    clean = re.sub(r"^[\s'\"“”‘’`「」『』《》〈〉]+|[\s'\"“”‘’`「」『』《》〈〉.。]+$", "", _norm_sup(seg or ""))
+    if not clean or clean.lower() == "p":
+        return None
+    direct = _ALL_CLAIM_LABEL_MAP.get(clean.lower(), "")
+    if direct:
+        return clean, direct
+    canon = clinical.canonical_test(clean)
+    return (clean, f"lab:{canon}") if canon else None
+
+
+def _extract_explicit_item_annotations(raw_txt: str) -> tuple[list[tuple[str, str]], list[str], int]:
+    norm_txt = _norm_sup(raw_txt or "")
+    if not norm_txt.strip():
+        return [], [], 0
+    known_pairs: list[tuple[str, str]] = []
+    unknown_names: list[str] = []
+    max_end = 0
+    for mc in _STRONG_ITEM_FIELD_CUE_RE.finditer(norm_txt):
+        rest = norm_txt[mc.end():]
+        m_stop = re.search(r"[;；。!！?？)）\]】〕|｜\n]", rest)
+        span_raw = rest[:m_stop.start()] if m_stop else rest
+        comma_parts = re.split(r"[,，]+", span_raw)
+        kept_parts: list[str] = []
+        used_len = 0
+        pos_c = 0
+        for idx_c, cp in enumerate(comma_parts):
+            cp_s = cp.strip()
+            m_pos = span_raw.find(cp, pos_c)
+            end_c = (m_pos + len(cp)) if m_pos >= 0 else (pos_c + len(cp))
+            pos_c = end_c + 1
+            if not cp_s:
+                continue
+            if idx_c > 0 and (_STRONG_ITEM_FIELD_CUE_RE.search(cp_s) or (_resolve_exact_segment_label(cp_s) is None and not _ALL_CLAIM_LABEL_RE.search(cp_s))):
+                break
+            if re.match(r"^(?:[≈~>=<≥≤＞＜]+\s*)?[-+]?\d", cp_s):
+                break
+            kept_parts.append(cp_s)
+            used_len = end_c
+        if not kept_parts:
+            continue
+        max_end = max(max_end, mc.end() + used_len)
+        for kp in kept_parts:
+            sub_toks = [
+                t.strip()
+                for t in re.split(r"[/\\|、&+·]|(?:\s+(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s+)", kp, flags=re.IGNORECASE)
+                if t.strip()
+            ]
+            for st in sub_toks:
+                exact_hit = _resolve_exact_segment_label(st)
+                if exact_hit is not None:
+                    known_pairs.append(exact_hit)
+                    continue
+                inner_ms = list(_ALL_CLAIM_LABEL_RE.finditer(st))
+                if inner_ms:
+                    for im in inner_ms:
+                        lk = _ALL_CLAIM_LABEL_MAP.get(im.group("label").lower(), "")
+                        if lk:
+                            known_pairs.append((im.group("label"), lk))
+                elif not _ASCII_NUM_RE.search(st):
+                    clean_u = re.sub(r"^[\s'\"“”‘’`「」『』《》〈〉]+|[\s'\"“”‘’`「」『』《》〈〉.。]+$", "", st)
+                    if clean_u:
+                        unknown_names.append(clean_u)
+
+    ambig_1ch = {"磷", "钙", "镁", "氯", "钠", "钾"}
+    for mb in _BROAD_ITEM_FIELD_CUE_RE.finditer(norm_txt):
+        rest_b = norm_txt[mb.end():]
+        ms_b = list(_ALL_CLAIM_LABEL_RE.finditer(rest_b))
+        if ms_b and ms_b[0].start() == 0:
+            l0 = ms_b[0].group("label")
+            after_l0 = rest_b[ms_b[0].end():ms_b[0].end() + 1]
+            if l0 in ambig_1ch and after_l0 and "\u4e00" <= after_l0 <= "\u9fff":
+                continue
+            fgrp = _collect_forward_label_group(rest_b, ms_b, 0)
+            max_end = max(max_end, mb.end() + fgrp[-1].end())
+            for fm in fgrp:
+                lk = _ALL_CLAIM_LABEL_MAP.get(fm.group("label").lower(), "")
+                if lk:
+                    known_pairs.append((fm.group("label"), lk))
+    return known_pairs, unknown_names, max_end
+
+
+def _extract_attached_paren_annotations(after_txt: str) -> tuple[list[tuple[str, str]], list[str], int]:
+    norm_txt = _norm_sup(after_txt or "")
+    known_pairs: list[tuple[str, str]] = []
+    unknown_names: list[str] = []
+    pos = 0
+    while pos < len(norm_txt):
+        m_p = re.match(r"^\s*[（(\[【〔]([^()（）\[\]【】〔〕]*)[)）\]】〕]", norm_txt[pos:])
+        if not m_p:
+            break
+        par_inner = m_p.group(1).strip()
+        pos += m_p.end()
+        if not par_inner:
+            continue
+        kp_e, un_e, _ = _extract_explicit_item_annotations(par_inner)
+        known_pairs.extend(kp_e)
+        unknown_names.extend(un_e)
+        whole_hit = _resolve_exact_segment_label(par_inner)
+        if whole_hit is not None:
+            known_pairs.append(whole_hit)
+            continue
+        for seg in re.split(
+            r"[,，;；|｜/\\、]+|(?:\s+(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s+)",
+            par_inner,
+            flags=re.IGNORECASE,
+        ):
+            seg_s = seg.strip()
+            if not seg_s:
+                continue
+            hit = _resolve_exact_segment_label(seg_s)
+            if hit is not None:
+                known_pairs.append(hit)
+            elif re.search(r"[:：=＝]", seg_s):
+                rhs = re.split(r"[:：=＝]", seg_s)[-1].strip()
+                for sub in re.split(r"[/\\|、]+", rhs):
+                    sub_hit = _resolve_exact_segment_label(sub)
+                    if sub_hit is not None:
+                        known_pairs.append(sub_hit)
+    return known_pairs, unknown_names, pos
+
+
 def _label_matches_claim(lbl_key: str, ckey: str, truth: dict) -> bool:
     if not lbl_key:
         return False
@@ -543,7 +712,7 @@ def _label_matches_claim(lbl_key: str, ckey: str, truth: dict) -> bool:
         return ckey == "score:egfr" and lbl_key == "lab:egfr"
     if ckey == "derived:tbil_pct_of_peak":
         return lbl_key == "lab:tbil"
-    return True
+    return False
 
 
 _HTML_BLOCK_TAGS = frozenset({
@@ -879,7 +1048,7 @@ def _parse_table_row_label_and_unit(c0_txt: str, *, has_unit_col: bool) -> tuple
     work = (c0_txt or "").strip()
     parens: list[str] = []
     while True:
-        m_p = re.search(r"[（(]([^()（）]+)[)）]\s*$", work)
+        m_p = re.search(r"[（(\[【]([^()（）\[\]【】]+)[)）\]】]\s*$", work)
         if not m_p:
             break
         parens.append(m_p.group(1).strip())
@@ -987,26 +1156,33 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             local_matches = list(_ALL_CLAIM_LABEL_RE.finditer(local_norm))
             full_matches = list(_ALL_CLAIM_LABEL_RE.finditer(full_norm))
             local_pre_grp = _collect_trailing_label_group(local_norm, local_matches)
-            inner_vis = anchor_items[c_ord][1] if c_ord < len(anchor_items) else ""
-            has_local_pre = bool(local_pre_grp) or bool(_ALL_CLAIM_LABEL_RE.search(_norm_sup(inner_vis)))
+            local_trimmed = re.sub(r"[\s:：=为是达当前最新峰值实算约≈~>=<≥≤＞＜]+$", "", local_norm)
+            m_pre_par = re.search(r"((?:\s*[（(\[【][^()（）\[\]【】]*[)）\]】])+)\s*$", local_trimmed)
+            pre_par_pairs: list[tuple[str, str]] = []
+            pre_par_unknowns: list[str] = []
+            pre_head_grp: list[re.Match] = []
+            if m_pre_par:
+                head_before_par = local_trimmed[:m_pre_par.start()]
+                pre_head_grp = _collect_trailing_label_group(
+                    head_before_par, list(_ALL_CLAIM_LABEL_RE.finditer(head_before_par))
+                )
+                pre_par_pairs, pre_par_unknowns, _ = _extract_attached_paren_annotations(m_pre_par.group(1))
+            local_clause_before = re.split(r"[。!！?？\n]+", local_before)[-1]
+            pre_exp_pairs, pre_exp_unknowns, _ = _extract_explicit_item_annotations(local_clause_before)
 
-            m_tpar = re.match(r"^\s*[（(\[【]\s*([^()（）\[\]【】]{1,36})\s*[)）\]】]", after_u_rest)
-            trailing_par_canons: list[str] = []
-            if m_tpar:
-                par_inner = _norm_sup(m_tpar.group(1).strip())
-                c_par_whole = clinical.canonical_test(par_inner)
-                if c_par_whole:
-                    trailing_par_canons.append(c_par_whole)
-                else:
-                    for pt in re.split(r"[/\\|、,，]+", par_inner):
-                        c_pt = clinical.canonical_test(pt.strip())
-                        if c_pt:
-                            trailing_par_canons.append(c_pt)
+            inner_vis = anchor_items[c_ord][1] if c_ord < len(anchor_items) else ""
+            has_local_pre = (
+                bool(local_pre_grp)
+                or bool(pre_head_grp)
+                or bool(pre_exp_pairs)
+                or bool(_ALL_CLAIM_LABEL_RE.search(_norm_sup(inner_vis)))
+            )
 
             after_norm = _norm_sup(after_u_rest)
             after_matches = list(_ALL_CLAIM_LABEL_RE.finditer(after_norm))
             has_next = idx_sp + 1 < len(anc_list)
             cand_post_matches = after_matches
+            after_cand_end = len(after_norm)
             if has_next and after_matches and _NEXT_PRE_TAIL_RE.match(after_norm[after_matches[-1].end():]):
                 next_grp = _collect_trailing_label_group(after_norm, after_matches)
                 next_grp_start = len(after_matches) - len(next_grp)
@@ -1015,6 +1191,17 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 clause_brk_next = bool(re.search(r"[,，;；。!！?？\n]", gap_before_next))
                 if not in_parens_next and (next_grp_start > 0 or has_local_pre or clause_brk_next):
                     cand_post_matches = after_matches[:next_grp_start]
+                    after_cand_end = after_matches[next_grp_start].start()
+
+            after_cand_slice = after_norm[:after_cand_end]
+            trailing_par_pairs, par_unknowns, par_consumed_end = _extract_attached_paren_annotations(after_cand_slice)
+            sent_parts = re.split(r"[。!！?？\n]+", after_cand_slice)
+            post_exp_pairs, post_exp_unknowns, post_exp_end = _extract_explicit_item_annotations(sent_parts[0])
+            for extra_sent in sent_parts[1:]:
+                if re.match(r"^\s*(?:[（(\[【]\s*)?(?:" + _STRONG_ITEM_FIELD_CUE_RE.pattern + r")", extra_sent, re.IGNORECASE):
+                    ep2, eu2, _ = _extract_explicit_item_annotations(extra_sent)
+                    post_exp_pairs.extend(ep2)
+                    post_exp_unknowns.extend(eu2)
 
             post_ms: list[re.Match] = []
             if cand_post_matches:
@@ -1031,50 +1218,43 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                     and bool(re.match(r"^\s*[.。!！?？;；)）\]】]*$", after_norm[cand_post_matches[-1].end():]))
                 )
                 if _DIRECT_POST_GAP_RE.match(gap0) or _EXPLICIT_POST_CUE_RE.match(gap0) or unlabeled_comma_attach or bare_trailing_label_only:
-                    post_ms.append(m0)
-                    for mi in cand_post_matches[1:]:
-                        igap = after_norm[post_ms[-1].end():mi.start()]
-                        before_mi = after_norm[:mi.start()]
-                        in_open_p = sum(before_mi.count(c) for c in "(（[【") > sum(before_mi.count(c) for c in ")）]】")
-                        igap_after_close = re.sub(r"^[\s)）\]】]+", "", igap)
-                        if (
-                            _POST_LABEL_GROUP_JOIN_RE.match(igap)
-                            or (in_open_p and re.match(r"^\s*[,，;；:：]\s*$", igap))
-                            or (igap_after_close and _EXPLICIT_POST_CUE_RE.match(igap_after_close))
-                        ):
-                            post_ms.append(mi)
-                        else:
-                            break
-            if post_ms:
-                prev_consumed_end = min(next_start, after_start + post_ms[-1].end())
-            else:
-                prev_consumed_end = after_start
+                    post_ms = _collect_forward_label_group(after_norm, cand_post_matches, 0)
+
+            consumed_rel = max(
+                par_consumed_end,
+                post_exp_end,
+                post_ms[-1].end() if post_ms else 0,
+            )
+            prev_consumed_end = min(next_start, after_start + consumed_rel) if consumed_rel > 0 else after_start
 
             is_cell_only = pr["in_table_cell"] and not pr["in_caption"]
-            pre_ms = (
+            has_any_post = bool(post_ms or trailing_par_pairs or post_exp_pairs or par_unknowns or post_exp_unknowns)
+            base_pre_ms = (
                 local_pre_grp
                 if is_cell_only
                 else (
                     local_pre_grp
                     if local_pre_grp
-                    else (_collect_trailing_label_group(full_norm, full_matches) if (full_matches and not post_ms) else [])
+                    else (_collect_trailing_label_group(full_norm, full_matches) if (full_matches and not has_any_post) else [])
                 )
             )
             pre_labels = [
                 (m.group("label"), _ALL_CLAIM_LABEL_MAP.get(m.group("label").lower(), ""))
-                for m in pre_ms
-            ]
+                for m in [*pre_head_grp, *base_pre_ms]
+            ] + pre_par_pairs + pre_exp_pairs
             post_labels = [
                 (m.group("label"), _ALL_CLAIM_LABEL_MAP.get(m.group("label").lower(), ""))
                 for m in post_ms
-            ]
+            ] + post_exp_pairs
+            explicit_unknown_items = [*pre_par_unknowns, *pre_exp_unknowns, *par_unknowns, *post_exp_unknowns]
 
             prose_ctx_by_order[c_ord] = {
                 "before_text": local_before if is_cell_only else full_before,
                 "after_text": after_u_rest,
                 "pre_labels": pre_labels,
                 "post_labels": post_labels,
-                "trailing_par_canons": trailing_par_canons,
+                "trailing_par_labels": trailing_par_pairs,
+                "explicit_unknown_items": explicit_unknown_items,
                 "in_caption": pr["in_caption"],
                 "in_table_cell": pr["in_table_cell"],
             }
@@ -1423,26 +1603,40 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             claim_ok = False
 
         is_lab_claim = ckey.startswith("lab") or ckey.startswith("derived:lab_harmonized")
+        raw_test_low = (truth.get("test") or "").strip().lower()
         vis_lead_clean = re.sub(r"[\s:：=为是达当前最新峰值实算约]+$", "", vis_lead or "").strip()
         vis_lead_matched = False
         if vis_lead_clean:
             lead_norm = _norm_sup(vis_lead_clean)
             lead_ms = _collect_trailing_label_group(lead_norm, list(_ALL_CLAIM_LABEL_RE.finditer(lead_norm)))
+            lead_head_ms: list[re.Match] = []
+            lead_par_pairs: list[tuple[str, str]] = []
+            lead_par_unks: list[str] = []
+            m_lp = re.search(r"((?:\s*[（(\[【][^()（）\[\]【】]*[)）\]】])+)\s*$", lead_norm)
+            if m_lp:
+                lh_txt = lead_norm[:m_lp.start()]
+                lead_head_ms = _collect_trailing_label_group(lh_txt, list(_ALL_CLAIM_LABEL_RE.finditer(lh_txt)))
+                lead_par_pairs, lead_par_unks, _ = _extract_attached_paren_annotations(m_lp.group(1))
+            lead_exp_pairs, lead_exp_unks, _ = _extract_explicit_item_annotations(vis_lead_clean)
             lead_pairs = [
                 (m.group("label"), _ALL_CLAIM_LABEL_MAP.get(m.group("label").lower(), ""))
-                for m in lead_ms
-            ]
+                for m in [*lead_head_ms, *lead_ms]
+            ] + lead_par_pairs + lead_exp_pairs
             lead_bad = [
                 (rl, lk) for rl, lk in lead_pairs if lk and not _label_matches_claim(lk, ckey, truth)
             ]
-            if lead_bad:
+            lead_bad_unk = [
+                u for u in [*lead_par_unks, *lead_exp_unks] if not (is_lab_claim and raw_test_low and u.lower() == raw_test_low)
+            ]
+            if lead_bad or lead_bad_unk:
+                bad_disp = lead_bad[0][0] if lead_bad else lead_bad_unk[0]
                 violations.append(
-                    f"claim '{ckey}' visible label '{lead_bad[0][0][:32]}' inside anchor does not match bound metric ({truth.get('source', ckey)})"
+                    f"claim '{ckey}' visible label '{bad_disp[:32]}' inside anchor does not match bound metric ({truth.get('source', ckey)})"
                 )
                 claim_ok = False
             elif lead_pairs and any(lk for _, lk in lead_pairs):
                 vis_lead_matched = True
-            elif is_lab_claim and truth.get("test") and truth["test"].lower() in vis_lead_clean.lower():
+            elif is_lab_claim and raw_test_low and raw_test_low in vis_lead_clean.lower():
                 vis_lead_matched = True
             elif is_lab_claim:
                 violations.append(
@@ -1455,10 +1649,22 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             work_lbl, base_canon, paren_canons, row_p_unit = _parse_table_row_label_and_unit(
                 row_lbl, has_unit_col=tctx["has_unit_col"]
             )
+            row_exp_pairs, row_exp_unks, _ = _extract_explicit_item_annotations(row_lbl)
+            for r_raw, r_key in row_exp_pairs:
+                if r_key and not _label_matches_claim(r_key, ckey, truth):
+                    violations.append(
+                        f"table row explicit item label '{r_raw[:32]}' ({r_key}) contradicts claim '{ckey}'"
+                    )
+                    claim_ok = False
+            for r_unk in row_exp_unks:
+                if not (is_lab_claim and raw_test_low and r_unk.lower() == raw_test_low):
+                    violations.append(
+                        f"table row explicit item label '{r_unk[:32]}' contradicts claim '{ckey}'"
+                    )
+                    claim_ok = False
             if is_lab_claim:
                 exp_canon = truth.get("canonical", "")
-                raw_test = (truth.get("test") or "").strip().lower()
-                if not base_canon and (not raw_test or work_lbl.strip().lower() != raw_test):
+                if not base_canon and (not raw_test_low or work_lbl.strip().lower() != raw_test_low):
                     violations.append(
                         f"table row label '{row_lbl[:36]}' does not match bound analyte '{exp_canon}' ({truth['source']})"
                     )
@@ -1500,7 +1706,11 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                         claim_ok = False
             elif ckey.startswith("score:"):
                 r_ms = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(row_lbl)))
-                if r_ms and not any(_label_matches_claim(_ALL_CLAIM_LABEL_MAP.get(m.group("label").lower(), ""), ckey, truth) for m in r_ms):
+                r_keys = [_ALL_CLAIM_LABEL_MAP.get(m.group("label").lower(), "") for m in r_ms]
+                if r_keys and (
+                    not any(_label_matches_claim(rk, ckey, truth) for rk in r_keys if rk)
+                    or any(not _label_matches_claim(rk, ckey, truth) for rk in r_keys if rk)
+                ):
                     violations.append(
                         f"table row score label '{row_lbl[:36]}' contradicts claim '{ckey}'"
                     )
@@ -1510,15 +1720,20 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
         if pctx is not None:
             pre_lbls = pctx["pre_labels"]
             post_lbls = pctx["post_labels"]
-            tpar_cs = pctx["trailing_par_canons"]
+            tpar_lbls = pctx["trailing_par_labels"]
+            exp_unks = pctx["explicit_unknown_items"]
             require_prose_lbl = not pctx["in_table_cell"] or pctx["in_caption"]
+            for unk_item in exp_unks:
+                if not (is_lab_claim and raw_test_low and unk_item.lower() == raw_test_low):
+                    violations.append(
+                        f"prose/caption explicit item label '{unk_item}' contradicts claim '{ckey}' ({truth.get('source', ckey)})"
+                    )
+                    claim_ok = False
             if is_lab_claim:
-                exp_canon = truth.get("canonical", "")
-                raw_test = (truth.get("test") or "").strip().lower()
-                for tpar_c in tpar_cs:
-                    if tpar_c and tpar_c != exp_canon:
+                for tpar_raw, tpar_k in tpar_lbls:
+                    if tpar_k and not _label_matches_claim(tpar_k, ckey, truth):
                         violations.append(
-                            f"prose/caption trailing analyte '{tpar_c}' contradicts claim '{ckey}' ({truth['source']})"
+                            f"prose/caption trailing analyte '{tpar_raw}' ({tpar_k}) contradicts claim '{ckey}' ({truth['source']})"
                         )
                         claim_ok = False
                 for n_raw, n_key in pre_lbls:
@@ -1536,28 +1751,22 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 if require_prose_lbl:
                     pre_ok = bool(pre_lbls) and all(_label_matches_claim(nk, ckey, truth) for _, nk in pre_lbls if nk)
                     post_ok = bool(post_lbls) and all(_label_matches_claim(pk, ckey, truth) for _, pk in post_lbls if pk)
-                    tpar_ok = bool(tpar_cs) and all(tc == exp_canon for tc in tpar_cs)
+                    tpar_ok = bool(tpar_lbls) and all(_label_matches_claim(tk, ckey, truth) for _, tk in tpar_lbls if tk)
                     after_no_brk = pctx["after_text"].split("，")[0].split(",")[0].split("；")[0].split(";")[0].split("。")[0]
                     raw_ok = bool(
-                        raw_test
-                        and (raw_test in pctx["before_text"].lower() or raw_test in after_no_brk.lower())
+                        raw_test_low
+                        and (raw_test_low in pctx["before_text"].lower() or raw_test_low in after_no_brk.lower())
                     )
                     if not (pre_ok or vis_lead_matched or post_ok or tpar_ok or raw_ok):
                         violations.append(
                             f"prose/caption claim '{ckey}' lacks matching visible analyte label around value '{vis_txt[:24]}' ({truth['source']})"
                         )
                         claim_ok = False
-            elif ckey.startswith("score:") or ckey == "derived:tbil_pct_of_peak":
-                for n_raw, n_key in pre_lbls:
+            else:
+                for n_raw, n_key in [*pre_lbls, *tpar_lbls, *post_lbls]:
                     if n_key and not _label_matches_claim(n_key, ckey, truth):
                         violations.append(
                             f"prose/caption metric label '{n_raw}' ({n_key}) contradicts claim '{ckey}'"
-                        )
-                        claim_ok = False
-                for post_raw, post_key in post_lbls:
-                    if post_key and not _label_matches_claim(post_key, ckey, truth):
-                        violations.append(
-                            f"prose/caption post-value metric label '{post_raw}' ({post_key}) contradicts claim '{ckey}'"
                         )
                         claim_ok = False
 
@@ -1778,8 +1987,18 @@ def stamp_html_report_manifest(
 
     claims_cnt = 0
     src_claims_cnt = 0
-    if files is not None:
-        ledger = build_ground_truth_ledger(files, records_commit, age=age, sex=sex, state_dir=state_dir)
+    eff_files = files
+    if eff_files is None and state_dir is not None:
+        rec_p = Path(state_dir) / "records.json"
+        if rec_p.is_file() and not rec_p.is_symlink():
+            try:
+                snap_d = json.loads(rec_p.read_text(encoding="utf-8"))
+                if isinstance(snap_d.get("files"), dict):
+                    eff_files = snap_d["files"]
+            except Exception:
+                pass
+    if eff_files is not None:
+        ledger = build_ground_truth_ledger(eff_files, records_commit, age=age, sex=sex, state_dir=state_dir)
         ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger)
         if claim_errs:
             raise ValueError(f"{p.name} failed ground-truth claim reconciliation before stamping: {claim_errs}")

@@ -396,7 +396,7 @@ _CSV_PURE_META_COLS = frozenset({
 _FAMILY_BEDSIDE_SRC_PREFIXES = ("家属床旁打卡", "家属居家记录", "患者居家自测", "family_bedside_log")
 
 
-_REPORT_ID_FIELD_LABEL_RE = re.compile(
+_REPORT_ID_FIELD_LABEL_BODY = (
     r"(?:"
     r"(?<![A-Za-z0-9_:：\-/.#+~@])(?:"
     r"(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order|case|doc|document)"
@@ -404,12 +404,12 @@ _REPORT_ID_FIELD_LABEL_RE = re.compile(
     r"(?:ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]*(?:report[\s_-]*)?(?:id|no\.?|num|number|ref|#)|"
     r"reportid|examid|studyid|no\.?"
     r")"
-    r"|(?:报告|检查|检验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编)(?:单|据|编)?号"
-    r"|(?:报告|检查|影像|申请)编号"
-    r")\s*$",
-    re.IGNORECASE,
+    r"|(?:报告|检查|检验|化验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编|代)(?:单|据|编|代)?号"
+    r"|(?:报告|检查|检验|化验|影像|申请)(?:编号|代号)"
+    r")"
 )
-_PURE_DIGIT_ID_CUE_RE = re.compile(
+_REPORT_ID_FIELD_LABEL_RE = re.compile(_REPORT_ID_FIELD_LABEL_BODY + r"\s*$", re.IGNORECASE)
+_PURE_DIGIT_ID_CUE_BODY = (
     r"(?:"
     r"(?<![A-Za-z0-9_:：\-/.#+~@])(?:"
     r"(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order)"
@@ -417,19 +417,61 @@ _PURE_DIGIT_ID_CUE_RE = re.compile(
     r"(?:ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]*(?:report[\s_-]*)?(?:id|no\.?|num|number|ref|#)|"
     r"(?:id|no\.?)(?=\s*[:：=#.])"
     r")"
-    r"|(?:报告|检查|检验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编)(?:单|据|编)?号"
-    r"|(?:报告|检查|影像|申请)编号"
-    r")\s*(?:[:：=#.][\s:：=#.]*|\s+)$",
+    r"|(?:报告|检查|检验|化验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编|代)(?:单|据|编|代)?号"
+    r"|(?:报告|检查|检验|化验|影像|申请)(?:编号|代号)"
+    r")\s*(?:[:：=#.][\s:：=#.]*|\s+)"
+)
+_PURE_DIGIT_ID_CUE_RE = re.compile(_PURE_DIGIT_ID_CUE_BODY + r"$", re.IGNORECASE)
+_EXPLICIT_REPORT_ID_EXTRACT_RE = re.compile(
+    _PURE_DIGIT_ID_CUE_BODY
+    + r"([A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+    + r"[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\-_./:#+~@：－／–·]*)",
+    re.IGNORECASE,
+)
+_PAREN_SERIES_HEADER_ID_RE = re.compile(
+    r"[（(\[【]\s*([A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
+    r"[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\-_./:#+~@：－／–·]*?)"
+    r"\s*[,，]\s*(?:Se|Series|Im|Img)\s*\d+",
     re.IGNORECASE,
 )
 _FOLLOWING_MEAS_UNIT_RE = re.compile(
     r"^\s*(?:hu|mm|cm|ml|l|mg|g|kg|ug|μg|ng|pg|mmol|μmol|umol|iu|u/l|bpm|mmhg|kpa|%|℃|°c|岁|天|日|月|年|次|分|秒|行|帧|层)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
+_ASCII_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+_TIGHT_ID_JOIN_CHARS = frozenset("-_./#+~@－／–·")
+_COLON_ID_JOIN_CHARS = frozenset(":：")
+_ALL_ID_JOIN_CHARS = _TIGHT_ID_JOIN_CHARS | _COLON_ID_JOIN_CHARS
+
+
+def _is_cjk_id_char(ch: str) -> bool:
+    return bool(ch) and (
+        "\u3400" <= ch <= "\u4dbf"
+        or "\u4e00" <= ch <= "\u9fff"
+        or "\uf900" <= ch <= "\ufaff"
+    )
+
+
+def _is_any_id_char(ch: str) -> bool:
+    return ch in _ASCII_ID_CHARS or _is_cjk_id_char(ch)
 
 
 def _norm_rid_colons(val: str) -> str:
-    return (val or "").replace("：", ":")
+    return (val or "").replace("：", ":").replace("－", "-").replace("／", "/")
+
+
+def _build_rid_pattern(rid: str) -> str:
+    out: list[str] = []
+    for ch in rid:
+        if ch in ":：":
+            out.append("[:：]")
+        elif ch in "-－":
+            out.append("[-－]")
+        elif ch in "/／":
+            out.append("[/／]")
+        else:
+            out.append(re.escape(ch))
+    return "".join(out)
 
 
 def _contains_exact_report_id_token(text: str, rid: str) -> bool:
@@ -439,18 +481,19 @@ def _contains_exact_report_id_token(text: str, rid: str) -> bool:
         return False
     if re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[:：]\d{2}(?:[:：]\d{2})?|\d+\.\d+", rid):
         return False
-    id_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-    join_chars = set("-_./:#+~@：－／")
-    pat_rid = "[:：]".join(re.escape(seg) for seg in re.split(r"[:：]", rid))
+    pat_rid = _build_rid_pattern(rid)
     for m in re.finditer(pat_rid, text):
         s_i, e_i = m.start(), m.end()
         if s_i > 0:
-            if text[s_i - 1] in id_chars:
+            prev_ch = text[s_i - 1]
+            if prev_ch in _ASCII_ID_CHARS:
+                continue
+            if _is_cjk_id_char(prev_ch) and not _REPORT_ID_FIELD_LABEL_RE.search(text[:s_i]):
                 continue
             j = s_i - 1
-            while j >= 0 and text[j] in join_chars:
+            while j >= 0 and text[j] in _ALL_ID_JOIN_CHARS:
                 j -= 1
-            if j < s_i - 1 and j >= 0 and text[j] in id_chars:
+            if j < s_i - 1 and j >= 0 and _is_any_id_char(text[j]):
                 delim_slice = text[j + 1:s_i]
                 is_field_delim = bool(
                     re.fullmatch(r"[:：=#.]+", delim_slice)
@@ -458,29 +501,61 @@ def _contains_exact_report_id_token(text: str, rid: str) -> bool:
                 )
                 if not is_field_delim:
                     continue
-            if "\u4e00" <= rid[0] <= "\u9fff" and "\u4e00" <= text[s_i - 1] <= "\u9fff":
-                continue
+        preceded_by_field_label = bool(_PURE_DIGIT_ID_CUE_RE.search(text[:s_i]))
         if e_i < len(text):
-            if text[e_i] in id_chars:
+            next_ch = text[e_i]
+            if _is_any_id_char(next_ch):
                 continue
             k = e_i
-            while k < len(text) and text[k] in join_chars:
+            while k < len(text) and text[k] in _ALL_ID_JOIN_CHARS:
                 k += 1
-            if k > e_i and k < len(text) and text[k] in id_chars:
-                continue
-            if "\u4e00" <= rid[-1] <= "\u9fff" and "\u4e00" <= text[e_i] <= "\u9fff":
-                continue
+            if k > e_i and k < len(text) and _is_any_id_char(text[k]):
+                right_delim = text[e_i:k]
+                if any(ch in _TIGHT_ID_JOIN_CHARS for ch in right_delim) or text[k] in _ASCII_ID_CHARS:
+                    continue
+                m_end = k
+                while m_end < len(text) and _is_any_id_char(text[m_end]):
+                    m_end += 1
+                right_seg = text[k:m_end]
+                after_seg = text[m_end:]
+                if (
+                    any(ch in _ASCII_ID_CHARS for ch in right_seg)
+                    or (after_seg[:1] in _ALL_ID_JOIN_CHARS)
+                    or (
+                        preceded_by_field_label
+                        and len(right_seg) <= 12
+                        and (not after_seg or after_seg[0] in " \t\r\n,，;；)）]】|")
+                    )
+                    or bool(re.match(r"^\s*[,，]\s*(?:Se|Series|Im|Img)\s*\d+", after_seg, re.IGNORECASE))
+                ):
+                    continue
         if rid.isdigit():
             if _FOLLOWING_MEAS_UNIT_RE.match(text[e_i:]):
                 continue
             has_id_cue = bool(
-                _PURE_DIGIT_ID_CUE_RE.search(text[:s_i])
+                preceded_by_field_label
                 or re.match(r"^\s*[,，]\s*(?:Se|Series|Im|Img)\s*\d+", text[e_i:], re.IGNORECASE)
             )
             if not has_id_cue:
                 continue
         return True
     return False
+
+
+def _extract_explicit_report_ids(text: str) -> set[str]:
+    if not text:
+        return set()
+    found: set[str] = set()
+    for rx in (_EXPLICIT_REPORT_ID_EXTRACT_RE, _PAREN_SERIES_HEADER_ID_RE):
+        for m in rx.finditer(text):
+            cand = m.group(1).rstrip(".:：-_/#+~@－／")
+            if ":" in cand or "：" in cand:
+                parts = re.split(r"([:：])", cand)
+                if len(parts) >= 3 and all(_is_cjk_id_char(c) for c in parts[-1]) and len(parts[-1]) > 12:
+                    cand = "".join(parts[:-2]).rstrip(".:：-_/#+~@－／")
+            if cand and _contains_exact_report_id_token(text, cand):
+                found.add(cand)
+    return found
 
 
 def _parse_explicit_line_range(loc_tok: str) -> tuple[int, int] | None:
@@ -515,6 +590,7 @@ def _verify_csv_source_reference(
     inb_line_counts: dict[str, int],
     inb_csv_row_max: dict[str, int],
     verified_img_ids: set[str],
+    explicit_doc_rids: set[str],
     img_rep_txt: str,
     draft_texts: list[str],
 ) -> str | None:
@@ -658,8 +734,9 @@ def _verify_csv_source_reference(
     if not has_source_col and "report_id" in row and not sep_f and not dig:
         norm_src_id = _norm_rid_colons(src_val)
         norm_vids = {_norm_rid_colons(vid) for vid in verified_img_ids}
-        if any(norm_src_id != nvid and norm_src_id in nvid for nvid in norm_vids):
-            if not (
+        norm_known_ids = norm_vids | {_norm_rid_colons(eid) for eid in explicit_doc_rids}
+        if any(norm_src_id != nkid and norm_src_id in nkid for nkid in norm_known_ids):
+            if norm_src_id not in norm_known_ids and not (
                 _contains_exact_report_id_token(img_rep_txt, src_val)
                 or any(_contains_exact_report_id_token(dt, src_val) for dt in draft_texts)
             ):
@@ -708,6 +785,9 @@ def audit_records_csv_safety_and_provenance(
         if (raw_img_rep.strip() and not any(m in raw_img_rep for m in (*planner._TEMPLATE_MARKERS, "YYYY-MM-DD")))
         else ""
     )
+    explicit_doc_rids: set[str] = set(_extract_explicit_report_ids(img_rep_txt))
+    for dt_item in d_texts:
+        explicit_doc_rids.update(_extract_explicit_report_ids(dt_item))
     verified_img_ids: set[str] = set()
     if "imaging/index.csv" in files and files["imaging/index.csv"].strip():
         try:
@@ -754,7 +834,8 @@ def audit_records_csv_safety_and_provenance(
                             has_source_col=False, allow_fam_bedside=False, files=files,
                             file_line_counts=file_line_counts, csv_row_max=csv_row_max, inb_shas=inb_shas,
                             inb_line_counts=inb_lns, inb_csv_row_max=inb_cmax,
-                            verified_img_ids=verified_img_ids, img_rep_txt=img_rep_txt, draft_texts=d_texts,
+                            verified_img_ids=verified_img_ids, explicit_doc_rids=explicit_doc_rids,
+                            img_rep_txt=img_rep_txt, draft_texts=d_texts,
                         )
                         if src_err:
                             issues.append(src_err)
@@ -777,7 +858,8 @@ def audit_records_csv_safety_and_provenance(
                             has_source_col=has_src_col, allow_fam_bedside=(allow_fam and rev_val == "家属实测"),
                             files=files, file_line_counts=file_line_counts, csv_row_max=csv_row_max, inb_shas=inb_shas,
                             inb_line_counts=inb_lns, inb_csv_row_max=inb_cmax,
-                            verified_img_ids=verified_img_ids, img_rep_txt=img_rep_txt, draft_texts=d_texts,
+                            verified_img_ids=verified_img_ids, explicit_doc_rids=explicit_doc_rids,
+                            img_rep_txt=img_rep_txt, draft_texts=d_texts,
                         )
                         if src_err:
                             issues.append(src_err)
