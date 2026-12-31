@@ -71,6 +71,7 @@ if eff and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", eff):
 o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 o_dir = getattr(os, "O_DIRECTORY", 0)
 o_nonblock = getattr(os, "O_NONBLOCK", 0)
+o_path = getattr(os, "O_PATH", 0)
 euid = os.geteuid()
 caller_gids = {os.getegid(), *os.getgroups()}
 
@@ -81,6 +82,7 @@ try:
     svc_gids = {svc_pw.pw_gid} | {g.gr_gid for g in grp.getgrall() if svc_user in g.gr_mem}
     svc_primary_gid = svc_pw.pw_gid
 except KeyError:
+    svc_pw = None
     svc_gids = set()
     svc_primary_gid = None
 
@@ -93,6 +95,15 @@ if reader_group:
 else:
     expected_gid = svc_primary_gid
 
+priv_gid = expected_gid if expected_gid is not None else svc_primary_gid
+if is_priv:
+    if euid != 0:
+        sys.stderr.write("privileged publish requires root (euid=0)\n")
+        sys.exit(2)
+    if svc_pw is None or priv_gid is None:
+        sys.stderr.write(f"unknown service user {svc_user!r}; refusing root publish without reader group\n")
+        sys.exit(2)
+
 def _normalize_dest(raw: str) -> tuple[str, list[str]]:
     if not raw or "\x00" in raw:
         sys.stderr.write(f"invalid publish destination: {raw!r}\n")
@@ -100,18 +111,46 @@ def _normalize_dest(raw: str) -> tuple[str, list[str]]:
     trimmed = raw.rstrip("/") if raw != "/" else "/"
     abs_p = trimmed if trimmed.startswith("/") else os.path.join(os.getcwd(), trimmed)
     segs = [s for s in abs_p.split("/") if s and s != "."]
-    if ".." in segs:
-        sys.stderr.write(f"refusing parent traversal in publish destination: {raw}\n")
+    if ".." in segs or len(segs) < 2:
+        sys.stderr.write(f"refusing root, top-level, or traversal publish destination: {raw}\n")
         sys.exit(2)
     return "/" + "/".join(segs), segs
 
-def _check_dir_safety(st: os.stat_result, label: str) -> None:
+def _reject_posix_acl(fd: int, label: str) -> None:
+    if not hasattr(os, "listxattr"):
+        return
+    try:
+        attrs = set(os.listxattr(fd))
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENODATA):
+            return
+        sys.stderr.write(f"failed checking extended attributes on {label}: {exc}\n")
+        sys.exit(2)
+    if "system.posix_acl_access" in attrs or "system.posix_acl_default" in attrs:
+        sys.stderr.write(f"refusing POSIX ACL on publish path: {label}\n")
+        sys.exit(2)
+
+def _svc_can_search_dir(st: os.stat_result) -> bool:
+    if svc_pw is None:
+        return False
+    if svc_pw.pw_uid == 0:
+        return True
+    if st.st_uid == svc_pw.pw_uid:
+        return bool(st.st_mode & 0o100)
+    if st.st_gid in svc_gids:
+        return bool(st.st_mode & 0o010)
+    return bool(st.st_mode & 0o001)
+
+def _check_dir_safety(st: os.stat_result, label: str, fd: int | None = None) -> None:
     if not stat.S_ISDIR(st.st_mode):
         sys.stderr.write(f"refusing non-directory publish path: {label}\n")
         sys.exit(2)
-    if (st.st_mode & 0o022) != 0 or (st.st_mode & stat.S_ISVTX) != 0:
-        sys.stderr.write(f"refusing unsafe group/world-writable or sticky publish directory {label} (mode={oct(stat.S_IMODE(st.st_mode))})\n")
+    mode_bits = stat.S_IMODE(st.st_mode)
+    if mode_bits not in (0o750, 0o2750):
+        sys.stderr.write(f"refusing publish directory {label} with mode {oct(mode_bits)} (expected 0750 or 2750)\n")
         sys.exit(2)
+    if fd is not None:
+        _reject_posix_acl(fd, label)
 
 def _check_target_regular_or_missing(parent_fd: int, target_name: str) -> None:
     try:
@@ -122,32 +161,42 @@ def _check_target_regular_or_missing(parent_fd: int, target_name: str) -> None:
         sys.stderr.write(f"refusing symlink or non-regular target file: {target_name}\n")
         sys.exit(2)
 
-def _dir_direct_eligible(st: os.stat_result, label: str) -> bool:
-    _check_dir_safety(st, label)
+def _dir_direct_eligible(st: os.stat_result, label: str, fd: int | None = None) -> bool:
+    _check_dir_safety(st, label, fd=fd)
     if expected_gid is None or st.st_uid != euid or st.st_gid != expected_gid:
         return False
-    mode_bits = stat.S_IMODE(st.st_mode)
-    if mode_bits not in (0o750, 0o2750):
-        sys.stderr.write(f"refusing direct publish on {label} with mode {oct(mode_bits)} (expected 0750 or 2750)\n")
-        sys.exit(2)
     return (expected_gid in caller_gids) or bool(st.st_mode & stat.S_ISGID)
 
-def _open_pinned_dest(raw: str, priv_gid: int | None) -> tuple[int, str]:
+def _open_pinned_dest(raw: str) -> tuple[int, str]:
     norm, segs = _normalize_dest(raw)
-    cur_fd = os.open("/", os.O_RDONLY | o_dir)
+    cur_fd = os.open("/", (o_path or os.O_RDONLY) | o_dir)
     try:
         for idx, seg in enumerate(segs):
+            is_leaf = (idx == len(segs) - 1)
             is_darwin_root_link = (sys.platform == "darwin" and idx == 0 and seg in ("var", "tmp", "etc"))
-            flags = os.O_RDONLY | o_dir | (0 if is_darwin_root_link else o_nofollow)
+            base_open = os.O_RDONLY if is_leaf else (o_path or os.O_RDONLY)
+            flags = base_open | o_dir | (0 if is_darwin_root_link else o_nofollow)
             try:
                 nxt = os.open(seg, flags, dir_fd=cur_fd)
             except FileNotFoundError:
                 if not is_priv:
                     sys.exit(10)
+                pst = os.fstat(cur_fd)
+                if not ((pst.st_mode & 0o022) == 0 or (pst.st_uid == 0 and bool(pst.st_mode & stat.S_ISVTX))):
+                    sys.stderr.write(f"refusing privileged mkdir under writable parent for {raw}\n")
+                    sys.exit(2)
+                if not _svc_can_search_dir(pst):
+                    sys.stderr.write(f"service user {svc_user!r} cannot traverse parent of {raw}\n")
+                    sys.exit(2)
                 os.mkdir(seg, 0o750, dir_fd=cur_fd)
-                nxt = os.open(seg, flags, dir_fd=cur_fd)
-                if euid == 0 and priv_gid is not None:
-                    os.fchown(nxt, 0, priv_gid)
+                nxt = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                nst = os.fstat(nxt)
+                if not stat.S_ISDIR(nst.st_mode) or nst.st_uid != euid:
+                    os.close(nxt)
+                    sys.stderr.write(f"unexpected ownership on newly created publish directory: {seg}\n")
+                    sys.exit(2)
+                _reject_posix_acl(nxt, seg)
+                os.fchown(nxt, 0, priv_gid)
                 os.fchmod(nxt, 0o750)
             except PermissionError:
                 if not is_priv:
@@ -159,6 +208,10 @@ def _open_pinned_dest(raw: str, priv_gid: int | None) -> tuple[int, str]:
                     sys.stderr.write(f"refusing symlink or non-directory component in publish destination: {raw}\n")
                     sys.exit(2)
                 sys.stderr.write(f"failed opening publish destination {raw}: {exc}\n")
+                sys.exit(2)
+            if not is_leaf and svc_pw is not None and not _svc_can_search_dir(os.fstat(nxt)):
+                os.close(nxt)
+                sys.stderr.write(f"service user {svc_user!r} cannot traverse ancestor {seg!r} of {raw}\n")
                 sys.exit(2)
             os.close(cur_fd)
             cur_fd = nxt
@@ -244,22 +297,24 @@ def _inspect_subdir(parent_fd: int, name: str) -> tuple[int | None, bool]:
         sys.stderr.write(f"failed opening publish subdir {name}: {exc}\n")
         sys.exit(2)
     fst = os.fstat(fd)
-    _check_dir_safety(fst, name)
+    _check_dir_safety(fst, name, fd=fd)
     if not is_priv:
-        eligible = _dir_direct_eligible(fst, name) and eligible
+        eligible = _dir_direct_eligible(fst, name, fd=fd) and eligible
     return fd, eligible
 
-def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool, target_gid: int | None, can_chgrp: bool) -> int:
+def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool, target_gid: int, can_chgrp: bool) -> int:
     fd, eligible = _inspect_subdir(parent_fd, name)
     if fd is not None:
         if not eligible:
             os.close(fd)
             sys.exit(10)
         if is_priv:
-            if euid == 0 and target_gid is not None:
-                os.fchown(fd, 0, target_gid)
-            if euid == 0 or os.fstat(fd).st_uid == euid:
-                os.fchmod(fd, 0o750)
+            os.fchown(fd, 0, target_gid)
+            os.fchmod(fd, 0o750)
+            fst = os.fstat(fd)
+            if fst.st_uid != 0 or fst.st_gid != target_gid or stat.S_IMODE(fst.st_mode) != 0o750:
+                os.close(fd)
+                raise PermissionError(f"unable to enforce root:{target_gid} 0750 on {name}")
         return fd
     try:
         os.mkdir(name, 0o750, dir_fd=parent_fd)
@@ -268,16 +323,17 @@ def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool, target_gid: 
     fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=parent_fd)
     try:
         fst = os.fstat(fd)
-        _check_dir_safety(fst, name)
-        if is_priv:
-            if euid == 0 and target_gid is not None:
-                os.fchown(fd, 0, target_gid)
-            if euid == 0 or fst.st_uid == euid:
-                os.fchmod(fd, 0o750)
-            return fd
-        if fst.st_uid != euid:
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != euid:
             raise PermissionError(f"unexpected ownership on created subdir {name}")
-        if can_chgrp and target_gid is not None and fst.st_gid != target_gid:
+        _reject_posix_acl(fd, name)
+        if is_priv:
+            os.fchown(fd, 0, target_gid)
+            os.fchmod(fd, 0o750)
+            fst = os.fstat(fd)
+            if fst.st_uid != 0 or fst.st_gid != target_gid or stat.S_IMODE(fst.st_mode) != 0o750:
+                raise PermissionError(f"unable to enforce root:{target_gid} 0750 on {name}")
+            return fd
+        if can_chgrp and fst.st_gid != target_gid:
             os.fchown(fd, -1, target_gid)
             fst = os.fstat(fd)
         want_mode = 0o2750 if (inherit_setgid and can_chgrp) else (0o750 if can_chgrp else None)
@@ -295,7 +351,7 @@ def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool, target_gid: 
         os.close(fd)
         raise
 
-def _atomic_install_bytes(parent_fd: int, target_name: str, data: bytes, target_gid: int | None, can_chgrp: bool) -> None:
+def _atomic_install_bytes(parent_fd: int, target_name: str, data: bytes, target_gid: int, can_chgrp: bool) -> None:
     _check_target_regular_or_missing(parent_fd, target_name)
     tmp_name = f".{target_name}.next.{os.getpid()}.{secrets.token_hex(6)}"
     tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=parent_fd)
@@ -307,17 +363,17 @@ def _atomic_install_bytes(parent_fd: int, target_name: str, data: bytes, target_
             if n <= 0:
                 raise OSError("short write")
             written += n
+        _reject_posix_acl(tfd, tmp_name)
         fst = os.fstat(tfd)
         if is_priv:
-            if euid == 0 and target_gid is not None:
-                os.fchown(tfd, 0, target_gid)
+            os.fchown(tfd, 0, target_gid)
             os.fchmod(tfd, 0o640)
             os.fsync(tfd)
             fst = os.fstat(tfd)
-            if (euid == 0 and target_gid is not None and (fst.st_uid != 0 or fst.st_gid != target_gid)) or stat.S_IMODE(fst.st_mode) != 0o640:
-                raise PermissionError(f"unable to enforce 0640 ownership on {target_name}")
+            if fst.st_uid != 0 or fst.st_gid != target_gid or stat.S_IMODE(fst.st_mode) != 0o640:
+                raise PermissionError(f"unable to enforce root:{target_gid} 0640 on {target_name}")
         else:
-            if can_chgrp and target_gid is not None and fst.st_gid != target_gid:
+            if can_chgrp and fst.st_gid != target_gid:
                 os.fchown(tfd, -1, target_gid)
                 fst = os.fstat(tfd)
             os.fchmod(tfd, 0o640)
@@ -344,18 +400,14 @@ def _atomic_install_bytes(parent_fd: int, target_name: str, data: bytes, target_
             pass
         raise
 
-priv_gid = expected_gid if expected_gid is not None else svc_primary_gid
-if is_priv and euid == 0 and priv_gid is None:
-    sys.stderr.write(f"unknown service user {svc_user!r}; refusing root publish without reader group\n")
-    sys.exit(2)
 dest_fd = -1
 profs_fd = -1
 target_fd = -1
 try:
-    dest_fd, dest_norm = _open_pinned_dest(dest_raw, priv_gid)
+    dest_fd, dest_norm = _open_pinned_dest(dest_raw)
     fst_dest = os.fstat(dest_fd)
-    _check_dir_safety(fst_dest, dest_norm)
-    direct_ok = True if is_priv else _dir_direct_eligible(fst_dest, dest_norm)
+    _check_dir_safety(fst_dest, dest_norm, fd=dest_fd)
+    direct_ok = True if is_priv else _dir_direct_eligible(fst_dest, dest_norm, fd=dest_fd)
 
     # Pre-check existing targets and subdirs before reading/mutating so unsafe paths fail closed with exit 2.
     _check_target_regular_or_missing(dest_fd, "active_profile.json")
@@ -403,12 +455,13 @@ try:
     rec_bytes = open(rec_src, "rb").read()
 
     if is_priv:
-        if euid == 0 and priv_gid is not None:
-            os.fchown(dest_fd, 0, priv_gid)
-        if euid == 0 or fst_dest.st_uid == euid:
-            os.fchmod(dest_fd, 0o750)
+        os.fchown(dest_fd, 0, priv_gid)
+        os.fchmod(dest_fd, 0o750)
+        fst_after = os.fstat(dest_fd)
+        if fst_after.st_uid != 0 or fst_after.st_gid != priv_gid or stat.S_IMODE(fst_after.st_mode) != 0o750:
+            raise PermissionError(f"unable to enforce root:{priv_gid} 0750 on {dest_norm}")
         target_gid = priv_gid
-        can_chgrp = (euid == 0)
+        can_chgrp = True
         has_setgid = False
     else:
         target_gid = fst_dest.st_gid
