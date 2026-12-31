@@ -282,6 +282,7 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         sudo_shim.write_text(
             "#!/usr/bin/env bash\n"
             "if [[ \"$1\" == \"-u\" ]]; then shift 2; [[ \"$1\" == \"--\" ]] && shift; exec \"$@\";\n"
+            "elif [[ \"$1\" == \"--\" ]]; then shift; exec \"$@\";\n"
             "elif [[ \"$1\" == \"install\" && \"$2\" == \"-d\" ]]; then shift 2; while [[ \"$1\" == -* ]]; do shift 2; done; mkdir -p \"$@\";\n"
             "elif [[ \"$1\" == \"install\" ]]; then shift; while [[ \"$1\" == -* ]]; do shift 2; done; cp \"$1\" \"$2\";\n"
             "elif [[ \"$1\" == \"mv\" ]]; then shift; mv \"$@\"; fi\n",
@@ -461,6 +462,12 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             "        cmd = args[2:]\n"
             "        if cmd and cmd[0] == '--': cmd = cmd[1:]\n"
             "        rc = subprocess.call(cmd)\n"
+            "    elif args and args[0] == '--':\n"
+            "        rc = subprocess.call(args[1:])\n"
+            f"        for root, dirs, files in os.walk({str(dest_dir)!r}):\n"
+            "            acl.setdefault(os.path.abspath(root), 0o750)\n"
+            "            for d in dirs: acl.setdefault(os.path.abspath(os.path.join(root, d)), 0o750)\n"
+            "            for f in files: acl.setdefault(os.path.abspath(os.path.join(root, f)), 0o640)\n"
             "    elif args and args[0] == 'install':\n"
             "        is_dir = '-d' in args\n"
             "        mode = 0o750 if is_dir else 0o640\n"
@@ -686,13 +693,18 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         )
         git_shim.chmod(0o755)
 
-        import grp
+        import grp, pwd
 
         dest_dir = self.base / "owned_dest"
         dest_dir.mkdir(mode=0o750)
         os.chmod(dest_dir, 0o2750)
         dest_gid = os.lstat(dest_dir).st_gid
         dest_group_name = grp.getgrgid(dest_gid).gr_name
+        cur_user_name = pwd.getpwuid(os.getuid()).pw_name
+        other_groups = [g for g in grp.getgrall() if g.gr_gid != dest_gid and cur_user_name not in g.gr_mem]
+        self.assertTrue(other_groups, "need a distinct system group for mismatch check")
+        other_group_name = other_groups[0].gr_name
+        self.assertNotEqual(other_groups[0].gr_gid, dest_gid)
         vm_cfg = self.base / "owned_vm.json"
         vm_cfg.write_text(json.dumps({"source": "storage:/exp", "mount": str(self.base / "mnt")}), encoding="utf-8")
         vm_cfg.chmod(0o640)
@@ -702,6 +714,7 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             "MEDCARE_PYTHON": sys.executable,
             "MEDCARE_INSTALL_DEST": str(dest_dir),
             "MEDCARE_VM_CONFIG": str(vm_cfg),
+            "MEDCARE_SERVICE_USER": cur_user_name,
             "MEDCARE_READER_GROUP": dest_group_name,
         }
         env_ref.pop("MEDCARE_PROFILE", None)
@@ -739,7 +752,7 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertEqual(os.lstat(dest_dir / "profiles").st_mode & 0o7777, 0o2750)
         self.assertEqual(os.lstat(dest_dir / "profiles/case-alpha").st_mode & 0o7777, 0o2750)
 
-        # 3. Symlink dest (including trailing slash & symlink ancestor) + symlink targets MUST exit 2 with zero sudo
+        # 3. Symlink dest (including trailing slash & symlink ancestor), symlink targets, FIFO, and corrupt routing MUST exit 2 with zero sudo
         sym_dest = self.base / "sym_dest"
         sym_dest.symlink_to(dest_dir)
         for bad_dest in (str(sym_dest), str(sym_dest) + "/", str(sym_dest / "profiles")):
@@ -754,7 +767,7 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         prof_rec.unlink()
         prof_rec.symlink_to(self.base / "outside_records.json")
         try:
-            for check_env in (env_ref, {**env_ref, "MEDCARE_READER_GROUP": "root"}):
+            for check_env in (env_ref, {**env_ref, "MEDCARE_READER_GROUP": other_group_name}):
                 r_sym_rec = subprocess.run(
                     ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
                     env=check_env, capture_output=True, text=True,
@@ -781,6 +794,32 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             rt_f.unlink()
             rt_f.write_bytes(rt_saved)
 
+        rt_f.unlink()
+        os.mkfifo(rt_f)
+        try:
+            r_fifo = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(r_fifo.returncode, 2, r_fifo.stdout + r_fifo.stderr)
+            self.assertFalse(sudo_log.exists())
+        finally:
+            rt_f.unlink()
+            rt_f.write_bytes(rt_saved)
+
+        for corrupt_body in (b"{broken", json.dumps({"schema": profiles.VM_ROUTING_SCHEMA, "mode": "bogus"}).encode("utf-8")):
+            rt_f.write_bytes(corrupt_body)
+            try:
+                r_bad_rt = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=env_ref, capture_output=True, text=True,
+                )
+                self.assertEqual(r_bad_rt.returncode, 2, r_bad_rt.stdout + r_bad_rt.stderr)
+                self.assertEqual(rt_f.read_bytes(), corrupt_body)
+                self.assertFalse(sudo_log.exists())
+            finally:
+                rt_f.write_bytes(rt_saved)
+
         # 4. Unsafe/unreadable directory modes (2770 group-writable, 0700 blocks reader group) MUST fail closed (exit 2, zero sudo)
         for bad_mode in (0o2770, 0o0700):
             os.chmod(dest_dir, bad_mode)
@@ -794,10 +833,17 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             finally:
                 os.chmod(dest_dir, 0o2750)
 
-        # 5. Mismatched service reader group MUST NOT silently direct-publish (falls back to sudo)
+        # 5. Mismatched service reader group MUST fall back to privileged path, which succeeds safely via pinned dir_fd
+        sudo_shim.write_text(
+            f"#!/usr/bin/env bash\necho \"$*\" >> {str(sudo_log)!r}\n"
+            "if [[ \"$1\" == \"--\" ]]; then shift; exec \"$@\"; fi\nexit 99\n",
+            encoding="utf-8",
+        )
+        sudo_shim.chmod(0o755)
         r_grp = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-            env={**env_ref, "MEDCARE_READER_GROUP": "root"}, capture_output=True, text=True,
+            env={**env_ref, "MEDCARE_READER_GROUP": other_group_name}, capture_output=True, text=True,
         )
-        self.assertEqual(r_grp.returncode, 99, r_grp.stdout + r_grp.stderr)
+        self.assertEqual(r_grp.returncode, 0, r_grp.stdout + r_grp.stderr)
         self.assertTrue(sudo_log.exists())
+        self.assertEqual(os.lstat(prof_rec).st_mode & 0o777, 0o640)

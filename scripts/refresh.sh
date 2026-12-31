@@ -33,32 +33,65 @@ if [[ -n "$REQ_PROFILE" ]]; then
 fi
 PUB_JSON="$(PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.gateway publish "${PUB_ARGS[@]}")"
 echo "$PUB_JSON"
-set +e
-PYTHONPATH="$ROOT/src" "$PY" -B -c '
-import errno, grp, json, os, re, secrets, shutil, stat, subprocess, sys
+EFF_PROFILE="$(PYTHONPATH="$ROOT/src" "$PY" -B -c '
+import json, re, sys
 from pathlib import Path
-from medcare_engine import profiles, site_config, sync
-
-pub_raw, patient_dir, rec_src, dest_raw, rt_src, eff_out = sys.argv[1:7]
-pub = json.loads(pub_raw)
-repo_root = sync.patient_root(patient_dir)
-snap_data = json.loads(Path(rec_src).read_text(encoding="utf-8"))
+from medcare_engine import profiles, sync
+pub = json.loads(sys.argv[1])
+repo_root = sync.patient_root(sys.argv[2])
+snap = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
 mf = profiles.load_manifest_from_git_tree(repo_root, pub["commit"], reject_untracked_disk_manifest=True)
 eff = pub.get("profile") or ""
 if eff and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", eff):
     sys.stderr.write(f"invalid effective profile slug: {eff}\n")
     sys.exit(2)
-Path(eff_out).write_text(eff + "\n", encoding="utf-8")
+meta = {
+    "schema": profiles.VM_ROUTING_SCHEMA,
+    "commit": snap["commit"],
+    "profile": eff,
+    "default_profile": mf["default_profile"] if eff else None,
+    "profile_root": snap.get("profile_root"),
+    "workspace_id": snap.get("workspace_id"),
+}
+Path(sys.argv[4]).write_text(json.dumps(meta) + "\n", encoding="utf-8")
+print(eff)
+' "$PUB_JSON" "$PATIENT_DIR" "$tmp/records.json" "$tmp/publish_meta.json")"
+
+PUBLISH_PY=$(cat <<'PYEOF'
+import errno, grp, json, os, pwd, re, secrets, stat, sys
+
+mode, dest_raw, rec_src, meta_src, svc_user, reader_group = sys.argv[1:7]
+is_priv = (mode == "privileged")
+meta = json.loads(open(meta_src, "r", encoding="utf-8").read())
+eff = meta.get("profile") or ""
+if eff and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", eff):
+    sys.stderr.write(f"invalid effective profile slug: {eff}\n")
+    sys.exit(2)
 
 o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 o_dir = getattr(os, "O_DIRECTORY", 0)
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
 euid = os.geteuid()
 caller_gids = {os.getegid(), *os.getgroups()}
-reader_group = (os.environ.get("MEDCARE_READER_GROUP") or "mcview").strip()
+
+svc_user = (svc_user or "mcview").strip()
+reader_group = (reader_group or "").strip()
 try:
-    expected_gid = grp.getgrnam(reader_group).gr_gid
+    svc_pw = pwd.getpwnam(svc_user)
+    svc_gids = {svc_pw.pw_gid} | {g.gr_gid for g in grp.getgrall() if svc_user in g.gr_mem}
+    svc_primary_gid = svc_pw.pw_gid
 except KeyError:
-    expected_gid = None
+    svc_gids = set()
+    svc_primary_gid = None
+
+if reader_group:
+    try:
+        req_gid = grp.getgrnam(reader_group).gr_gid
+    except KeyError:
+        req_gid = None
+    expected_gid = req_gid if (req_gid is not None and req_gid in svc_gids) else None
+else:
+    expected_gid = svc_primary_gid
 
 def _normalize_dest(raw: str) -> tuple[str, list[str]]:
     if not raw or "\x00" in raw:
@@ -70,84 +103,23 @@ def _normalize_dest(raw: str) -> tuple[str, list[str]]:
     if ".." in segs:
         sys.stderr.write(f"refusing parent traversal in publish destination: {raw}\n")
         sys.exit(2)
-    norm = "/" + "/".join(segs)
-    return norm, segs
-
-def _open_pinned_dest(raw: str) -> tuple[int | None, str, str]:
-    norm, segs = _normalize_dest(raw)
-    cur_fd = os.open("/", os.O_RDONLY | o_dir)
-    try:
-        for idx, seg in enumerate(segs):
-            is_darwin_root_link = (sys.platform == "darwin" and idx == 0 and seg in ("var", "tmp", "etc"))
-            flags = os.O_RDONLY | o_dir | (0 if is_darwin_root_link else o_nofollow)
-            try:
-                nxt = os.open(seg, flags, dir_fd=cur_fd)
-            except FileNotFoundError:
-                os.close(cur_fd)
-                return None, norm, "missing"
-            except PermissionError:
-                os.close(cur_fd)
-                return None, norm, "permission"
-            except OSError as exc:
-                os.close(cur_fd)
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    sys.stderr.write(f"refusing symlink or non-directory component in publish destination: {raw}\n")
-                    sys.exit(2)
-                sys.stderr.write(f"failed opening publish destination {raw}: {exc}\n")
-                sys.exit(2)
-            os.close(cur_fd)
-            cur_fd = nxt
-        return cur_fd, norm, "open"
-    except BaseException:
-        try:
-            os.close(cur_fd)
-        except OSError:
-            pass
-        raise
-
-def _load_routing_from_fd(dir_fd: int, dest_norm: str) -> dict | None:
-    try:
-        rfd = os.open("active_profile.json", os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
-    except FileNotFoundError:
-        return None
-    except PermissionError:
-        try:
-            return profiles._load_vm_routing_file(Path(dest_norm), allow_privilege_escalation=True, interactive_sudo=True)
-        except ValueError as exc:
-            sys.stderr.write(f"{exc}\n")
-            sys.exit(2)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            sys.stderr.write("refusing symlink routing file: active_profile.json\n")
-            sys.exit(2)
-        sys.stderr.write(f"failed opening routing file: {exc}\n")
-        sys.exit(2)
-    try:
-        fst = os.fstat(rfd)
-        if not stat.S_ISREG(fst.st_mode):
-            sys.stderr.write("refusing non-regular routing file: active_profile.json\n")
-            sys.exit(2)
-        with os.fdopen(rfd, "r", encoding="utf-8") as fh:
-            rfd = -1
-            data = json.load(fh)
-        if isinstance(data, dict) and data.get("schema") == profiles.VM_ROUTING_SCHEMA:
-            return data
-        return None
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
-    finally:
-        if rfd >= 0:
-            try:
-                os.close(rfd)
-            except OSError:
-                pass
+    return "/" + "/".join(segs), segs
 
 def _check_dir_safety(st: os.stat_result, label: str) -> None:
     if not stat.S_ISDIR(st.st_mode):
         sys.stderr.write(f"refusing non-directory publish path: {label}\n")
         sys.exit(2)
     if (st.st_mode & 0o022) != 0 or (st.st_mode & stat.S_ISVTX) != 0:
-        sys.stderr.write(f"refusing unsafe group/world-writable or sticky publish directory {label} (mode={oct(st.st_mode & 0o7777)})\n")
+        sys.stderr.write(f"refusing unsafe group/world-writable or sticky publish directory {label} (mode={oct(stat.S_IMODE(st.st_mode))})\n")
+        sys.exit(2)
+
+def _check_target_regular_or_missing(parent_fd: int, target_name: str) -> None:
+    try:
+        tst = os.lstat(target_name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode):
+        sys.stderr.write(f"refusing symlink or non-regular target file: {target_name}\n")
         sys.exit(2)
 
 def _dir_direct_eligible(st: os.stat_result, label: str) -> bool:
@@ -160,32 +132,111 @@ def _dir_direct_eligible(st: os.stat_result, label: str) -> bool:
         sys.exit(2)
     return (expected_gid in caller_gids) or bool(st.st_mode & stat.S_ISGID)
 
-def _check_target_regular_or_missing(parent_fd: int, target_name: str) -> None:
+def _open_pinned_dest(raw: str, priv_gid: int | None) -> tuple[int, str]:
+    norm, segs = _normalize_dest(raw)
+    cur_fd = os.open("/", os.O_RDONLY | o_dir)
     try:
-        tst = os.lstat(target_name, dir_fd=parent_fd)
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode):
-        sys.stderr.write(f"refusing symlink or non-regular target file: {target_name}\n")
-        sys.exit(2)
+        for idx, seg in enumerate(segs):
+            is_darwin_root_link = (sys.platform == "darwin" and idx == 0 and seg in ("var", "tmp", "etc"))
+            flags = os.O_RDONLY | o_dir | (0 if is_darwin_root_link else o_nofollow)
+            try:
+                nxt = os.open(seg, flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not is_priv:
+                    sys.exit(10)
+                os.mkdir(seg, 0o750, dir_fd=cur_fd)
+                nxt = os.open(seg, flags, dir_fd=cur_fd)
+                if euid == 0 and priv_gid is not None:
+                    os.fchown(nxt, 0, priv_gid)
+                os.fchmod(nxt, 0o750)
+            except PermissionError:
+                if not is_priv:
+                    sys.exit(10)
+                sys.stderr.write(f"permission denied opening publish destination: {raw}\n")
+                sys.exit(2)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"refusing symlink or non-directory component in publish destination: {raw}\n")
+                    sys.exit(2)
+                sys.stderr.write(f"failed opening publish destination {raw}: {exc}\n")
+                sys.exit(2)
+            os.close(cur_fd)
+            cur_fd = nxt
+        out = cur_fd
+        cur_fd = -1
+        return out, norm
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
 
-def _inspect_existing_subdir(parent_fd: int, name: str) -> tuple[int | None, bool, bool]:
-    # Returns (fd_or_None, direct_eligible, needs_priv_check)
+def _read_routing_pinned(dir_fd: int) -> dict | None:
+    try:
+        rfd = os.open("active_profile.json", os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        if not is_priv:
+            sys.exit(10)
+        sys.stderr.write("permission denied reading active_profile.json\n")
+        sys.exit(2)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENXIO):
+            sys.stderr.write("refusing symlink or non-regular routing file: active_profile.json\n")
+            sys.exit(2)
+        sys.stderr.write(f"failed opening active_profile.json: {exc}\n")
+        sys.exit(2)
+    try:
+        fst = os.fstat(rfd)
+        if not stat.S_ISREG(fst.st_mode):
+            sys.stderr.write("refusing non-regular routing file: active_profile.json\n")
+            sys.exit(2)
+        chunks = []
+        while True:
+            buf = os.read(rfd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw = b"".join(chunks)
+    finally:
+        try:
+            os.close(rfd)
+        except OSError:
+            pass
+    try:
+        rt = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"malformed active_profile.json: {exc}\n")
+        sys.exit(2)
+    if not isinstance(rt, dict) or rt.get("schema") != meta["schema"] or rt.get("mode") not in ("legacy", "profile"):
+        sys.stderr.write("malformed active_profile.json: invalid schema or mode\n")
+        sys.exit(2)
+    return rt
+
+def _inspect_subdir(parent_fd: int, name: str) -> tuple[int | None, bool]:
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except FileNotFoundError:
-        return None, True, False
+        return None, True
     except PermissionError:
-        return None, False, True
+        if not is_priv:
+            return None, False
+        sys.stderr.write(f"permission denied inspecting publish subdir: {name}\n")
+        sys.exit(2)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         sys.stderr.write(f"refusing non-directory or symlink publish subdir: {name}\n")
         sys.exit(2)
     _check_dir_safety(st, name)
-    eligible = _dir_direct_eligible(st, name)
+    eligible = True if is_priv else _dir_direct_eligible(st, name)
     try:
         fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=parent_fd)
     except PermissionError:
-        return None, False, True
+        if not is_priv:
+            return None, False
+        sys.stderr.write(f"permission denied opening publish subdir: {name}\n")
+        sys.exit(2)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             sys.stderr.write(f"refusing symlink or non-directory publish subdir: {name}\n")
@@ -193,101 +244,22 @@ def _inspect_existing_subdir(parent_fd: int, name: str) -> tuple[int | None, boo
         sys.stderr.write(f"failed opening publish subdir {name}: {exc}\n")
         sys.exit(2)
     fst = os.fstat(fd)
-    eligible = _dir_direct_eligible(fst, name) and eligible
-    return fd, eligible, False
+    _check_dir_safety(fst, name)
+    if not is_priv:
+        eligible = _dir_direct_eligible(fst, name) and eligible
+    return fd, eligible
 
-_PRIV_CHECK_PY = r"""
-import errno, os, stat, sys
-dest, eff = sys.argv[1], sys.argv[2]
-o_nf = getattr(os, "O_NOFOLLOW", 0)
-o_dir = getattr(os, "O_DIRECTORY", 0)
-segs = [s for s in dest.split("/") if s and s != "."]
-cur = os.open("/", os.O_RDONLY | o_dir)
-try:
-    for idx, seg in enumerate(segs):
-        fl = os.O_RDONLY | o_dir | (0 if (sys.platform == "darwin" and idx == 0 and seg in ("var", "tmp", "etc")) else o_nf)
-        try:
-            nxt = os.open(seg, fl, dir_fd=cur)
-        except FileNotFoundError:
-            sys.exit(0)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                sys.stderr.write(f"refusing symlink or non-directory component in {dest}\n")
-                sys.exit(2)
-            sys.stderr.write(f"privileged precheck error: {exc}\n")
-            sys.exit(3)
-        os.close(cur)
-        cur = nxt
-    def chk_dir(st, label):
-        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) != 0 or (st.st_mode & stat.S_ISVTX) != 0:
-            sys.stderr.write(f"refusing unsafe publish directory {label}\n")
-            sys.exit(2)
-    def chk_reg(pfd, name):
-        try:
-            st = os.lstat(name, dir_fd=pfd)
-        except FileNotFoundError:
-            return
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            sys.stderr.write(f"refusing symlink or non-regular target file: {name}\n")
-            sys.exit(2)
-    chk_dir(os.fstat(cur), dest)
-    chk_reg(cur, "active_profile.json")
-    if eff:
-        try:
-            pfd = os.open("profiles", os.O_RDONLY | o_dir | o_nf, dir_fd=cur)
-        except FileNotFoundError:
-            sys.exit(0)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                sys.stderr.write("refusing symlink or non-directory publish subdir: profiles\n")
-                sys.exit(2)
-            raise
-        try:
-            chk_dir(os.fstat(pfd), "profiles")
-            try:
-                tfd = os.open(eff, os.O_RDONLY | o_dir | o_nf, dir_fd=pfd)
-            except FileNotFoundError:
-                sys.exit(0)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    sys.stderr.write(f"refusing symlink or non-directory publish subdir: {eff}\n")
-                    sys.exit(2)
-                raise
-            try:
-                chk_dir(os.fstat(tfd), eff)
-                chk_reg(tfd, "records.json")
-            finally:
-                os.close(tfd)
-        finally:
-            os.close(pfd)
-    else:
-        chk_reg(cur, "records.json")
-finally:
-    os.close(cur)
-"""
-
-def _verify_privileged_targets(dest_norm: str, eff_prof: str) -> None:
-    sudo_bin = shutil.which("sudo")
-    sys_py = site_config._system_python3()
-    if not sudo_bin or not sys_py:
-        return
-    proc = subprocess.run(
-        [sudo_bin, "-u", "mcview", "--", sys_py, "-I", "-c", _PRIV_CHECK_PY, dest_norm, eff_prof],
-        capture_output=True, text=True, timeout=30,
-    )
-    if proc.returncode == 2:
-        sys.stderr.write(proc.stderr or "refusing unsafe privileged publish target\n")
-        sys.exit(2)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or f"privileged precheck failed (rc={proc.returncode})\n")
-        sys.exit(2)
-
-def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool, dest_gid: int, can_chgrp: bool) -> int:
-    fd, eligible, _ = _inspect_existing_subdir(parent_fd, name)
+def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool, target_gid: int | None, can_chgrp: bool) -> int:
+    fd, eligible = _inspect_subdir(parent_fd, name)
     if fd is not None:
         if not eligible:
             os.close(fd)
-            raise PermissionError(f"subdir {name} not eligible for direct publish")
+            sys.exit(10)
+        if is_priv:
+            if euid == 0 and target_gid is not None:
+                os.fchown(fd, 0, target_gid)
+            if euid == 0 or os.fstat(fd).st_uid == euid:
+                os.fchmod(fd, 0o750)
         return fd
     try:
         os.mkdir(name, 0o750, dir_fd=parent_fd)
@@ -296,30 +268,35 @@ def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool, dest_gid: in
     fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=parent_fd)
     try:
         fst = os.fstat(fd)
-        if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != euid:
+        _check_dir_safety(fst, name)
+        if is_priv:
+            if euid == 0 and target_gid is not None:
+                os.fchown(fd, 0, target_gid)
+            if euid == 0 or fst.st_uid == euid:
+                os.fchmod(fd, 0o750)
+            return fd
+        if fst.st_uid != euid:
             raise PermissionError(f"unexpected ownership on created subdir {name}")
-        if can_chgrp and fst.st_gid != dest_gid:
-            os.fchown(fd, -1, dest_gid)
+        if can_chgrp and target_gid is not None and fst.st_gid != target_gid:
+            os.fchown(fd, -1, target_gid)
             fst = os.fstat(fd)
         want_mode = 0o2750 if (inherit_setgid and can_chgrp) else (0o750 if can_chgrp else None)
         if want_mode is not None and stat.S_IMODE(fst.st_mode) != want_mode:
             os.fchmod(fd, want_mode)
             fst = os.fstat(fd)
         if (
-            fst.st_gid != dest_gid
+            fst.st_gid != target_gid
             or stat.S_IMODE(fst.st_mode) not in (0o750, 0o2750)
             or (not can_chgrp and not (fst.st_mode & stat.S_ISGID))
         ):
             raise PermissionError(f"unable to preserve group/mode on created subdir {name}")
         return fd
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
 
-def _atomic_install(parent_fd: int, target_name: str, src_path: str, dest_gid: int, can_chgrp: bool) -> None:
+def _atomic_install_bytes(parent_fd: int, target_name: str, data: bytes, target_gid: int | None, can_chgrp: bool) -> None:
     _check_target_regular_or_missing(parent_fd, target_name)
-    with open(src_path, "rb") as sf:
-        data = sf.read()
     tmp_name = f".{target_name}.next.{os.getpid()}.{secrets.token_hex(6)}"
     tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=parent_fd)
     try:
@@ -331,14 +308,23 @@ def _atomic_install(parent_fd: int, target_name: str, src_path: str, dest_gid: i
                 raise OSError("short write")
             written += n
         fst = os.fstat(tfd)
-        if can_chgrp and fst.st_gid != dest_gid:
-            os.fchown(tfd, -1, dest_gid)
+        if is_priv:
+            if euid == 0 and target_gid is not None:
+                os.fchown(tfd, 0, target_gid)
+            os.fchmod(tfd, 0o640)
+            os.fsync(tfd)
             fst = os.fstat(tfd)
-        os.fchmod(tfd, 0o640)
-        os.fsync(tfd)
-        fst = os.fstat(tfd)
-        if fst.st_gid != dest_gid or (fst.st_mode & 0o777) != 0o640:
-            raise PermissionError(f"unable to preserve group={dest_gid} mode=0640 on {target_name}")
+            if (euid == 0 and target_gid is not None and (fst.st_uid != 0 or fst.st_gid != target_gid)) or stat.S_IMODE(fst.st_mode) != 0o640:
+                raise PermissionError(f"unable to enforce 0640 ownership on {target_name}")
+        else:
+            if can_chgrp and target_gid is not None and fst.st_gid != target_gid:
+                os.fchown(tfd, -1, target_gid)
+                fst = os.fstat(tfd)
+            os.fchmod(tfd, 0o640)
+            os.fsync(tfd)
+            fst = os.fstat(tfd)
+            if fst.st_gid != target_gid or stat.S_IMODE(fst.st_mode) != 0o640:
+                raise PermissionError(f"unable to preserve group={target_gid} mode=0640 on {target_name}")
         os.close(tfd)
         tfd = -1
         os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -358,59 +344,28 @@ def _atomic_install(parent_fd: int, target_name: str, src_path: str, dest_gid: i
             pass
         raise
 
-dest_fd, dest_norm, open_state = _open_pinned_dest(dest_raw)
+priv_gid = expected_gid if expected_gid is not None else svc_primary_gid
+if is_priv and euid == 0 and priv_gid is None:
+    sys.stderr.write(f"unknown service user {svc_user!r}; refusing root publish without reader group\n")
+    sys.exit(2)
+dest_fd = -1
 profs_fd = -1
 target_fd = -1
 try:
-    if dest_fd is not None:
-        old_rt = _load_routing_from_fd(dest_fd, dest_norm)
-    elif open_state == "permission":
-        try:
-            old_rt = profiles._load_vm_routing_file(Path(dest_norm), allow_privilege_escalation=True, interactive_sudo=True)
-        except ValueError as exc:
-            sys.stderr.write(f"{exc}\n")
-            sys.exit(2)
-    else:
-        old_rt = None
-
-    prev_profs = {}
-    if old_rt and old_rt.get("mode") == "profile" and isinstance(old_rt.get("profiles"), dict):
-        prev_profs = dict(old_rt["profiles"])
-    if eff:
-        prev_profs[eff] = {
-            "commit": snap_data["commit"],
-            "profile_root": snap_data.get("profile_root"),
-            "workspace_id": snap_data.get("workspace_id"),
-        }
-    rt = {
-        "schema": profiles.VM_ROUTING_SCHEMA,
-        "mode": "profile" if eff else "legacy",
-        "default_profile": mf["default_profile"] if eff else None,
-    }
-    if eff:
-        rt["profiles"] = prev_profs
-    else:
-        rt["commit"] = snap_data["commit"]
-    Path(rt_src).write_text(json.dumps(rt) + "\n", encoding="utf-8")
-
-    if dest_fd is None:
-        if open_state == "permission":
-            _verify_privileged_targets(dest_norm, eff)
-        sys.exit(10)
-
+    dest_fd, dest_norm = _open_pinned_dest(dest_raw, priv_gid)
     fst_dest = os.fstat(dest_fd)
-    direct_ok = _dir_direct_eligible(fst_dest, dest_norm)
-    needs_priv_check = False
+    _check_dir_safety(fst_dest, dest_norm)
+    direct_ok = True if is_priv else _dir_direct_eligible(fst_dest, dest_norm)
+
+    # Pre-check existing targets and subdirs before reading/mutating so unsafe paths fail closed with exit 2.
     _check_target_regular_or_missing(dest_fd, "active_profile.json")
     if eff:
-        chk_p, p_ok, p_priv = _inspect_existing_subdir(dest_fd, "profiles")
+        chk_p, p_ok = _inspect_subdir(dest_fd, "profiles")
         direct_ok = direct_ok and p_ok
-        needs_priv_check = needs_priv_check or p_priv
         if chk_p is not None:
             try:
-                chk_t, t_ok, t_priv = _inspect_existing_subdir(chk_p, eff)
+                chk_t, t_ok = _inspect_subdir(chk_p, eff)
                 direct_ok = direct_ok and t_ok
-                needs_priv_check = needs_priv_check or t_priv
                 if chk_t is not None:
                     try:
                         _check_target_regular_or_missing(chk_t, "records.json")
@@ -421,59 +376,85 @@ try:
     else:
         _check_target_regular_or_missing(dest_fd, "records.json")
 
-    if not direct_ok:
-        if needs_priv_check:
-            _verify_privileged_targets(dest_norm, eff)
+    if not is_priv and not direct_ok:
         sys.exit(10)
 
-    dest_gid = fst_dest.st_gid
-    can_chgrp = dest_gid in caller_gids
-    has_setgid = bool(fst_dest.st_mode & stat.S_ISGID)
+    # Read routing file and publish using the EXACT SAME pinned dest_fd.
+    old_rt = _read_routing_pinned(dest_fd)
+    prev_profs = {}
+    if old_rt and old_rt.get("mode") == "profile" and isinstance(old_rt.get("profiles"), dict):
+        prev_profs = dict(old_rt["profiles"])
+    if eff:
+        prev_profs[eff] = {
+            "commit": meta["commit"],
+            "profile_root": meta.get("profile_root"),
+            "workspace_id": meta.get("workspace_id"),
+        }
+    rt = {
+        "schema": meta["schema"],
+        "mode": "profile" if eff else "legacy",
+        "default_profile": meta["default_profile"] if eff else None,
+    }
+    if eff:
+        rt["profiles"] = prev_profs
+    else:
+        rt["commit"] = meta["commit"]
+    rt_bytes = (json.dumps(rt) + "\n").encode("utf-8")
+    rec_bytes = open(rec_src, "rb").read()
+
+    if is_priv:
+        if euid == 0 and priv_gid is not None:
+            os.fchown(dest_fd, 0, priv_gid)
+        if euid == 0 or fst_dest.st_uid == euid:
+            os.fchmod(dest_fd, 0o750)
+        target_gid = priv_gid
+        can_chgrp = (euid == 0)
+        has_setgid = False
+    else:
+        target_gid = fst_dest.st_gid
+        can_chgrp = target_gid in caller_gids
+        has_setgid = bool(fst_dest.st_mode & stat.S_ISGID)
+
     old_umask = os.umask(0o027)
     try:
         if eff:
-            profs_fd = _ensure_subdir(dest_fd, "profiles", has_setgid, dest_gid, can_chgrp)
-            target_fd = _ensure_subdir(profs_fd, eff, has_setgid, dest_gid, can_chgrp)
-            _atomic_install(target_fd, "records.json", rec_src, dest_gid, can_chgrp)
+            profs_fd = _ensure_subdir(dest_fd, "profiles", has_setgid, target_gid, can_chgrp)
+            target_fd = _ensure_subdir(profs_fd, eff, has_setgid, target_gid, can_chgrp)
+            _atomic_install_bytes(target_fd, "records.json", rec_bytes, target_gid, can_chgrp)
         else:
-            _atomic_install(dest_fd, "records.json", rec_src, dest_gid, can_chgrp)
-        _atomic_install(dest_fd, "active_profile.json", rt_src, dest_gid, can_chgrp)
+            _atomic_install_bytes(dest_fd, "records.json", rec_bytes, target_gid, can_chgrp)
+        _atomic_install_bytes(dest_fd, "active_profile.json", rt_bytes, target_gid, can_chgrp)
     finally:
         os.umask(old_umask)
 finally:
     for fd in (target_fd, profs_fd, dest_fd):
-        if fd is not None and fd >= 0:
+        if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-' "$PUB_JSON" "$PATIENT_DIR" "$tmp/records.json" "$DEST_DIR" "$tmp/active_profile.json" "$tmp/eff_profile"
+PYEOF
+)
+
+SVC_USER="${MEDCARE_SERVICE_USER:-mcview}"
+READER_GROUP="${MEDCARE_READER_GROUP:-}"
+SYS_PY="/usr/bin/python3"
+[[ -x "$SYS_PY" ]] || SYS_PY="python3"
+
+set +e
+"$PY" -B -c "$PUBLISH_PY" "direct" "$DEST_DIR" "$tmp/records.json" "$tmp/publish_meta.json" "$SVC_USER" "$READER_GROUP"
 DIRECT_RC=$?
 set -e
-EFF_PROFILE="$(cat "$tmp/eff_profile" 2>/dev/null || true)"
-if [[ $DIRECT_RC == 0 ]]; then
-  if [[ -n "$EFF_PROFILE" ]]; then
-    echo "Published to $DEST_DIR/profiles/$EFF_PROFILE/records.json (profile=$EFF_PROFILE). Verify patient_files.commit on the client."
-  else
-    echo "Published to $DEST_DIR/records.json. Verify patient_files.commit on the client."
-  fi
-  exit 0
-elif [[ $DIRECT_RC != 10 ]]; then
+if [[ $DIRECT_RC == 10 ]]; then
+  sudo -- "$SYS_PY" -I -c "$PUBLISH_PY" "privileged" "$DEST_DIR" "$tmp/records.json" "$tmp/publish_meta.json" "$SVC_USER" "$READER_GROUP"
+elif [[ $DIRECT_RC != 0 ]]; then
   exit "$DIRECT_RC"
 fi
-sudo install -d -o root -g mcview -m 0750 "$DEST_DIR"
+
+DEST_PRINT="${DEST_DIR%/}"
+[[ -n "$DEST_PRINT" ]] || DEST_PRINT="/"
 if [[ -n "$EFF_PROFILE" ]]; then
-  TARGET_DIR="$DEST_DIR/profiles/$EFF_PROFILE"
-  sudo install -d -o root -g mcview -m 0750 "$DEST_DIR/profiles" "$TARGET_DIR"
-  sudo install -o root -g mcview -m 0640 "$tmp/records.json" "$TARGET_DIR/records.next"
-  sudo mv -fT "$TARGET_DIR/records.next" "$TARGET_DIR/records.json"
-  sudo install -o root -g mcview -m 0640 "$tmp/active_profile.json" "$DEST_DIR/active_profile.next"
-  sudo mv -fT "$DEST_DIR/active_profile.next" "$DEST_DIR/active_profile.json"
-  echo "Published to $TARGET_DIR/records.json (profile=$EFF_PROFILE). Verify patient_files.commit on the client."
+  echo "Published to $DEST_PRINT/profiles/$EFF_PROFILE/records.json (profile=$EFF_PROFILE). Verify patient_files.commit on the client."
 else
-  sudo install -o root -g mcview -m 0640 "$tmp/records.json" "$DEST_DIR/records.next"
-  sudo mv -fT "$DEST_DIR/records.next" "$DEST_DIR/records.json"
-  sudo install -o root -g mcview -m 0640 "$tmp/active_profile.json" "$DEST_DIR/active_profile.next"
-  sudo mv -fT "$DEST_DIR/active_profile.next" "$DEST_DIR/active_profile.json"
-  echo "Published to $DEST_DIR/records.json. Verify patient_files.commit on the client."
+  echo "Published to $DEST_PRINT/records.json. Verify patient_files.commit on the client."
 fi
