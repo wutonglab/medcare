@@ -562,6 +562,10 @@ mcp = build_mcp_server()
 
 
 def main():
+    if os.environ.get("_MEDCARE_MCP_CONFIG_PROBE") == "1":
+        import sys
+        print(json.dumps({"sys_path": list(sys.path), "origin": __file__, "argv": list(sys.argv)}))
+        return
     os.umask(0o077)
     build_mcp_server().run(transport="stdio")
 

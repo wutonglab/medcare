@@ -396,6 +396,48 @@ _CSV_PURE_META_COLS = frozenset({
 _FAMILY_BEDSIDE_SRC_PREFIXES = ("家属床旁打卡", "家属居家记录", "患者居家自测", "family_bedside_log")
 
 
+def _contains_exact_report_id_token(text: str, rid: str) -> bool:
+    if not text or not rid or re.fullmatch(r"(?:se|im)\d+", rid, re.IGNORECASE):
+        return False
+    if not any(ch.isdigit() for ch in rid):
+        return False
+    id_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+    join_chars = set("-_./")
+    for m in re.finditer(re.escape(rid), text):
+        s_i, e_i = m.start(), m.end()
+        if s_i > 0 and (
+            text[s_i - 1] in id_chars
+            or (s_i >= 2 and text[s_i - 1] in join_chars and text[s_i - 2] in id_chars)
+            or ("\u4e00" <= rid[0] <= "\u9fff" and "\u4e00" <= text[s_i - 1] <= "\u9fff")
+        ):
+            continue
+        if e_i < len(text) and (
+            text[e_i] in id_chars
+            or (e_i + 1 < len(text) and text[e_i] in join_chars and text[e_i + 1] in id_chars)
+            or ("\u4e00" <= rid[-1] <= "\u9fff" and "\u4e00" <= text[e_i] <= "\u9fff")
+        ):
+            continue
+        return True
+    return False
+
+
+def _parse_explicit_line_range(loc_tok: str) -> tuple[int, int] | None:
+    t = (loc_tok or "").strip()
+    m_en = re.fullmatch(
+        r"#?(?:l|line|lines)\s*(\d+)(?:\s*[-–~]\s*(?:l|line|lines)?\s*(\d+))?",
+        t,
+        re.IGNORECASE,
+    )
+    if m_en:
+        n1 = int(m_en.group(1))
+        return n1, int(m_en.group(2) or n1)
+    m_zh = re.fullmatch(r"第\s*(\d+)(?:\s*[-–~至]\s*(\d+))?\s*行", t)
+    if m_zh:
+        n1 = int(m_zh.group(1))
+        return n1, int(m_zh.group(2) or n1)
+    return None
+
+
 def _verify_csv_source_reference(
     rel: str,
     row_idx: int,
@@ -408,6 +450,8 @@ def _verify_csv_source_reference(
     file_line_counts: dict[str, int],
     csv_row_max: dict[str, int],
     inb_shas: dict[str, str],
+    inb_line_counts: dict[str, int],
+    inb_csv_row_max: dict[str, int],
     verified_img_ids: set[str],
     img_rep_txt: str,
     draft_texts: list[str],
@@ -421,30 +465,43 @@ def _verify_csv_source_reference(
 
     s = src_val
     dig = explicit_sha
+    post_frag = ""
     if "@" in s:
-        base_s, _, cand_d = s.rpartition("@")
+        base_s, _, cand_tail = s.rpartition("@")
+        cand_d, sep_pf, pf = cand_tail.partition("#")
         cand_low = cand_d.strip().lower()
         if not planner._SHA_PREFIX_RE.fullmatch(cand_low):
             return f"{rel}#row{row_idx}: invalid @sha256 digest suffix in source {src_val!r}"
         s = base_s.strip()
+        if sep_pf:
+            post_frag = pf.strip()
         if dig and not (dig.startswith(cand_low) or cand_low.startswith(dig)):
             return f"{rel}#row{row_idx}: conflicting source_sha256 vs @digest in {src_val!r}"
         dig = dig or cand_low
     elif "#sha256=" in s.lower():
         idx_h = s.lower().rfind("#sha256=")
-        cand_low = s[idx_h + 8:].strip().lower()
+        cand_d, sep_pf, pf = s[idx_h + 8:].partition("#")
+        cand_low = cand_d.strip().lower()
         if not planner._SHA_PREFIX_RE.fullmatch(cand_low):
             return f"{rel}#row{row_idx}: invalid #sha256 digest suffix in source {src_val!r}"
         s = s[:idx_h].strip()
+        if sep_pf:
+            post_frag = pf.strip()
         dig = dig or cand_low
 
-    if not dig:
-        loc_s = str(row.get("locator") or row.get("handoff_line") or "").strip()
+    loc_s = str(row.get("locator") or row.get("handoff_line") or "").strip()
+    if not dig and loc_s:
         m_loc = re.search(r"(?:@|sha256[=:])([0-9a-fA-F]{16,64})\b", loc_s)
         if m_loc:
             dig = m_loc.group(1).lower()
+    loc_col_clean = re.sub(r"(?:@|sha256[=:])[0-9a-fA-F]{16,64}\b", "", loc_s).strip()
 
     path_part, sep_f, frag = s.partition("#")
+    if post_frag:
+        if sep_f and frag.strip() and frag.strip() != post_frag:
+            return f"{rel}#row{row_idx}: conflicting locator fragments in source {src_val!r}"
+        sep_f = "#"
+        frag = post_frag
     cand_rel = path_part.strip().replace("\\", "/").lstrip("./")
     if not cand_rel or ".." in Path(cand_rel).parts:
         return f"{rel}#row{row_idx}: invalid source path {src_val!r}"
@@ -456,7 +513,33 @@ def _verify_csv_source_reference(
         live_sha = inb_shas[inb_key]
         if dig and not live_sha.startswith(dig):
             return f"{rel}#row{row_idx}: source sha256 mismatch on 'inbox/{inb_key}' ({dig} != {live_sha[:16]}...)"
-        if sep_f:
+        if inb_key in inb_line_counts:
+            max_inb_ln = inb_line_counts[inb_key]
+            if sep_f:
+                f_str = frag.strip()
+                m_r = re.fullmatch(r"row\s*(\d+)", f_str, re.IGNORECASE)
+                m_l = re.fullmatch(
+                    r"(?:(?:l|line|lines|row)\s*)?(\d+)(?:\s*[-–~]\s*(?:(?:l|line|lines|row)\s*)?(\d+))?",
+                    f_str,
+                    re.IGNORECASE,
+                )
+                m_zh = _parse_explicit_line_range(f_str)
+                if m_r and inb_key.lower().endswith(".csv"):
+                    rn = int(m_r.group(1))
+                    max_rn = inb_csv_row_max.get(inb_key, 1)
+                    if not (2 <= rn <= max_rn):
+                        return f"{rel}#row{row_idx}: inbox CSV source row '{src_val}' out of range (valid row2..row{max_rn})"
+                elif m_l or m_zh:
+                    n1, n2 = (int(m_l.group(1)), int(m_l.group(2) or m_l.group(1))) if m_l else m_zh  # type: ignore[misc]
+                    if not (1 <= n1 <= n2 <= max_inb_ln):
+                        return f"{rel}#row{row_idx}: inbox text source line locator '{src_val}' out of range (1..{max_inb_ln})"
+                else:
+                    return f"{rel}#row{row_idx}: malformed inbox source locator fragment '{src_val}'"
+            if loc_col_clean:
+                exp_lr = _parse_explicit_line_range(loc_col_clean)
+                if exp_lr is not None and not (1 <= exp_lr[0] <= exp_lr[1] <= max_inb_ln):
+                    return f"{rel}#row{row_idx}: inbox text locator '{loc_col_clean}' out of range (1..{max_inb_ln})"
+        elif sep_f:
             nums = [int(n) for n in re.findall(r"\d+", frag)]
             if not nums or min(nums) < 1:
                 return f"{rel}#row{row_idx}: invalid source locator fragment '{src_val}'"
@@ -468,28 +551,36 @@ def _verify_csv_source_reference(
         f_sha = hashlib.sha256(files[cand_rel].encode("utf-8")).hexdigest()
         if dig and not f_sha.startswith(dig):
             return f"{rel}#row{row_idx}: source sha256 mismatch on '{cand_rel}'"
+        max_ln = file_line_counts[cand_rel]
         if sep_f:
             m_r = re.fullmatch(r"row\s*(\d+)", frag.strip(), re.IGNORECASE)
-            m_l = re.fullmatch(r"(?:l|line)?\s*(\d+)(?:\s*[-–]\s*(?:l|line)?\s*(\d+))?", frag.strip(), re.IGNORECASE)
+            m_l = re.fullmatch(r"(?:l|line|lines)?\s*(\d+)(?:\s*[-–~]\s*(?:l|line|lines)?\s*(\d+))?", frag.strip(), re.IGNORECASE)
+            m_zh = _parse_explicit_line_range(frag.strip())
             if m_r and cand_rel.endswith(".csv"):
                 rn = int(m_r.group(1))
                 max_rn = csv_row_max.get(cand_rel, 1)
                 if not (2 <= rn <= max_rn):
                     return f"{rel}#row{row_idx}: CSV source row '{src_val}' out of range (valid row2..row{max_rn})"
-            elif m_l:
-                n1 = int(m_l.group(1))
-                n2 = int(m_l.group(2) or n1)
-                max_ln = file_line_counts[cand_rel]
+            elif m_l or m_zh:
+                n1, n2 = (int(m_l.group(1)), int(m_l.group(2) or m_l.group(1))) if m_l else m_zh  # type: ignore[misc]
                 if not (1 <= n1 <= n2 <= max_ln):
                     return f"{rel}#row{row_idx}: source line locator '{src_val}' out of range (1..{max_ln})"
             else:
                 return f"{rel}#row{row_idx}: malformed source locator '{src_val}'"
         elif cand_rel.endswith(".csv") and csv_row_max.get(cand_rel, 1) < 2:
             return f"{rel}#row{row_idx}: cited CSV source '{cand_rel}' contains zero data rows"
+        if loc_col_clean and not cand_rel.endswith(".csv"):
+            exp_lr = _parse_explicit_line_range(loc_col_clean)
+            if exp_lr is not None and not (1 <= exp_lr[0] <= exp_lr[1] <= max_ln):
+                return f"{rel}#row{row_idx}: source line locator '{loc_col_clean}' out of range (1..{max_ln})"
         return None
 
     if not has_source_col and "report_id" in row and not sep_f and not dig:
-        if src_val in verified_img_ids or (img_rep_txt and src_val in img_rep_txt) or any(src_val in dt for dt in draft_texts):
+        if (
+            src_val in verified_img_ids
+            or _contains_exact_report_id_token(img_rep_txt, src_val)
+            or any(_contains_exact_report_id_token(dt, src_val) for dt in draft_texts)
+        ):
             return None
 
     return f"{rel}#row{row_idx}: unresolved source {src_val!r} (does not match any existing inbox file or workspace source record)"
@@ -500,12 +591,16 @@ def audit_records_csv_safety_and_provenance(
     *,
     template_only: bool = False,
     inbox_sha_by_rel: dict[str, str] | None = None,
+    inbox_line_counts: dict[str, int] | None = None,
+    inbox_csv_row_max: dict[str, int] | None = None,
     draft_texts: list[str] | None = None,
     valid_imaging_aliases: set[str] | None = None,
 ) -> tuple[int, list[str]]:
     checked_rows = 0
     issues: list[str] = []
     inb_shas = inbox_sha_by_rel or {}
+    inb_lns = inbox_line_counts or {}
+    inb_cmax = inbox_csv_row_max or {}
     d_texts = draft_texts or []
     file_line_counts: dict[str, int] = {}
     csv_row_max: dict[str, int] = {}
@@ -536,7 +631,10 @@ def audit_records_csv_safety_and_provenance(
                     rid
                     and not any(m in rid for m in planner._TEMPLATE_MARKERS)
                     and (ist.lower() in planner.VERIFIED_IMAGING_INDEX_STATUSES or ist in planner.VERIFIED_IMAGING_INDEX_STATUSES)
-                    and ((img_rep_txt and rid in img_rep_txt) or any(rid in dt for dt in d_texts))
+                    and (
+                        _contains_exact_report_id_token(img_rep_txt, rid)
+                        or any(_contains_exact_report_id_token(dt, rid) for dt in d_texts)
+                    )
                     and (ist.lower() == "report_only_verified" or valid_imaging_aliases is None or ial in valid_imaging_aliases)
                 ):
                     verified_img_ids.add(rid)
@@ -567,6 +665,7 @@ def audit_records_csv_safety_and_provenance(
                             rel, row_idx, r, rep_id,
                             has_source_col=False, allow_fam_bedside=False, files=files,
                             file_line_counts=file_line_counts, csv_row_max=csv_row_max, inb_shas=inb_shas,
+                            inb_line_counts=inb_lns, inb_csv_row_max=inb_cmax,
                             verified_img_ids=verified_img_ids, img_rep_txt=img_rep_txt, draft_texts=d_texts,
                         )
                         if src_err:
@@ -589,6 +688,7 @@ def audit_records_csv_safety_and_provenance(
                             rel, row_idx, r, src_val,
                             has_source_col=has_src_col, allow_fam_bedside=(allow_fam and rev_val == "家属实测"),
                             files=files, file_line_counts=file_line_counts, csv_row_max=csv_row_max, inb_shas=inb_shas,
+                            inb_line_counts=inb_lns, inb_csv_row_max=inb_cmax,
                             verified_img_ids=verified_img_ids, img_rep_txt=img_rep_txt, draft_texts=d_texts,
                         )
                         if src_err:
@@ -1271,6 +1371,8 @@ def run_check(
                 files,
                 template_only=template_only,
                 inbox_sha_by_rel=(inb_shared or {}).get("inbox_sha_by_rel"),
+                inbox_line_counts=(inb_shared or {}).get("inbox_line_counts"),
+                inbox_csv_row_max=(inb_shared or {}).get("inbox_csv_row_max"),
                 draft_texts=draft_extracted_texts,
                 valid_imaging_aliases=(
                     set(img_rec_res.get("valid_aliases", ())) if img_rec_res is not None else None

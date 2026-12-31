@@ -187,6 +187,7 @@ def build_ground_truth_ledger(
             date=r["date"],
             sample_time=r["sample_time"],
             canonical=c,
+            test=(r.get("test") or "").strip(),
         )
         labs_by_canon.setdefault(c, []).append(rec)
         metrics[f"lab_row:{r['record']}"] = rec
@@ -226,6 +227,7 @@ def build_ground_truth_ledger(
                 date=r["date"],
                 sample_time=r["sample_time"],
                 canonical=c,
+                test=(r.get("test") or "").strip(),
             )
             hd_key = f"derived:lab_harmonized:{c}:{r['date']}"
             prev_hd = metrics.get(hd_key)
@@ -347,7 +349,8 @@ _ASCII_NUM_RE = re.compile(r"[-+]?[0-9]+(?:\.[0-9]+)?")
 
 _UNIT_SKIP_LOWER = frozenset({
     "—", "-", "未测", "未复测", "u/l", "μmol/l", "umol/l", "mmol/l", "g/l", "mg/l", "mg/dl", "g/dl",
-    "ng/ml", "pg/ml", "iu/ml", "u/ml", "%", "s", "mmhg", "10^9/l", "10⁹/l", "10^12/l", "10¹²/l",
+    "ng/ml", "pg/ml", "iu/ml", "u/ml", "%", "s", "mmhg", "mm hg", "cm h2o", "mm h2o", "mg/l feu", "ng/ml feu",
+    "10^9/l", "10⁹/l", "10^12/l", "10¹²/l",
     "ml/min/1.73m²", "ml/min/1.73m2", "ml/min", "g/l / u/l", "g/l / 10⁹/l", "— / mg/l", "u/ml / %", "比值",
 })
 _UNIT_TOKEN_RE = re.compile(
@@ -396,6 +399,21 @@ def _extract_explicit_report_role(html_txt: str) -> tuple[str | None, str | None
     return only, None
 
 
+_SCORE_ALIASES = {
+    "score:egfr": ("估算肾小球滤过率", "肾小球滤过率", "egfr", "gfr"),
+    "score:albi": ("albi",),
+    "score:pni": ("onodera pni", "pni"),
+    "score:nrs2002": ("nrs-2002", "nrs2002"),
+    "score:caprini": ("caprini",),
+    "score:ariscat": ("ariscat",),
+    "score:rcri": ("rcri",),
+}
+
+
+def _norm_sup(s: str) -> str:
+    return (s or "").replace("⁺", "+").replace("⁻", "-")
+
+
 def _build_prose_claim_regex() -> tuple[re.Pattern, dict[str, str]]:
     label_to_key: dict[str, str] = {}
     ambiguous_short = {"磷", "钙", "镁", "氯", "钠", "钾", "p", "k", "ca", "mg", "na", "cl", "dd"}
@@ -407,24 +425,22 @@ def _build_prose_claim_regex() -> tuple[re.Pattern, dict[str, str]]:
             if re.fullmatch(r"[A-Za-z0-9_+\-]+", s) and len(s) < 2:
                 continue
             label_to_key[s.lower()] = f"lab:{canon}"
-    score_aliases = {
-        "score:egfr": ("估算肾小球滤过率", "肾小球滤过率", "egfr"),
-        "score:albi": ("albi",),
-        "score:pni": ("onodera pni",),
-        "score:nrs2002": ("nrs-2002", "nrs2002"),
-        "score:caprini": ("caprini",),
-        "score:ariscat": ("ariscat",),
-        "score:rcri": ("rcri",),
-    }
-    for sk, snames in score_aliases.items():
+    for sk, snames in _SCORE_ALIASES.items():
+        if sk == "score:pni":
+            label_to_key["onodera pni"] = sk
+            continue
+        if sk == "score:egfr":
+            for sn in ("估算肾小球滤过率", "肾小球滤过率", "egfr"):
+                label_to_key[sn] = sk
+            continue
         for sn in snames:
             label_to_key[sn.lower()] = sk
     sorted_labels = sorted(label_to_key.keys(), key=len, reverse=True)
     parts = []
     for lbl in sorted_labels:
         esc = re.escape(lbl)
-        if re.fullmatch(r"[a-z0-9_+\- ]+", lbl):
-            parts.append(rf"(?<![A-Za-z0-9_-]){esc}(?![A-Za-z0-9_-])")
+        if re.fullmatch(r"[a-z0-9_+\- /]+", lbl):
+            parts.append(rf"(?<![A-Za-z0-9_+-]){esc}(?![A-Za-z0-9_+-])")
         else:
             parts.append(esc)
     pat = re.compile(
@@ -433,13 +449,55 @@ def _build_prose_claim_regex() -> tuple[re.Pattern, dict[str, str]]:
         r"\s*(?P<conn>为|是|达|当前(?:为)?|最新(?:为)?|峰值(?:为)?|实算(?:为)?|=|:|：|\bis\b|\bof\b|\bat\b|\s+)?"
         r"\s*(?P<cmp>≈|~|>=|<=|≥|≤|>|＞|<|＜)?\s*(?P<num>[-+]?\d+(?:\.\d+)?)"
         r"(?:\s*(?P<flag>[↑↓]))?"
-        r"(?:\s*(?P<unit>μmol/L|umol/L|mmol/L|mg/dL|g/dL|g/L|mg/L|ng/mL|pg/mL|IU/mL|U/mL|U/L|10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|mL/min|%))?",
+        r"(?:\s*(?P<unit>(?:mg|ng|ug|μg|µg)/(?:mL|dL|L)\s+FEU|mL/min/1\.73m²|mL/min/1\.73m2|mL/min|"
+        r"mm\s+Hg|mmHg|(?:cm|mm)\s+H(?:2|₂)O|kPa|μmol/L|umol/L|mmol/L|mg/dL|g/dL|g/L|mg/L|ng/mL|pg/mL|"
+        r"IU/mL|U/mL|U/L|10\^9/L|10⁹/L|10\^12/L|10¹²/L|%|s|比值))?",
         re.IGNORECASE,
     )
     return pat, label_to_key
 
 
+def _build_all_claim_label_regex() -> tuple[re.Pattern, dict[str, str]]:
+    label_to_key: dict[str, str] = {}
+    for canon, names in clinical.ALIASES.items():
+        for nm in (canon, *names):
+            s = _norm_sup(nm.strip())
+            if s:
+                label_to_key[s.lower()] = f"lab:{canon}"
+    for sk, snames in _SCORE_ALIASES.items():
+        for sn in snames:
+            label_to_key[sn.lower()] = sk
+    sorted_labels = sorted(label_to_key.keys(), key=len, reverse=True)
+    parts = []
+    for lbl in sorted_labels:
+        esc = re.escape(lbl)
+        if re.fullmatch(r"[a-z0-9_+\- /#]+", lbl):
+            parts.append(rf"(?<![A-Za-z0-9_+-]){esc}(?![A-Za-z0-9_+-])")
+        else:
+            parts.append(esc)
+    return re.compile(r"(?P<label>" + "|".join(parts) + r")", re.IGNORECASE), label_to_key
+
+
 _PROSE_CLAIM_RE, _PROSE_LABEL_MAP = _build_prose_claim_regex()
+_ALL_CLAIM_LABEL_RE, _ALL_CLAIM_LABEL_MAP = _build_all_claim_label_regex()
+
+
+def _label_matches_claim(lbl_key: str, ckey: str, truth: dict) -> bool:
+    if not lbl_key:
+        return False
+    if ckey.startswith("lab") or ckey.startswith("derived:lab_harmonized"):
+        exp_c = truth.get("canonical", "")
+        if lbl_key == f"lab:{exp_c}":
+            return True
+        return exp_c == "egfr" and lbl_key == "score:egfr"
+    if ckey.startswith("score:"):
+        if lbl_key == ckey:
+            return True
+        return ckey == "score:egfr" and lbl_key == "lab:egfr"
+    if ckey == "derived:tbil_pct_of_peak":
+        return lbl_key == "lab:tbil"
+    return True
+
 
 _HTML_BLOCK_TAGS = frozenset({
     "p", "div", "li", "ul", "ol", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot",
@@ -450,10 +508,13 @@ _HTML_BLOCK_TAGS = frozenset({
 _TRAILING_UNIT_EXPR_RE = re.compile(
     r"^\s*(?:[↑↓]\s*)?(?:[\[(（]\s*)?"
     r"(?P<uexpr>"
-    r"mL/min/1\.73m[²2]|mL/min|10(?:\^9|⁹|\^12|¹²)\s*/\s*L|"
+    r"mL\s*/\s*min\s*/\s*1\.73\s*m[²2]|mL\s*/\s*min|"
+    r"[×x*]?\s*10\s*(?:\^9|⁹|\^12|¹²|\^6|⁶|\^3|³)\s*/\s*[A-Za-zμµ]+|"
+    r"(?:mg|ng|ug|μg|µg)\s*/\s*(?:mL|dL|L)\s+FEU\b|"
+    r"mm\s+Hg\b|(?:cm|mm)\s+H(?:2|₂)O\b|(?:beats?|breaths?)\s*/\s*min\b|次\s*/\s*分|"
     r"(?!(?:and/or|w/o|s/p|c/o|h/o)\b)[A-Za-zμµ%°℃][A-Za-z0-9μµ²³⁹¹⁰^._]{0,9}(?:\s*/\s*[A-Za-z0-9μµ²³⁹¹⁰^._]{1,10})+|"
-    r"(?:mol|mmol|umol|μmol|µmol|nmol|pmol|meq|mg|ug|μg|µg|ng|pg|iu|ku|mmhg|kpa)\b|"
-    r"%|比值"
+    r"(?:mol|mmol|umol|μmol|µmol|nmol|pmol|meq|mg|ug|μg|µg|ng|pg|fg|kg|g|ml|dl|l|iu|miu|uiu|μiu|ku|u|mmhg|kpa|hpa|bpm|mm|cm|hu|sec|ms|s)(?![A-Za-z0-9_/-])|"
+    r"%|‰|℃|°C|°F|比值"
     r")",
     re.IGNORECASE,
 )
@@ -512,6 +573,7 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                 "text": full_txt,
                 "in_caption": any(f["in_caption"] for f in frags),
                 "in_table_cell": any(f["in_table_cell"] for f in frags),
+                "in_strict_table": any(f["in_strict_table"] for f in frags),
                 "anchored_spans": spans,
             })
 
@@ -603,8 +665,6 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                 or n["attrs"].get("data-mc-evidence-role", "").lower() == "hospital_verbatim"
                 for n in self.stack
             )
-            if in_strict_tbl:
-                return
             if in_verbatim_q:
                 self._flush_prose_run()
                 return
@@ -623,6 +683,7 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                 "in_slice": in_slice,
                 "in_caption": in_cap,
                 "in_table_cell": in_td,
+                "in_strict_table": in_strict_tbl,
             })
 
         def handle_endtag(self, tag: str) -> None:
@@ -654,16 +715,17 @@ def _extract_anchor_elements_with_text(html_txt: str) -> list[tuple[dict[str, st
     return items
 
 
-def _parse_visible_claim_details(vis_txt: str) -> tuple[Decimal | None, str, str, str, str, str | None]:
+def _parse_visible_claim_details_ext(vis_txt: str) -> tuple[Decimal | None, str, str, str, str, str, str | None]:
     clean = re.sub(r"\s+", " ", (vis_txt or "")).strip()
     if not clean:
-        return None, "", "", "", "", "empty visible text"
+        return None, "", "", "", "", "", "empty visible text"
     vis_ref = ""
     m_ref = _INLINE_REF_RE.search(clean)
     if m_ref:
         vis_ref = _norm_ref_str(m_ref.group(1))
         clean = (clean[:m_ref.start()] + " " + clean[m_ref.end():]).strip()
 
+    vis_lead = ""
     m_lead = re.match(
         r"^(?P<pfx>(?:≥|<=|>=|≤|>|＞|<|＜|≈|~)?)\s*(?P<num>[-+]?\d+(?:\.\d+)?)\s*(?P<tail>.*)$",
         clean,
@@ -671,10 +733,11 @@ def _parse_visible_claim_details(vis_txt: str) -> tuple[Decimal | None, str, str
     if not m_lead:
         m_any = re.search(r"(?P<cmp>≥|<=|>=|≤|>|＞|<|＜|≈|~)?\s*(?P<num>[-+]?\d+(?:\.\d+)?)", clean)
         if not m_any:
-            return None, "", "", "", vis_ref, f"no visible numeric value in '{clean[:40]}'"
+            return None, "", "", "", vis_ref, "", f"no visible numeric value in '{clean[:40]}'"
         all_nums = _ASCII_NUM_RE.findall(clean)
         if len(all_nums) > 1:
-            return None, "", "", "", vis_ref, f"multiple conflicting numbers in visible text '{clean[:40]}'"
+            return None, "", "", "", vis_ref, "", f"multiple conflicting numbers in visible text '{clean[:40]}'"
+        vis_lead = clean[:m_any.start()].strip()
         dec = _parse_decimal_strict(m_any.group("num"))
         raw_c = m_any.group("cmp") or ""
         cmp_n = {"＞": ">", "＜": "<", "≥": ">=", "≤": "<=", "~": "≈"}.get(raw_c, raw_c)
@@ -686,23 +749,56 @@ def _parse_visible_claim_details(vis_txt: str) -> tuple[Decimal | None, str, str
         tail = m_lead.group("tail").strip()
 
     if dec is None:
-        return None, "", "", "", vis_ref, f"invalid decimal value in '{clean[:40]}'"
+        return None, "", "", "", vis_ref, vis_lead, f"invalid decimal value in '{clean[:40]}'"
 
     vis_flag = _extract_vis_flag_safe(tail)
     tail_no_flag = re.sub(r"^(?:[↑↓]+|(?<![A-Za-z/])[HL](?![A-Za-z/]))\s*", "", tail).strip()
     tail_scrub = re.sub(
-        r"(?:10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2)",
+        r"(?:10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|cm\s*H(?:2|₂)O|mm\s*H(?:2|₂)O)",
         "",
         tail_no_flag,
         flags=re.IGNORECASE,
     )
     extra_nums = _ASCII_NUM_RE.findall(tail_scrub)
     if extra_nums:
-        return None, cmp_n, vis_flag, "", vis_ref, f"ambiguous multiple numbers in visible cell '{clean[:40]}'"
+        return None, cmp_n, vis_flag, "", vis_ref, vis_lead, f"ambiguous multiple numbers in visible cell '{clean[:40]}'"
 
     cand_u = tail_no_flag.strip(" ()（）[],，;；")
     vis_unit = cand_u
-    return dec, cmp_n, vis_flag, vis_unit, vis_ref, None
+    return dec, cmp_n, vis_flag, vis_unit, vis_ref, vis_lead, None
+
+
+def _parse_visible_claim_details(vis_txt: str) -> tuple[Decimal | None, str, str, str, str, str | None]:
+    dec, cmp_n, vis_flag, vis_unit, vis_ref, _, err = _parse_visible_claim_details_ext(vis_txt)
+    return dec, cmp_n, vis_flag, vis_unit, vis_ref, err
+
+
+def _parse_table_row_label_and_unit(c0_txt: str, *, has_unit_col: bool) -> tuple[str, str, list[str], str]:
+    work = (c0_txt or "").strip()
+    parens: list[str] = []
+    while True:
+        m_p = re.search(r"[（(]([^()（）]+)[)）]\s*$", work)
+        if not m_p:
+            break
+        parens.append(m_p.group(1).strip())
+        work = work[:m_p.start()].strip()
+
+    row_paren_unit = ""
+    analyte_parens = parens
+    if parens:
+        g0 = parens[0]
+        g0_canon = clinical.canonical_test(_norm_sup(g0))
+        g0_score = _ALL_CLAIM_LABEL_MAP.get(_norm_sup(g0).lower(), "")
+        if not g0_canon and not g0_score.startswith("score:"):
+            if not has_unit_col or (_extract_trailing_unit_expr(g0) == g0):
+                row_paren_unit = g0
+                analyte_parens = parens[1:]
+
+    base_canon = clinical.canonical_test(_norm_sup(work))
+    if not base_canon and not row_paren_unit:
+        base_canon = clinical.canonical_test(_norm_sup(c0_txt))
+    paren_canons = [c for c in (clinical.canonical_test(_norm_sup(gp)) for gp in analyte_parens) if c]
+    return work, base_canon, paren_canons, row_paren_unit
 
 
 def _parse_visible_claim_number(vis_txt: str) -> tuple[float | None, str | None]:
@@ -729,18 +825,49 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
     is_strict_paper = role_meta is not None or ('class="paper"' in html_txt)
 
     trailing_unit_by_order: dict[int, str] = {}
+    prose_ctx_by_order: dict[int, dict] = {}
     for pr in prose_runs:
         seg_txt = pr["text"]
-        for _, sp_end, c_ord, _ in pr.get("anchored_spans") or []:
-            if c_ord is not None:
-                ext_u = _extract_trailing_unit_expr(seg_txt[sp_end:])
-                if ext_u:
-                    trailing_unit_by_order[c_ord] = ext_u
+        anc_list = [sp for sp in (pr.get("anchored_spans") or []) if sp[2] is not None]
+        for idx_sp, (sp_start, sp_end, c_ord, _) in enumerate(anc_list):
+            assert c_ord is not None
+            ext_u = _extract_trailing_unit_expr(seg_txt[sp_end:])
+            if ext_u:
+                trailing_unit_by_order[c_ord] = ext_u
+            if not pr["in_table_cell"] or pr["in_caption"]:
+                prev_end = anc_list[idx_sp - 1][1] if idx_sp > 0 else 0
+                next_start = anc_list[idx_sp + 1][0] if idx_sp + 1 < len(anc_list) else len(seg_txt)
+                local_before = seg_txt[prev_end:sp_start]
+                full_before = seg_txt[:sp_start]
+                after_slice = seg_txt[sp_end:next_start]
+                local_matches = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(local_before)))
+                full_matches = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(full_before)))
+                nearest_m = local_matches[-1] if local_matches else (full_matches[-1] if full_matches else None)
+                nearest_key = _ALL_CLAIM_LABEL_MAP.get(nearest_m.group("label").lower(), "") if nearest_m else ""
+                nearest_raw = nearest_m.group("label") if nearest_m else ""
+                trailing_par_canon = ""
+                after_u_rest = after_slice
+                m_au = _TRAILING_UNIT_EXPR_RE.match(after_u_rest)
+                if m_au:
+                    after_u_rest = after_u_rest[m_au.end():]
+                m_tpar = re.match(r"^\s*[（(]\s*([^()（）]{1,24})\s*[)）]", after_u_rest)
+                if m_tpar:
+                    trailing_par_canon = clinical.canonical_test(_norm_sup(m_tpar.group(1).strip()))
+                prose_ctx_by_order[c_ord] = {
+                    "has_preceding_text": bool(full_before.strip()),
+                    "before_text": full_before,
+                    "nearest_key": nearest_key,
+                    "nearest_raw": nearest_raw,
+                    "trailing_par_canon": trailing_par_canon,
+                    "in_caption": pr["in_caption"],
+                }
 
     col_dt_by_order: dict[int, tuple[str, str]] = {}
     cell_src_by_order: dict[int, str] = {}
+    table_ctx_by_order: dict[int, dict] = {}
     for tbl in tables:
         is_strict_tbl = tbl["attrs"].get("data-mc-lab-table", "").lower() == "strict"
+        label_col: int = 0
         unit_col: int | None = None
         ref_col: int | None = None
         write_cols: set[int] = set()
@@ -760,6 +887,8 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                         ref_col = cidx
                     elif any(k in th_txt for k in ("手填", "handwritten")):
                         write_cols.add(cidx)
+                    elif any(k in th_txt for k in ("检验项目", "检查项目", "项目", "指标", "analyte", "lab test", "test")):
+                        label_col = cidx
                 break
 
         for r_obj in tbl["rows"]:
@@ -776,53 +905,47 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 if ck in metrics and metrics[ck].get("kind") == "source" and ck.startswith("lab")
             ]
 
-            if unit_col is None and row_lab_truths:
-                c0_txt = re.sub(r"\s+", " ", "".join(cells[0]["buf"])).strip()
-                m_u0 = re.search(r"[（(]([^()（）]+)[)）]\s*$", c0_txt)
-                if m_u0:
-                    u0 = m_u0.group(1).strip()
-                    u0_alias_canon = clinical.canonical_test(u0.replace("⁺", "+").replace("⁻", "-"))
-                    for rt in row_lab_truths:
-                        if u0 and u0_alias_canon != rt.get("canonical") and u0 != (rt.get("unit") or ""):
-                            violations.append(
-                                f"unit mismatch in table row '{c0_txt[:32]}': row declares '{u0}' != source '{rt.get('unit', '')}' ({rt['source']})"
-                            )
+            eff_lbl_col = label_col if label_col < len(cells) else 0
+            c0_txt = re.sub(r"\s+", " ", "".join(cells[eff_lbl_col]["buf"])).strip()
+            unit_cell_txt = (
+                re.sub(r"\s+", " ", "".join(cells[unit_col]["buf"])).strip()
+                if (unit_col is not None and unit_col < len(cells))
+                else ""
+            )
+            ref_cell_txt = (
+                re.sub(r"\s+", " ", "".join(cells[ref_col]["buf"])).strip()
+                if (ref_col is not None and ref_col < len(cells))
+                else ""
+            )
 
-            for cidx, cell in enumerate(cells[1:], start=1):
+            for cidx, cell in enumerate(cells):
                 cattrs = cell["attrs"]
                 for a_ord in cell.get("anchor_orders") or []:
                     if cidx in date_cols:
                         col_dt_by_order[a_ord] = date_cols[cidx]
                     if cattrs.get("data-mc-src"):
                         cell_src_by_order.setdefault(a_ord, cattrs["data-mc-src"])
+                    if cidx != eff_lbl_col:
+                        table_ctx_by_order[a_ord] = {
+                            "label_txt": c0_txt,
+                            "has_unit_col": unit_col is not None,
+                            "unit_cell_txt": unit_cell_txt,
+                            "has_ref_col": ref_col is not None,
+                            "ref_cell_txt": ref_cell_txt,
+                            "is_strict_tbl": is_strict_tbl,
+                        }
+                if cidx == eff_lbl_col:
+                    continue
                 c_cls = cattrs.get("class", "")
                 if cidx in write_cols or "col-write" in c_cls or "write-cell" in c_cls:
                     continue
                 plain = re.sub(r"\s+", " ", "".join(cell["buf"])).strip()
                 if cidx == unit_col:
-                    if plain and plain not in ("—", "-") and row_lab_truths:
-                        for rt in row_lab_truths:
-                            if plain != (rt.get("unit") or ""):
-                                violations.append(
-                                    f"unit column mismatch: HTML shows '{plain}' != source '{rt.get('unit', '')}' ({rt['source']})"
-                                )
-                    if not plain or plain.lower() in _UNIT_SKIP_LOWER:
-                        continue
+                    continue
                 if cidx == ref_col:
                     if plain and plain not in ("—", "-"):
                         if not row_lab_truths and "data-mc-ref" not in cattrs and not cell["child_refs"]:
                             violations.append(f"unanchored reference range cell '{plain[:32]}' in lab table")
-                        for rt in row_lab_truths:
-                            if _norm_ref_str(plain) != _norm_ref_str(rt.get("ref_range", "")):
-                                violations.append(
-                                    f"reference-range mismatch: HTML shows '{plain}' != source '{rt.get('ref_range', '')}' ({rt['source']})"
-                                )
-                    elif row_lab_truths and any(rt.get("ref_range") for rt in row_lab_truths) and is_strict_tbl:
-                        exp_refs = {rt["ref_range"] for rt in row_lab_truths if rt.get("ref_range")}
-                        if len(exp_refs) == 1:
-                            violations.append(
-                                f"missing source reference range {next(iter(exp_refs))!r} in reference-range column"
-                            )
                     continue
 
                 if not is_strict_tbl:
@@ -896,6 +1019,30 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
 
         truth = metrics[ckey]
         cand_truths = list(truth.get("variants") or [truth])
+
+        if has_lab_val and "data-mc-val" in attrs:
+            d_lv = _parse_decimal_strict(attrs["data-mc-lab-val"])
+            d_mv = _parse_decimal_strict(attrs["data-mc-val"])
+            if d_lv is None or d_mv is None:
+                violations.append(f"claim '{ckey}' has non-numeric data-mc-lab-val/data-mc-val")
+                continue
+            if d_lv != d_mv:
+                violations.append(
+                    f"claim '{ckey}' conflicting data-mc-lab-val ({attrs['data-mc-lab-val']}) vs data-mc-val ({attrs['data-mc-val']})"
+                )
+                continue
+
+        if truth.get("kind") == "source" and not src:
+            violations.append(
+                f"direct source claim '{ckey}' missing required record-specific data-mc-src='<csv>#row<N>' provenance anchor"
+            )
+            continue
+        if ckey.startswith("derived:lab_harmonized") and not src and len(cand_truths) > 1:
+            violations.append(
+                f"claim '{ckey}' is ambiguous across multiple same-day records and requires data-mc-src='<csv>#row<N>'"
+            )
+            continue
+
         if src and (truth.get("kind") == "source" or ckey.startswith("derived:lab_harmonized")):
             norm_row_src = _normalize_lab_row_src(src)
             if norm_row_src is None:
@@ -962,18 +1109,6 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             cand_truths = dt_cands
             truth = dt_cands[0]
 
-        if has_lab_val and "data-mc-val" in attrs:
-            d_lv = _parse_decimal_strict(attrs["data-mc-lab-val"])
-            d_mv = _parse_decimal_strict(attrs["data-mc-val"])
-            if d_lv is None or d_mv is None:
-                violations.append(f"claim '{ckey}' has non-numeric data-mc-lab-val/data-mc-val")
-                continue
-            if d_lv != d_mv:
-                violations.append(
-                    f"claim '{ckey}' conflicting data-mc-lab-val ({attrs['data-mc-lab-val']}) vs data-mc-val ({attrs['data-mc-val']})"
-                )
-                continue
-
         raw_v = attrs["data-mc-lab-val"] if has_lab_val else attrs.get("data-mc-val", "")
         claimed_dec = _parse_decimal_strict(raw_v)
         if claimed_dec is None:
@@ -1019,9 +1154,14 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             else:
                 eff_tol = max_tol
 
-        vis_dec, vis_cmp, vis_flag, vis_unit, vis_ref, vis_err = _parse_visible_claim_details(vis_txt)
+        vis_dec, vis_cmp, vis_flag, vis_unit, vis_ref, vis_lead, vis_err = _parse_visible_claim_details_ext(vis_txt)
         ext_vis_unit = trailing_unit_by_order.get(item_order, "")
         eff_vis_unit = vis_unit or ext_vis_unit
+        if vis_unit and ext_vis_unit and ext_vis_unit != vis_unit:
+            violations.append(
+                f"claim '{ckey}' conflicting inner visible unit {vis_unit!r} vs trailing unit {ext_vis_unit!r}"
+            )
+            claim_ok = False
         if vis_dec is None:
             violations.append(f"claim '{ckey}' visible value check failed ({vis_err}) vs declared {claimed_dec}")
             claim_ok = False
@@ -1030,6 +1170,113 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 f"claim '{ckey}' visible number tampered: visible '{vis_txt[:32]}' ({vis_dec}) != declared {claimed_dec}"
             )
             claim_ok = False
+
+        is_lab_claim = ckey.startswith("lab") or ckey.startswith("derived:lab_harmonized")
+        vis_lead_clean = re.sub(r"[\s:：=为是达当前最新峰值实算约]+$", "", vis_lead or "").strip()
+        vis_lead_matched = False
+        if vis_lead_clean:
+            lead_ms = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(vis_lead_clean)))
+            lead_key = _ALL_CLAIM_LABEL_MAP.get(lead_ms[-1].group("label").lower(), "") if lead_ms else ""
+            if lead_key and _label_matches_claim(lead_key, ckey, truth):
+                vis_lead_matched = True
+            elif is_lab_claim and truth.get("test") and truth["test"].lower() in vis_lead_clean.lower():
+                vis_lead_matched = True
+            elif is_lab_claim or lead_key:
+                violations.append(
+                    f"claim '{ckey}' visible label '{vis_lead_clean[:32]}' inside anchor does not match bound metric ({truth.get('source', ckey)})"
+                )
+                claim_ok = False
+
+        tctx = table_ctx_by_order.get(item_order)
+        if tctx is not None:
+            row_lbl = tctx["label_txt"]
+            work_lbl, base_canon, paren_canons, row_p_unit = _parse_table_row_label_and_unit(
+                row_lbl, has_unit_col=tctx["has_unit_col"]
+            )
+            if is_lab_claim:
+                exp_canon = truth.get("canonical", "")
+                raw_test = (truth.get("test") or "").strip().lower()
+                if not base_canon and (not raw_test or work_lbl.strip().lower() != raw_test):
+                    violations.append(
+                        f"table row label '{row_lbl[:36]}' does not match bound analyte '{exp_canon}' ({truth['source']})"
+                    )
+                    claim_ok = False
+                elif base_canon and base_canon != exp_canon:
+                    violations.append(
+                        f"table row analyte mismatch in '{row_lbl[:36]}': row label '{base_canon}' != source '{exp_canon}' ({truth['source']})"
+                    )
+                    claim_ok = False
+                for pc in paren_canons:
+                    if pc != exp_canon:
+                        violations.append(
+                            f"table row abbreviation mismatch in '{row_lbl[:36]}': '{pc}' != source '{exp_canon}' ({truth['source']})"
+                        )
+                        claim_ok = False
+                if row_p_unit and row_p_unit != (truth.get("unit") or ""):
+                    violations.append(
+                        f"unit mismatch in table row '{row_lbl[:32]}': row declares '{row_p_unit}' != source '{truth.get('unit', '')}' ({truth['source']})"
+                    )
+                    claim_ok = False
+                u_cell = tctx["unit_cell_txt"]
+                if tctx["has_unit_col"] and u_cell and u_cell not in ("—", "-") and u_cell != (truth.get("unit") or ""):
+                    violations.append(
+                        f"unit column mismatch: HTML shows '{u_cell}' != source '{truth.get('unit', '')}' ({truth['source']})"
+                    )
+                    claim_ok = False
+                if is_source_claim and tctx["has_ref_col"]:
+                    r_cell = tctx["ref_cell_txt"]
+                    if r_cell and r_cell not in ("—", "-"):
+                        if _norm_ref_str(r_cell) != _norm_ref_str(truth.get("ref_range", "")):
+                            violations.append(
+                                f"reference-range mismatch: HTML shows '{r_cell}' != source '{truth.get('ref_range', '')}' ({truth['source']})"
+                            )
+                            claim_ok = False
+                    elif tctx["is_strict_tbl"] and truth.get("ref_range"):
+                        violations.append(
+                            f"missing source reference range {truth['ref_range']!r} in reference-range column"
+                        )
+                        claim_ok = False
+            elif ckey.startswith("score:"):
+                r_ms = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(row_lbl)))
+                if r_ms and not any(_label_matches_claim(_ALL_CLAIM_LABEL_MAP.get(m.group("label").lower(), ""), ckey, truth) for m in r_ms):
+                    violations.append(
+                        f"table row score label '{row_lbl[:36]}' contradicts claim '{ckey}'"
+                    )
+                    claim_ok = False
+
+        pctx = prose_ctx_by_order.get(item_order)
+        if pctx is not None:
+            n_key = pctx["nearest_key"]
+            tpar_c = pctx["trailing_par_canon"]
+            if is_lab_claim:
+                exp_canon = truth.get("canonical", "")
+                raw_test = (truth.get("test") or "").strip().lower()
+                if tpar_c and tpar_c != exp_canon:
+                    violations.append(
+                        f"prose/caption trailing analyte '{tpar_c}' contradicts claim '{ckey}' ({truth['source']})"
+                    )
+                    claim_ok = False
+                if n_key and not _label_matches_claim(n_key, ckey, truth):
+                    violations.append(
+                        f"prose/caption analyte mismatch: visible label '{pctx['nearest_raw']}' ({n_key}) != claim '{ckey}' ({truth['source']})"
+                    )
+                    claim_ok = False
+                elif (
+                    not n_key
+                    and not vis_lead_matched
+                    and not (tpar_c and tpar_c == exp_canon)
+                    and pctx["has_preceding_text"]
+                    and not (raw_test and raw_test in pctx["before_text"].lower())
+                ):
+                    violations.append(
+                        f"prose/caption claim '{ckey}' lacks matching visible analyte label before value '{vis_txt[:24]}' ({truth['source']})"
+                    )
+                    claim_ok = False
+            elif n_key and (ckey.startswith("score:") or ckey == "derived:tbil_pct_of_peak") and not _label_matches_claim(n_key, ckey, truth):
+                violations.append(
+                    f"prose/caption metric label '{pctx['nearest_raw']}' ({n_key}) contradicts claim '{ckey}'"
+                )
+                claim_ok = False
 
         truth_decs = [Decimal(str(ct["decimal"])) for ct in cand_truths]
         diff = min(abs(claimed_dec - td) for td in truth_decs)
@@ -1120,7 +1367,7 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                     violations.append(
                         f"unbacked {'figure-caption' if in_cap else 'prose'} quantitative measurement '{m_pm.group(0)}' not found in ledger"
                     )
-        if pr["in_table_cell"] and not in_cap:
+        if (pr["in_table_cell"] or pr.get("in_strict_table")) and not in_cap:
             continue
         for m_pc in _PROSE_CLAIM_RE.finditer(seg):
             if _overlaps_anchored(m_pc.start("num"), m_pc.end("num"), include_slice=False):

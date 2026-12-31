@@ -524,16 +524,18 @@ def _parse_inbox_source_and_digest(raw_src: str, row: dict) -> tuple[str, str]:
         return "", ""
     digest = str(row.get("source_sha256") or "").strip().lower()
     if "@" in s:
-        base_s, _, cand_d = s.rpartition("@")
-        if _SHA_PREFIX_RE.fullmatch(cand_d.strip().lower()):
+        base_s, _, cand_tail = s.rpartition("@")
+        cand_d = cand_tail.partition("#")[0].strip().lower()
+        if _SHA_PREFIX_RE.fullmatch(cand_d):
             s = base_s.strip()
-            digest = digest or cand_d.strip().lower()
+            digest = digest or cand_d
     elif "#sha256=" in s.lower():
         idx_h = s.lower().rfind("#sha256=")
-        cand_d = s[idx_h + 8:].strip().lower()
+        cand_d = s[idx_h + 8:].partition("#")[0].strip().lower()
         if _SHA_PREFIX_RE.fullmatch(cand_d):
             s = s[:idx_h].strip()
             digest = digest or cand_d
+    s = s.partition("#")[0].strip()
     if not digest:
         loc_s = str(row.get("locator") or row.get("handoff_line") or "").strip()
         m_loc = re.search(r"(?:@|sha256[=:])([0-9a-fA-F]{16,64})\b", loc_s)
@@ -604,10 +606,25 @@ def inspect_inbox_and_drafts(
 
     inbox_sha_by_rel: dict[str, str] = {}
     inbox_bytes_by_rel: dict[str, bytes] = {}
+    inbox_line_counts: dict[str, int] = {}
+    inbox_csv_row_max: dict[str, int] = {}
     for rel in inbox_files:
         raw_in = read_rel_bytes_at_fd(prof_fd, prof_dir, f"inbox/{rel}", max_bytes=32_000_000) or b""
         inbox_bytes_by_rel[rel] = raw_in
         inbox_sha_by_rel[rel] = hashlib.sha256(raw_in).hexdigest()
+        ext_in = Path(rel).suffix.lower()
+        if ext_in not in (".pdf", *intake_local.IMAGE_EXTS):
+            try:
+                txt_in = raw_in.decode("utf-8")
+            except UnicodeDecodeError:
+                txt_in = None
+            if txt_in is not None:
+                inbox_line_counts[rel] = len(txt_in.splitlines())
+                if ext_in == ".csv":
+                    try:
+                        inbox_csv_row_max[rel] = len(list(csv.DictReader(io.StringIO(txt_in)))) + 1
+                    except Exception:
+                        inbox_csv_row_max[rel] = 1
 
     draft_entries: list[dict] = []
     corrupt_drafts: list[str] = []
@@ -835,6 +852,8 @@ def inspect_inbox_and_drafts(
     return {
         "inbox_files": inbox_files,
         "inbox_sha_by_rel": inbox_sha_by_rel,
+        "inbox_line_counts": inbox_line_counts,
+        "inbox_csv_row_max": inbox_csv_row_max,
         "inbox_symlinks": inbox_syms + draft_syms,
         "inbox_irregulars": inbox_irreg + draft_irreg,
         "drafts_count": len(draft_entries),
@@ -1958,6 +1977,9 @@ def _verify_raw_dicom_member_stream(
                 h.update(chunk)
             fobj.seek(0)
             ds = pydicom.dcmread(fobj, stop_before_pixels=True)
+            meta = getattr(ds, "file_meta", None)
+            uid_s = str(ds.get("SOPInstanceUID", ""))
+            cls_s = str(ds.get("SOPClassUID", ""))
             orient = viewer.vec(ds, "ImageOrientationPatient")
             origin = viewer.vec(ds, "ImagePositionPatient")
             spacing = viewer.vec(ds, "PixelSpacing")
@@ -1969,6 +1991,25 @@ def _verify_raw_dicom_member_stream(
                 if np.isclose(np.linalg.norm(norm_v), 1.0, atol=1e-3):
                     pos_z = float(np.dot(norm_v, origin))
             return h.hexdigest(), {
+                "uid": uid_s,
+                "sop_class_uid": cls_s,
+                "meta_uid": str(meta.get("MediaStorageSOPInstanceUID", uid_s)) if meta is not None else uid_s,
+                "meta_class_uid": str(meta.get("MediaStorageSOPClassUID", cls_s)) if meta is not None else cls_s,
+                "transfer_syntax_uid": (
+                    str(meta.get("TransferSyntaxUID", pydicom.uid.ImplicitVRLittleEndian))
+                    if meta is not None else str(pydicom.uid.ImplicitVRLittleEndian)
+                ),
+                "study_uid": str(ds.get("StudyInstanceUID", "")),
+                "series_uid": str(ds.get("SeriesInstanceUID", "")),
+                "modality": str(ds.get("Modality", "")),
+                "sop_name": ds.SOPClassUID.name if "SOPClassUID" in ds else "",
+                "has_image_shape": ("Rows" in ds or "Columns" in ds),
+                "patient_identity": (
+                    str(ds.get("PatientID", "")),
+                    str(ds.get("PatientName", "")),
+                    str(ds.get("PatientBirthDate", "")),
+                    str(ds.get("IssuerOfPatientID", "")),
+                ),
                 "orient": orient,
                 "origin": origin,
                 "spacing": spacing,
@@ -2030,6 +2071,8 @@ def inspect_imaging_reconciliation(
     stale_catalog_issues: list[str] = []
     stale_series_ids: set[str] = set()
     indexed_raw_rels: set[str] = set()
+    indexed_uid_to_sha: dict[str, str] = {}
+    indexed_identities: set[tuple[str, str, str, str]] = set()
     by_alias: dict[str, list[dict]] = {}
     by_se_num: dict[str, list[dict]] = {}
 
@@ -2073,6 +2116,11 @@ def inspect_imaging_reconciliation(
                 if not _SHA256_FULL_RE.fullmatch(exp_sha) or got_sha != exp_sha:
                     series_stale = True
                     stale_catalog_issues.append(f"series {sid}: raw member 'raw/{rpath}' sha256 changed since catalog build")
+                else:
+                    if got_hdr.get("uid"):
+                        indexed_uid_to_sha[got_hdr["uid"]] = got_sha
+                    if got_hdr.get("patient_identity") and got_hdr["patient_identity"][0]:
+                        indexed_identities.add(got_hdr["patient_identity"])
                 cat_or = [round(float(x), 5) for x in (g.get("orientation") or [])]
                 got_or = [round(float(x), 5) for x in got_hdr["orient"]]
                 cat_og = [round(float(x), 5) for x in (r_item.get("origin") or [])]
@@ -2134,6 +2182,8 @@ def inspect_imaging_reconciliation(
                     by_alias.setdefault(f"{fld}:Se{se_s}", []).append(g)
 
     if prof_fd is not None and prof_dir is not None:
+        from . import pipeline, viewer
+
         for sr_item in cat_sr_list:
             sr_path = str(sr_item.get("path") or "").strip()
             if not sr_path or ".." in Path(sr_path).parts:
@@ -2143,25 +2193,117 @@ def inspect_imaging_reconciliation(
             if sr_path not in live_raw_set:
                 stale_catalog_issues.append(f"catalog SR member 'raw/{sr_path}' is missing on disk")
                 continue
-            sr_sha, _, sr_err = _verify_raw_dicom_member_stream(prof_fd, prof_dir, f"raw/{sr_path}")
-            if sr_err is not None or sr_sha != str(sr_item.get("sha256") or "").strip().lower():
+            sr_sha, sr_hdr, sr_err = _verify_raw_dicom_member_stream(prof_fd, prof_dir, f"raw/{sr_path}")
+            if sr_err is not None or sr_sha is None or sr_sha != str(sr_item.get("sha256") or "").strip().lower():
                 stale_catalog_issues.append(f"catalog SR member 'raw/{sr_path}' changed since catalog build")
+            elif sr_hdr is not None:
+                if sr_hdr.get("uid"):
+                    indexed_uid_to_sha[sr_hdr["uid"]] = sr_sha
+                if sr_hdr.get("patient_identity") and sr_hdr["patient_identity"][0]:
+                    indexed_identities.add(sr_hdr["patient_identity"])
 
-        if cat_series_n > 0:
-            for un_r in sorted(live_raw_set - indexed_raw_rels):
-                if Path(un_r).name == "DICOMDIR":
+        if cat_series_n > 0 or cat_sr_list:
+            audit_zero_frame_shas: dict[str, str] = {}
+            tok_s = str(cat_obj.get("token") or "") if cat_obj is not None else ""
+            if st_fd is not None and st_dir is not None and _SHA256_FULL_RE.fullmatch(tok_s):
+                with contextlib.suppress(Exception):
+                    aud_b = read_rel_bytes_at_fd(st_fd, st_dir, f"{tok_s}.audit", max_bytes=32_000_000)
+                    if aud_b is not None and hashlib.sha256(aud_b).hexdigest() == tok_s:
+                        aud_rows = (json.loads(aud_b.decode("utf-8")).get("report") or {}).get("rows") or []
+                        for ar in aud_rows:
+                            if isinstance(ar, dict) and viewer.classify_audit_row_for_catalog(ar) == "skip_zero_frame_instance":
+                                audit_zero_frame_shas[str(ar.get("path") or "")] = str(ar.get("sha256") or "").lower()
+
+            dicomdir_expected_by_disc: dict[str, dict[str, tuple[str, str, str, str, str, str]]] = {}
+            for dname in sorted(raw_study_folders):
+                if f"{dname}/DICOMDIR" not in live_raw_set:
                     continue
+                try:
+                    import pydicom
+                    with _open_rel_file_stream_nofollow(prof_fd, prof_dir, f"raw/{dname}/DICOMDIR") as f_dd:
+                        dd_ds = pydicom.dcmread(f_dd)
+                    dd_refs, dd_exp = pipeline._parse_dicomdir_in_memory(dd_ds)
+                    disc_live = {
+                        Path(*Path(rx).parts[1:]).as_posix()
+                        for rx in live_raw_set
+                        if Path(rx).parts and Path(rx).parts[0] == dname and len(Path(rx).parts) >= 2
+                    }
+                    miss_dd = sorted(dd_refs - disc_live)
+                    if miss_dd:
+                        stale_catalog_issues.append(
+                            f"raw/{dname}/DICOMDIR: missing referenced DICOM member(s) {miss_dd[:3]}"
+                        )
+                    dicomdir_expected_by_disc[dname] = dd_exp
+                except Exception as exc:
+                    stale_catalog_issues.append(f"raw/{dname}/DICOMDIR: parse/validation failed ({exc})")
+                    dicomdir_expected_by_disc[dname] = {}
+
+            for un_r in sorted(live_raw_set - indexed_raw_rels):
+                rparts = Path(un_r).parts
+                if len(rparts) < 2:
+                    stale_catalog_issues.append(f"raw/{un_r}: unexpected loose file at raw/ root")
+                    continue
+                disc_name = rparts[0]
+                rel_in_disc = Path(*rparts[1:]).as_posix()
+                if rel_in_disc == "DICOMDIR":
+                    continue
+                has_dd = disc_name in dicomdir_expected_by_disc
+                dd_exp_map = dicomdir_expected_by_disc.get(disc_name, {})
                 is_dcm_cand = (
-                    Path(un_r).suffix.lower() in (".dcm", ".ima")
-                    or un_r.lower().startswith("dicom/")
-                    or "/dicom/" in un_r.lower()
+                    rel_in_disc in dd_exp_map
+                    or Path(un_r).suffix.lower() in (".dcm", ".ima")
+                    or rel_in_disc.upper().startswith("DICOM/")
                 )
                 if not is_dcm_cand:
                     with contextlib.suppress(Exception), _open_rel_file_stream_nofollow(prof_fd, prof_dir, f"raw/{un_r}") as f_un:
                         f_un.seek(128)
                         is_dcm_cand = f_un.read(4) == b"DICM"
-                if is_dcm_cand:
-                    stale_catalog_issues.append(f"raw/{un_r}: unindexed raw DICOM file absent from state/catalog.json")
+                if not is_dcm_cand:
+                    continue
+                if has_dd and rel_in_disc not in dd_exp_map:
+                    stale_catalog_issues.append(
+                        f"raw/{un_r}: unindexed DICOM file not listed in raw/{disc_name}/DICOMDIR"
+                    )
+                    continue
+                un_sha, un_hdr, un_err = _verify_raw_dicom_member_stream(prof_fd, prof_dir, f"raw/{un_r}")
+                if un_err is not None or un_sha is None or un_hdr is None:
+                    stale_catalog_issues.append(
+                        f"raw/{un_r}: unreadable/corrupt raw DICOM file absent from state/catalog.json ({un_err})"
+                    )
+                    continue
+                if has_dd:
+                    got_dd_id = (
+                        un_hdr["uid"],
+                        un_hdr["sop_class_uid"],
+                        un_hdr["transfer_syntax_uid"],
+                        un_hdr["study_uid"],
+                        un_hdr["series_uid"],
+                        un_hdr["patient_identity"][0],
+                    )
+                    if dd_exp_map.get(rel_in_disc) != got_dd_id:
+                        stale_catalog_issues.append(
+                            f"raw/{un_r}: DICOM header conflicts with raw/{disc_name}/DICOMDIR"
+                        )
+                        continue
+                cls_un = viewer.classify_unindexed_raw_dicom_header(
+                    un_hdr,
+                    un_sha,
+                    indexed_uid_to_sha=indexed_uid_to_sha,
+                    indexed_identities=indexed_identities,
+                )
+                if cls_un == "duplicate":
+                    continue
+                if (
+                    cls_un == "unindexed_instance"
+                    and audit_zero_frame_shas.get(un_r) == un_sha
+                    and un_hdr["modality"] != "SR"
+                    and "Image Storage" not in un_hdr["sop_name"]
+                    and not un_hdr["has_image_shape"]
+                ):
+                    continue
+                stale_catalog_issues.append(
+                    f"raw/{un_r}: unindexed raw DICOM file ({cls_un}) absent from state/catalog.json"
+                )
 
     has_cached_masks = False
     if st_fd is not None:

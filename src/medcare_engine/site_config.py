@@ -363,7 +363,70 @@ _FORBIDDEN_MCP_ENV_KEYS = frozenset({
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "BASH_ENV",
+    "_MEDCARE_MCP_CONFIG_PROBE",
 })
+
+
+def _stat_safe_owner_perms(p: Path, *, root_only: bool = False) -> bool:
+    try:
+        lst = p.lstat()
+        st = p.stat()
+    except OSError:
+        return False
+    if (st.st_mode & 0o022) != 0:
+        return False
+    if hasattr(os, "getuid"):
+        allowed_uids = {0} if root_only else {os.getuid(), 0}
+        if lst.st_uid not in allowed_uids or st.st_uid not in allowed_uids:
+            return False
+    return True
+
+
+def _is_trusted_local_python_interpreter(cmd_p: Path, resolved_cmd: Path) -> bool:
+    try:
+        cand_entry = cmd_p.parent.resolve(strict=True) / cmd_p.name
+    except OSError:
+        return False
+
+    for rt_py in (sys.executable, getattr(sys, "_base_executable", "")):
+        if not rt_py:
+            continue
+        rt_p = Path(rt_py)
+        if not rt_p.exists():
+            continue
+        try:
+            rt_entry = rt_p.parent.resolve(strict=True) / rt_p.name
+            rt_res = rt_p.resolve(strict=True)
+        except OSError:
+            continue
+        if cand_entry == rt_entry:
+            return True
+        if cand_entry == rt_res and not (cand_entry.parent.parent / "pyvenv.cfg").exists():
+            return True
+
+    try:
+        eng_venv = ENGINE_ROOT.resolve(strict=True) / ".venv"
+    except OSError:
+        eng_venv = None
+    if eng_venv is not None and eng_venv.is_dir() and not eng_venv.is_symlink() and _stat_safe_owner_perms(eng_venv):
+        for bdir_name in ("bin", "Scripts"):
+            bdir = eng_venv / bdir_name
+            if bdir.is_dir() and not bdir.is_symlink() and _stat_safe_owner_perms(bdir):
+                try:
+                    if cand_entry.parent == bdir.resolve(strict=True) and _stat_safe_owner_perms(cmd_p):
+                        return True
+                except OSError:
+                    continue
+
+    if str(cand_entry.parent) in ("/usr/bin", "/bin") and not cmd_p.parent.is_symlink():
+        if (
+            _stat_safe_owner_perms(cand_entry.parent, root_only=True)
+            and _stat_safe_owner_perms(cmd_p, root_only=True)
+            and _stat_safe_owner_perms(resolved_cmd, root_only=True)
+            and not (cand_entry.parent.parent / "pyvenv.cfg").exists()
+        ):
+            return True
+    return False
 
 
 def _validate_effective_python_entrypoint_and_search_root(
@@ -379,15 +442,25 @@ def _validate_effective_python_entrypoint_and_search_root(
                 f"MCP server {sname!r} uses non-local network transport ({net_key}); uncovered remote transport cannot pass local isolation"
             )
     transport = sdef.get("transport")
-    if transport is not None and str(transport).strip().lower() not in ("", "stdio"):
+    if transport is not None and (
+        not isinstance(transport, str)
+        or transport != transport.strip()
+        or transport.lower() not in ("", "stdio")
+    ):
         raise ValueError(f"MCP server {sname!r} unsupported non-stdio transport {transport!r}")
 
     cmd = sdef.get("command")
     raw_args = sdef.get("args")
-    if not isinstance(cmd, str) or not cmd.strip() or not isinstance(raw_args, list):
-        raise ValueError(f"MCP server {sname!r} lacks valid executable command/args")
+    if (
+        not isinstance(cmd, str)
+        or not cmd
+        or cmd != cmd.strip()
+        or any(ord(c) < 32 or ord(c) == 127 for c in cmd)
+        or not isinstance(raw_args, list)
+    ):
+        raise ValueError(f"MCP server {sname!r} lacks valid raw executable command/args")
 
-    cmd_p = Path(cmd.strip())
+    cmd_p = Path(cmd)
     if not cmd_p.is_absolute() or ".." in cmd_p.parts:
         raise ValueError(f"MCP server {sname!r} command must be an absolute path without '..': {cmd!r}")
     if not os.path.isfile(cmd_p) or not os.access(cmd_p, os.X_OK):
@@ -401,7 +474,14 @@ def _validate_effective_python_entrypoint_and_search_root(
 
     if any(not isinstance(a, str) for a in raw_args):
         raise ValueError(f"MCP server {sname!r} args must all be strings")
-    arg_strs = [a.strip() for a in raw_args]
+    if any(
+        not a or a != a.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in a)
+        for a in raw_args
+    ):
+        raise ValueError(
+            f"MCP server {sname!r} args contain empty, whitespace-padded, or invalid raw element(s): {raw_args!r}"
+        )
+    arg_strs = list(raw_args)
     if "-m" not in arg_strs:
         raise ValueError(
             f"MCP server {sname!r} does not launch via '-m medcare_engine.server' (remote/custom transport requires separate VM audit)"
@@ -437,14 +517,14 @@ def _validate_effective_python_entrypoint_and_search_root(
     exp_env = expected_spec.get("env") if isinstance(expected_spec.get("env"), dict) else {}
     exp_src = Path(str(exp_env.get("PYTHONPATH") or (ENGINE_ROOT / "src"))).resolve(strict=True)
     raw_pypath = s_env.get("PYTHONPATH")
-    if not isinstance(raw_pypath, str) or not raw_pypath.strip():
-        raise ValueError(f"MCP server {sname!r} missing required local isolation env key 'PYTHONPATH'")
+    if not isinstance(raw_pypath, str) or not raw_pypath or raw_pypath != raw_pypath.strip():
+        raise ValueError(f"MCP server {sname!r} missing or whitespace-padded local isolation env key 'PYTHONPATH'")
     raw_segments = raw_pypath.split(os.pathsep)
-    if any(not seg.strip() or seg.strip() == "." for seg in raw_segments):
-        raise ValueError(f"MCP server {sname!r} PYTHONPATH contains empty/relative '.' segment allowing CWD shadowing")
+    if any(not seg or seg != seg.strip() or seg == "." for seg in raw_segments):
+        raise ValueError(f"MCP server {sname!r} PYTHONPATH contains empty, whitespace-padded, or relative '.' segment")
     resolved_segments: list[Path] = []
     for seg in raw_segments:
-        sp = Path(seg.strip())
+        sp = Path(seg)
         if not sp.is_absolute() or ".." in sp.parts:
             raise ValueError(f"MCP server {sname!r} PYTHONPATH entry must be absolute without '..': {seg!r}")
         cur = Path(sp.anchor)
@@ -470,9 +550,11 @@ def _validate_effective_python_entrypoint_and_search_root(
     eff_cwd: str | None = None
     for cwd_key in ("cwd", "workingDirectory", "working_directory"):
         if cwd_key in sdef and sdef[cwd_key] is not None:
-            raw_cwd = str(sdef[cwd_key]).strip()
+            raw_cwd = sdef[cwd_key]
+            if not isinstance(raw_cwd, str) or not raw_cwd or raw_cwd != raw_cwd.strip():
+                raise ValueError(f"MCP server {sname!r} invalid {cwd_key}: {raw_cwd!r}")
             cwd_p = Path(raw_cwd)
-            if not raw_cwd or not cwd_p.is_absolute() or ".." in cwd_p.parts or cwd_p.is_symlink() or not cwd_p.is_dir():
+            if not cwd_p.is_absolute() or ".." in cwd_p.parts or cwd_p.is_symlink() or not cwd_p.is_dir():
                 raise ValueError(f"MCP server {sname!r} invalid {cwd_key}: {sdef[cwd_key]!r}")
             cwd_res = cwd_p.resolve(strict=True)
             if str(cwd_res) not in (exp_pdir, str(ENGINE_ROOT.resolve(strict=True))):
@@ -481,20 +563,22 @@ def _validate_effective_python_entrypoint_and_search_root(
                 raise ValueError(f"MCP server {sname!r} {cwd_key} ({cwd_res}) shadows medcare_engine package")
             eff_cwd = str(cwd_res)
 
+    if not _is_trusted_local_python_interpreter(cmd_p, resolved_cmd):
+        raise ValueError(
+            f"MCP server {sname!r} command {cmd!r} is outside trusted Python interpreters; refusing to execute untrusted external binary"
+        )
+
     probe_env = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("PYTHON", "MEDCARE_", "LD_", "DYLD_"))
     }
     probe_env.update({str(k): str(v) for k, v in s_env.items() if v is not None})
     probe_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    probe_code = (
-        "import importlib.util, json, sys\n"
-        "sp = importlib.util.find_spec('medcare_engine.server')\n"
-        "print(json.dumps({'sys_path': sys.path, 'origin': sp.origin if sp else None}))\n"
-    )
+    probe_env["_MEDCARE_MCP_CONFIG_PROBE"] = "1"
     run_cwd = eff_cwd or (exp_pdir if Path(exp_pdir).is_dir() else str(ENGINE_ROOT))
     proc = subprocess.run(
-        [str(resolved_cmd), *pre_flags, "-c", probe_code],
+        [cmd, *raw_args],
+        stdin=subprocess.DEVNULL,
         env=probe_env,
         cwd=run_cwd,
         capture_output=True,
@@ -504,9 +588,13 @@ def _validate_effective_python_entrypoint_and_search_root(
     )
     if proc.returncode != 0 or not proc.stdout.strip():
         raise ValueError(
-            f"MCP server {sname!r} effective interpreter search-root probe failed (exit {proc.returncode})"
+            f"MCP server {sname!r} effective launch configuration failed under raw argv (exit {proc.returncode})"
         )
-    p_info = json.loads(proc.stdout.strip())
+    p_info = json.loads(proc.stdout.strip().splitlines()[-1])
+    if (p_info.get("argv") or [None])[1:] != []:
+        raise ValueError(
+            f"MCP server {sname!r} forwarded unexpected trailing argv to medcare_engine.server: {p_info.get('argv')}"
+        )
     norm_sys_path = [str(Path(p).resolve(strict=False)) for p in (p_info.get("sys_path") or []) if p]
     if str(exp_src) not in norm_sys_path:
         raise ValueError(
@@ -557,8 +645,11 @@ def validate_complete_local_mcp_servers(
         )
         s_env = sdef["env"]
         for req_k in ("PYTHONPATH", "MEDCARE_PATIENT_DIR", "MEDCARE_HOME", "MEDCARE_RECORDS"):
-            if not isinstance(s_env.get(req_k), str) or not s_env[req_k].strip():
-                raise ValueError(f"MCP server {sname!r} missing required local isolation env key {req_k!r}")
+            if not isinstance(s_env.get(req_k), str) or not s_env[req_k] or s_env[req_k] != s_env[req_k].strip():
+                raise ValueError(f"MCP server {sname!r} missing or whitespace-padded local isolation env key {req_k!r}")
+        if "MEDCARE_PROFILE" in s_env and s_env["MEDCARE_PROFILE"] is not None:
+            if not isinstance(s_env["MEDCARE_PROFILE"], str) or s_env["MEDCARE_PROFILE"] != s_env["MEDCARE_PROFILE"].strip():
+                raise ValueError(f"MCP server {sname!r} invalid whitespace-padded MEDCARE_PROFILE {s_env['MEDCARE_PROFILE']!r}")
         cur_pdir = str(Path(str(s_env["MEDCARE_PATIENT_DIR"])).resolve(strict=False))
         cur_home = str(Path(str(s_env["MEDCARE_HOME"])).resolve(strict=False))
         cur_recs = str(Path(str(s_env["MEDCARE_RECORDS"])).resolve(strict=False))

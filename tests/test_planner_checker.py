@@ -996,6 +996,237 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         self.assertEqual(next(c for c in chk_rm["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
         self.assertEqual(planner.count_open_fds(), fds0)
 
+    def test_round4_c0_c1_mandatory_src_analyte_label_and_multiword_unit_gates(self):
+        ws = self.base / "case-r4-c01"
+        _provision_golden_workspace(ws)
+        labs_f = ws / "records/labs/results.csv"
+        orig_labs = labs_f.read_text(encoding="utf-8")
+        slip_txt = (ws / "inbox/clinic-slip.txt").read_text(encoding="utf-8")
+        slip_ref = f"inbox/clinic-slip.txt@{hashlib.sha256(slip_txt.encode('utf-8')).hexdigest()[:16]}"
+        labs_f.write_text(
+            orig_labs
+            + f"2026-02-10,20:00,血液,肝功,总胆红素,μmol/L,22.0↑,3.4-20.5,原单核对,{slip_ref},row9\n"
+            + f"2026-02-10,08:00,血液,电解质,血钾,mmol/L,4.2,3.5-5.3,原单核对,{slip_ref},row10\n",
+            encoding="utf-8",
+        )
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files = ward._load_case_files(ws)
+        ledger = reconcile.build_ground_truth_ledger(files, commit, age=65.0, sex="F", state_dir=ws / "state")
+
+        for good_html in (
+            '<table data-mc-lab-table="strict"><tr><th>检验项目</th><th>单位</th><th>2026-02-10</th></tr>'
+            '<tr><td>总胆红素 (TBil)</td><td>μmol/L</td><td data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="22.0" data-mc-flag="↑">22.0↑</td></tr></table>',
+            '<figure><figcaption>总胆红素 <strong data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</strong> μmol/L</figcaption></figure>',
+        ):
+            ver_g, errs_g = reconcile.verify_html_claims_against_ledger(good_html, ledger)
+            self.assertEqual(errs_g, [], good_html)
+            self.assertEqual(len(ver_g), 1, good_html)
+
+        for bad_html in (
+            # Missing data-mc-src on same-day multi-record or single-record direct claim -> MUST NOT reverse-select by value
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-val="20.0">20.0</td>',
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-val="22.0" data-mc-flag="↑">22.0↑</td>',
+            '<td data-mc-claim="lab:alb:2026-02-10" data-mc-val="42.0">42.0</td>',
+            # Table row label mislabeled as another same-unit analyte (with or without unit column)
+            '<table data-mc-lab-table="strict"><tr><th>检查项目（单位）</th><th>2026-02-10</th></tr>'
+            '<tr><td>直接胆红素 (DBil) (μmol/L)</td><td data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</td></tr></table>',
+            '<table data-mc-lab-table="strict"><tr><th>检验项目</th><th>单位</th><th>2026-02-10</th></tr>'
+            '<tr><td>肌酐 (Cr)</td><td>μmol/L</td><td data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</td></tr></table>',
+            # Prose / figure-caption analyte mislabeled as another same-unit analyte around anchored value
+            '<figure><figcaption>直接胆红素 <strong data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</strong> μmol/L</figcaption></figure>',
+            '<p>复查血钠为 <strong data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row11" data-mc-val="4.2">4.2</strong> mmol/L</p>',
+            '<figure><figcaption>结合珠蛋白 <strong data-mc-claim="lab:alb:2026-02-10" data-mc-src="records/labs/results.csv#row6" data-mc-val="42.0">42.0</strong> g/L</figcaption></figure>',
+            '<figure><figcaption><strong data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">直接胆红素 20.0 μmol/L</strong></figcaption></figure>',
+            # Wrong multi-word unit 'mm Hg' outside anchor in prose, caption, and strict table cell
+            '<p>总胆红素 <strong data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</strong> mm Hg</p>',
+            '<figure><figcaption>总胆红素 <span data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</span> mm Hg</figcaption></figure>',
+            '<table data-mc-lab-table="strict"><tr><th>检验项目</th><th>2026-02-10</th></tr>'
+            '<tr><td>总胆红素</td><td><span data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</span> mm Hg</td></tr></table>',
+        ):
+            ver_b, errs_b = reconcile.verify_html_claims_against_ledger(bad_html, ledger)
+            self.assertEqual(ver_b, [], f"expected 0 verified claims on: {bad_html}")
+            self.assertTrue(errs_b, f"expected violations on: {bad_html}")
+
+    def test_round4_c2_inbox_line_bounds_and_exact_exam_report_id(self):
+        ws = self.base / "case-r4-c2"
+        _provision_golden_workspace(ws)
+        slip_sha = hashlib.sha256((ws / "inbox/clinic-slip.txt").read_bytes()).hexdigest()[:16]
+        ev_f = ws / "records/events.csv"
+        ex_f = ws / "records/exams.csv"
+
+        # Valid line 2 on 2-line inbox text + exact report_id 'SYN-R1' -> C2 PASS
+        ev_f.write_text(
+            "date,time,event_type,title,details,source,review\n"
+            f"2026-02-10,08:30,outpatient,Visit,Note,inbox/clinic-slip.txt#L2@{slip_sha},原单核对\n",
+            encoding="utf-8",
+        )
+        ex_f.write_text(
+            "date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n"
+            "2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,SYN-R1,原单核对\n",
+            encoding="utf-8",
+        )
+        c2_ok = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")
+        self.assertEqual(c2_ok["status"], "PASS", c2_ok["evidence"])
+
+        # Out-of-range line 50 on 2-line inbox text (before @, after @, bare #, and explicit locator=L50) -> C2 FAIL
+        for bad_inb_src in (
+            f"inbox/clinic-slip.txt#L50@{slip_sha}",
+            f"inbox/clinic-slip.txt@{slip_sha}#L50",
+            "inbox/clinic-slip.txt#L50",
+            f"inbox/clinic-slip.txt#50@{slip_sha}",
+        ):
+            ev_f.write_text(
+                "date,time,event_type,title,details,source,review\n"
+                f"2026-02-10,08:30,outpatient,Visit,Note,{bad_inb_src},原单核对\n",
+                encoding="utf-8",
+            )
+            c2_ln = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")
+            self.assertEqual(c2_ln["status"], "FAIL", bad_inb_src)
+
+        ev_f.write_text(
+            "date,time,event_type,title,details,source,locator,review\n"
+            f"2026-02-10,08:30,outpatient,Visit,Note,inbox/clinic-slip.txt@{slip_sha},L50,原单核对\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL")
+        ev_f.write_text(
+            "date,time,event_type,title,details,source,review\n"
+            f"2026-02-10,08:30,outpatient,Visit,Note,inbox/clinic-slip.txt#L2@{slip_sha},原单核对\n",
+            encoding="utf-8",
+        )
+
+        # Truncated prefix report_id ('SYN-R', 'SYN', 'R1', or 'SYN-R1' against 'SYN-R100' / 'SYN-R1-B') -> C2 FAIL
+        for trunc_id in ("SYN-R", "SYN", "R1", "CT"):
+            ex_f.write_text(
+                "date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n"
+                f"2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{trunc_id},原单核对\n",
+                encoding="utf-8",
+            )
+            c2_tr = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")
+            self.assertEqual(c2_tr["status"], "FAIL", trunc_id)
+
+        for full_rep_id in ("SYN-R100", "SYN-R1-B"):
+            (ws / "imaging/index.csv").write_text(
+                "report_id,modality,region,report_date,reported_locator,local_study_alias,status\n"
+                f"{full_rep_id},CT,Upper Abdomen,2026-02-10,Se2 Im2,Study01,matched_raw_dicom\n",
+                encoding="utf-8",
+            )
+            (ws / "imaging/reports.md").write_text(
+                f"# Synthetic Imaging Report\n- Verbatim hospital CT note ({full_rep_id}, Se2 Im2): focal region 18.0 mm (45 HU) for attending review.\n",
+                encoding="utf-8",
+            )
+            ex_f.write_text(
+                "date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n"
+                "2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,SYN-R1,原单核对\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"],
+                "FAIL",
+                full_rep_id,
+            )
+
+    def test_round4_c4_c5_raw_argv_no_strip_and_trusted_interpreter_only(self):
+        ws = self.base / "case-r4-c5"
+        _provision_golden_workspace(ws)
+        mcp_f = ws / ".devin/mcp_config.local.json"
+        orig_mcp = json.loads(mcp_f.read_text(encoding="utf-8"))
+
+        # Valid '-P' control passes both C5 and real raw-argv launch probe
+        ok_p = copy.deepcopy(orig_mcp)
+        ok_p["mcpServers"]["medcare"]["args"] = ["-B", "-s", "-P", "-m", "medcare_engine.server"]
+        mcp_f.write_text(json.dumps(ok_p), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C5_single_patient_isolation")["status"], "PASS")
+
+        # Raw whitespace-padded args (e.g. '-s ') that make real Python exit 2 MUST FAIL C5
+        for bad_args in (
+            ["-B", "-s ", "-m", "medcare_engine.server"],
+            [" -B", "-s", "-m", "medcare_engine.server"],
+            ["-B", "-s", "-m ", "medcare_engine.server"],
+            ["-B", "-s", "-m", "medcare_engine.server "],
+        ):
+            mut = copy.deepcopy(orig_mcp)
+            mut["mcpServers"]["medcare"]["args"] = bad_args
+            mcp_f.write_text(json.dumps(mut), encoding="utf-8")
+            p5_b = next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P5_single_patient_isolation_and_mcp")
+            self.assertEqual(p5_b["status"], "OPEN", bad_args)
+            self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C5_single_patient_isolation")["status"], "FAIL", bad_args)
+
+        # Untrusted external binary named 'python3' or untrusted venv symlink MUST NEVER be executed during read-only audit and MUST FAIL C5
+        marker = self.base / "untrusted_executed.flag"
+        fake_dir = self.base / "untrusted_bin"
+        fake_dir.mkdir()
+        fake_py = fake_dir / "python3"
+        fake_py.write_text(f"#!/usr/bin/env bash\ntouch {str(marker)!r}\nexit 0\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+
+        evil_venv = self.base / "evil_venv/bin"
+        evil_venv.mkdir(parents=True)
+        (self.base / "evil_venv/pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        evil_sym_py = evil_venv / "python3"
+        evil_sym_py.symlink_to(sys.executable)
+
+        for untrusted_cmd in (str(fake_py), str(evil_sym_py), f"{sys.executable} "):
+            mut_c = copy.deepcopy(orig_mcp)
+            mut_c["mcpServers"]["medcare"]["command"] = untrusted_cmd
+            mcp_f.write_text(json.dumps(mut_c), encoding="utf-8")
+            self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P5_single_patient_isolation_and_mcp")["status"], "OPEN")
+            self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C5_single_patient_isolation")["status"], "FAIL")
+            self.assertFalse(marker.exists(), "read-only audit must NEVER execute untrusted workspace command")
+
+    def test_round4_c7_p3_duplicate_dicom_instance_fresh_vs_real_drift(self):
+        fds0 = planner.count_open_fds()
+        ws = self.base / "case-r4-dup"
+        _provision_golden_workspace(ws)
+
+        # Copy slice_01.dcm byte-for-byte -> viewer.audit reports duplicate=1, errors={}; normal prepare + strict check MUST PASS
+        dup_slice = ws / "raw/Study01/slice_01_duplicate.dcm"
+        shutil.copyfile(ws / "raw/Study01/slice_01.dcm", dup_slice)
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(ws / "state")}, clear=False):
+            aud = cli.viewer.audit(ws / "raw", allow_unindexed=True)
+        self.assertEqual(aud["summary"]["errors"], {})
+        self.assertEqual(aud["summary"]["counts"].get("duplicate"), 1)
+
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files = ward._load_case_files(ws)
+        family.build_zero_layer_papers(files, commit, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+
+        pl_ok = planner.generate_plan(ws, repo_audit=True)
+        p3_ok = next(p for p in pl_ok["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")
+        self.assertEqual(p3_ok["status"], "RESOLVED", p3_ok["evidence"])
+        chk_ok = checker.run_check(ws, plan_data=pl_ok, repo_audit=True, strict_clinical=True)
+        self.assertEqual(chk_ok["overall_verdict"], "PASS", chk_ok["checks"])
+
+        # Same SOPInstanceUID with modified bytes (uid_conflict) -> P3 PARTIAL & C0/C1 FAIL
+        ds_conf = pydicom.dcmread(dup_slice)
+        ds_conf.InstanceNumber = 99
+        ds_conf.save_as(dup_slice, enforce_file_format=True)
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "PARTIAL")
+        chk_conf = checker.run_check(ws, strict_clinical=True)
+        self.assertEqual(next(c for c in chk_conf["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL")
+        self.assertEqual(next(c for c in chk_conf["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+
+        # Real new slice with distinct SOPInstanceUID -> P3 PARTIAL & C0/C1 FAIL
+        dup_slice.unlink()
+        new_slice = ws / "raw/Study01/slice_05.dcm"
+        ds_new = pydicom.dcmread(ws / "raw/Study01/slice_04.dcm")
+        ds_new.SOPInstanceUID = ds_new.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        ds_new.InstanceNumber = 5
+        ds_new.ImagePositionPatient = [0.0, 0.0, 8.0]
+        ds_new.save_as(new_slice, enforce_file_format=True)
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "PARTIAL")
+        chk_new = checker.run_check(ws, strict_clinical=True)
+        self.assertEqual(next(c for c in chk_new["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL")
+        self.assertEqual(next(c for c in chk_new["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+        new_slice.unlink()
+        self.assertEqual(planner.count_open_fds(), fds0)
+
 
 if __name__ == "__main__":
     unittest.main()
