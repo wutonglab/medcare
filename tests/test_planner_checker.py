@@ -2039,6 +2039,62 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         for non_rep_fld in ("住院号", "门诊号", "床号", "序列号", "患者编号", "科室编号"):
             self.assertEqual(checker._extract_explicit_report_ids(f"{non_rep_fld}：ACT-20260314-731"), set(), non_rep_fld)
 
+    def test_round10_c2_specimen_and_barcode_ids_never_substitute_explicit_report_id(self):
+        ws = self.base / "case-r10-c2"
+        _provision_golden_workspace(ws)
+        idx_f, ex_f, rep_f = ws / "imaging/index.csv", ws / "records/exams.csv", ws / "imaging/reports.md"
+
+        def _check_co_listed(rep_hdr: str, idx_rid: str, exam_rid: str, *, repo_aud: bool = False) -> dict:
+            idx_f.write_text(
+                f"report_id,modality,region,report_date,reported_locator,local_study_alias,status\n{idx_rid},CT,Upper Abdomen,2026-02-10,Se2 Im2,Study01,matched_raw_dicom\n",
+                encoding="utf-8",
+            )
+            rep_f.write_text(
+                f"# Synthetic Imaging Report\n{rep_hdr}\n- Verbatim hospital CT note (Se2 Im2): focal region 18.0 mm (45 HU) for attending review.\n",
+                encoding="utf-8",
+            )
+            ex_f.write_text(
+                f"date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{exam_rid},原单核对\n",
+                encoding="utf-8",
+            )
+            cli.cmd_prepare(cli.argparse.Namespace(
+                patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+                allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+            ))
+            c_r, f_r = ward._load_case_files(ws)
+            family.build_zero_layer_papers(f_r, c_r, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+            return checker.run_check(ws, repo_audit=repo_aud, strict_clinical=True)
+
+        for hdr, ok_rid, non_reps in (
+            ("报告号：ACT-20260314-731\n标本编号：SYN-SPEC-992", "ACT-20260314-731", ("SYN-SPEC-992",)),
+            ("报告号：ACT-20260314-731\n条码号：SYN-BAR-775", "ACT-20260314-731", ("SYN-BAR-775",)),
+            ("检查报告号：ＡCT-20260314-731；标本编号：SYN-SPEC-992；条码号：SYN-BAR-775", "ＡCT-20260314-731", ("SYN-SPEC-992", "SYN-BAR-775")),
+        ):
+            res_ok = _check_co_listed(hdr, ok_rid, ok_rid, repo_aud=True)
+            self.assertEqual(res_ok["overall_verdict"], "PASS", (hdr, res_ok["checks"]))
+            for non_rep in non_reps:
+                for bad_idx, bad_ex, exp_rows in (
+                    (non_rep, ok_rid, ("imaging/index.csv#row2",)),
+                    (ok_rid, non_rep, ("records/exams.csv#row2",)),
+                    (non_rep, non_rep, ("imaging/index.csv#row2", "records/exams.csv#row2")),
+                ):
+                    res_bad = _check_co_listed(hdr, bad_idx, bad_ex)
+                    by_id = {c["id"]: c for c in res_bad["checks"]}
+                    self.assertEqual(
+                        (by_id["C0_real_clinical_utility"]["status"], by_id["C1_numeric_traceability"]["status"], by_id["C2_four_way_separation_and_safety"]["status"], res_bad["overall_verdict"]),
+                        ("PASS", "PASS", "FAIL", "FAIL"),
+                        (hdr, bad_idx, bad_ex),
+                    )
+                    for exp_r in exp_rows:
+                        self.assertTrue(any(exp_r in ev for ev in by_id["C2_four_way_separation_and_safety"]["evidence"]), (exp_r, by_id["C2_four_way_separation_and_safety"]["evidence"]))
+
+        for non_rep_lbl in (
+            "切片号", "蜡块号", "标本号", "标本编号", "样本号", "样本编号", "条形码号", "条码号", "识别号",
+            "预约单号", "登记号", "流水号", "单据号", "文书编号", "档案号", "索引号", "归档号", "住院编号", "门诊编号",
+        ):
+            self.assertEqual(checker._extract_explicit_report_ids(f"{non_rep_lbl}：SYN-SPEC-992"), set(), non_rep_lbl)
+            self.assertEqual(checker._extract_explicit_report_ids(f"报告号：ACT-20260314-731\n{non_rep_lbl}：SYN-SPEC-992"), {"ACT-20260314-731"}, non_rep_lbl)
+
 
 if __name__ == "__main__":
     unittest.main()
