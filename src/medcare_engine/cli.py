@@ -797,7 +797,12 @@ def cmd_up(args):
                 if "draft" not in it
             ]
             skipped_cnt = int(inbox_res.get("skipped", len(skipped_items)))
-            intake_status = "PARTIAL_SKIPPED" if skipped_cnt else ("EXTRACTED" if inbox_res["processed"] else "EMPTY")
+            needs_review_cnt = sum(1 for it in inbox_res.get("items", []) if it.get("needs_human_review"))
+            intake_status = (
+                "PARTIAL_SKIPPED"
+                if skipped_cnt
+                else ("NEEDS_HUMAN_REVIEW" if needs_review_cnt else ("EXTRACTED" if inbox_res["processed"] else "EMPTY"))
+            )
 
             _verify_pinned_root_identity(pdir, pdir_fd, root_id)
             prep_res = cmd_prepare(argparse.Namespace(
@@ -824,6 +829,7 @@ def cmd_up(args):
         "drop_in_guide": str(pdir / "DROP_FILES_HERE.md"),
         "intake_status": intake_status,
         "inbox_extracted": inbox_res["processed"],
+        "inbox_needs_human_review": needs_review_cnt,
         "inbox_skipped": skipped_cnt,
         "inbox_skipped_files": skipped_items,
         "imaging": prep_res["imaging"],

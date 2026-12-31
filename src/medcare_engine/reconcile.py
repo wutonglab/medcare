@@ -6,7 +6,7 @@
   check5 (账实相符): Formula vs hospital-printed lab values & cross-modality (CT vs MR) 3D organ ratio parity
   check6 (账表相符): Cryptographic SHA-256 manifest verification across all deliverable HTML reports (zero 'working-tree' or stale commit)
 """
-import datetime, errno, hashlib, json, os, re, sqlite3, stat, subprocess
+import datetime, errno, hashlib, json, os, re, shutil, sqlite3, stat, subprocess
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from . import clinical, evidence, plugin_loader, probe, sync, viewer
@@ -216,12 +216,13 @@ def build_ground_truth_ledger(
             pk_vars = list(metrics[pk].get("variants", [metrics[pk]])) + [rec]
             metrics[pk] = dict(rec, variants=pk_vars)
         if r["harmonized_value"] is not None:
-            hv = round(float(r["harmonized_value"]), 4)
+            is_one_to_one = r.get("unit_factor") == 1.0
+            hv = float(dec) if is_one_to_one else round(float(r["harmonized_value"]), 4)
             hrec = dict(
                 kind="derived",
-                max_tol="0.05",
+                max_tol="0" if is_one_to_one else "0.05",
                 value=hv,
-                decimal=str(Decimal(str(hv))),
+                decimal=str(dec) if is_one_to_one else str(Decimal(str(hv))),
                 unit=(r["harmonized_unit"] or "").strip(),
                 source=r["record"],
                 date=r["date"],
@@ -332,6 +333,7 @@ def build_ground_truth_ledger(
         metrics=metrics,
         labs_by_canon=labs_by_canon,
         file_lines=file_lines,
+        raw_files=dict(files),
         dicom_series=dicom_series,
         dicom_series_meta=dicom_series_meta,
         imaging_measurements=imaging_measurements,
@@ -1194,7 +1196,7 @@ _HTML_BLOCK_TAGS = frozenset({
     "p", "div", "li", "ul", "ol", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot",
     "tr", "td", "th", "caption", "figure", "figcaption", "blockquote", "pre",
     "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer",
-    "aside", "main", "nav", "br", "hr",
+    "aside", "main", "nav", "br", "hr", "svg", "text",
 })
 _TRAILING_UNIT_EXPR_RE = re.compile(
     r"^\s*(?:[↑↓]\s*)?(?:[\[(（]\s*)?"
@@ -1225,7 +1227,9 @@ def _normalize_lab_row_src(src: str) -> str | None:
     return f"{fp}#row{int(m_r.group(1))}" if m_r else None
 
 
-def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict]]:
+def _extract_dom_audit_data_with_quotes(
+    html_txt: str,
+) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict], list[tuple[str, str]]]:
     from html.parser import HTMLParser
 
     class _DomAuditParser(HTMLParser):
@@ -1235,6 +1239,7 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
             self.items: list[tuple[dict[str, str], str]] = []
             self.tables: list[dict] = []
             self.prose_runs: list[dict] = []
+            self.verbatim_quotes: list[tuple[str, str]] = []
             self._cur_prose_frags: list[dict] = []
 
         def _in_skip_tag(self) -> bool:
@@ -1316,16 +1321,21 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
             )
             order_idx = len(self.items)
             inh_src = ""
-            if "data-mc-claim" in amap and not amap.get("data-mc-src"):
-                for anc in reversed(self.stack):
-                    anc_s = anc["attrs"].get("data-mc-src", "")
-                    if anc_s and anc["tag"] in ("td", "th", "tr", "p", "li", "span", "strong", "b", "em", "i", "div"):
-                        inh_src = anc_s
-                        break
-            eff_amap = dict(amap, _inherited_src=inh_src) if inh_src else amap
+            for anc in reversed(self.stack):
+                anc_s = anc["attrs"].get("data-mc-src", "")
+                if anc_s and anc["tag"] in ("td", "th", "tr", "p", "li", "span", "strong", "b", "em", "i", "div", "section", "blockquote"):
+                    inh_src = anc_s
+                    break
+            eff_amap = dict(amap, _inherited_src=inh_src) if (inh_src and not amap.get("data-mc-src")) else amap
+            is_v_quote = (
+                amap.get("data-mc-verbatim", "").lower() in ("1", "true", "yes")
+                or (t == "q" and any(n["attrs"].get("data-mc-evidence-role", "").lower() == "hospital_verbatim" for n in self.stack))
+            )
             node = {
                 "tag": t, "attrs": eff_amap, "tracked": tracked, "buf": [],
                 "order": order_idx, "inline_styled": inline_styled,
+                "v_quote_buf": [] if is_v_quote else None,
+                "v_quote_src": amap.get("data-mc-src", "") or inh_src,
             }
             if tracked:
                 self.items.append((eff_amap, ""))
@@ -1396,15 +1406,13 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                     node["buf"].append(data)
                 if "cell" in node:
                     node["cell"]["buf"].append(data)
+                if node.get("v_quote_buf") is not None:
+                    node["v_quote_buf"].append(data)
             in_strict_tbl = any(
                 n["tag"] == "table" and n["attrs"].get("data-mc-lab-table", "").lower() == "strict"
                 for n in self.stack
             )
-            in_verbatim_q = any(
-                n["attrs"].get("data-mc-verbatim", "").lower() in ("1", "true", "yes")
-                or n["attrs"].get("data-mc-evidence-role", "").lower() == "hospital_verbatim"
-                for n in self.stack
-            )
+            in_verbatim_q = any(n.get("v_quote_buf") is not None for n in self.stack)
             if in_verbatim_q:
                 self._flush_prose_run()
                 return
@@ -1444,6 +1452,10 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                     self.items[popped["order"]] = (popped["attrs"], "".join(popped["buf"]).strip())
                 if "tbl" in popped:
                     self.tables.append(popped["tbl"])
+                if popped.get("v_quote_buf") is not None:
+                    vq_txt = re.sub(r"\s+", " ", "".join(popped["v_quote_buf"])).strip()
+                    if vq_txt:
+                        self.verbatim_quotes.append((vq_txt, popped.get("v_quote_src", "")))
 
     parser = _DomAuditParser()
     parser.feed(_strip_manifest_block(html_txt))
@@ -1453,7 +1465,16 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
             parser.items[rem_node["order"]] = (rem_node["attrs"], "".join(rem_node["buf"]).strip())
         if "tbl" in rem_node:
             parser.tables.append(rem_node["tbl"])
-    return parser.items, parser.tables, parser.prose_runs
+        if rem_node.get("v_quote_buf") is not None:
+            vq_txt = re.sub(r"\s+", " ", "".join(rem_node["v_quote_buf"])).strip()
+            if vq_txt:
+                parser.verbatim_quotes.append((vq_txt, rem_node.get("v_quote_src", "")))
+    return parser.items, parser.tables, parser.prose_runs, parser.verbatim_quotes
+
+
+def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict]]:
+    items, tables, prose_runs, _ = _extract_dom_audit_data_with_quotes(html_txt)
+    return items, tables, prose_runs
 
 
 def _extract_anchor_elements_with_text(html_txt: str) -> list[tuple[dict[str, str], str]]:
@@ -1557,7 +1578,12 @@ def _parse_visible_claim_number(vis_txt: str) -> tuple[float | None, str | None]
     return (float(dec) if dec is not None else None), err
 
 
-def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list[dict], list[str]]:
+def verify_html_claims_against_ledger(
+    html_txt: str,
+    ledger: dict,
+    *,
+    strict_deliverable: bool = False,
+) -> tuple[list[dict], list[str]]:
     """Verify every `data-mc-claim`, `data-mc-src`, `data-mc-slice` anchor with exact tol=0.0 on source values,
     unit/ref-range/abnormal-flag parity, explicit derived separation, strict table cell `data-mc-claim` enforcement,
     and visible prose / figure-caption numeric verification."""
@@ -1567,13 +1593,38 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
     metrics = ledger["metrics"]
     labs_by_canon = ledger.get("labs_by_canon") or {}
     file_lines = ledger["file_lines"]
+    raw_files = ledger.get("raw_files") or {}
     dicom_series = ledger["dicom_series"]
     dicom_meta = ledger.get("dicom_series_meta") or {}
     imaging_meas = ledger.get("imaging_measurements") or set()
 
-    anchor_items, tables, prose_runs = _extract_dom_audit_data(html_txt)
+    anchor_items, tables, prose_runs, verbatim_quotes = _extract_dom_audit_data_with_quotes(html_txt)
     role_meta, _ = _extract_explicit_report_role(html_txt)
-    is_strict_paper = role_meta is not None or ('class="paper"' in html_txt)
+    is_strict_paper = (
+        strict_deliverable
+        or role_meta is not None
+        or bool(re.search(r'class\s*=\s*["\'][^"\']*\b(?:paper|sheet|wrap|slide|deck|one-page|poster)\b', html_txt, re.IGNORECASE))
+    )
+
+    if raw_files and verbatim_quotes:
+        norm_raw_files = {fp: re.sub(r"\s+", " ", fc).strip() for fp, fc in raw_files.items()}
+        for vq_txt, vq_src in verbatim_quotes:
+            if vq_src:
+                v_fp, _, v_loc = vq_src.partition("#")
+                if v_fp not in raw_files:
+                    violations.append(f"verbatim quote cites missing source '{vq_src}': '{vq_txt[:36]}'")
+                    continue
+                src_lns = raw_files[v_fp].splitlines()
+                l_nums = [int(n) for n in re.findall(r"\d+", v_loc)] if v_loc else []
+                tgt_txt = (
+                    re.sub(r"\s+", " ", "\n".join(src_lns[min(l_nums) - 1:max(l_nums)])).strip()
+                    if (l_nums and 1 <= min(l_nums) and max(l_nums) <= len(src_lns))
+                    else norm_raw_files[v_fp]
+                )
+                if vq_txt not in tgt_txt:
+                    violations.append(f"tampered verbatim quote '{vq_txt[:36]}' does not match '{vq_src}' verbatim (tol=0.0)")
+            elif not any(vq_txt in nfc for nfc in norm_raw_files.values()):
+                violations.append(f"unbacked data-mc-verbatim quote '{vq_txt[:36]}' not found verbatim in patient records")
 
     trailing_unit_by_order: dict[int, str] = {}
     trailing_flag_by_order: dict[int, str] = {}
@@ -1760,6 +1811,7 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
         unit_col: int | None = None
         ref_col: int | None = None
         write_cols: set[int] = set()
+        meta_cols: set[int] = set()
         date_cols: dict[int, tuple[str, str]] = {}
         for r_obj in tbl["rows"]:
             cells = r_obj["cells"]
@@ -1778,6 +1830,8 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                         write_cols.add(cidx)
                     elif any(k in th_txt for k in ("检验项目", "检查项目", "项目", "指标", "analyte", "lab test", "test")):
                         label_col = cidx
+                    elif not m_cdt and any(k in th_txt for k in ("采样时间", "检验日期", "检查日期", "日期", "时间", "核验", "来源", "sample time", "date", "review", "source")):
+                        meta_cols.add(cidx)
                 break
 
         for r_obj in tbl["rows"]:
@@ -1841,11 +1895,23 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                             violations.append(f"unanchored reference range cell '{plain[:32]}' in lab table")
                     continue
 
-                if not is_strict_tbl:
-                    continue
                 if not plain or plain.lower() in _UNIT_SKIP_LOWER:
                     continue
                 has_claim_anchor = bool(cattrs.get("data-mc-claim") or cell["child_claims"])
+                if not is_strict_tbl:
+                    if (
+                        is_strict_paper
+                        and cidx not in meta_cols
+                        and not _COL_DATETIME_RE.fullmatch(plain)
+                        and re.search(r"\d", plain)
+                        and not has_claim_anchor
+                    ):
+                        ns_canon = _parse_table_row_label_and_unit(c0_txt, has_unit_col=(unit_col is not None))[1]
+                        if ns_canon:
+                            violations.append(
+                                f"unanchored numeric cell for lab '{ns_canon}' in table (missing data-mc-claim, tol=0.0): '{plain[:40]}'"
+                            )
+                    continue
                 if re.search(r"\d", plain) and not has_claim_anchor:
                     violations.append(
                         f"unverified numeric cell in strict lab table (missing data-mc-claim; data-mc-src alone is insufficient): '{plain[:40]}'"
@@ -2343,7 +2409,7 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 for a0, a1, co, sl in anc_spans
             )
 
-        if in_cap or (is_strict_paper and not pr["in_table_cell"]):
+        if in_cap or (is_strict_paper and not pr.get("in_strict_table")):
             for m_pm in _PHYS_MEAS_RE.finditer(seg):
                 if _overlaps_anchored(m_pm.start(1), m_pm.end(1), include_slice=True):
                     continue
@@ -2354,9 +2420,10 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                     violations.append(
                         f"unbacked {'figure-caption' if in_cap else 'prose'} quantitative measurement '{m_pm.group(0)}' not found in ledger"
                     )
-        if (pr["in_table_cell"] or pr.get("in_strict_table")) and not in_cap:
+        if pr.get("in_strict_table") and not in_cap:
             continue
-        for m_pc in _PROSE_CLAIM_RE.finditer(seg):
+        seg_norm = _norm_sup(seg)
+        for m_pc in _PROSE_CLAIM_RE.finditer(seg_norm):
             if _overlaps_anchored(m_pc.start("num"), m_pc.end("num"), include_slice=False):
                 continue
             conn = (m_pc.group("conn") or "")
@@ -2422,6 +2489,122 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                         f"(wrap in data-mc-claim): '{disp_m}'"
                     )
 
+    return verified, violations
+
+
+def verify_pdf_deliverable_against_ledger(
+    pdf_bytes: bytes,
+    ledger: dict,
+    *,
+    label: str = "report.pdf",
+) -> tuple[list[dict], list[str]]:
+    """Verify deliverable PDF reports (single-page cards, body prose, tables, captions) with exact tol=0.0 on source values."""
+    from . import intake_local
+
+    if not pdf_bytes or not pdf_bytes.lstrip().startswith(b"%PDF-"):
+        return [], [f"{label}: invalid or empty PDF deliverable"]
+    if not shutil.which("pdftotext"):
+        return [], [f"{label}: pdftotext backend unavailable; refusing unverified PDF deliverable"]
+    out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=pdf_bytes, check=False, capture_output=True, timeout=60)
+    if out.returncode != 0:
+        return [], [f"{label}: pdftotext failed on PDF deliverable"]
+    pdf_txt = out.stdout.decode("utf-8", errors="replace")
+    if not pdf_txt.strip():
+        return [], [f"{label}: PDF deliverable lacks verifiable embedded text layer (scanned/blank PDF deliverable forbidden)"]
+
+    raw_files = ledger.get("raw_files") or {}
+    norm_raw_vals = [re.sub(r"\s+", " ", fc).strip() for fc in raw_files.values() if fc]
+    scrubbed = pdf_txt
+    for m_q in re.finditer(r"(?:“([^”\n]{4,})”|\"([^\"\n]{4,})\"|「([^」\n]{4,})」)", pdf_txt):
+        q_in = re.sub(r"\s+", " ", next(g for g in m_q.groups() if g is not None)).strip()
+        if any(q_in in nfc for nfc in norm_raw_vals):
+            scrubbed = scrubbed.replace(m_q.group(0), " ")
+
+    verified: list[dict] = []
+    violations: list[str] = []
+    metrics = ledger["metrics"]
+    labs_by_canon = ledger.get("labs_by_canon") or {}
+    imaging_meas = ledger.get("imaging_measurements") or set()
+
+    for m_pm in _PHYS_MEAS_RE.finditer(scrubbed):
+        d_pm = _parse_decimal_strict(m_pm.group(1))
+        u_pm = m_pm.group(2)
+        u_norm = "ml" if u_pm.lower() == "ml" else (u_pm.upper() if u_pm.upper() == "HU" else u_pm.lower())
+        if d_pm is not None and (d_pm.normalize(), u_norm) not in imaging_meas:
+            violations.append(f"{label}: unbacked PDF quantitative measurement '{m_pm.group(0)}' not in ledger (tol=0.0)")
+
+    for cand in intake_local.extract_candidate_lab_rows(scrubbed):
+        canon = clinical.canonical_test(cand["test"])
+        if not canon:
+            continue
+        parsed_c = clinical.parse_lab_value(cand["result_as_recorded"], cand["unit"])
+        if parsed_c["value"] is None:
+            continue
+        d_cand = _extract_source_decimal(cand["result_as_recorded"], float(parsed_c["value"]))
+        c_recs = labs_by_canon.get(canon) or []
+        hit = next(
+            (
+                cr for cr in c_recs
+                if Decimal(str(cr["decimal"])) == d_cand
+                and (not cand["unit"] or cand["unit"] == cr["unit"])
+                and (not parsed_c["flag"] or parsed_c["flag"] == cr["flag"])
+            ),
+            None,
+        )
+        if hit is None:
+            violations.append(
+                f"{label}: PDF tabular lab mismatch '{cand['test']} {cand['result_as_recorded']} {cand['unit']}' vs ledger (tol=0.0)"
+            )
+        else:
+            verified.append({"claim": f"lab:{canon}", "kind": "source", "value": float(d_cand), "source": hit["source"]})
+
+    seg_norm = _norm_sup(scrubbed)
+    for m_pc in _PROSE_CLAIM_RE.finditer(seg_norm):
+        conn = (m_pc.group("conn") or "")
+        unit_p = (m_pc.group("unit") or "").strip()
+        cmp_p = (m_pc.group("cmp") or "").strip()
+        flag_p = (m_pc.group("flag") or "").strip()
+        after_seg = scrubbed[m_pc.end():m_pc.end() + 24]
+        if not unit_p:
+            unit_p = _extract_trailing_unit_expr(after_seg)
+        if not conn.strip() and not unit_p and not cmp_p and not flag_p and not conn:
+            continue
+        if cmp_p and re.match(r"^\s*(?:分|点|pts?)?\s*(?:提示|建议|需|考虑|属于|定义为|indicates|suggests)", after_seg, re.IGNORECASE):
+            continue
+        if re.match(r"^\s*[-/]\s*\d", after_seg):
+            continue
+        d_pc = _parse_decimal_strict(m_pc.group("num"))
+        if d_pc is None:
+            continue
+        lbl_key = _PROSE_LABEL_MAP.get(m_pc.group("label").lower(), "")
+        disp_m = (m_pc.group(0) + (" " + unit_p if unit_p and unit_p not in m_pc.group(0) else "")).strip()
+        if lbl_key.startswith("lab:"):
+            canon = lbl_key.split(":", 1)[1]
+            c_recs = labs_by_canon.get(canon) or []
+            hit = next(
+                (
+                    cr for cr in c_recs
+                    if Decimal(str(cr["decimal"])) == d_pc
+                    and (not unit_p or unit_p == cr["unit"])
+                    and (not flag_p or flag_p == cr["flag"])
+                ),
+                None,
+            )
+            if hit is None:
+                violations.append(f"{label}: PDF lab value/unit/flag mismatch '{disp_m}' against ledger (tol=0.0)")
+            else:
+                verified.append({"claim": lbl_key, "kind": "source", "value": float(d_pc), "source": hit["source"]})
+        elif lbl_key.startswith("score:"):
+            if lbl_key not in metrics:
+                violations.append(f"{label}: unbacked PDF score claim '{disp_m}' ({lbl_key} absent from ledger)")
+                continue
+            st_rec = metrics[lbl_key]
+            st_tol = Decimal(str(st_rec.get("max_tol", "0.05")))
+            st_unit = st_rec.get("unit", "")
+            if abs(d_pc - Decimal(str(st_rec["decimal"]))) > st_tol or (unit_p and unit_p != st_unit):
+                violations.append(f"{label}: PDF score mismatch '{disp_m}' != ledger {st_rec['decimal']} {st_unit}")
+            else:
+                verified.append({"claim": lbl_key, "kind": "derived", "value": float(d_pc), "source": st_rec["source"]})
     return verified, violations
 
 
@@ -2538,6 +2721,325 @@ def stamp_html_report_manifest(
     return manifest
 
 
+_GENERAL_UNIT_DIM_SCALE: dict[str, tuple[str, float]] = {
+    "kg/l": ("mass_conc", 1000.0),
+    "g/l": ("mass_conc", 1.0),
+    "g/dl": ("mass_conc", 10.0),
+    "mg/dl": ("mass_conc", 0.01),
+    "mg/l": ("mass_conc", 0.001),
+    "mg/lfeu": ("mass_conc", 0.001),
+    "ug/ml": ("mass_conc", 0.001),
+    "ug/l": ("mass_conc", 1e-6),
+    "ng/ml": ("mass_conc", 1e-6),
+    "ng/mlfeu": ("mass_conc", 1e-6),
+    "pg/ml": ("mass_conc", 1e-9),
+    "ng/l": ("mass_conc", 1e-9),
+    "mol/l": ("molar_conc", 1000.0),
+    "mmol/l": ("molar_conc", 1.0),
+    "umol/l": ("molar_conc", 0.001),
+    "nmol/l": ("molar_conc", 1e-6),
+    "pmol/l": ("molar_conc", 1e-9),
+    "ku/l": ("activity_conc", 1000.0),
+    "kiu/l": ("activity_conc", 1000.0),
+    "u/ml": ("activity_conc", 1000.0),
+    "iu/ml": ("activity_conc", 1000.0),
+    "u/l": ("activity_conc", 1.0),
+    "iu/l": ("activity_conc", 1.0),
+    "mu/l": ("activity_conc", 0.001),
+    "miu/ml": ("activity_conc", 1.0),
+    "uiu/ml": ("activity_conc", 0.001),
+    "10^12/l": ("num_conc", 1000.0),
+    "10^9/l": ("num_conc", 1.0),
+    "10^3/ul": ("num_conc", 1.0),
+    "10^6/l": ("num_conc", 0.001),
+    "/ul": ("num_conc", 0.001),
+    "/mm3": ("num_conc", 0.001),
+}
+_UNIT_ALIGN_ACK_TOKENS = ("换算对齐", "跨院换算已核", "单位换算已核", "unit_aligned", "unit_harmonized_verified")
+_INLINE_ISSUE_RE = re.compile(
+    r"(?:签发(?:时间)?|报告(?:时间)?|审核(?:时间)?|issued(?:_at)?|report(?:_time|_datetime)?)\s*[:=：]\s*"
+    r"(?:(?P<dt>\d{4}-\d{2}-\d{2})(?:[\sT]+(?P<tm>\d{1,2}:\d{2}(?::\d{2})?))?|(?P<tmonly>\d{1,2}:\d{2}(?::\d{2})?))",
+    re.IGNORECASE,
+)
+_SURGICAL_EVENT_RE = re.compile(
+    r"(?:手术|根治|切除|吻合|剖腹|开腹|腹腔镜|移植|\b(?:surgery|surgical|operation|resection|whipple|pancreatectomy|hepatectomy|gastrectomy|colectomy)\b)",
+    re.IGNORECASE,
+)
+_PLANNED_EVENT_RE = re.compile(r"(?:计划|预计|拟行|拟于|待行|\b(?:planned|scheduled|proposed|tentative)\b)", re.IGNORECASE)
+_POSTOP_MARKER_RE = re.compile(
+    r"(?:术后|胰肠|胆肠|胃肠吻合|\b(?:post[-_ ]?op(?:erative)?|pod\s*\d*)\b)",
+    re.IGNORECASE,
+)
+_POD_DAY_RE = re.compile(r"(?:术后\s*第?\s*(\d+)\s*[天日]|\bpod\s*(\d+)\b)", re.IGNORECASE)
+
+
+def _norm_unit_lookup(raw_u: str) -> str:
+    s = re.sub(r"\s+", "", (raw_u or "").strip().lower()).replace("／", "/")
+    s = s.replace("µ", "u").replace("μ", "u").replace("⁹", "^9").replace("¹²", "^12").replace("²", "2").replace("³", "3")
+    s = re.sub(r"^[×x*]?(?=10\^)", "", s)
+    return s
+
+
+def _parse_clock_seconds(tm_raw: str) -> tuple[int | None, bool]:
+    s = (tm_raw or "").strip()
+    if not s or _PLANNED_EVENT_RE.search(s):
+        return None, False
+    head = re.split(r"[-~～至]", s, maxsplit=1)[0].strip()
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", head)
+    if not m:
+        return (None, True) if re.search(r"\d+\s*:\s*\d+", head) else (None, False)
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or "0")
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None, True
+    return hh * 3600 + mm * 60 + ss, False
+
+
+def _parse_iso_datetime_str(raw_dt: str, fallback_date: str) -> tuple[str, int | None, bool]:
+    s = (raw_dt or "").strip()
+    if not s:
+        return "", None, False
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(?:[\sT]+(\d{1,2}:\d{2}(?::\d{2})?))?", s)
+    if m:
+        try:
+            datetime.date.fromisoformat(m.group(1))
+        except ValueError:
+            return "", None, True
+        if m.group(2):
+            sec, bad = _parse_clock_seconds(m.group(2))
+            return m.group(1), sec, bad
+        return m.group(1), None, False
+    sec_only, bad_only = _parse_clock_seconds(s)
+    if sec_only is not None:
+        return fallback_date, sec_only, False
+    return "", None, bad_only
+
+
+def audit_cross_hospital_unit_conflicts(rows: list[dict]) -> list[dict]:
+    """Detect incompatible unit dimensions or unaligned cross-hospital unit scale shifts (e.g. g/L vs g/dL, mmol/L vs mg/dL, U/L vs kU/L)."""
+    conflicts: list[dict] = []
+    by_track: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        u_raw = (r.get("primary_unit") or r.get("unit") or "").strip()
+        if not u_raw or u_raw in ("—", "-", "定性", "截图单位不清"):
+            continue
+        tkey = r["canonical"] or clinical._norm_key(r["test"])
+        if tkey:
+            by_track.setdefault((r["specimen"], tkey), []).append(r)
+
+    for (spec, tkey), pts in sorted(by_track.items()):
+        canon = pts[0].get("canonical") or ""
+        conv_tbl = clinical._UNIT_CONVERSIONS.get(canon, ("", {}))[1]
+        norm_to_rows: dict[str, list[dict]] = {}
+        for p in pts:
+            nu = _norm_unit_lookup(p.get("primary_unit") or p.get("unit") or "")
+            norm_to_rows.setdefault(nu, []).append(p)
+
+        if len(norm_to_rows) >= 2:
+            unit_meta: dict[str, tuple[str, float | None]] = {}
+            for nu, u_rows in norm_to_rows.items():
+                raw_pu = u_rows[0].get("primary_unit") or u_rows[0].get("unit") or nu
+                f_canon = clinical.unit_conversion_factor(canon, raw_pu) if canon else None
+                if f_canon is not None:
+                    unit_meta[nu] = (f"canon:{canon}", float(f_canon))
+                elif nu in _GENERAL_UNIT_DIM_SCALE:
+                    unit_meta[nu] = _GENERAL_UNIT_DIM_SCALE[nu]
+                else:
+                    unit_meta[nu] = (f"raw:{nu}", None)
+
+            dims = {dm[0] for dm in unit_meta.values()}
+            raw_units_sorted = sorted({r.get("primary_unit") or r.get("unit") for r in pts})
+            rec_locs = [pts[0]["record"], next(r["record"] for r in pts if _norm_unit_lookup(r.get("primary_unit") or r.get("unit") or "") != _norm_unit_lookup(pts[0].get("primary_unit") or pts[0].get("unit") or ""))]
+            if len(dims) > 1 or any(dm[1] is None for dm in unit_meta.values()):
+                conflicts.append({
+                    "kind": "incompatible_unit_dimension",
+                    "test": pts[0]["test"],
+                    "canonical": canon,
+                    "specimen": spec,
+                    "units": raw_units_sorted,
+                    "records": rec_locs,
+                    "message": f"cross-hospital incompatible unit conflict on {pts[0]['test']} ({spec}): {raw_units_sorted} across {rec_locs}",
+                })
+                continue
+
+            factors = [dm[1] for dm in unit_meta.values() if dm[1] is not None]
+            if max(factors) / max(min(factors), 1e-12) > 1.0001:
+                non_base_rows = [
+                    r for r in pts
+                    if unit_meta[_norm_unit_lookup(r.get("primary_unit") or r.get("unit") or "")][1] != 1.0
+                ] or pts
+                all_aligned = all(
+                    bool((r.get("unit_aligned") or "").strip().lower() in ("1", "true", "yes", "aligned"))
+                    or any(tok in (r.get("review") or "").lower() for tok in _UNIT_ALIGN_ACK_TOKENS)
+                    for r in non_base_rows
+                )
+                ref_scale_bad = False
+                base_hi = [
+                    r["ref_bounds"]["high"] for r in pts
+                    if r["ref_bounds"].get("high") and unit_meta[_norm_unit_lookup(r.get("primary_unit") or r.get("unit") or "")][1] == 1.0
+                ]
+                if base_hi:
+                    b_med = base_hi[0]
+                    for r in non_base_rows:
+                        r_hi = r["ref_bounds"].get("high")
+                        f_u = unit_meta[_norm_unit_lookup(r.get("primary_unit") or r.get("unit") or "")][1] or 1.0
+                        if r_hi and f_u != 1.0 and abs(r_hi - b_med) / max(b_med, 1e-9) < 0.15:
+                            ref_scale_bad = True
+                if not all_aligned or ref_scale_bad:
+                    conflicts.append({
+                        "kind": "unaligned_unit_scale_conflict",
+                        "test": pts[0]["test"],
+                        "canonical": canon,
+                        "specimen": spec,
+                        "units": raw_units_sorted,
+                        "records": rec_locs,
+                        "message": (
+                            f"cross-hospital unaligned unit conflict on {pts[0]['test']} ({spec}): "
+                            f"units {raw_units_sorted} differ in scale across {rec_locs} without explicit alignment"
+                        ),
+                    })
+    return conflicts
+
+
+def audit_temporal_causality(files: dict, rows: list[dict]) -> list[dict]:
+    """Verify sampling <= issue/report timestamps and post-operative records >= surgery start timestamp."""
+    import csv, io
+
+    issues: list[dict] = []
+    surg_events: list[tuple[str, int | None, str]] = []
+    ev_txt = files.get("records/events.csv", "")
+    if ev_txt.strip():
+        for idx_e, er in enumerate(csv.DictReader(io.StringIO(ev_txt)), 2):
+            dt_e = (er.get("date") or "").strip()
+            tm_e = (er.get("time") or "").strip()
+            et_e = (er.get("event_type") or "").strip()
+            ti_e = (er.get("title") or "").strip()
+            de_e = (er.get("details") or "").strip()
+            rec_e = f"records/events.csv#row{idx_e}"
+            try:
+                datetime.date.fromisoformat(dt_e)
+            except ValueError:
+                issues.append({"kind": "invalid_event_date", "record": rec_e, "message": f"{rec_e}: invalid ISO event date {dt_e!r}"})
+                continue
+            e_sec, e_bad = _parse_clock_seconds(tm_e)
+            if e_bad:
+                issues.append({"kind": "invalid_event_time", "record": rec_e, "message": f"{rec_e}: invalid clock time {tm_e!r}"})
+            blob_e = f"{et_e} {ti_e}"
+            if _SURGICAL_EVENT_RE.search(blob_e) and not _PLANNED_EVENT_RE.search(f"{tm_e} {et_e} {ti_e} {de_e}"):
+                surg_events.append((dt_e, e_sec, rec_e))
+
+    surg_events.sort(key=lambda x: (x[0], x[1] if x[1] is not None else 0))
+    index_surg = surg_events[0] if surg_events else None
+
+    for r in rows:
+        rec_r = r["record"]
+        s_date = r["date"]
+        s_sec, s_bad = _parse_clock_seconds(r.get("sample_time") or "")
+        if s_bad:
+            issues.append({"kind": "invalid_sample_time", "record": rec_r, "message": f"{rec_r}: invalid sample_time {r.get('sample_time')!r}"})
+            continue
+
+        iss_date, iss_sec, iss_bad = "", None, False
+        if r.get("issued_at"):
+            iss_date, iss_sec, iss_bad = _parse_iso_datetime_str(r["issued_at"], s_date)
+        elif r.get("report_date") or r.get("report_time"):
+            iss_date = r.get("report_date") or s_date
+            try:
+                datetime.date.fromisoformat(iss_date)
+            except ValueError:
+                iss_bad = True
+            if r.get("report_time"):
+                iss_sec, b_rt = _parse_clock_seconds(r["report_time"])
+                iss_bad = iss_bad or b_rt
+        else:
+            m_in = _INLINE_ISSUE_RE.search(f"{r.get('locator', '')} {r.get('review', '')}")
+            if m_in:
+                iss_date = m_in.group("dt") or s_date
+                tm_in = m_in.group("tm") or m_in.group("tmonly") or ""
+                if tm_in:
+                    iss_sec, iss_bad = _parse_clock_seconds(tm_in)
+        if iss_bad:
+            issues.append({"kind": "invalid_issue_timestamp", "record": rec_r, "message": f"{rec_r}: malformed report/issue timestamp"})
+        elif iss_date:
+            if s_date > iss_date or (s_date == iss_date and s_sec is not None and iss_sec is not None and s_sec > iss_sec):
+                issues.append({
+                    "kind": "sample_after_issue",
+                    "record": rec_r,
+                    "message": (
+                        f"{rec_r} temporal causality violation: sampling timestamp ({s_date} {r.get('sample_time','')}) "
+                        f"> report/issue timestamp ({iss_date} {r.get('report_time') or r.get('issued_at') or ''})"
+                    ).strip(),
+                })
+
+        if index_surg is not None:
+            sg_date, sg_sec, sg_rec = index_surg
+            ctx_txt = f"{r.get('panel','')} {r.get('test','')} {r.get('specimen','')} {r.get('locator','')} {r.get('review','')}"
+            if _POSTOP_MARKER_RE.search(ctx_txt) and not _PLANNED_EVENT_RE.search(ctx_txt):
+                if s_date < sg_date or (s_date == sg_date and s_sec is not None and sg_sec is not None and s_sec < sg_sec):
+                    issues.append({
+                        "kind": "postop_lab_before_surgery",
+                        "record": rec_r,
+                        "message": (
+                            f"{rec_r} temporal causality violation: post-op lab ({s_date} {r.get('sample_time','')}) "
+                            f"precedes surgery timestamp ({sg_date} from {sg_rec})"
+                        ),
+                    })
+                else:
+                    m_pod = _POD_DAY_RE.search(ctx_txt)
+                    if m_pod:
+                        pod_n = int(m_pod.group(1) or m_pod.group(2))
+                        d_diff = (datetime.date.fromisoformat(s_date) - datetime.date.fromisoformat(sg_date)).days
+                        if pod_n >= 1 and d_diff < pod_n:
+                            issues.append({
+                                "kind": "pod_day_causality_mismatch",
+                                "record": rec_r,
+                                "message": f"{rec_r} temporal causality violation: labeled POD{pod_n} on {s_date} but surgery was on {sg_date} (elapsed={d_diff}d)",
+                            })
+
+    if index_surg is not None:
+        sg_date, sg_sec, sg_rec = index_surg
+        vit_txt = files.get("records/vitals_io.csv", "")
+        if vit_txt.strip():
+            for idx_v, vr in enumerate(csv.DictReader(io.StringIO(vit_txt)), 2):
+                v_dt = (vr.get("date") or "").strip()
+                v_tm = (vr.get("time") or "").strip()
+                v_ctx = f"{vr.get('category','')} {vr.get('item','')} {vr.get('source','')}"
+                if _POSTOP_MARKER_RE.search(v_ctx):
+                    v_sec, _ = _parse_clock_seconds(v_tm)
+                    if v_dt and (v_dt < sg_date or (v_dt == sg_date and v_sec is not None and sg_sec is not None and v_sec < sg_sec)):
+                        rec_v = f"records/vitals_io.csv#row{idx_v}"
+                        issues.append({
+                            "kind": "postop_vital_before_surgery",
+                            "record": rec_v,
+                            "message": f"{rec_v} temporal causality violation: post-op vital/drain ({v_dt} {v_tm}) precedes surgery ({sg_date} from {sg_rec})",
+                        })
+        path_txt = files.get("records/pathology.csv", "")
+        if path_txt.strip():
+            for idx_p, pr_row in enumerate(csv.DictReader(io.StringIO(path_txt)), 2):
+                p_dt = (pr_row.get("date") or "").strip()
+                p_sp = (pr_row.get("specimen_type") or "").strip()
+                if p_dt and re.search(r"(?:根治|切除|大标本|术后|whipple|resection)", p_sp, re.IGNORECASE) and p_dt < sg_date:
+                    rec_p = f"records/pathology.csv#row{idx_p}"
+                    issues.append({
+                        "kind": "resection_pathology_before_surgery",
+                        "record": rec_p,
+                        "message": f"{rec_p} temporal causality violation: surgical specimen pathology ({p_dt}) precedes surgery ({sg_date})",
+                    })
+
+    med_txt = files.get("records/medications.csv", "")
+    if med_txt.strip():
+        for idx_m, mr in enumerate(csv.DictReader(io.StringIO(med_txt)), 2):
+            sd = (mr.get("start_date") or "").strip()
+            ed = (mr.get("end_date") or "").strip()
+            if len(sd) == 10 and len(ed) == 10 and sd > ed:
+                rec_m = f"records/medications.csv#row{idx_m}"
+                issues.append({
+                    "kind": "medication_end_before_start",
+                    "record": rec_m,
+                    "message": f"{rec_m} temporal causality violation: start_date ({sd}) > end_date ({ed})",
+                })
+    return issues
+
+
 # ==================== CHECK 1: 账理相符 ====================
 def check1_conservation(
     files: dict,
@@ -2548,6 +3050,14 @@ def check1_conservation(
     rows = clinical.load_all_labs(files)
     violations = []
     identities_checked = 0
+    unit_conflicts = audit_cross_hospital_unit_conflicts(rows)
+    for uc in unit_conflicts:
+        violations.append(uc["message"])
+    temporal_violations = audit_temporal_causality(files, rows)
+    for tv in temporal_violations:
+        violations.append(tv["message"])
+    delta_alerts = clinical.evaluate_clinical_delta_checks(rows)
+    unack_deltas = sum(1 for da in delta_alerts if not da.get("acknowledged_in_review"))
 
     by_batch: dict[tuple[str, str], dict[str, dict]] = {}
     for r in rows:
@@ -2646,6 +3156,10 @@ def check1_conservation(
         biochemical_identities_verified=identities_checked,
         drain_channels_verified=surv["drain_channels_count"],
         liver_segment_partitions_verified=seg_checks,
+        unit_conflicts=unit_conflicts,
+        temporal_causality_violations=temporal_violations,
+        delta_check_alerts=delta_alerts,
+        unacknowledged_delta_alerts_count=unack_deltas,
         violations=violations,
     )
 
@@ -3426,7 +3940,7 @@ def check6_report_manifests_map(
         claims_cnt = mf.get("claims_verified_count", 0)
         src_claims_cnt = mf.get("source_claims_verified_count", 0)
         if eff_ledger is not None:
-            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, eff_ledger)
+            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, eff_ledger, strict_deliverable=True)
             for ce in claim_errs:
                 violations.append(f"{fname}: {ce}")
             claims_cnt = len(ver_claims)
@@ -3473,66 +3987,81 @@ def check6_report_manifests(
     rdir = Path(reports_dir).resolve()
     if not rdir.is_dir():
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=[f"reports_dir not found: {rdir}"])
-    html_files = sorted(p for p in rdir.glob("*.html") if p.is_file())
-    if not html_files:
+    html_files = sorted(p for p in rdir.rglob("*.html") if p.is_file() and not p.is_symlink())
+    pdf_files = sorted(p for p in rdir.rglob("*.pdf") if p.is_file() and not p.is_symlink())
+    for sym_p in sorted(rdir.rglob("*")):
+        if sym_p.is_symlink():
+            violations.append(f"symlink forbidden in reports_dir: {sym_p.relative_to(rdir)}")
+    if not html_files and not pdf_files:
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=[f"no .html deliverables in {rdir}"])
+    if not html_files:
+        violations.append(f"no stamped .html deliverables in {rdir} (found PDF-only deliverables without HTML manifest)")
 
     ledger = build_ground_truth_ledger(files, expected_commit, age=age, sex=sex, state_dir=state_dir) if files is not None else None
     exp_rec_sha = compute_records_sha256(files) if files is not None else None
 
     verified = []
     total_claims_verified = 0
+    for pp in pdf_files:
+        rel_pdf = pp.relative_to(rdir).as_posix()
+        if ledger is None:
+            violations.append(f"{rel_pdf}: cannot verify PDF deliverable tol=0.0 claims without patient ground-truth ledger")
+        else:
+            p_ver, p_errs = verify_pdf_deliverable_against_ledger(pp.read_bytes(), ledger, label=rel_pdf)
+            violations.extend(p_errs)
+            total_claims_verified += len(p_ver)
     for hp in html_files:
+        rel_hp = hp.relative_to(rdir).as_posix()
         txt = hp.read_text(encoding="utf-8")
         m = _MANIFEST_TAG_RE.search(txt)
         if not m:
-            violations.append(f"{hp.name}: missing embedded medcare-reconcile-manifest JSON block")
+            violations.append(f"{rel_hp}: missing embedded medcare-reconcile-manifest JSON block")
             continue
         try:
             mf = json.loads(m.group(1))
         except Exception as exc:
-            violations.append(f"{hp.name}: malformed manifest JSON ({exc})")
+            violations.append(f"{rel_hp}: malformed manifest JSON ({exc})")
             continue
         if mf.get("schema") != MANIFEST_SCHEMA:
-            violations.append(f"{hp.name}: unsupported schema {mf.get('schema')}")
+            violations.append(f"{rel_hp}: unsupported schema {mf.get('schema')}")
         expect_sig = compute_manifest_hash(mf)
         if mf.get("manifest_sha256") != expect_sig:
-            violations.append(f"{hp.name}: manifest_sha256 cryptographic signature mismatch!")
+            violations.append(f"{rel_hp}: manifest_sha256 cryptographic signature mismatch!")
         if mf.get("body_sha256"):
             actual_body_sha = _sha256_bytes(_strip_manifest_block(txt).encode("utf-8"))
             if actual_body_sha != mf["body_sha256"]:
-                violations.append(f"{hp.name}: HTML body tampered after stamping (body_sha256 mismatch)!")
+                violations.append(f"{rel_hp}: HTML body tampered after stamping (body_sha256 mismatch)!")
         rc = mf.get("records_commit", "")
         if not rc or rc == "working-tree":
-            violations.append(f"{hp.name}: forbidden uncommitted 'working-tree' anchor")
+            violations.append(f"{rel_hp}: forbidden uncommitted 'working-tree' anchor")
         elif expected_commit and rc != expected_commit:
-            violations.append(f"{hp.name}: stale records_commit ({rc[:12]} != {expected_commit[:12]})")
+            violations.append(f"{rel_hp}: stale records_commit ({rc[:12]} != {expected_commit[:12]})")
         if mf.get("profile") != norm_exp_prof:
-            violations.append(f"{hp.name}: report profile mismatch (manifest={mf.get('profile')!r}, expected={norm_exp_prof!r})")
+            violations.append(f"{rel_hp}: report profile mismatch (manifest={mf.get('profile')!r}, expected={norm_exp_prof!r})")
         if expected_profile_root is not None and (norm_exp_prof is not None or mf.get("profile_root") is not None):
             if mf.get("profile_root") != expected_profile_root:
-                violations.append(f"{hp.name}: report profile_root mismatch ({mf.get('profile_root')!r} != {expected_profile_root!r})")
+                violations.append(f"{rel_hp}: report profile_root mismatch ({mf.get('profile_root')!r} != {expected_profile_root!r})")
         if expected_workspace_id is not None and (norm_exp_prof is not None or mf.get("workspace_id") is not None):
             if mf.get("workspace_id") != expected_workspace_id:
-                violations.append(f"{hp.name}: report workspace provenance mismatch")
+                violations.append(f"{rel_hp}: report workspace provenance mismatch")
         if exp_rec_sha is not None and (norm_exp_prof is not None or mf.get("records_sha256") is not None):
             if mf.get("records_sha256") != exp_rec_sha:
-                violations.append(f"{hp.name}: patient records_sha256 content digest mismatch")
+                violations.append(f"{rel_hp}: patient records_sha256 content digest mismatch")
         if expected_token and mf.get("imaging_token") not in (expected_token, "not_applicable"):
-            violations.append(f"{hp.name}: stale imaging_token ({mf.get('imaging_token')[:12]} != {expected_token[:12]})")
+            violations.append(f"{rel_hp}: stale imaging_token ({mf.get('imaging_token')[:12]} != {expected_token[:12]})")
         if expected_engine_head and mf.get("engine_head") != expected_engine_head:
-            violations.append(f"{hp.name}: stale engine_head ({mf.get('engine_head')[:8]} != {expected_engine_head[:8]})")
+            violations.append(f"{rel_hp}: stale engine_head ({mf.get('engine_head')[:8]} != {expected_engine_head[:8]})")
 
         claims_cnt = mf.get("claims_verified_count", 0)
         if ledger is not None:
-            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger)
+            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger, strict_deliverable=True)
             for ce in claim_errs:
-                violations.append(f"{hp.name}: {ce}")
+                violations.append(f"{rel_hp}: {ce}")
             claims_cnt = len(ver_claims)
             total_claims_verified += claims_cnt
 
         verified.append(dict(
-            file=hp.name,
+            file=rel_hp,
             report_id=mf.get("report_id"),
             records_commit=rc[:12],
             claims_verified=claims_cnt,
@@ -3542,7 +4071,7 @@ def check6_report_manifests(
     return dict(
         principle="check6_report_manifests (账表相符)",
         verdict="PASS" if not violations else "FAIL",
-        reports_checked=len(html_files),
+        reports_checked=len(html_files) + len(pdf_files),
         total_claims_verified=total_claims_verified,
         verified_reports=verified,
         violations=violations,

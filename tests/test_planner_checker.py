@@ -2095,6 +2095,288 @@ class PlannerCheckerLoopTests(unittest.TestCase):
             self.assertEqual(checker._extract_explicit_report_ids(f"{non_rep_lbl}：SYN-SPEC-992"), set(), non_rep_lbl)
             self.assertEqual(checker._extract_explicit_report_ids(f"报告号：ACT-20260314-731\n{non_rep_lbl}：SYN-SPEC-992"), {"ACT-20260314-731"}, non_rep_lbl)
 
+    def test_pr11_p1_scanned_pdf_offline_ocr_fd_bounds_and_c3_honesty(self):
+        from PIL import Image, ImageDraw
+
+        fds0 = planner.count_open_fds()
+        tmp_root = Path(tempfile.gettempdir())
+        pre_tmp = {p.name for p in tmp_root.glob("medcare-pdfocr-*")}
+
+        pages = []
+        for pg_txt in ("TBIL    20.0    umol/L 3.4-20.5", "ALT    31.0    U/L 0-40"):
+            im = Image.new("RGB", (680, 160), "white")
+            ImageDraw.Draw(im).text((32, 56), pg_txt, fill="black")
+            pages.append(im)
+        pdf_buf = io.BytesIO()
+        pages[0].save(pdf_buf, format="PDF", save_all=True, append_images=pages[1:], resolution=150.0)
+        scan_pdf = pdf_buf.getvalue()
+        scan_sha = hashlib.sha256(scan_pdf).hexdigest()
+
+        ws = self.base / "case-pr11-p1"
+        _provision_golden_workspace(ws)
+        orig_labs_csv = (ws / "records/labs/results.csv").read_text(encoding="utf-8")
+        (ws / "inbox/scanned-slip.pdf").write_bytes(scan_pdf)
+
+        # 1) Missing both, missing pdftoppm, OR missing OCR backend -> honestly recorded in skipped, P1 OPEN, coverage=0.0
+        for allowed_bins, exp_reason in (
+            (("pdftotext",), "missing_pdftoppm_and_ocr_backend"),
+            (("pdftotext", "tesseract"), "missing_pdftoppm_renderer"),
+            (("pdftotext", "pdftoppm"), "missing_ocr_backend"),
+        ):
+            with patch("medcare_engine.intake_local._load_rapidocr", return_value=None), \
+                 patch("medcare_engine.intake_local.shutil.which", side_effect=lambda b, ab=allowed_bins: "/usr/bin/true" if b in ab else None), \
+                 patch("medcare_engine.intake_local.subprocess.run", return_value=subprocess.CompletedProcess(["cmd"], 0, stdout=b"", stderr=b"")):
+                res_miss = cli.intake_local.extract_inbox(ws)
+            self.assertEqual(res_miss["skipped"], 1)
+            self.assertIn(exp_reason, res_miss["items"][-1]["reason"])
+
+        p_open = planner.generate_plan(ws)
+        p1_open = next(p for p in p_open["problems"] if p["id"] == "P1_dirty_intake_and_scanned_pdf")
+        self.assertEqual(p1_open["status"], "OPEN")
+        self.assertEqual(p1_open["metrics"]["scanned_pdf_ocr_coverage"], 0.0)
+
+        # 2) Symlink injected into controlled temp dir -> rejected with ValueError, finally cleans temp dir, open_fd_delta=0
+        victim = self.base / "victim.png"
+        victim.write_bytes(b"SAFE_PNG")
+        real_run = subprocess.run
+
+        def _evil_pdftoppm(cmd, *a, **kw):
+            if cmd and cmd[0] == "pdftoppm":
+                Path(cmd[-1] + "-1.png").symlink_to(victim)
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+        with patch("medcare_engine.intake_local.shutil.which", return_value="/usr/bin/true"), \
+             patch("medcare_engine.intake_local.subprocess.run", side_effect=_evil_pdftoppm):
+            with self.assertRaises(ValueError):
+                cli.intake_local._ocr_scanned_pdf_bytes(scan_pdf, rapid_engine=None, tess_lang="eng")
+        self.assertEqual(victim.read_bytes(), b"SAFE_PNG")
+        self.assertEqual({p.name for p in tmp_root.glob("medcare-pdfocr-*")} - pre_tmp, set())
+        self.assertEqual(planner.count_open_fds(), fds0)
+
+        # 3) Offline pdftoppm + local OCR -> state/drafts/ forced needs_human_review + per-page confidence, records/ untouched
+        def _synth_rapid(arr):
+            return [([[12, 20], [220, 20], [220, 48], [12, 48]], "总胆红素    20.0    μmol/L 3.4-20.5", 0.94)], None
+
+        def _sim_pdf_tools(cmd, *a, **kw):
+            if cmd and cmd[0] == "pdftotext":
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+            if cmd and cmd[0] == "pdftoppm":
+                for idx_p, im_p in enumerate(pages, 1):
+                    im_p.save(f"{cmd[-1]}-{idx_p}.png", format="PNG")
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+            return real_run(cmd, *a, **kw)
+
+        if shutil.which("pdftotext") and shutil.which("pdftoppm") and shutil.which("tesseract"):
+            real_inb = cli.intake_local.extract_inbox(ws)
+            scan_it = next(it for it in real_inb["items"] if it["file"] == "scanned-slip.pdf")
+            self.assertEqual(scan_it["status"], "needs_human_review")
+            self.assertEqual(scan_it["ocr_pages"], 2)
+            for df in (ws / "state/drafts").glob("*-scanned-slip*"):
+                df.unlink()
+
+        with patch("medcare_engine.intake_local.shutil.which", side_effect=lambda b: "/usr/bin/true" if b in ("pdftotext", "pdftoppm") else None), \
+             patch("medcare_engine.intake_local._load_rapidocr", return_value=_synth_rapid), \
+             patch("medcare_engine.intake_local.subprocess.run", side_effect=_sim_pdf_tools):
+            ocr_res = cli.intake_local.extract_inbox(ws)
+        scan_item = next(it for it in ocr_res["items"] if it["file"] == "scanned-slip.pdf")
+        self.assertTrue(scan_item["needs_human_review"])
+        self.assertEqual((ws / "records/labs/results.csv").read_text(encoding="utf-8"), orig_labs_csv)
+        draft_path = Path(scan_item["draft"])
+        draft_obj = json.loads(draft_path.read_text(encoding="utf-8"))
+        self.assertEqual(draft_obj["status"], "NEEDS_HUMAN_REVIEW")
+        self.assertEqual(draft_obj["review_status"], "needs_human_review")
+        self.assertEqual(len(draft_obj["ocr_summary"]["pages"]), 2)
+        self.assertAlmostEqual(draft_obj["ocr_summary"]["mean_confidence"], 0.94, places=2)
+
+        with patch("medcare_engine.planner.shutil.which", side_effect=lambda b: "/usr/bin/true" if b in ("pdftotext", "pdftoppm") else None), \
+             patch("medcare_engine.planner.subprocess.run", side_effect=_sim_pdf_tools):
+            p_part = planner.generate_plan(ws)
+            p1_part = next(p for p in p_part["problems"] if p["id"] == "P1_dirty_intake_and_scanned_pdf")
+            self.assertEqual(p1_part["status"], "PARTIAL")
+            self.assertEqual(p1_part["metrics"]["scanned_pdf_ocr_coverage"], 1.0)
+            c3_warn = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C3_dirty_data_honesty")
+            self.assertEqual(c3_warn["status"], "WARN")
+            self.assertEqual(next(c for c in checker.run_check(ws, strict_clinical=True)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+
+            # Fake EXTRACTED, missing ocr_summary, or unverified verified_by_human MUST FAIL C3 immediately
+            for spoof in (
+                dict(draft_obj, status="EXTRACTED", review_status="", needs_human_review=False),
+                {k: v for k, v in draft_obj.items() if k != "ocr_summary"},
+                dict(draft_obj, status="VERIFIED_BY_HUMAN", review_status="verified_by_human", needs_human_review=False),
+            ):
+                draft_path.write_text(json.dumps(spoof, ensure_ascii=False), encoding="utf-8")
+                self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+
+            # Explicit human sign-off with matching 64-hex verified_sha256 -> P1 RESOLVED & strict C3 PASS
+            signed = dict(
+                draft_obj,
+                status="VERIFIED_BY_HUMAN",
+                review_status="verified_by_human",
+                needs_human_review=False,
+                flags_resolved=True,
+                verified_sha256=scan_sha,
+            )
+            draft_path.write_text(json.dumps(signed, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P1_dirty_intake_and_scanned_pdf")["status"], "RESOLVED")
+            self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+        self.assertEqual({p.name for p in tmp_root.glob("medcare-pdfocr-*")} - pre_tmp, set())
+        self.assertEqual(planner.count_open_fds(), fds0)
+
+    def test_pr11_p2_unit_conflict_temporal_causality_delta_check_and_zero_tol_closure(self):
+        def _make_text_pdf(lines: list[str]) -> bytes:
+            ops = ["BT /F1 12 Tf 40 750 Td"]
+            for idx_l, ln in enumerate(lines):
+                if idx_l:
+                    ops.append("0 -18 Td")
+                esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                ops.append(f"({esc}) Tj")
+            ops.append("ET")
+            stream = "\n".join(ops).encode("latin-1")
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                f"5 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream\nendobj\n",
+            ]
+            out = bytearray(b"%PDF-1.4\n")
+            offs = [0]
+            for o in objs:
+                offs.append(len(out))
+                out.extend(o)
+            xref_pos = len(out)
+            out.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+            for off in offs[1:]:
+                out.extend(f"{off:010d} 00000 n \n".encode())
+            out.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode())
+            return bytes(out)
+
+        # 1) Cross-hospital unit conflict + temporal causality + delta checks
+        conflict_files = {
+            "records/labs/results.csv": (
+                "date,sample_time,report_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+                "2026-02-10,08:00,09:30,血液,血常规,血红蛋白,g/L,130,115-150,原单核对,s1,r1\n"
+                "2026-02-11,08:00,09:30,血液,血常规,血红蛋白,g/dL,13.0,11.5-15.0,原单核对,s2,r2\n"
+                "2026-02-10,08:00,09:30,血液,生化,葡萄糖,mmol/L,5.5,3.9-6.1,原单核对,s1,r3\n"
+                "2026-02-11,08:00,09:30,血液,生化,葡萄糖,mg/dL,99,70-110,原单核对,s2,r4\n"
+                "2026-02-10,08:00,09:30,血液,肝功,ALT,U/L,35,0-40,原单核对,s1,r5\n"
+                "2026-02-11,14:00,10:00,血液,术后肝功,ALT,kU/L,0.035,0-0.04,原单核对,s2,r6\n"
+            ),
+            "records/events.csv": (
+                "date,time,event_type,title,details,source,review\n"
+                "2026-02-12,09:00,手术,根治性胰十二指肠切除术,顺利,op1,原单核对\n"
+            ),
+        }
+        c1_conf = reconcile.check1_conservation(conflict_files)
+        self.assertEqual(c1_conf["verdict"], "FAIL")
+        self.assertEqual(len(c1_conf["unit_conflicts"]), 3)
+        t_kinds = {tv["kind"] for tv in c1_conf["temporal_causality_violations"]}
+        self.assertIn("sample_after_issue", t_kinds)
+        self.assertIn("postop_lab_before_surgery", t_kinds)
+
+        # Incompatible dimension (g/L vs U/L) fails even if marked 跨院换算已核, whereas aligned g/L + g/dL passes
+        aligned_ok = {
+            "records/labs/results.csv": (
+                "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+                "2026-02-10,08:00,血液,血常规,血红蛋白,g/L,130,115-150,原单核对,s1,r1\n"
+                "2026-02-15,08:00,血液,血常规,血红蛋白,g/dL,12.8,11.5-15.0,原单核对·跨院换算已核,s2,r2\n"
+            )
+        }
+        self.assertEqual(reconcile.check1_conservation(aligned_ok)["verdict"], "PASS")
+        bad_dim = {
+            "records/labs/results.csv": aligned_ok["records/labs/results.csv"].replace("g/dL,12.8,11.5-15.0", "U/L,12.8,11.5-15.0")
+        }
+        self.assertEqual(reconcile.check1_conservation(bad_dim)["verdict"], "FAIL")
+
+        # 2) Short-interval critical delta checks across Hb, K+, Cr, TBIL, PLT, INR in workspace plan/check loop
+        ws = self.base / "case-pr11-p2"
+        _provision_golden_workspace(ws)
+        slip_sha = hashlib.sha256((ws / "inbox/clinic-slip.txt").read_bytes()).hexdigest()[:16]
+        ref_s = f"inbox/clinic-slip.txt@{slip_sha}"
+        delta_rows_base = (
+            "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+            f"2026-02-10,08:00,血液,肝功,总胆红素,μmol/L,20.0,3.4-20.5,原单核对,{ref_s},row1\n"
+            f"2026-02-10,08:00,血液,肝功,直接胆红素,μmol/L,6.0,0-6.8,原单核对,{ref_s},row2\n"
+            f"2026-02-10,08:00,血液,肝功,间接胆红素,μmol/L,14.0,1.7-13.7,原单核对,{ref_s},row3\n"
+            f"2026-02-10,08:00,血液,血常规,血红蛋白,g/L,132.0,115-150,原单核对,{ref_s},row4\n"
+            f"2026-02-10,08:00,血液,电解质,血钾,mmol/L,4.1,3.5-5.3,原单核对,{ref_s},row5\n"
+            f"2026-02-10,08:00,血液,肾功,肌酐,μmol/L,68.0,41-81,原单核对,{ref_s},row6\n"
+            f"2026-02-10,08:00,血液,血常规,血小板,10^9/L,210,125-350,原单核对,{ref_s},row7\n"
+            f"2026-02-10,08:00,血液,凝血,INR,比值,1.05,0.8-1.2,原单核对,{ref_s},row8\n"
+            f"2026-02-11,08:00,血液,肝功,总胆红素,μmol/L,96.0↑,3.4-20.5,__REV__,{ref_s},row9\n"
+            f"2026-02-11,08:00,血液,血常规,血红蛋白,g/L,78.0↓,115-150,__REV__,{ref_s},row10\n"
+            f"2026-02-11,08:00,血液,电解质,血钾,mmol/L,6.0↑,3.5-5.3,__REV__,{ref_s},row11\n"
+            f"2026-02-11,08:00,血液,肾功,肌酐,μmol/L,195.0↑,41-81,__REV__,{ref_s},row12\n"
+            f"2026-02-11,08:00,血液,血常规,血小板,10^9/L,65↓,125-350,__REV__,{ref_s},row13\n"
+            f"2026-02-11,08:00,血液,凝血,INR,比值,2.15↑,0.8-1.2,__REV__,{ref_s},row14\n"
+        )
+        (ws / "records/labs/results.csv").write_text(delta_rows_base.replace("__REV__", "原单核对"), encoding="utf-8")
+        cli.cmd_prepare(cli.argparse.Namespace(patient_dir=str(ws), dicom_dir="", state_dir="", records_out="", allow_folder_dicom=True, strict_git=False, repo="", profile=None))
+        cm_d, fl_d = ward._load_case_files(ws)
+        family.build_zero_layer_papers(fl_d, cm_d, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+
+        c1_d = reconcile.check1_conservation(fl_d, state_dir=ws / "state")
+        self.assertEqual(c1_d["verdict"], "PASS")
+        self.assertEqual({a["canonical"] for a in c1_d["delta_check_alerts"]}, {"hb", "k", "cr", "tbil", "plt", "inr"})
+        self.assertEqual(c1_d["unacknowledged_delta_alerts_count"], 6)
+        self.assertTrue(all("不代替医疗诊断" in a["non_diagnostic_notice"] and a["from_record"] and a["to_record"] for a in c1_d["delta_check_alerts"]))
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P2_cross_hospital_conservation_and_units")["status"], "PARTIAL")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C1_numeric_traceability")["status"], "WARN")
+        self.assertEqual(next(c for c in checker.run_check(ws, strict_clinical=True)["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+
+        (ws / "records/labs/results.csv").write_text(delta_rows_base.replace("__REV__", "原单核对·跳变已核"), encoding="utf-8")
+        cli.cmd_prepare(cli.argparse.Namespace(patient_dir=str(ws), dicom_dir="", state_dir="", records_out="", allow_folder_dicom=True, strict_git=False, repo="", profile=None))
+        cm_ok, fl_ok = ward._load_case_files(ws)
+        family.build_zero_layer_papers(fl_ok, cm_ok, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P2_cross_hospital_conservation_and_units")["status"], "RESOLVED")
+        self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+
+        # 3) Owner tol=0.0 highest redline across custom single-page .sheet/.wrap, non-strict table, SVG, verbatim, 1:1 derived, and PDF deliverables
+        ledger = reconcile.build_ground_truth_ledger(fl_ok, cm_ok, age=65.0, sex="F", state_dir=ws / "state")
+        for zero_tol_backdoor in (
+            '<div class="sheet"><p>总胆红素 20.1 μmol/L</p></div>',
+            '<div class="wrap"><p>病灶 18.1 mm</p></div>',
+            '<div class="sheet"><table><tr><td>合并摘要</td><td>总胆红素 20.1 μmol/L，病灶 18.1 mm</td></tr></table></div>',
+            '<div class="sheet"><table><tr><th>检验项目</th><th>结果</th></tr><tr><td>总胆红素</td><td>20.0</td></tr></table></div>',
+            '<article class="paper"><svg viewBox="0 0 200 50"><text x="10" y="16">TBIL 20.1 μmol/L</text><text x="10" y="36">18.1 mm</text></svg></article>',
+            '<article class="paper"><p>复查 K⁺ 4.2 mmol/L</p></article>',
+            '<div data-mc-evidence-role="hospital_verbatim" data-mc-src="imaging/reports.md#L2"><q data-mc-verbatim="true">focal region 18.1 mm</q></div>',
+            '<span data-mc-claim="derived:lab_harmonized:tbil:2026-02-10" data-mc-claim-kind="derived" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.04">20.04 μmol/L</span>',
+        ):
+            _, b_errs = reconcile.verify_html_claims_against_ledger(zero_tol_backdoor, ledger)
+            self.assertTrue(b_errs, f"tol=0.0 backdoor escaped: {zero_tol_backdoor}")
+
+        egfr_val = round(ledger["metrics"]["score:egfr"]["value"], 1)
+        ok_pdf = _make_text_pdf([f"TBIL    20.0    umol/L 3.4-20.5", f"eGFR {egfr_val}", "CT focal 18.0 mm"])
+        bad_pdf_num = _make_text_pdf(["TBIL    20.1    umol/L 3.4-20.5", "CT focal 18.1 mm"])
+        bad_pdf_scan = b"%PDF-1.4\n1 0 obj<< /Type /Catalog >>endobj\n%%EOF\n"
+
+        def _mock_pdftotext_for(expected_lines: list[str]):
+            txt_out = ("\n".join(expected_lines) + "\n").encode("utf-8")
+            return lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, stdout=txt_out, stderr=b"")
+
+        # Note: ledger TBIL unit is 'μmol/L' while ASCII PDF uses 'umol/L' -> unit mismatch (tol=0.0 unit parity) MUST fail!
+        # Exact UTF-8 pdftotext output with 'μmol/L' and 20.0 / 18.0 mm passes, while 20.1 or 18.1 mm fails!
+        with patch("medcare_engine.reconcile.shutil.which", return_value="/usr/bin/true"), \
+             patch("medcare_engine.reconcile.subprocess.run", side_effect=_mock_pdftotext_for([f"TBIL    20.0    μmol/L 3.4-20.5", f"eGFR {egfr_val}", "CT focal 18.0 mm"])):
+            v_pdf_ok, e_pdf_ok = reconcile.verify_pdf_deliverable_against_ledger(ok_pdf, ledger)
+        self.assertEqual(e_pdf_ok, [])
+        self.assertGreaterEqual(len(v_pdf_ok), 2)
+
+        if shutil.which("pdftotext"):
+            _, e_real_bad = reconcile.verify_pdf_deliverable_against_ledger(bad_pdf_num, ledger)
+            self.assertTrue(e_real_bad)
+            (ws / "reports/03-tampered-card.pdf").write_bytes(bad_pdf_num)
+            self.assertEqual(reconcile.check6_report_manifests(ws / "reports", expected_commit=cm_ok, files=fl_ok, age=65.0, sex="F", state_dir=ws / "state")["verdict"], "FAIL")
+            self.assertEqual(next(c for c in checker.run_check(ws, strict_clinical=True)["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+            (ws / "reports/03-tampered-card.pdf").unlink()
+
+        with patch("medcare_engine.reconcile.shutil.which", return_value="/usr/bin/true"), \
+             patch("medcare_engine.reconcile.subprocess.run", side_effect=_mock_pdftotext_for([""])):
+            _, e_scan_deliv = reconcile.verify_pdf_deliverable_against_ledger(bad_pdf_scan, ledger)
+        self.assertTrue(e_scan_deliv)
+
 
 if __name__ == "__main__":
     unittest.main()

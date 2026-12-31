@@ -24,6 +24,8 @@ LAB_HEADERS = (
     ["date", "panel", "test", "unit", "result_as_recorded", "review", "source", "handoff_line"],
     ["date", "panel", "test", "unit", "result_as_recorded", "ref_range", "review", "source", "locator"],
     ["date", "sample_time", "specimen", "panel", "test", "unit", "result_as_recorded", "ref_range", "review", "source", "locator"],
+    ["date", "sample_time", "report_time", "specimen", "panel", "test", "unit", "result_as_recorded", "ref_range", "review", "source", "locator"],
+    ["date", "sample_time", "issued_at", "specimen", "panel", "test", "unit", "result_as_recorded", "ref_range", "review", "source", "locator"],
 )
 MED_HEADER = ["drug_name", "active_ingredients", "dose", "frequency", "route", "start_date", "end_date", "status", "perioperative_note", "source", "review"]
 VITALS_HEADER = ["date", "time", "category", "item", "value_as_recorded", "unit", "recording_mode", "source", "review"]

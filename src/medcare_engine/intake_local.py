@@ -1,6 +1,6 @@
 """Offline local inbox extractor (PDF via pdftotext, images via RapidOCR ONNX row-layout or tesseract fallback)
 with heuristic lab-row candidate pre-parsing and 1:1 original-slip row-strip visual verification HTML."""
-import base64, errno, hashlib, html as html_lib, io, json, os, re, secrets, shutil, stat, statistics, subprocess
+import base64, errno, hashlib, html as html_lib, io, json, os, re, secrets, shutil, stat, statistics, subprocess, tempfile
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -229,7 +229,8 @@ def classify_and_extract_clinical_doc(text: str) -> dict:
 def _rapidocr_table_lines_with_boxes(engine, img_source: Path | bytes) -> tuple[str | None, list[dict], dict]:
     raw_bytes = img_source if isinstance(img_source, (bytes, bytearray)) else img_source.read_bytes()
     clean_bytes, prep_info = preprocess_document_image(raw_bytes)
-    im = Image.open(io.BytesIO(clean_bytes)).convert("RGB")
+    with Image.open(io.BytesIO(clean_bytes)) as im_opened:
+        im = im_opened.convert("RGB")
     res, _ = engine(np.array(im))
     if not res:
         return "", [], prep_info
@@ -241,7 +242,238 @@ def _rapidocr_table_lines_with_boxes(engine, img_source: Path | bytes) -> tuple[
         yc = (min(ys) + max(ys)) / 2.0
         items.append((yc, x0, txt.strip(), [min(xs), min(ys), max(xs), max(ys)], float(score)))
     out_lines, row_boxes, col_info = cluster_ocr_boxes_column_aware(items, float(im.size[0]))
-    return "\n".join(out_lines), row_boxes, {**prep_info, **col_info, "clean_bytes": clean_bytes}
+    confs = [it[4] for it in items]
+    return "\n".join(out_lines), row_boxes, {
+        **prep_info,
+        **col_info,
+        "clean_bytes": clean_bytes,
+        "mean_confidence": round(statistics.mean(confs), 4) if confs else 0.0,
+        "min_confidence": round(min(confs), 4) if confs else 0.0,
+    }
+
+
+def _probe_tesseract_lang() -> str | None:
+    if not shutil.which("tesseract"):
+        return None
+    out = subprocess.run(["tesseract", "--list-langs"], check=False, capture_output=True, timeout=10)
+    if out.returncode == 0:
+        langs = {ln.strip() for ln in out.stdout.decode("utf-8", errors="replace").splitlines()[1:] if ln.strip()}
+        return "chi_sim+eng" if "chi_sim" in langs else "eng"
+    return "chi_sim+eng"
+
+
+def _tesseract_ocr_with_boxes(img_bytes: bytes, lang: str = "chi_sim+eng") -> tuple[str | None, list[dict], dict]:
+    clean_b, prep_info = preprocess_document_image(img_bytes)
+    with Image.open(io.BytesIO(clean_b)) as im_opened:
+        img_w = float(im_opened.size[0])
+    out = subprocess.run(["tesseract", "stdin", "stdout", "-l", lang, "tsv"], input=clean_b, check=False, capture_output=True, timeout=90)
+    if out.returncode != 0 and lang != "eng":
+        out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "tsv"], input=clean_b, check=False, capture_output=True, timeout=90)
+    if out.returncode != 0:
+        return None, [], prep_info
+    raw_out = out.stdout.decode("utf-8", errors="replace")
+    if raw_out.startswith("level\tpage_num\t"):
+        items = []
+        for ln in raw_out.splitlines()[1:]:
+            cols = ln.split("\t")
+            if len(cols) < 12 or cols[0] != "5":
+                continue
+            txt = cols[11].strip()
+            if not txt:
+                continue
+            try:
+                x, y, w, h, conf = float(cols[6]), float(cols[7]), float(cols[8]), float(cols[9]), float(cols[10])
+            except ValueError:
+                continue
+            c01 = round(max(0.0, min(1.0, conf / 100.0)), 4) if conf >= 0 else 0.5
+            items.append((y + 0.5 * h, x, txt, [x, y, x + w, y + h], c01))
+        out_lines, row_boxes, col_info = cluster_ocr_boxes_column_aware(items, img_w)
+        confs = [it[4] for it in items]
+        return "\n".join(out_lines), row_boxes, {
+            **prep_info,
+            **col_info,
+            "clean_bytes": clean_b,
+            "mean_confidence": round(statistics.mean(confs), 4) if confs else 0.0,
+            "min_confidence": round(min(confs), 4) if confs else 0.0,
+        }
+    has_t = bool(raw_out.strip())
+    return raw_out, [], {
+        **prep_info,
+        "clean_bytes": clean_b,
+        "mean_confidence": 0.75 if has_t else 0.0,
+        "min_confidence": 0.75 if has_t else 0.0,
+    }
+
+
+def _read_reg_file_in_dir_fd(dfd: int, name: str) -> bytes:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    ffd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=dfd)
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular file forbidden in controlled OCR temp directory: {name}")
+        chunks, rem = [], st.st_size
+        while rem > 0:
+            b = os.read(ffd, min(65536, rem))
+            if not b:
+                break
+            chunks.append(b)
+            rem -= len(b)
+        return b"".join(chunks)
+    finally:
+        os.close(ffd)
+
+
+def _ocr_scanned_pdf_bytes(
+    raw_pdf: bytes,
+    *,
+    rapid_engine,
+    tess_lang: str | None,
+    dpi: int = 200,
+    max_pages: int = 40,
+) -> tuple[str | None, str | None, dict | None, bytes, list[dict], str, str]:
+    has_pdftoppm = bool(shutil.which("pdftoppm"))
+    has_ocr = (rapid_engine is not None) or bool(tess_lang)
+    if not has_pdftoppm and not has_ocr:
+        return (
+            None, None, None, b"", [], "skipped_needs_ocr_or_review",
+            "pdf_no_embedded_text_layer_needs_ocr: missing_pdftoppm_and_ocr_backend (install poppler-utils pdftoppm and rapidocr-onnxruntime or tesseract-ocr)",
+        )
+    if not has_pdftoppm:
+        return (
+            None, None, None, b"", [], "skipped_needs_ocr_or_review",
+            "pdf_no_embedded_text_layer_needs_ocr: missing_pdftoppm_renderer (install poppler-utils for pdftoppm offline page rendering)",
+        )
+    if not has_ocr:
+        return (
+            None, None, None, b"", [], "skipped_needs_ocr_or_review",
+            "pdf_no_embedded_text_layer_needs_ocr: missing_ocr_backend (install rapidocr-onnxruntime or tesseract-ocr + tesseract-ocr-chi-sim)",
+        )
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    tmp_dir = tempfile.mkdtemp(prefix="medcare-pdfocr-")
+    tdfd = -1
+    pages_meta: list[dict] = []
+    page_blocks: list[str] = []
+    nonempty_means: list[float] = []
+    nonempty_mins: list[float] = []
+    first_vis = b""
+    first_boxes: list[dict] = []
+    primary_backend = "rapidocr_onnxruntime" if rapid_engine is not None else "tesseract"
+
+    try:
+        tdfd = os.open(tmp_dir, os.O_RDONLY | o_dir | o_nofollow)
+        st_td = os.fstat(tdfd)
+        if not stat.S_ISDIR(st_td.st_mode) or (st_td.st_mode & 0o077) != 0 or st_td.st_uid != os.geteuid():
+            raise ValueError("unsafe permissions or ownership on controlled OCR temp directory")
+        _write_file_in_dir_fd(tdfd, "source.pdf", raw_pdf, mode=0o600)
+        proc = subprocess.run(
+            ["pdftoppm", "-png", "-r", str(dpi), "-l", str(max_pages), str(Path(tmp_dir) / "source.pdf"), str(Path(tmp_dir) / "page")],
+            check=False,
+            capture_output=True,
+            timeout=120,
+        )
+        try:
+            os.unlink("source.pdf", dir_fd=tdfd)
+        except FileNotFoundError:
+            pass
+        if proc.returncode != 0:
+            return None, None, None, b"", [], "skipped_needs_ocr_or_review", "pdf_no_embedded_text_layer_needs_ocr: pdftoppm_render_failed"
+
+        os.lseek(tdfd, 0, os.SEEK_SET)
+        with os.scandir(tdfd) as it:
+            entries = list(it)
+        page_files: list[tuple[int, str]] = []
+        for ent in entries:
+            if ent.is_symlink() or not ent.is_file(follow_symlinks=False):
+                raise ValueError(f"symlink or non-regular file forbidden in controlled OCR temp directory: {ent.name}")
+            m_pg = re.fullmatch(r"page-0*(\d+)\.png", ent.name)
+            if m_pg:
+                page_files.append((int(m_pg.group(1) or "1"), ent.name))
+        page_files.sort(key=lambda t: t[0])
+        if not page_files:
+            return None, None, None, b"", [], "skipped_empty_text_needs_review", "pdf_no_embedded_text_layer_needs_ocr: zero_rendered_pages_needs_review"
+
+        for pno, fname in page_files:
+            pg_bytes = _read_reg_file_in_dir_fd(tdfd, fname)
+            os.unlink(fname, dir_fd=tdfd)
+            p_txt: str | None = None
+            p_boxes: list[dict] = []
+            p_mean, p_min = 0.0, 0.0
+            p_vis = pg_bytes
+            used_bk = primary_backend
+            if rapid_engine is not None:
+                try:
+                    p_txt, p_boxes, r_meta = _rapidocr_table_lines_with_boxes(rapid_engine, pg_bytes)
+                    p_vis = r_meta.pop("clean_bytes", pg_bytes)
+                    p_mean = float(r_meta.get("mean_confidence", 0.0))
+                    p_min = float(r_meta.get("min_confidence", 0.0))
+                    used_bk = "rapidocr_onnxruntime"
+                except Exception:
+                    p_txt, p_boxes = None, []
+            if (p_txt is None or not p_txt.strip()) and tess_lang:
+                p_txt, p_boxes, t_meta = _tesseract_ocr_with_boxes(pg_bytes, lang=tess_lang)
+                p_vis = t_meta.pop("clean_bytes", pg_bytes)
+                p_mean = float(t_meta.get("mean_confidence", 0.0))
+                p_min = float(t_meta.get("min_confidence", 0.0))
+                used_bk = "tesseract"
+                if rapid_engine is None:
+                    primary_backend = "tesseract"
+            clean_ptxt = (p_txt or "").strip()
+            pages_meta.append({
+                "page": pno,
+                "ocr_backend": used_bk,
+                "mean_confidence": round(p_mean, 4),
+                "min_confidence": round(p_min, 4),
+                "char_count": len(clean_ptxt),
+                "box_count": len(p_boxes),
+            })
+            if clean_ptxt:
+                nonempty_means.append(p_mean)
+                nonempty_mins.append(p_min)
+                page_blocks.append(f"--- [Page {pno} | confidence={p_mean:.3f}] ---\n{clean_ptxt}")
+                if not first_vis and p_boxes:
+                    first_vis = p_vis
+                    first_boxes = p_boxes
+    finally:
+        if tdfd >= 0:
+            try:
+                os.lseek(tdfd, 0, os.SEEK_SET)
+                with os.scandir(tdfd) as it_clean:
+                    rem_entries = list(it_clean)
+                for rem_e in rem_entries:
+                    try:
+                        if rem_e.is_dir(follow_symlinks=False):
+                            os.rmdir(rem_e.name, dir_fd=tdfd)
+                        else:
+                            os.unlink(rem_e.name, dir_fd=tdfd)
+                    except OSError:
+                        pass
+            finally:
+                os.close(tdfd)
+        try:
+            os.rmdir(tmp_dir)
+        except OSError:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if not page_blocks:
+        return (
+            None, None, None, b"", [], "skipped_empty_text_needs_review",
+            "pdf_no_embedded_text_layer_needs_ocr: scanned_pdf_ocr_empty_text_needs_review (no readable text detected in rendered PDF pages)",
+        )
+    ocr_summary = {
+        "renderer": "pdftoppm",
+        "dpi": dpi,
+        "ocr_backend": primary_backend,
+        "pages_rendered": len(pages_meta),
+        "pages_with_text": len(nonempty_means),
+        "mean_confidence": round(statistics.mean(nonempty_means), 4),
+        "min_confidence": round(min(nonempty_mins), 4),
+        "pages": pages_meta,
+    }
+    method = "pdftoppm_rapidocr" if primary_backend == "rapidocr_onnxruntime" else "pdftoppm_tesseract"
+    return "\n\n".join(page_blocks), method, ocr_summary, first_vis, first_boxes, "", ""
 
 
 def build_visual_verification_html(
@@ -253,7 +485,8 @@ def build_visual_verification_html(
     dir_fd: int | None = None,
 ) -> dict:
     """Generate a self-contained side-by-side 1:1 original-image row-strip verification HTML with 1-click 11-column CSV export."""
-    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+    with Image.open(io.BytesIO(img_bytes)) as im_opened:
+        im = im_opened.convert("RGB")
     W, H = im.size
     rows_html = []
     flagged_count = 0
@@ -507,7 +740,8 @@ def extract_inbox(
                 return {"processed": 0, "skipped": 0, "drafts_dir": str(drafts), "items": []}
 
             has_pdf = bool(shutil.which("pdftotext"))
-            has_ocr = bool(shutil.which("tesseract"))
+            tess_lang = _probe_tesseract_lang()
+            has_ocr = bool(tess_lang)
             rapid_loaded = False
             rapid_engine = None
             processed, skipped, items = 0, 0, []
@@ -521,6 +755,8 @@ def extract_inbox(
                 method = None
                 row_boxes = []
                 layout_meta = {}
+                ocr_summary = None
+                force_needs_review = False
                 vis_bytes = raw
                 skip_status = "skipped_missing_tool_or_unsupported"
                 skip_reason = f"unsupported_inbox_extension ({ext or 'no_ext'})"
@@ -534,9 +770,10 @@ def extract_inbox(
                         skip_status = "skipped_empty_text_needs_review"
                         skip_reason = "empty_text_file_needs_review (file contains no non-whitespace text)"
                 elif ext == ".pdf":
-                    if not has_pdf:
-                        skip_reason = "missing_pdf_backend (install poppler-utils for pdftotext; extracts embedded text layers only)"
-                    else:
+                    if not raw or not raw.lstrip().startswith(b"%PDF-"):
+                        skip_status = "skipped_empty_text_needs_review"
+                        skip_reason = "empty_or_invalid_pdf_needs_review"
+                    elif has_pdf:
                         out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw, check=False, capture_output=True, timeout=60)
                         if out.returncode != 0:
                             skip_reason = "pdftotext_extraction_failed"
@@ -546,11 +783,26 @@ def extract_inbox(
                                 text = pdf_txt
                                 method = "pdftotext"
                             else:
-                                skip_status = "skipped_needs_ocr_or_review"
-                                skip_reason = (
-                                    "pdf_no_embedded_text_layer_needs_ocr "
-                                    "(scanned/image-only or blank PDF; pdftotext extracts embedded text layers only and does not OCR scanned pages)"
+                                if not rapid_loaded:
+                                    rapid_engine = _load_rapidocr()
+                                    rapid_loaded = True
+                                text, method, ocr_summary, vis_bytes, row_boxes, skip_status, skip_reason = _ocr_scanned_pdf_bytes(
+                                    raw, rapid_engine=rapid_engine, tess_lang=tess_lang
                                 )
+                                if text is not None:
+                                    force_needs_review = True
+                    else:
+                        if b"/Font" in raw:
+                            skip_reason = "missing_pdf_backend (install poppler-utils for pdftotext; extracts embedded text layers only)"
+                        else:
+                            if not rapid_loaded:
+                                rapid_engine = _load_rapidocr()
+                                rapid_loaded = True
+                            text, method, ocr_summary, vis_bytes, row_boxes, skip_status, skip_reason = _ocr_scanned_pdf_bytes(
+                                raw, rapid_engine=rapid_engine, tess_lang=tess_lang
+                            )
+                            if text is not None:
+                                force_needs_review = True
                 elif ext in IMAGE_EXTS:
                     if not rapid_loaded:
                         rapid_engine = _load_rapidocr()
@@ -563,10 +815,11 @@ def extract_inbox(
                         except Exception:
                             text, row_boxes = None, []
                     if (text is None or not text.strip()) and has_ocr:
-                        clean_b, layout_meta = preprocess_document_image(raw)
-                        out = subprocess.run(["tesseract", "stdin", "stdout", "-l", "chi_sim+eng"], input=clean_b, check=False, capture_output=True, timeout=90)
-                        if out.returncode == 0:
-                            text = out.stdout.decode("utf-8", errors="replace")
+                        t_txt, t_boxes, layout_meta = _tesseract_ocr_with_boxes(raw, lang=tess_lang or "chi_sim+eng")
+                        if t_txt is not None:
+                            text = t_txt
+                            row_boxes = t_boxes
+                            vis_bytes = layout_meta.pop("clean_bytes", raw)
                             method = "tesseract_opencv_chi_sim_eng"
                     if text is None:
                         skip_reason = (
@@ -591,7 +844,7 @@ def extract_inbox(
                 cands = extract_candidate_lab_rows(text)
                 doc_cls = classify_and_extract_clinical_doc(text)
                 verify_info = None
-                if ext in IMAGE_EXTS and row_boxes:
+                if (ext in IMAGE_EXTS or force_needs_review) and row_boxes and vis_bytes:
                     verify_html = drafts / f"{sha[:16]}-{src_name.stem}-verify.html"
                     verify_info = build_visual_verification_html(
                         vis_bytes, row_boxes, verify_html, source_relpath=rel, dir_fd=drafts_fd
@@ -609,9 +862,20 @@ def extract_inbox(
                     "review_required": "Verify patient identity, sampling timestamps, specimen, units and reference ranges against original before writing to records/.",
                     "extracted_text": text,
                 }
+                if force_needs_review:
+                    payload["status"] = "NEEDS_HUMAN_REVIEW"
+                    payload["review_status"] = "needs_human_review"
+                    payload["needs_human_review"] = True
+                    payload["ocr_summary"] = ocr_summary
                 _write_file_in_dir_fd(drafts_fd, out_name, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"), mode=0o600)
                 processed += 1
-                items.append({"file": rel, "sha256": sha[:16], "method": method, "draft": str(out_path)})
+                item_rec = {"file": rel, "sha256": sha[:16], "method": method, "draft": str(out_path)}
+                if force_needs_review and ocr_summary is not None:
+                    item_rec["status"] = "needs_human_review"
+                    item_rec["needs_human_review"] = True
+                    item_rec["ocr_pages"] = ocr_summary["pages_rendered"]
+                    item_rec["mean_confidence"] = ocr_summary["mean_confidence"]
+                items.append(item_rec)
             return {"processed": processed, "skipped": skipped, "drafts_dir": str(drafts), "items": items}
         finally:
             os.close(inbox_fd)

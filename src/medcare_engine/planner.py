@@ -41,6 +41,17 @@ VERIFIED_DOCUMENT_REVIEW_STATUSES = frozenset({
     "人工已核",
     "已核对",
     "已核",
+    "跳变已核",
+    "急变已核",
+    "复测已核",
+    "复测确认",
+    "跨院换算已核",
+    "单位换算已核",
+    "换算对齐",
+    "delta_verified",
+    "delta_checked",
+    "unit_aligned",
+    "unit_harmonized_verified",
 })
 VERIFIED_CSV_REVIEW_STATUSES = VERIFIED_DOCUMENT_REVIEW_STATUSES | frozenset({"家属实测"})
 VERIFIED_IMAGING_INDEX_STATUSES = frozenset({
@@ -503,11 +514,16 @@ def _load_patient_text_files_at_fd(prof_fd: int, prof_dir: Path) -> dict[str, st
     return files
 
 
+def _all_review_parts_allowed(s: str, allowed: frozenset[str]) -> bool:
+    parts = [p.strip() for p in re.split(r"[·,;，；|+]+", s) if p.strip()]
+    return bool(parts) and all((p.lower() in allowed or p in allowed) for p in parts)
+
+
 def is_verified_document_review_status(raw_rev: str) -> bool:
     s = (raw_rev or "").strip()
     if not s or any(m in s for m in _TEMPLATE_MARKERS):
         return False
-    return s.lower() in VERIFIED_DOCUMENT_REVIEW_STATUSES or s in VERIFIED_DOCUMENT_REVIEW_STATUSES
+    return _all_review_parts_allowed(s, VERIFIED_DOCUMENT_REVIEW_STATUSES)
 
 
 def is_verified_csv_review_status(raw_rev: str, *, allow_family_log: bool = False) -> bool:
@@ -515,7 +531,7 @@ def is_verified_csv_review_status(raw_rev: str, *, allow_family_log: bool = Fals
     if not s or any(m in s for m in _TEMPLATE_MARKERS):
         return False
     allowed = VERIFIED_CSV_REVIEW_STATUSES if allow_family_log else VERIFIED_DOCUMENT_REVIEW_STATUSES
-    return s.lower() in allowed or s in allowed
+    return _all_review_parts_allowed(s, allowed)
 
 
 def _parse_inbox_source_and_digest(raw_src: str, row: dict) -> tuple[str, str]:
@@ -601,8 +617,10 @@ def inspect_inbox_and_drafts(
     csv_digestless_refs = src_audit["digestless_refs"]
 
     has_pdf = bool(shutil.which("pdftotext"))
+    has_pdftoppm = bool(shutil.which("pdftoppm"))
     has_rapid = importlib.util.find_spec("rapidocr_onnxruntime") is not None
     has_tess = bool(shutil.which("tesseract"))
+    scanned_pdf_ocr_ready = bool(has_pdftoppm and (has_rapid or has_tess))
 
     inbox_sha_by_rel: dict[str, str] = {}
     inbox_bytes_by_rel: dict[str, bytes] = {}
@@ -634,6 +652,8 @@ def inspect_inbox_and_drafts(
     draft_by_rel: dict[str, dict] = {}
     draft_syms: list[str] = []
     draft_irreg: list[str] = []
+    scanned_pdf_files: set[str] = set()
+    scanned_pdf_ocr_files: set[str] = set()
 
     if st_fd is not None:
         d_reg, draft_syms, draft_irreg = scan_tree_at_fd(st_fd, "drafts")
@@ -695,30 +715,73 @@ def inspect_inbox_and_drafts(
                 stale_sha_mismatches.append(f"inbox/{src_rel}: sha256 changed since draft {d_rel}")
 
             method_str = str(obj.get("method") or "")
+            ver_sha_field = str(obj.get("verified_sha256") or "").strip().lower()
+            term_draft_statuses = ("VERIFIED_BY_HUMAN", "HUMAN_VERIFIED", "CLINICIAN_VERIFIED")
+            term_rev_statuses = ("verified_by_human", "human_verified", "clinician_verified")
             pdf_false = False
             pdf_unverifiable_backend = False
             if src_rel in inbox_set and Path(src_rel).suffix.lower() == ".pdf":
                 raw_pdf = inbox_bytes_by_rel[src_rel]
                 m_low = method_str.lower()
                 is_ocr_m = any(k in m_low for k in ("ocr", "tesseract", "vlm"))
+                is_offline_pdf_ocr = m_low in ("pdftoppm_rapidocr", "pdftoppm_tesseract")
                 has_font = b"/Font" in raw_pdf
-                has_xobj = (b"/Image" in raw_pdf) or (b"/XObject" in raw_pdf)
+                has_xobj = (b"/Image" in raw_pdf) or (b"/XObject" in raw_pdf) or (b"/Contents" in raw_pdf)
+                embedded_empty = False
+                if has_pdf and raw_pdf.lstrip().startswith(b"%PDF-"):
+                    out_p = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw_pdf, check=False, capture_output=True, timeout=30)
+                    embedded_empty = (out_p.returncode != 0) or (not out_p.stdout.decode("utf-8", errors="replace").strip())
+                is_scanned_pdf = (not has_font) or (has_pdf and embedded_empty)
                 if not raw_pdf or not raw_pdf.lstrip().startswith(b"%PDF-"):
                     false_extracted_drafts.append(f"{d_rel}: invalid or 0-byte PDF marked extracted")
                     pdf_false = True
                 elif not has_font and not has_xobj:
                     false_extracted_drafts.append(f"{d_rel}: blank PDF (zero /Font and zero /Image objects) marked extracted")
                     pdf_false = True
-                elif not is_ocr_m and not has_font:
-                    false_extracted_drafts.append(f"{d_rel}: image-only/fontless PDF marked extracted via non-OCR method {method_str!r}")
-                    pdf_false = True
-                elif not is_ocr_m and has_pdf:
-                    out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw_pdf, check=False, capture_output=True, timeout=30)
-                    if out.returncode != 0 or not out.stdout.decode("utf-8", errors="replace").strip():
+                elif is_scanned_pdf:
+                    scanned_pdf_files.add(src_rel)
+                    ocr_sum = obj.get("ocr_summary") if isinstance(obj.get("ocr_summary"), dict) else None
+                    ocr_pages = ocr_sum.get("pages") if ocr_sum is not None else None
+                    ocr_sum_ok = bool(
+                        ocr_sum is not None
+                        and ocr_sum.get("renderer") == "pdftoppm"
+                        and isinstance(ocr_pages, list)
+                        and len(ocr_pages) > 0
+                        and all(
+                            isinstance(pg, dict)
+                            and isinstance(pg.get("mean_confidence"), (int, float))
+                            and 0.0 <= float(pg["mean_confidence"]) <= 1.0
+                            and isinstance(pg.get("min_confidence"), (int, float))
+                            and 0.0 <= float(pg["min_confidence"]) <= 1.0
+                            for pg in ocr_pages
+                        )
+                    )
+                    if not is_ocr_m:
                         false_extracted_drafts.append(
-                            f"{d_rel}: blank/scanned PDF yielded no embedded text under pdftotext yet draft claims EXTRACTED"
+                            f"{d_rel}: blank/scanned PDF yielded no embedded text under pdftotext yet draft claims non-OCR method {method_str!r}"
                         )
                         pdf_false = True
+                    elif not is_offline_pdf_ocr or not ocr_sum_ok:
+                        false_extracted_drafts.append(
+                            f"{d_rel}: scanned PDF OCR draft lacks verified offline pdftoppm page-level confidence provenance"
+                        )
+                        pdf_false = True
+                    elif status_val == "EXTRACTED" and rev_status not in term_rev_statuses:
+                        false_extracted_drafts.append(
+                            f"{d_rel}: scanned PDF OCR draft falsely claims EXTRACTED instead of NEEDS_HUMAN_REVIEW"
+                        )
+                        pdf_false = True
+                    elif (status_val in term_draft_statuses or rev_status in term_rev_statuses) and (
+                        obj.get("needs_human_review") is True
+                        or not _SHA256_FULL_RE.fullmatch(ver_sha_field)
+                        or ver_sha_field != live_sha
+                    ):
+                        false_extracted_drafts.append(
+                            f"{d_rel}: scanned PDF OCR draft claims human-verified without clearing needs_human_review and matching 64-hex verified_sha256"
+                        )
+                        pdf_false = True
+                    else:
+                        scanned_pdf_ocr_files.add(src_rel)
                 elif not is_ocr_m and not has_pdf:
                     pdf_unverifiable_backend = True
                     unverifiable_pdf_drafts.append(
@@ -728,14 +791,10 @@ def inspect_inbox_and_drafts(
             vis_ver = obj.get("visual_verification") if isinstance(obj.get("visual_verification"), dict) else {}
             flagged_n = int(vis_ver.get("flagged_for_attention") or 0)
             flags_resolved = obj.get("flags_resolved") is True
-            ver_sha_field = str(obj.get("verified_sha256") or "").strip().lower()
 
             csv_digs = csv_verified_digests.get(src_rel, set())
             if csv_digs and live_sha and any(not live_sha.startswith(d) for d in csv_digs):
                 stale_sha_mismatches.append(f"inbox/{src_rel}: CSV source digest mismatch against current inbox file")
-
-            term_draft_statuses = ("VERIFIED_BY_HUMAN", "HUMAN_VERIFIED", "CLINICIAN_VERIFIED")
-            term_rev_statuses = ("verified_by_human", "human_verified", "clinician_verified")
             explicit_pending_or_conflict = (
                 status_val not in ("EXTRACTED", *term_draft_statuses)
                 or (bool(rev_status) and rev_status not in term_rev_statuses)
@@ -809,17 +868,36 @@ def inspect_inbox_and_drafts(
             else:
                 reason = "empty_text_needs_review"
         elif ext == ".pdf":
+            has_scan_obj = (b"/Image" in raw_in) or (b"/XObject" in raw_in) or (b"/Contents" in raw_in)
             if not raw_in or not raw_in.lstrip().startswith(b"%PDF-"):
                 reason = "empty_or_invalid_pdf_needs_review"
             elif not has_pdf:
-                reason = "missing_pdftotext_backend" if (b"/Font" in raw_in) else "scanned_or_blank_pdf_needs_ocr_or_review"
+                if b"/Font" in raw_in:
+                    reason = "missing_pdftotext_backend"
+                else:
+                    if has_scan_obj:
+                        scanned_pdf_files.add(rel)
+                    reason = (
+                        "scanned_pdf_pending_offline_ocr_or_blank"
+                        if scanned_pdf_ocr_ready
+                        else ("scanned_pdf_missing_pdftoppm_renderer" if not has_pdftoppm else "scanned_pdf_missing_ocr_backend")
+                    )
             else:
                 out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw_in, check=False, capture_output=True, timeout=30)
                 if out.returncode == 0 and out.stdout.decode("utf-8", errors="replace").strip():
                     reason = "embedded_text_pdf_not_extracted"
                     extractable_now = True
                 else:
-                    reason = "scanned_or_blank_pdf_needs_ocr_or_review"
+                    if has_scan_obj:
+                        scanned_pdf_files.add(rel)
+                    if not has_pdftoppm and not (has_rapid or has_tess):
+                        reason = "scanned_pdf_missing_pdftoppm_and_ocr_backend"
+                    elif not has_pdftoppm:
+                        reason = "scanned_pdf_missing_pdftoppm_renderer"
+                    elif not (has_rapid or has_tess):
+                        reason = "scanned_pdf_missing_ocr_backend"
+                    else:
+                        reason = "scanned_pdf_pending_offline_ocr_or_blank"
         elif ext in intake_local.IMAGE_EXTS:
             reason = "image_slip_pending_ocr_or_empty" if (has_rapid or has_tess) else "image_slip_missing_ocr_backend"
         else:
@@ -873,7 +951,20 @@ def inspect_inbox_and_drafts(
         "unverifiable_pdf_drafts": unverifiable_pdf_drafts,
         "unextracted": skipped_items,
         "nested_ignored": nested_ignored,
-        "backends": {"pdftotext": has_pdf, "rapidocr": has_rapid, "tesseract": has_tess},
+        "scanned_pdf_files": sorted(scanned_pdf_files),
+        "scanned_pdf_ocr_files": sorted(scanned_pdf_ocr_files & scanned_pdf_files),
+        "scanned_pdf_ocr_coverage": (
+            round(len(scanned_pdf_ocr_files & scanned_pdf_files) / len(scanned_pdf_files), 4)
+            if scanned_pdf_files
+            else None
+        ),
+        "backends": {
+            "pdftotext": has_pdf,
+            "pdftoppm": has_pdftoppm,
+            "rapidocr": has_rapid,
+            "tesseract": has_tess,
+            "scanned_pdf_ocr_ready": scanned_pdf_ocr_ready,
+        },
     }
 
 
@@ -1292,6 +1383,7 @@ def inspect_reports_dual_track(
 
     html_names: list[str] = []
     html_texts: dict[str, str] = {}
+    pdf_blobs: dict[str, bytes] = {}
     with open_dir_nofollow_ctx(r_safe) as rfd:
         reg, syms, irreg = scan_tree_at_fd(rfd, "")
         if syms or irreg:
@@ -1302,11 +1394,16 @@ def inspect_reports_dual_track(
             bad["manifest_violations"] = sym_errs
             return bad
         for rel in reg:
-            if "/" not in rel and rel.endswith(".html"):
+            low_rel = rel.lower()
+            if low_rel.endswith(".html"):
                 raw_h = read_rel_bytes_at_fd(rfd, r_safe, rel)
                 if raw_h is not None:
                     html_names.append(rel)
                     html_texts[rel] = raw_h.decode("utf-8", errors="replace")
+            elif low_rel.endswith(".pdf"):
+                raw_p = read_rel_bytes_at_fd(rfd, r_safe, rel, max_bytes=32_000_000)
+                if raw_p is not None:
+                    pdf_blobs[rel] = raw_p
 
     mdt_files: list[str] = []
     family_files: list[str] = []
@@ -1391,7 +1488,7 @@ def inspect_reports_dual_track(
 
         ver_claims_file: list[dict] = []
         if ledger is not None:
-            ver_claims_file, errs = reconcile.verify_html_claims_against_ledger(txt, ledger)
+            ver_claims_file, errs = reconcile.verify_html_claims_against_ledger(txt, ledger, strict_deliverable=True)
             for e in errs:
                 claim_violations.append(f"{name}: {e}")
         elif re.search(r"\bdata-mc-(?:claim|src|slice)\s*=", txt, re.IGNORECASE):
@@ -1413,6 +1510,13 @@ def inspect_reports_dual_track(
                 claim_violations.append(
                     f"{name}: deliverable ({role}) lacks non-empty verified source evidence (verified_source_claims={src_claims_n}, has_src={has_src_attr})"
                 )
+
+    for pdf_name, raw_pdf_b in sorted(pdf_blobs.items()):
+        if ledger is None:
+            claim_violations.append(f"{pdf_name}: PDF deliverable present without ground-truth ledger")
+        else:
+            _, p_errs = reconcile.verify_pdf_deliverable_against_ledger(raw_pdf_b, ledger, label=pdf_name)
+            claim_violations.extend(p_errs)
 
     paper_subset = {k: v for k, v in html_texts.items() if 'class="paper"' in v or 'class="sheet"' in v}
     layout_violations = reconcile.audit_html_layout_map(paper_subset, zero_layer=False)["violations"] if paper_subset else []
@@ -2854,10 +2958,13 @@ def generate_plan(
         else:
             inb = inspect_inbox_and_drafts(prof_fd, prof_dir, st_fd, st_dir, files=files)
             sc = inb["state_counts"]
+            cov_s = inb["scanned_pdf_ocr_coverage"]
             p1_ev = [
                 f"inbox_files={len(inb['inbox_files'])}, verified_by_human={sc['verified_by_human']}, "
                 f"extracted_unverified={sc['extracted']}, needs_human_review={sc['needs_human_review']}, skipped={sc['skipped']}",
-                f"backends: pdftotext={inb['backends']['pdftotext']}, rapidocr={inb['backends']['rapidocr']}, tesseract={inb['backends']['tesseract']}",
+                f"backends: pdftotext={inb['backends']['pdftotext']}, pdftoppm={inb['backends']['pdftoppm']}, "
+                f"rapidocr={inb['backends']['rapidocr']}, tesseract={inb['backends']['tesseract']}, "
+                f"scanned_pdf_ocr_coverage={cov_s if cov_s is not None else 'n/a'} ({len(inb['scanned_pdf_ocr_files'])}/{len(inb['scanned_pdf_files'])})",
             ]
             for bad in (
                 inb["false_extracted_drafts"]
@@ -2914,6 +3021,9 @@ def generate_plan(
                     "unextracted_files": [u["file"] for u in inb["unextracted"]],
                     "false_extracted_count": len(inb["false_extracted_drafts"]),
                     "unverifiable_pdf_count": len(inb["unverifiable_pdf_drafts"]),
+                    "scanned_pdf_count": len(inb["scanned_pdf_files"]),
+                    "scanned_pdf_ocr_count": len(inb["scanned_pdf_ocr_files"]),
+                    "scanned_pdf_ocr_coverage": inb["scanned_pdf_ocr_coverage"],
                 },
             )
 
@@ -2934,9 +3044,13 @@ def generate_plan(
             rows = clinical.load_all_labs(files) if files else []
             integ = clinical.check_lab_plausibility_and_duplicates(rows) if rows else {"duplicate_timepoint_entries": [], "plausibility_outliers": []}
             c1 = reconcile.check1_conservation(files, state_dir=st_dir, state_fd=st_fd) if files else {
-                "verdict": "PASS", "biochemical_identities_verified": 0, "drain_channels_verified": 0, "liver_segment_partitions_verified": 0, "violations": []
+                "verdict": "PASS", "biochemical_identities_verified": 0, "drain_channels_verified": 0,
+                "liver_segment_partitions_verified": 0, "unit_conflicts": [], "temporal_causality_violations": [],
+                "delta_check_alerts": [], "unacknowledged_delta_alerts_count": 0, "violations": [],
             }
             applicable_n = int(c1["biochemical_identities_verified"]) + int(c1["drain_channels_verified"]) + int(c1["liver_segment_partitions_verified"])
+            delta_alerts = c1.get("delta_check_alerts") or []
+            unack_deltas = int(c1.get("unacknowledged_delta_alerts_count", 0))
             unharmonized_shifts: list[str] = []
             by_track: dict[tuple[str, str], list[dict]] = {}
             for r in rows:
@@ -2964,22 +3078,32 @@ def generate_plan(
 
             p2_ev = [
                 f"labs_rows={len(rows)}, check1_verdict={c1['verdict']}, applicable_checks={applicable_n} "
-                f"(biochem={c1['biochemical_identities_verified']}, drains={c1['drain_channels_verified']}, liver_seg={c1['liver_segment_partitions_verified']})"
+                f"(biochem={c1['biochemical_identities_verified']}, drains={c1['drain_channels_verified']}, liver_seg={c1['liver_segment_partitions_verified']}), "
+                f"unit_conflicts={len(c1.get('unit_conflicts', ()))}, temporal_violations={len(c1.get('temporal_causality_violations', ()))}, "
+                f"delta_alerts={len(delta_alerts)} (unacknowledged={unack_deltas})"
             ]
             p2_ev.extend(c1["violations"])
             p2_ev.extend(unharmonized_shifts)
             p2_ev.extend(chrono_issues)
             for out_l in integ["plausibility_outliers"]:
                 p2_ev.append(f"plausibility_outlier: {out_l['record']} {out_l['test']}={out_l['raw']} {out_l['unit']}")
+            for da in delta_alerts[:8]:
+                p2_ev.append(
+                    f"delta_check_alert ({'ack' if da['acknowledged_in_review'] else 'needs_review'}): "
+                    f"{da['test']} {da['from_value']} -> {da['to_value']} {da['unit']} in {da['interval_hours']}h "
+                    f"({da['from_record']} -> {da['to_record']}) — {da['non_diagnostic_notice']}"
+                )
             if applicable_n == 0:
                 p2_ev.append("zero_applicable_conservation_checks: check1 passed vacuously with 0 applicable panels")
 
             if c1["verdict"] != "PASS" or unharmonized_shifts or chrono_issues or integ["plausibility_outliers"] or template_only or not rows:
                 p2_st = "OPEN"
-                p2_act = ["Verify cross-hospital units/dates in `records/labs/results.csv` and `records/events.csv`, then re-run `./bin/medcare reconcile check1 <case_dir>`."]
-            elif applicable_n == 0:
+                p2_act = ["Verify cross-hospital units/dates/timestamps in `records/labs/results.csv` and `records/events.csv`, then re-run `./bin/medcare reconcile check1 <case_dir>`."]
+            elif applicable_n == 0 or unack_deltas > 0:
                 p2_st = "PARTIAL"
-                p2_act = ["Record complete paired panels (e.g. TBIL+DBIL+IBIL, TP+ALB+GLB, or 5-part WBC) or drain rows so `check1` verifies >0 conservation identities."]
+                p2_act = [
+                    "Verify short-interval critical delta-check alerts against original slips (annotate `跳变已核` if clinically confirmed) and ensure complete paired conservation panels so `applicable_checks > 0`."
+                ]
             else:
                 p2_st = "RESOLVED"
                 p2_act = ["Maintain `medcare add-labs` / `intake-commit` conservation gating on every lab update."]
@@ -3000,6 +3124,10 @@ def generate_plan(
                     "biochemical_identities_verified": int(c1["biochemical_identities_verified"]),
                     "drain_channels_verified": int(c1["drain_channels_verified"]),
                     "liver_segment_partitions_verified": int(c1["liver_segment_partitions_verified"]),
+                    "unit_conflicts_count": len(c1.get("unit_conflicts", ())),
+                    "temporal_causality_violations_count": len(c1.get("temporal_causality_violations", ())),
+                    "delta_check_alerts_count": len(delta_alerts),
+                    "unacknowledged_delta_alerts_count": unack_deltas,
                 },
             )
 

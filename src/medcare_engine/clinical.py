@@ -101,17 +101,50 @@ _RANGE_INTERVAL_RE = re.compile(r"^\s*([-+]?\d+(?:\.\d+)?)\s*(?:–|—|-|~|～|
 _RANGE_BOUND_RE = re.compile(r"^\s*(<=|≤|<|＜|>=|≥|>|＞)\s*([-+]?\d+(?:\.\d+)?)\s*$")
 
 _UNIT_CONVERSIONS = {
-    "tbil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "mg/dl": 17.104}),
-    "dbil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "mg/dl": 17.104}),
-    "ibil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "mg/dl": 17.104}),
-    "cr": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "mg/dl": 88.42}),
+    "tbil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 17.104}),
+    "dbil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 17.104}),
+    "ibil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 17.104}),
+    "cr": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 88.42}),
+    "ua": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 59.48}),
     "glu": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 18.016}),
+    "bun": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 2.801}),
+    "lac": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 9.008}),
+    "ca": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 4.008, "meq/l": 0.5}),
+    "ica": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 4.008, "meq/l": 0.5}),
+    "mg": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 2.4305, "meq/l": 0.5}),
+    "phos": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 3.097}),
+    "k": ("mmol/L", {"mmol/l": 1.0, "meq/l": 1.0, "mg/dl": 1.0 / 3.910}),
+    "na": ("mmol/L", {"mmol/l": 1.0, "meq/l": 1.0, "mg/dl": 1.0 / 22.99}),
+    "cl": ("mmol/L", {"mmol/l": 1.0, "meq/l": 1.0, "mg/dl": 1.0 / 35.45}),
+    "tc": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 38.67}),
+    "hdl": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 38.67}),
+    "ldl": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 38.67}),
+    "tg": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 88.57}),
+    "drain_tg": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 88.57}),
+    "hb": ("g/L", {"g/l": 1.0, "g/dl": 10.0, "mg/dl": 0.01, "mmol/l": 16.114}),
     "alb": ("g/L", {"g/l": 1.0, "g/dl": 10.0, "mg/l": 0.001, "mg/dl": 0.01}),
     "tp": ("g/L", {"g/l": 1.0, "g/dl": 10.0}),
     "glb": ("g/L", {"g/l": 1.0, "g/dl": 10.0}),
     "pa": ("g/L", {"g/l": 1.0, "mg/l": 0.001, "mg/dl": 0.01}),
     "fib": ("g/L", {"g/l": 1.0, "mg/dl": 0.01}),
-    "ddimer": ("mg/L", {"mg/l": 1.0, "mg/lfeu": 1.0, "ug/ml": 1.0, "μg/ml": 1.0, "ug/l": 0.001, "μg/l": 0.001, "ng/ml": 0.001, "ng/mlfeu": 0.001}),
+    "ddimer": ("mg/L", {"mg/l": 1.0, "mg/lfeu": 1.0, "ug/ml": 1.0, "μg/ml": 1.0, "µg/ml": 1.0, "ug/l": 0.001, "μg/l": 0.001, "ng/ml": 0.001, "ng/mlfeu": 0.001}),
+    "alt": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "ast": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "alp": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "ggt": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "ldh": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "ck": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "ckmb": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "amy": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "drain_amy": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "lip": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
+    "wbc": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
+    "plt": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
+    "neut": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
+    "lymph": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
+    "mono": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
+    "eos": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
+    "baso": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
 }
 
 _PLAUSIBLE_BOUNDS = {
@@ -130,12 +163,19 @@ def canonical_test(name: str) -> str:
     return ALIAS_LOOKUP.get(_norm_key(name), "")
 
 
+def unit_conversion_factor(canonical: str, unit: str) -> float | None:
+    if canonical not in _UNIT_CONVERSIONS:
+        return None
+    _, table = _UNIT_CONVERSIONS[canonical]
+    u_clean = re.sub(r"\s+", "", (unit or "").lower()).replace("／", "/")
+    return table.get(u_clean)
+
+
 def harmonize_unit_value(canonical: str, val: float | None, unit: str) -> tuple[float | None, str]:
     if val is None or canonical not in _UNIT_CONVERSIONS:
         return None, ""
-    base_u, table = _UNIT_CONVERSIONS[canonical]
-    u_clean = re.sub(r"\s+", "", (unit or "").lower()).replace("／", "/")
-    factor = table.get(u_clean)
+    base_u, _ = _UNIT_CONVERSIONS[canonical]
+    factor = unit_conversion_factor(canonical, unit)
     return (val * factor, base_u) if factor is not None else (None, "")
 
 
@@ -294,6 +334,10 @@ def load_all_labs(files: dict) -> list[dict]:
             review = (r.get("review") or "").strip()
             source = (r.get("source") or "").strip()
             locator = (r.get("locator") or r.get("handoff_line") or "").strip()
+            report_date = (r.get("report_date") or r.get("issue_date") or "").strip()
+            report_time = (r.get("report_time") or r.get("issue_time") or r.get("verify_time") or "").strip()
+            issued_at = (r.get("issued_at") or r.get("report_datetime") or "").strip()
+            unit_aligned = (r.get("unit_aligned") or "").strip()
             parsed = parse_lab_value(raw_val, unit)
             ref = parse_ref_range(ref_str)
             ev = eval_against_range(parsed["value"], ref) if parsed["status"] in ("exact", "approx", "censored_high") else {"out_of_range": None, "x_uln": None, "x_lln": None}
@@ -302,10 +346,15 @@ def load_all_labs(files: dict) -> list[dict]:
             dt_key = f"{date} {sample_time}".strip()
             is_abn = bool(parsed["flag"] or ev["out_of_range"])
             canon = canonical_test(test)
+            u_factor = unit_conversion_factor(canon, parsed["primary_unit"])
             h_val, h_unit = harmonize_unit_value(canon, parsed["value"], parsed["primary_unit"])
             rows.append(dict(
                 date=date,
                 sample_time=sample_time,
+                report_date=report_date,
+                report_time=report_time,
+                issued_at=issued_at,
+                unit_aligned=unit_aligned,
                 dt_key=dt_key,
                 specimen=specimen,
                 panel=panel,
@@ -313,6 +362,7 @@ def load_all_labs(files: dict) -> list[dict]:
                 canonical=canon,
                 unit=unit,
                 primary_unit=parsed["primary_unit"],
+                unit_factor=u_factor,
                 harmonized_value=h_val,
                 harmonized_unit=h_unit,
                 result_as_recorded=raw_val,
@@ -370,6 +420,93 @@ def _days_between(d1: str, d2: str) -> float | None:
         return float((t2 - t1).days)
     except ValueError:
         return None
+
+
+def _parse_row_dt_hours(date_s: str, time_s: str) -> float | None:
+    try:
+        d_obj = datetime.date.fromisoformat((date_s or "")[:10])
+    except ValueError:
+        return None
+    base_sec = float((d_obj - datetime.date(1970, 1, 1)).days * 86400)
+    t_clean = (time_s or "").strip()
+    m_tm = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?", t_clean)
+    if m_tm:
+        hh, mm, ss = int(m_tm.group(1)), int(m_tm.group(2)), int(m_tm.group(3) or "0")
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            base_sec += hh * 3600 + mm * 60 + ss
+    return base_sec / 3600.0
+
+
+_DELTA_ACK_TOKENS = ("跳变已核", "急变已核", "复测已核", "复测确认", "delta_verified", "delta_checked")
+
+
+def evaluate_clinical_delta_checks(rows: list[dict], *, max_hours: float = 72.0) -> list[dict]:
+    """Deterministic short-interval critical delta-check annotator for transcription-error vs acute-shift review (non-diagnostic)."""
+    by_track: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        if r.get("specimen") == "血液" and r.get("canonical") and r.get("value") is not None and r.get("status") in ("exact", "approx"):
+            by_track.setdefault((r["specimen"], r["canonical"]), []).append(r)
+
+    alerts: list[dict] = []
+    for (spec, canon), pts in sorted(by_track.items()):
+        if canon not in ("hb", "k", "cr", "tbil", "plt", "inr", "na") or len(pts) < 2:
+            continue
+        for prev, curr in zip(pts, pts[1:]):
+            h1 = _parse_row_dt_hours(prev["date"], prev["sample_time"])
+            h2 = _parse_row_dt_hours(curr["date"], curr["sample_time"])
+            if h1 is None or h2 is None:
+                continue
+            dt_hours = h2 - h1
+            if dt_hours < 0.0 or dt_hours > max_hours:
+                continue
+            if prev.get("harmonized_value") is not None and curr.get("harmonized_value") is not None and prev.get("harmonized_unit") == curr.get("harmonized_unit"):
+                v1, v2, eff_u = float(prev["harmonized_value"]), float(curr["harmonized_value"]), curr["harmonized_unit"]
+            elif (prev.get("primary_unit") or "").lower() == (curr.get("primary_unit") or "").lower():
+                v1, v2, eff_u = float(prev["value"]), float(curr["value"]), curr["primary_unit"] or curr["unit"]
+            else:
+                continue
+            abs_d = abs(v2 - v1)
+            lo_v, hi_v = min(abs(v1), abs(v2)), max(abs(v1), abs(v2))
+            ratio = (hi_v / lo_v) if lo_v > 0 else float("inf")
+            rule = ""
+            if canon == "hb" and (abs_d >= 25.0 or (v1 > 0 and abs_d / v1 >= 0.25)):
+                rule = "DELTA_HB_SHORT_INTERVAL"
+            elif canon == "k" and abs_d >= 1.0:
+                rule = "DELTA_POTASSIUM_SHORT_INTERVAL"
+            elif canon == "cr" and (abs_d >= 53.0 or (ratio >= 1.5 and abs_d >= 26.5)):
+                rule = "DELTA_CREATININE_SHORT_INTERVAL"
+            elif canon == "tbil" and (abs_d >= 50.0 or (hi_v >= 40.0 and ratio >= 2.0)):
+                rule = "DELTA_TBIL_SHORT_INTERVAL"
+            elif canon == "plt" and (abs_d >= 80.0 or (v1 > 0 and abs_d / v1 >= 0.50)):
+                rule = "DELTA_PLATELET_SHORT_INTERVAL"
+            elif canon == "inr" and abs_d >= 0.6:
+                rule = "DELTA_INR_SHORT_INTERVAL"
+            elif canon == "na" and abs_d >= 10.0:
+                rule = "DELTA_SODIUM_SHORT_INTERVAL"
+            if not rule:
+                continue
+            rev_low = (curr.get("review") or "").lower()
+            ack = any(tok in rev_low for tok in _DELTA_ACK_TOKENS)
+            pct = round((v2 - v1) / v1 * 100.0, 1) if v1 != 0 else None
+            alerts.append({
+                "rule": rule,
+                "canonical": canon,
+                "test": curr["test"],
+                "specimen": spec,
+                "from_dt": prev["dt_key"],
+                "to_dt": curr["dt_key"],
+                "interval_hours": round(dt_hours, 2),
+                "from_value": round(v1, 4),
+                "to_value": round(v2, 4),
+                "unit": eff_u,
+                "abs_delta": round(abs_d, 4),
+                "pct_change": pct,
+                "from_record": prev["record"],
+                "to_record": curr["record"],
+                "acknowledged_in_review": ack,
+                "non_diagnostic_notice": "供人工核对原始单据排除录错/标本稀释，或提示主诊医师当面复核临床急变，不代替医疗诊断。",
+            })
+    return alerts
 
 
 def _detect_assay_shift(pts: list[dict]) -> tuple[str, bool]:
@@ -514,6 +651,7 @@ def labs_overview(files: dict, commit: str, panel: str = "", query: str = "", da
             unverified_or_ambiguous=unverified,
             duplicate_timepoint_entries=integrity["duplicate_timepoint_entries"],
             plausibility_outliers=integrity["plausibility_outliers"],
+            critical_delta_checks=evaluate_clinical_delta_checks(filtered),
         ),
         series=series_out,
         note="Full-dataset longitudinal flowsheet with cross-unit harmonization. Preserve original units, approx markers and pending-verification flags.",
