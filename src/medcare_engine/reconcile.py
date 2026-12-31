@@ -410,8 +410,14 @@ _SCORE_ALIASES = {
 }
 
 
+_CLAIM_NORM_TRANS = str.maketrans(
+    "⁺＋⁻－０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+    "++--0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+)
+
+
 def _norm_sup(s: str) -> str:
-    return (s or "").replace("⁺", "+").replace("⁻", "-")
+    return (s or "").translate(_CLAIM_NORM_TRANS)
 
 
 def _build_prose_claim_regex() -> tuple[re.Pattern, dict[str, str]]:
@@ -481,63 +487,656 @@ def _build_all_claim_label_regex() -> tuple[re.Pattern, dict[str, str]]:
 _PROSE_CLAIM_RE, _PROSE_LABEL_MAP = _build_prose_claim_regex()
 _ALL_CLAIM_LABEL_RE, _ALL_CLAIM_LABEL_MAP = _build_all_claim_label_regex()
 _PRE_LABEL_GROUP_JOIN_RE = re.compile(
-    r"^(?:\s*[/\\|、&+·]\s*|\s*[()（）\[\]【】]\s*|\s*(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s*)$",
+    r"^(?:\s*[/\\|｜、&+·]\s*|\s*[()（）\[\]［］【】〔〕〖〗]\s*|\s*(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s*)$",
     re.IGNORECASE,
 )
 _POST_LABEL_GROUP_JOIN_RE = re.compile(
-    r"^(?:\s*[/\\|、&+·,，]\s*|\s*[()（）\[\]【】]\s*|\s*(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s*|\s+)$",
+    r"^(?:\s*[/\\|｜、&+·,，]\s*|\s*[()（）\[\]［］【】〔〕〖〗]\s*|\s*(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s*|\s+)$",
     re.IGNORECASE,
 )
 _NEXT_PRE_TAIL_RE = re.compile(
-    r"^\s*(?:[（(][^)）]{1,16}[)）]\s*)?"
-    r"(?:为|是|达|当前(?:为)?|最新(?:为)?|峰值(?:为)?|实算(?:为)?|=|:|：|\bis\b|\bof\b|\bat\b)?\s*"
+    r"^\s*(?:为|是|达|当前(?:为)?|最新(?:为)?|峰值(?:为)?|实算(?:为)?|=|:|：|\bis\b|\bof\b|\bat\b)?\s*"
     r"(?:[≈~>=<≥≤＞＜]+\s*)?$",
     re.IGNORECASE,
 )
-_ZH_ITEM_FIELD_NOUN = (
-    r"(?:(?:(?:检验|检查|化验|检测|测定|实验室|生化|临床|血常规|凝血|免疫|所属|对应|目标|实测|复核|复查|原单|报告|本项|该项)\s*)+"
-    r"(?:项目|指标|科目|标注|标签|分析物|检测物|被测物|测定项|检验项|检查项|化验项|评分项|评分|名称|名|全称|简称|代码|代号|编码)"
-    r"(?:\s*(?:名称|名|全称|简称|代码|代号|编码))?"
-    r"|(?:项目|指标|科目|标注|标签|分析物|检测物|被测物|测定项|检验项|检查项|化验项|评分项)"
-    r"(?:\s*(?:名称|名|全称|简称|代码|代号|编码)))"
+
+_OPEN_BRACKET_FAM = {"(": "r", "（": "r", "[": "s", "［": "s", "【": "s", "〔": "s", "〖": "s"}
+_CLOSE_BRACKET_FAM = {")": "r", "）": "r", "]": "s", "］": "s", "】": "s", "〕": "s", "〗": "s"}
+
+
+def _find_top_balanced_spans(s: str) -> list[tuple[int, int, int, int]]:
+    spans: list[tuple[int, int, int, int]] = []
+    stack: list[tuple[int, str]] = []
+    for idx, ch in enumerate(s):
+        fam_o = _OPEN_BRACKET_FAM.get(ch)
+        if fam_o is not None:
+            stack.append((idx, fam_o))
+            continue
+        fam_c = _CLOSE_BRACKET_FAM.get(ch)
+        if fam_c is not None and stack:
+            for pos_s in range(len(stack) - 1, -1, -1):
+                if stack[pos_s][1] == fam_c:
+                    o_idx, _ = stack[pos_s]
+                    del stack[pos_s:]
+                    if not stack:
+                        spans.append((o_idx, idx + 1, o_idx + 1, idx))
+                    break
+    return spans
+
+
+def _unclosed_bracket_depth(s: str) -> int:
+    stack: list[str] = []
+    for ch in s:
+        fam_o = _OPEN_BRACKET_FAM.get(ch)
+        if fam_o is not None:
+            stack.append(fam_o)
+            continue
+        fam_c = _CLOSE_BRACKET_FAM.get(ch)
+        if fam_c is not None and stack:
+            for pos_s in range(len(stack) - 1, -1, -1):
+                if stack[pos_s] == fam_c:
+                    del stack[pos_s:]
+                    break
+    return len(stack)
+
+
+def _strip_balanced_brackets(s: str) -> tuple[str, list[str]]:
+    spans = _find_top_balanced_spans(s)
+    if not spans:
+        return re.sub(r"\s+", " ", s).strip(), []
+    parts: list[str] = []
+    inners: list[str] = []
+    cur = 0
+    for o_s, o_e, i_s, i_e in spans:
+        parts.append(s[cur:o_s])
+        inners.append(s[i_s:i_e])
+        cur = o_e
+    parts.append(s[cur:])
+    return re.sub(r"\s+", " ", "".join(parts)).strip(), inners
+
+
+def _consume_leading_bracket_groups(s: str) -> tuple[list[str], int]:
+    spans = _find_top_balanced_spans(s)
+    groups: list[str] = []
+    pos = 0
+    for o_s, o_e, i_s, i_e in spans:
+        if s[pos:o_s].strip():
+            break
+        groups.append(s[i_s:i_e])
+        pos = o_e
+    return groups, pos
+
+
+def _consume_trailing_bracket_groups(s: str) -> tuple[str, list[str]]:
+    spans = _find_top_balanced_spans(s)
+    groups_rev: list[str] = []
+    end_pos = len(s)
+    for o_s, o_e, i_s, i_e in reversed(spans):
+        if s[o_e:end_pos].strip():
+            break
+        groups_rev.append(s[i_s:i_e])
+        end_pos = o_s
+    return s[:end_pos].strip(), groups_rev
+
+
+def _split_top_level(s: str, sep_re: re.Pattern) -> list[tuple[str, int, int]]:
+    spans = _find_top_balanced_spans(s)
+    outside: list[tuple[int, int]] = []
+    cur = 0
+    for o_s, o_e, _, _ in spans:
+        if cur < o_s:
+            outside.append((cur, o_s))
+        cur = o_e
+    if cur < len(s):
+        outside.append((cur, len(s)))
+    cuts: list[tuple[int, int]] = []
+    for iv_s, iv_e in outside:
+        for m in sep_re.finditer(s, iv_s, iv_e):
+            if m.start() < m.end():
+                cuts.append((m.start(), m.end()))
+    out: list[tuple[str, int, int]] = []
+    seg_s = 0
+    for c_s, c_e in cuts:
+        out.append((s[seg_s:c_s], seg_s, c_s))
+        seg_s = c_e
+    out.append((s[seg_s:], seg_s, len(s)))
+    return out
+
+
+_ZH_STRONG_ITEM_HEADS = (
+    "检验项目", "检查项目", "化验项目", "检测项目", "测定项目",
+    "检验指标", "检查指标", "化验指标", "检测指标", "生化指标", "临床指标", "实验室指标",
+    "分析物", "检测物", "被测物", "测定物", "待测物",
+    "检验项", "检查项", "化验项", "测定项", "检测项", "指标项", "评分项",
+    "生物标志物", "肿瘤标志物", "标志物", "标记物",
 )
-_EN_ITEM_FIELD_NOUN = (
-    r"(?<![A-Za-z0-9_])(?:"
-    r"(?:(?:lab(?:oratory)?|clinical|target|source|bound|corresponding|measured|reported|assay)\s+)*"
-    r"(?:analyte|biomarker|assay)(?:\s+(?:name|label|code|id|title|symbol|abbr(?:eviation)?))?s?|"
-    r"(?:(?:lab(?:oratory)?|clinical|target|source|bound|corresponding|measured|reported|assay)\s+)+"
-    r"(?:test|item|metric|parameter|indicator|marker|label)(?:\s+(?:name|label|code|id|title|symbol|abbr(?:eviation)?))?s?|"
-    r"(?:test|item|metric|parameter|indicator|marker|label)\s+(?:name|label|code|title|symbol|abbr(?:eviation)?)s?"
-    r")(?![A-Za-z0-9_])"
+_ZH_BROAD_ITEM_HEADS = ("项目", "指标", "科目", "标注", "标签", "评分")
+_ZH_NAMING_HEADS = ("名称", "全称", "简称", "代码", "代号", "编码", "缩写", "符号", "标识", "名")
+_ZH_ITEM_STEMS = (
+    "项目", "指标", "科目", "分析", "检测", "被测", "测定", "检验", "检查", "化验",
+    "实验", "生化", "临床", "血常规", "凝血", "免疫", "电解质", "肝功", "肾功",
+    "标志物", "标记物", "标注", "标签", "评分", "本项", "该项", "此项", "对应", "目标", "原单", "复核",
 )
-_ANY_ITEM_FIELD_NOUN = (
-    rf"(?:{_ZH_ITEM_FIELD_NOUN}|{_EN_ITEM_FIELD_NOUN}"
-    r"|(?:项目|指标|科目|标注|标签)"
-    r"|(?<![A-Za-z0-9_])(?:test|item|metric|parameter|label)s?(?![A-Za-z0-9_]))"
+_ZH_NON_ITEM_TAILS = (
+    "单位", "范围", "区间", "结果", "数值", "日期", "时间", "时刻", "方法", "仪器", "设备",
+    "试剂", "标本", "样本", "科室", "病区", "医院", "医师", "医生", "姓名", "年龄", "性别",
+    "床号", "住院号", "门诊号", "病历号", "报告号", "单号", "流水号", "编号", "结论",
+    "诊断", "意见", "提示", "建议", "目标", "方案", "剂量", "频次", "途径", "状态",
+    "备注", "说明", "来源", "行号", "层厚", "帧数", "颜色", "性状",
 )
-_STRONG_ITEM_FIELD_CUE_RE = re.compile(
-    rf"(?:{_ZH_ITEM_FIELD_NOUN}|{_EN_ITEM_FIELD_NOUN})\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)\s*"
-    r"|(?:项目|科目|标注|标签)\s*(?:[:：=＝]|为|是|系)\s*"
-    r"|(?<![A-Za-z0-9_])(?:test|item|analyte|parameter|label)s?\s*[:=＝]\s*",
+_ZH_NON_ITEM_ENTITY_STEMS = (
+    "医院", "科室", "病区", "医生", "医师", "患者", "家属", "药物", "药品",
+    "处方", "手术", "操作", "麻醉", "标本", "样本", "设备", "仪器", "文件", "目录", "路径",
+)
+_EN_STRONG_ITEM_NOUNS = frozenset({"analyte", "analytes", "biomarker", "biomarkers", "assay", "assays"})
+_EN_BROAD_ITEM_NOUNS = _EN_STRONG_ITEM_NOUNS | frozenset({
+    "test", "tests", "item", "items", "metric", "metrics",
+    "parameter", "parameters", "indicator", "indicators", "marker", "markers", "label", "labels",
+})
+_EN_NAMING_NOUNS = frozenset({
+    "name", "names", "title", "titles", "code", "codes",
+    "symbol", "symbols", "abbr", "abbreviation", "abbreviations", "alias", "aliases",
+})
+_EN_NON_ITEM_WORDS = frozenset({
+    "hospital", "clinic", "department", "ward", "doctor", "physician", "patient",
+    "drug", "medication", "medicine", "surgery", "procedure", "specimen", "sample",
+    "device", "instrument", "file", "path", "unit", "units", "range", "reference", "ref",
+    "date", "time", "result", "results", "value", "values", "target", "method", "status",
+})
+_CLINICAL_CONTEXT_NOTE_RE = re.compile(
+    r"^(?:(?:清晨|空腹|非空腹|餐前|餐后\s*\d*\s*(?:h|小时)?|睡前|夜间|晨起|术前|术后|入院|出院|门诊|急诊|病房|外院|本院|"
+    r"复查|复核|复测|原单|核对|说明|备注|样本|标本|静脉血?|动脉血?|血清|血浆|全血|末梢血?|未溶血|无溶血|高值|稀释)[\s/、，,]*)+$"
+    r"|^(?:说明|提示|显示|可见|表明|反映|用于|结合|考虑|建议|维持|平稳|稳定|正常)",
     re.IGNORECASE,
 )
-_BROAD_ITEM_FIELD_CUE_RE = re.compile(
-    rf"(?:{_ZH_ITEM_FIELD_NOUN}|{_EN_ITEM_FIELD_NOUN})\s*(?:(?:[:：=＝]|为|是|系|指|即|\bis\b)\s*)?"
-    rf"|(?:(?:项目|指标|科目|标注|标签)|(?<![A-Za-z0-9_])(?:test|item|metric|parameter|label)s?(?![A-Za-z0-9_]))\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)\s*"
-    r"|(?:^|[,，;；:：|\-—（(\[【〔])\s*(?:即|系|实为|对应|属)\s*[:：=＝]?\s*",
+_UNLISTED_BIOMARKER_RE = re.compile(
+    r"^(?:白(?:细胞)?介素\s*[-–]?\s*\d+[A-Za-z0-9\-]*|糖类抗原\s*\d+(?:-\d+)?|"
+    r"(?:结合珠|铁|铜蓝|转铁|视黄醇结合|β2?[- ]?微球)蛋白|补体\s*C\d+[A-Za-z]?|"
+    r"(?:IL|CA|CYFRA|MMP|CD|Ig[AGME]|TNF|IFN)\s*[-–]?\s*[0-9αβγA-Za-z+]+(?:-[0-9A-Za-z]+)?)$",
     re.IGNORECASE,
 )
-_DIRECT_POST_GAP_RE = re.compile(
-    r"^\s*(?:[（(\[【〔]\s*)?(?:[:：=＝\-—·/、]\s*)?"
-    rf"(?:{_ANY_ITEM_FIELD_NOUN}\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)?\s*)?$",
+_CLAUSE_SPLIT_RE = re.compile(r"[,，;；。!！?？\n]+")
+_SENT_SPLIT_RE = re.compile(r"[;；。!！?？|｜\n]+")
+_COMMA_SPLIT_RE = re.compile(r"[,，]+")
+_COORD_SPLIT_RE = re.compile(
+    r"[/\\|｜、&·]|(?:\s+(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s+)|(?<=\S)\s+\+\s+(?=[A-Za-z\u4e00-\u9fff])",
     re.IGNORECASE,
 )
-_EXPLICIT_POST_CUE_RE = re.compile(
-    r"^(?:\s*[（(\[【〔][^()（）\[\]【】〔〕]*[)）\]】〕])*\s*[,，;；。:：|\-—]+\s*"
-    r"(?:[（(\[【〔]\s*)?"
-    rf"(?:{_ANY_ITEM_FIELD_NOUN}\s*(?:[:：=＝]|为|是|系|指|即|\bis\b)|(?:即|系|实为|对应|为|是|属))\s*$",
-    re.IGNORECASE,
-)
+_TOP_COPULA_RE = re.compile(r"(?:实为|对应|属于|(?<!不)是|为|系|指|即|\bis\b)", re.IGNORECASE)
+
+
+def _is_item_field_key(raw_key: str, sep_kind: str = "punct") -> tuple[bool, list[str]]:
+    trimmed = re.sub(r"^[\s,，;；:：|\-—·•*#]+|[\s,，;；:：|\-—·•*#]+$", "", _norm_sup(raw_key or ""))
+    if not trimmed:
+        return False, []
+    stripped_key, key_glosses = _strip_balanced_brackets(trimmed)
+    sk = stripped_key.strip()
+    if not sk:
+        if sep_kind == "punct" and key_glosses and any(_is_item_field_key(g, "punct")[0] for g in key_glosses):
+            return True, key_glosses
+        return False, key_glosses
+    if _is_non_item_value_token(sk):
+        return False, key_glosses
+
+    sk_zh = re.sub(r"[\s/_\-·0-9]+", "", sk)
+    if any("\u4e00" <= ch <= "\u9fff" for ch in sk_zh) and len(sk_zh) <= 24:
+        if sk_zh.endswith(_ZH_NON_ITEM_TAILS):
+            return False, key_glosses
+        if any(ent in sk_zh for ent in _ZH_NON_ITEM_ENTITY_STEMS):
+            return False, key_glosses
+        if sk_zh.endswith(_ZH_STRONG_ITEM_HEADS):
+            return True, key_glosses
+        if sk_zh.endswith(_ZH_BROAD_ITEM_HEADS):
+            if sep_kind in ("punct", "copula") or len(sk_zh) >= 3:
+                return True, key_glosses
+        if sk_zh.endswith(_ZH_NAMING_HEADS):
+            has_stem = any(st in sk_zh for st in _ZH_ITEM_STEMS) or any(
+                _is_item_field_key(g, "punct")[0] for g in key_glosses
+            )
+            if has_stem and (sep_kind in ("punct", "copula") or len(sk_zh) >= 4):
+                return True, key_glosses
+
+    if re.fullmatch(r"[A-Za-z][A-Za-z /_\-]{0,44}", sk):
+        words = [w.lower() for w in re.split(r"[\s/_\-]+", sk) if w]
+        if words and not any(w in _EN_NON_ITEM_WORDS for w in words):
+            last_w = words[-1]
+            if last_w not in ("report", "study", "series", "slice", "exam", "examination", "no", "num", "number"):
+                if last_w in _EN_STRONG_ITEM_NOUNS and (sep_kind != "space" or len(words) >= 2 or last_w == "analyte"):
+                    return True, key_glosses
+                if last_w in _EN_BROAD_ITEM_NOUNS and (
+                    sep_kind == "punct"
+                    or (sep_kind == "copula" and len(words) >= 2)
+                    or (sep_kind == "space" and len(words) >= 2)
+                ):
+                    return True, key_glosses
+                if last_w in _EN_NAMING_NOUNS:
+                    has_en_stem = any(
+                        w in (_EN_BROAD_ITEM_NOUNS | {"lab", "laboratory", "clinical", "biochemical"})
+                        for w in words[:-1]
+                    ) or any(_is_item_field_key(g, "punct")[0] for g in key_glosses)
+                    if has_en_stem and (sep_kind in ("punct", "copula") or len(words) >= 2):
+                        return True, key_glosses
+    return False, key_glosses
+
+
+def _match_key_or_suffix(lhs: str, sep_kind: str) -> tuple[bool, list[str]]:
+    ok, glosses = _is_item_field_key(lhs, sep_kind)
+    if ok:
+        return True, glosses
+    parts = _split_top_level(lhs, re.compile(r"[\s\-—]+"))
+    for idx_p in range(1, len(parts)):
+        cand = lhs[parts[idx_p][1]:].strip()
+        if cand:
+            ok_c, gl_c = _is_item_field_key(cand, sep_kind)
+            if ok_c:
+                return True, gl_c
+    return False, []
+
+
+def _parse_item_field_clause(clause: str) -> tuple[str, list[str], str] | None:
+    """Return `(mode, key_glosses, rhs)` where mode is `'explicit'` or `'broad_rel'`, or `None`."""
+    c_norm = _norm_sup(clause or "").strip()
+    if not c_norm:
+        return None
+    spans = _find_top_balanced_spans(c_norm)
+    outside: list[tuple[int, int]] = []
+    cur = 0
+    for o_s, o_e, _, _ in spans:
+        if cur < o_s:
+            outside.append((cur, o_s))
+        cur = o_e
+    if cur < len(c_norm):
+        outside.append((cur, len(c_norm)))
+
+    for iv_s, iv_e in outside:
+        for m_kv in re.finditer(r"[:：=＝]+", c_norm[iv_s:iv_e]):
+            k_s = iv_s + m_kv.start()
+            k_e = iv_s + m_kv.end()
+            if k_s > 0 and k_e < len(c_norm) and c_norm[k_s - 1].isdigit() and c_norm[k_e].isdigit():
+                continue
+            lhs = c_norm[:k_s].strip()
+            rhs = c_norm[k_e:].strip()
+            ok_k, glosses = _match_key_or_suffix(lhs, "punct")
+            if ok_k:
+                return "explicit", glosses, rhs
+
+    m_rel0 = re.match(r"^(?:即|系|实为|对应|属于?)\s*[:：=＝]?\s*(?P<rhs>\S[\s\S]*)$", c_norm)
+    if m_rel0 and (not spans or spans[0][0] > 0):
+        return "broad_rel", [], m_rel0.group("rhs").strip()
+
+    for iv_s, iv_e in outside:
+        for m_cp in _TOP_COPULA_RE.finditer(c_norm, iv_s, iv_e):
+            lhs = c_norm[:m_cp.start()].strip()
+            rhs = c_norm[m_cp.end():].strip()
+            if lhs and rhs:
+                ok_k, glosses = _match_key_or_suffix(lhs, "copula")
+                if ok_k:
+                    return "explicit", glosses, rhs
+
+    for iv_s, iv_e in outside:
+        for m_ws in re.finditer(r"\s+", c_norm[iv_s:iv_e]):
+            w_s = iv_s + m_ws.start()
+            w_e = iv_s + m_ws.end()
+            lhs = c_norm[:w_s].strip()
+            rhs = c_norm[w_e:].strip()
+            if lhs and rhs:
+                ok_k, glosses = _match_key_or_suffix(lhs, "space")
+                if ok_k:
+                    return "explicit", glosses, rhs
+    return None
+
+
+def _has_any_top_kv_sep(clause: str) -> bool:
+    c_norm = _norm_sup(clause or "")
+    for seg_txt, _, _ in _split_top_level(c_norm, re.compile(r"(?!x)x")):
+        if re.search(r"(?<!\d)[:：=＝](?!\d)", _strip_balanced_brackets(seg_txt)[0]):
+            return True
+    return False
+
+
+def _clean_item_token(seg: str) -> str:
+    return re.sub(
+        r"^[\s'\"“”‘’`「」『』《》〈〉]+|[\s'\"“”‘’`「」『』《》〈〉.。]+$",
+        "",
+        _norm_sup(seg or ""),
+    )
+
+
+def _resolve_exact_segment_label(seg: str) -> tuple[str, str] | None:
+    clean = _clean_item_token(seg)
+    if not clean or clean.lower() == "p":
+        return None
+    direct = _ALL_CLAIM_LABEL_MAP.get(clean.lower(), "")
+    if direct:
+        return clean, direct
+    canon = clinical.canonical_test(clean)
+    if canon:
+        return clean, f"lab:{canon}"
+    m_sp = re.match(r"^(?:血清|血浆|全血|静脉血|动脉血)\s*(.+)$", clean)
+    if m_sp:
+        sub_c = clinical.canonical_test(m_sp.group(1))
+        if sub_c:
+            return clean, f"lab:{sub_c}"
+    return None
+
+
+def _is_non_item_value_token(seg: str) -> bool:
+    clean = _clean_item_token(seg)
+    if not clean or clean.lower() in _UNIT_SKIP_LOWER or clean.lower() in ("n/a", "na", "none", "无"):
+        return True
+    if _UNIT_TOKEN_RE.match(clean) or _extract_trailing_unit_expr(clean) == clean:
+        return True
+    if re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?", clean):
+        return True
+    if re.fullmatch(r"\d{1,2}[:：]\d{2}(?:[:：]\d{2})?", clean):
+        return True
+    if clinical._RANGE_INTERVAL_RE.match(clean) or clinical._RANGE_BOUND_RE.match(clean):
+        return True
+    m_num = re.match(r"^(?:[≈~>=<≥≤＞＜]+\s*)?[-+]?\d+(?:\.\d+)?(?:\s*(?:[↑↓]+|\b[HL]\b))?\s*(?P<rest>.*)$", clean)
+    if m_num:
+        rest = m_num.group("rest").strip()
+        if (
+            not rest
+            or rest.lower() in _UNIT_SKIP_LOWER
+            or _UNIT_TOKEN_RE.match(rest)
+            or _extract_trailing_unit_expr(rest) == rest
+            or rest.lower() in ("分", "pts", "pt", "points", "行", "帧", "层", "岁", "天", "日")
+        ):
+            return True
+    return False
+
+
+def _parse_explicit_rhs_items(rhs_raw: str) -> tuple[list[tuple[str, str]], list[str]]:
+    known: list[tuple[str, str]] = []
+    unknowns: list[str] = []
+    rhs = _norm_sup(rhs_raw or "").strip()
+    if not rhs or _is_non_item_value_token(rhs):
+        return known, unknowns
+    whole = _resolve_exact_segment_label(rhs)
+    if whole is not None:
+        return [whole], []
+
+    for tok_raw, _, _ in _split_top_level(rhs, _COORD_SPLIT_RE):
+        tok = _clean_item_token(tok_raw)
+        if not tok or _is_non_item_value_token(tok):
+            continue
+        exact = _resolve_exact_segment_label(tok)
+        if exact is not None:
+            known.append(exact)
+            continue
+        tok_no_conn = re.sub(
+            r"(?:\s*(?:为|是|达|当前(?:为)?|最新(?:为)?|峰值(?:为)?|实算(?:为)?|=|\bis\b))?\s*[≈~>=<≥≤＞＜]*\s*$",
+            "",
+            tok,
+            flags=re.IGNORECASE,
+        ).strip()
+        if tok_no_conn and tok_no_conn != tok:
+            exact2 = _resolve_exact_segment_label(tok_no_conn)
+            if exact2 is not None:
+                known.append(exact2)
+                continue
+            tok = tok_no_conn
+        m_val_tail = re.match(
+            r"^(?P<head>\S.*?)(?:\s*(?:=|为|是)\s*|\s+)(?P<vtail>(?:[≈~>=<≥≤＞＜]+\s*)?[-+]?\d+(?:\.\d+)?(?:\s*[↑↓HL])?(?:\s+\S+)?)$",
+            tok,
+        )
+        if m_val_tail and _is_non_item_value_token(m_val_tail.group("vtail")):
+            head_tok = _clean_item_token(m_val_tail.group("head"))
+            exact_h = _resolve_exact_segment_label(head_tok)
+            if exact_h is not None:
+                known.append(exact_h)
+                continue
+            tok = head_tok
+        if not tok or _is_non_item_value_token(tok):
+            continue
+        base_tok, child_inners = _strip_balanced_brackets(tok)
+        base_clean = _clean_item_token(base_tok)
+        if base_clean and not _is_non_item_value_token(base_clean):
+            b_hit = _resolve_exact_segment_label(base_clean)
+            if b_hit is not None:
+                known.append(b_hit)
+            else:
+                unknowns.append(base_clean)
+        for ci in child_inners:
+            ci_parsed = _parse_item_field_clause(ci)
+            if ci_parsed is not None:
+                kp_c, un_c = _inspect_annotation_group(ci)
+            else:
+                kp_c, un_c = _parse_explicit_rhs_items(ci)
+            known.extend(kp_c)
+            unknowns.extend(un_c)
+    return known, unknowns
+
+
+def _inspect_annotation_group(raw_txt: str) -> tuple[list[tuple[str, str]], list[str]]:
+    norm_txt = _norm_sup(raw_txt or "").strip()
+    if not norm_txt or _is_non_item_value_token(norm_txt):
+        return [], []
+    whole_hit = _resolve_exact_segment_label(norm_txt)
+    if whole_hit is not None:
+        return [whole_hit], []
+
+    known_pairs: list[tuple[str, str]] = []
+    unknown_names: list[str] = []
+    ambig_1ch = {"磷", "钙", "镁", "氯", "钠", "钾"}
+    in_explicit_rhs = False
+
+    for cl_raw, _, _ in _split_top_level(norm_txt, _CLAUSE_SPLIT_RE):
+        cl = cl_raw.strip()
+        if not cl:
+            continue
+        parsed_kv = _parse_item_field_clause(cl)
+        if parsed_kv is not None:
+            mode, key_glosses, rhs = parsed_kv
+            for kg in key_glosses:
+                kg_hit = _resolve_exact_segment_label(kg)
+                if kg_hit is not None:
+                    known_pairs.append(kg_hit)
+            if mode == "explicit":
+                kp_r, un_r = _parse_explicit_rhs_items(rhs)
+                known_pairs.extend(kp_r)
+                unknown_names.extend(un_r)
+                in_explicit_rhs = True
+            else:
+                rhs_hit = _resolve_exact_segment_label(rhs)
+                if rhs_hit is not None:
+                    known_pairs.append(rhs_hit)
+                elif _UNLISTED_BIOMARKER_RE.match(_clean_item_token(rhs)):
+                    unknown_names.append(_clean_item_token(rhs))
+                else:
+                    ms_r = list(_ALL_CLAIM_LABEL_RE.finditer(rhs))
+                    if ms_r and ms_r[0].start() == 0:
+                        l0 = ms_r[0].group("label")
+                        after_l0 = rhs[ms_r[0].end():ms_r[0].end() + 1]
+                        if not (l0 in ambig_1ch and after_l0 and "\u4e00" <= after_l0 <= "\u9fff"):
+                            for fm in _collect_forward_label_group(rhs, ms_r, 0):
+                                lk = _ALL_CLAIM_LABEL_MAP.get(fm.group("label").lower(), "")
+                                if lk:
+                                    known_pairs.append((fm.group("label"), lk))
+                in_explicit_rhs = False
+            continue
+
+        if in_explicit_rhs:
+            if _has_any_top_kv_sep(cl) or _CLINICAL_CONTEXT_NOTE_RE.search(_strip_balanced_brackets(cl)[0]):
+                in_explicit_rhs = False
+            else:
+                kp_c, un_c = _parse_explicit_rhs_items(cl)
+                known_pairs.extend(kp_c)
+                unknown_names.extend(un_c)
+                continue
+
+        cl_hit = _resolve_exact_segment_label(cl)
+        if cl_hit is not None:
+            known_pairs.append(cl_hit)
+            continue
+
+        coord_parts = [p[0].strip() for p in _split_top_level(cl, _COORD_SPLIT_RE) if p[0].strip()]
+        if len(coord_parts) >= 2 and not _is_non_item_value_token(cl):
+            part_hits = [_resolve_exact_segment_label(pt) for pt in coord_parts]
+            if any(h is not None for h in part_hits):
+                for pt, ph in zip(coord_parts, part_hits):
+                    if ph is not None:
+                        known_pairs.append(ph)
+                    else:
+                        pt_base, pt_inners = _strip_balanced_brackets(pt)
+                        pt_clean = _clean_item_token(pt_base)
+                        if pt_clean and not _is_non_item_value_token(pt_clean) and not _CLINICAL_CONTEXT_NOTE_RE.search(pt_clean):
+                            unknown_names.append(pt_clean)
+                        for p_in in pt_inners:
+                            kp_i, un_i = _inspect_annotation_group(p_in)
+                            known_pairs.extend(kp_i)
+                            unknown_names.extend(un_i)
+                continue
+
+        base_cl, child_inners = _strip_balanced_brackets(cl)
+        base_clean = _clean_item_token(base_cl)
+        if base_clean and not _is_non_item_value_token(base_clean):
+            b_hit = _resolve_exact_segment_label(base_clean)
+            if b_hit is not None:
+                known_pairs.append(b_hit)
+            elif _UNLISTED_BIOMARKER_RE.match(base_clean):
+                unknown_names.append(base_clean)
+            else:
+                for m_b in _ALL_CLAIM_LABEL_RE.finditer(base_clean):
+                    lb = m_b.group("label")
+                    before_lb = base_clean[max(0, m_b.start() - 1):m_b.start()]
+                    after_lb = base_clean[m_b.end():m_b.end() + 1]
+                    if lb in ambig_1ch and (
+                        (before_lb and "\u4e00" <= before_lb <= "\u9fff")
+                        or (after_lb and "\u4e00" <= after_lb <= "\u9fff")
+                    ):
+                        continue
+                    lk = _ALL_CLAIM_LABEL_MAP.get(lb.lower(), "")
+                    if lk:
+                        known_pairs.append((lb, lk))
+        for ci in child_inners:
+            kp_ch, un_ch = _inspect_annotation_group(ci)
+            known_pairs.extend(kp_ch)
+            unknown_names.extend(un_ch)
+
+    return known_pairs, unknown_names
+
+
+def _extract_explicit_item_annotations(
+    raw_txt: str, *, inspect_brackets: bool = False
+) -> tuple[list[tuple[str, str]], list[str], int]:
+    norm_txt = _norm_sup(raw_txt or "")
+    if not norm_txt.strip():
+        return [], [], 0
+    known_pairs: list[tuple[str, str]] = []
+    unknown_names: list[str] = []
+    max_end = 0
+    ambig_1ch = {"磷", "钙", "镁", "氯", "钠", "钾"}
+
+    m_lead_close = re.match(r"^[\s)）\]］】〕〗]+", norm_txt)
+    scan_offset = m_lead_close.end() if m_lead_close else 0
+    scan_txt = norm_txt[scan_offset:]
+
+    for sent_raw, sent_s, _ in _split_top_level(scan_txt, _SENT_SPLIT_RE):
+        if not sent_raw.strip():
+            continue
+        in_explicit_rhs = False
+        for cl_raw, cl_s, cl_e in _split_top_level(sent_raw, _COMMA_SPLIT_RE):
+            cl = cl_raw.strip()
+            if not cl:
+                continue
+            abs_cl_end = scan_offset + sent_s + cl_e
+            parsed_kv = _parse_item_field_clause(cl)
+            if parsed_kv is not None:
+                mode, key_glosses, rhs = parsed_kv
+                for kg in key_glosses:
+                    kg_hit = _resolve_exact_segment_label(kg)
+                    if kg_hit is not None:
+                        known_pairs.append(kg_hit)
+                if mode == "explicit":
+                    kp_r, un_r = _parse_explicit_rhs_items(rhs)
+                    if kp_r or un_r:
+                        known_pairs.extend(kp_r)
+                        unknown_names.extend(un_r)
+                        max_end = max(max_end, abs_cl_end)
+                    in_explicit_rhs = True
+                else:
+                    rhs_hit = _resolve_exact_segment_label(rhs)
+                    if rhs_hit is not None:
+                        known_pairs.append(rhs_hit)
+                        max_end = max(max_end, abs_cl_end)
+                    else:
+                        ms_r = list(_ALL_CLAIM_LABEL_RE.finditer(rhs))
+                        if ms_r and ms_r[0].start() == 0:
+                            l0 = ms_r[0].group("label")
+                            after_l0 = rhs[ms_r[0].end():ms_r[0].end() + 1]
+                            if not (l0 in ambig_1ch and after_l0 and "\u4e00" <= after_l0 <= "\u9fff"):
+                                fgrp = _collect_forward_label_group(rhs, ms_r, 0)
+                                max_end = max(max_end, abs_cl_end)
+                                for fm in fgrp:
+                                    lk = _ALL_CLAIM_LABEL_MAP.get(fm.group("label").lower(), "")
+                                    if lk:
+                                        known_pairs.append((fm.group("label"), lk))
+                    in_explicit_rhs = False
+                continue
+
+            if in_explicit_rhs:
+                if _has_any_top_kv_sep(cl) or _CLINICAL_CONTEXT_NOTE_RE.search(_strip_balanced_brackets(cl)[0]):
+                    in_explicit_rhs = False
+                else:
+                    kp_c, un_c = _parse_explicit_rhs_items(cl)
+                    if kp_c or un_c:
+                        known_pairs.extend(kp_c)
+                        unknown_names.extend(un_c)
+                        max_end = max(max_end, abs_cl_end)
+                    continue
+
+            for o_s, o_e, i_s, i_e in _find_top_balanced_spans(cl_raw):
+                inner_g = cl_raw[i_s:i_e]
+                if inspect_brackets:
+                    kp_g, un_g = _inspect_annotation_group(inner_g)
+                else:
+                    kp_g, un_g, _ = _extract_explicit_item_annotations(inner_g, inspect_brackets=False)
+                if kp_g or un_g:
+                    known_pairs.extend(kp_g)
+                    unknown_names.extend(un_g)
+                    max_end = max(max_end, scan_offset + sent_s + cl_s + o_e)
+
+    return known_pairs, unknown_names, max_end
+
+
+def _extract_attached_paren_annotations(after_txt: str) -> tuple[list[tuple[str, str]], list[str], int]:
+    norm_txt = _norm_sup(after_txt or "")
+    m_close = re.match(r"^[\s)）\]］】〕〗]+", norm_txt)
+    offset = m_close.end() if m_close else 0
+    groups, consumed = _consume_leading_bracket_groups(norm_txt[offset:])
+    if not groups:
+        return [], [], 0
+    known_pairs: list[tuple[str, str]] = []
+    unknown_names: list[str] = []
+    for gp in groups:
+        kp, un = _inspect_annotation_group(gp)
+        known_pairs.extend(kp)
+        unknown_names.extend(un)
+    return known_pairs, unknown_names, offset + consumed
+
+
+def _has_direct_post_gap(gap_txt: str) -> bool:
+    rem = re.sub(r"^[\s)）\]］】〕〗]+", "", _norm_sup(gap_txt or ""))
+    rem = re.sub(r"^(?:[（(\[［【〔〖]\s*)*(?:[:：=＝\-—·/、]\s*)?", "", rem).strip()
+    if not rem:
+        return True
+    return _parse_item_field_clause(rem + "X") is not None
+
+
+def _has_explicit_post_cue_gap(gap_txt: str) -> bool:
+    rem = re.sub(r"^[\s)）\]］】〕〗]+", "", _norm_sup(gap_txt or ""))
+    _, b_end = _consume_leading_bracket_groups(rem)
+    rem = rem[b_end:]
+    m_p = re.match(r"^\s*[,，;；。:：|\-—]+\s*(?:[（(\[［【〔〖]\s*)*(?P<cue>[\s\S]*)$", rem)
+    if not m_p:
+        return False
+    cue = m_p.group("cue").strip()
+    if not cue:
+        return False
+    if re.fullmatch(r"(?:即|系|实为|对应|为|是|属)\s*[:：=＝]?", cue):
+        return True
+    return _parse_item_field_clause(cue + "X") is not None
 
 
 def _collect_trailing_label_group(norm_txt: str, matches: list[re.Match]) -> list[re.Match]:
@@ -546,8 +1145,7 @@ def _collect_trailing_label_group(norm_txt: str, matches: list[re.Match]) -> lis
     grp = [matches[-1]]
     for idx in range(len(matches) - 2, -1, -1):
         gap = norm_txt[matches[idx].end():grp[-1].start()]
-        before_idx = norm_txt[:matches[idx].start()]
-        in_open_par = sum(before_idx.count(c) for c in "(（[【") > sum(before_idx.count(c) for c in ")）]】")
+        in_open_par = _unclosed_bracket_depth(norm_txt[:matches[idx].start()]) > 0
         if _PRE_LABEL_GROUP_JOIN_RE.match(gap) or (in_open_par and re.match(r"^\s*[,，]\s*$", gap)):
             grp.append(matches[idx])
         else:
@@ -562,140 +1160,17 @@ def _collect_forward_label_group(norm_txt: str, matches: list[re.Match], start_i
     grp = [matches[start_idx]]
     for mi in matches[start_idx + 1:]:
         igap = norm_txt[grp[-1].end():mi.start()]
-        before_mi = norm_txt[:mi.start()]
-        in_open_p = sum(before_mi.count(c) for c in "(（[【") > sum(before_mi.count(c) for c in ")）]】")
-        igap_after_close = re.sub(r"^[\s)）\]】]+", "", igap)
+        in_open_p = _unclosed_bracket_depth(norm_txt[:mi.start()]) > 0
+        igap_after_close = re.sub(r"^[\s)）\]］】〕〗]+", "", igap)
         if (
             _POST_LABEL_GROUP_JOIN_RE.match(igap)
             or (in_open_p and re.match(r"^\s*[,，;；:：]\s*$", igap))
-            or (igap_after_close and _EXPLICIT_POST_CUE_RE.match(igap_after_close))
+            or (igap_after_close and _has_explicit_post_cue_gap(igap_after_close))
         ):
             grp.append(mi)
         else:
             break
     return grp
-
-
-def _resolve_exact_segment_label(seg: str) -> tuple[str, str] | None:
-    clean = re.sub(r"^[\s'\"“”‘’`「」『』《》〈〉]+|[\s'\"“”‘’`「」『』《》〈〉.。]+$", "", _norm_sup(seg or ""))
-    if not clean or clean.lower() == "p":
-        return None
-    direct = _ALL_CLAIM_LABEL_MAP.get(clean.lower(), "")
-    if direct:
-        return clean, direct
-    canon = clinical.canonical_test(clean)
-    return (clean, f"lab:{canon}") if canon else None
-
-
-def _extract_explicit_item_annotations(raw_txt: str) -> tuple[list[tuple[str, str]], list[str], int]:
-    norm_txt = _norm_sup(raw_txt or "")
-    if not norm_txt.strip():
-        return [], [], 0
-    known_pairs: list[tuple[str, str]] = []
-    unknown_names: list[str] = []
-    max_end = 0
-    for mc in _STRONG_ITEM_FIELD_CUE_RE.finditer(norm_txt):
-        rest = norm_txt[mc.end():]
-        m_stop = re.search(r"[;；。!！?？)）\]】〕|｜\n]", rest)
-        span_raw = rest[:m_stop.start()] if m_stop else rest
-        comma_parts = re.split(r"[,，]+", span_raw)
-        kept_parts: list[str] = []
-        used_len = 0
-        pos_c = 0
-        for idx_c, cp in enumerate(comma_parts):
-            cp_s = cp.strip()
-            m_pos = span_raw.find(cp, pos_c)
-            end_c = (m_pos + len(cp)) if m_pos >= 0 else (pos_c + len(cp))
-            pos_c = end_c + 1
-            if not cp_s:
-                continue
-            if idx_c > 0 and (_STRONG_ITEM_FIELD_CUE_RE.search(cp_s) or (_resolve_exact_segment_label(cp_s) is None and not _ALL_CLAIM_LABEL_RE.search(cp_s))):
-                break
-            if re.match(r"^(?:[≈~>=<≥≤＞＜]+\s*)?[-+]?\d", cp_s):
-                break
-            kept_parts.append(cp_s)
-            used_len = end_c
-        if not kept_parts:
-            continue
-        max_end = max(max_end, mc.end() + used_len)
-        for kp in kept_parts:
-            sub_toks = [
-                t.strip()
-                for t in re.split(r"[/\\|、&+·]|(?:\s+(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s+)", kp, flags=re.IGNORECASE)
-                if t.strip()
-            ]
-            for st in sub_toks:
-                exact_hit = _resolve_exact_segment_label(st)
-                if exact_hit is not None:
-                    known_pairs.append(exact_hit)
-                    continue
-                inner_ms = list(_ALL_CLAIM_LABEL_RE.finditer(st))
-                if inner_ms:
-                    for im in inner_ms:
-                        lk = _ALL_CLAIM_LABEL_MAP.get(im.group("label").lower(), "")
-                        if lk:
-                            known_pairs.append((im.group("label"), lk))
-                elif not _ASCII_NUM_RE.search(st):
-                    clean_u = re.sub(r"^[\s'\"“”‘’`「」『』《》〈〉]+|[\s'\"“”‘’`「」『』《》〈〉.。]+$", "", st)
-                    if clean_u:
-                        unknown_names.append(clean_u)
-
-    ambig_1ch = {"磷", "钙", "镁", "氯", "钠", "钾"}
-    for mb in _BROAD_ITEM_FIELD_CUE_RE.finditer(norm_txt):
-        rest_b = norm_txt[mb.end():]
-        ms_b = list(_ALL_CLAIM_LABEL_RE.finditer(rest_b))
-        if ms_b and ms_b[0].start() == 0:
-            l0 = ms_b[0].group("label")
-            after_l0 = rest_b[ms_b[0].end():ms_b[0].end() + 1]
-            if l0 in ambig_1ch and after_l0 and "\u4e00" <= after_l0 <= "\u9fff":
-                continue
-            fgrp = _collect_forward_label_group(rest_b, ms_b, 0)
-            max_end = max(max_end, mb.end() + fgrp[-1].end())
-            for fm in fgrp:
-                lk = _ALL_CLAIM_LABEL_MAP.get(fm.group("label").lower(), "")
-                if lk:
-                    known_pairs.append((fm.group("label"), lk))
-    return known_pairs, unknown_names, max_end
-
-
-def _extract_attached_paren_annotations(after_txt: str) -> tuple[list[tuple[str, str]], list[str], int]:
-    norm_txt = _norm_sup(after_txt or "")
-    known_pairs: list[tuple[str, str]] = []
-    unknown_names: list[str] = []
-    pos = 0
-    while pos < len(norm_txt):
-        m_p = re.match(r"^\s*[（(\[【〔]([^()（）\[\]【】〔〕]*)[)）\]】〕]", norm_txt[pos:])
-        if not m_p:
-            break
-        par_inner = m_p.group(1).strip()
-        pos += m_p.end()
-        if not par_inner:
-            continue
-        kp_e, un_e, _ = _extract_explicit_item_annotations(par_inner)
-        known_pairs.extend(kp_e)
-        unknown_names.extend(un_e)
-        whole_hit = _resolve_exact_segment_label(par_inner)
-        if whole_hit is not None:
-            known_pairs.append(whole_hit)
-            continue
-        for seg in re.split(
-            r"[,，;；|｜/\\、]+|(?:\s+(?:和|与|及|或|\band\b|\bor\b|\bvs\.?\b)\s+)",
-            par_inner,
-            flags=re.IGNORECASE,
-        ):
-            seg_s = seg.strip()
-            if not seg_s:
-                continue
-            hit = _resolve_exact_segment_label(seg_s)
-            if hit is not None:
-                known_pairs.append(hit)
-            elif re.search(r"[:：=＝]", seg_s):
-                rhs = re.split(r"[:：=＝]", seg_s)[-1].strip()
-                for sub in re.split(r"[/\\|、]+", rhs):
-                    sub_hit = _resolve_exact_segment_label(sub)
-                    if sub_hit is not None:
-                        known_pairs.append(sub_hit)
-    return known_pairs, unknown_names, pos
 
 
 def _label_matches_claim(lbl_key: str, ckey: str, truth: dict) -> bool:
@@ -1034,7 +1509,7 @@ def _parse_visible_claim_details_ext(vis_txt: str) -> tuple[Decimal | None, str,
     if extra_nums:
         return None, cmp_n, vis_flag, "", vis_ref, vis_lead, f"ambiguous multiple numbers in visible cell '{clean[:40]}'"
 
-    cand_u = tail_no_flag.strip(" ()（）[],，;；")
+    cand_u = tail_no_flag.strip(" ()（）[]［］【】〔〕〖〗,，;；")
     vis_unit = cand_u
     return dec, cmp_n, vis_flag, vis_unit, vis_ref, vis_lead, None
 
@@ -1044,43 +1519,37 @@ def _parse_visible_claim_details(vis_txt: str) -> tuple[Decimal | None, str, str
     return dec, cmp_n, vis_flag, vis_unit, vis_ref, err
 
 
-def _parse_table_row_label_and_unit(c0_txt: str, *, has_unit_col: bool) -> tuple[str, str, list[str], str]:
-    work = (c0_txt or "").strip()
-    parens: list[str] = []
-    while True:
-        m_p = re.search(r"[（(\[【]([^()（）\[\]【】]+)[)）\]】]\s*$", work)
-        if not m_p:
-            break
-        parens.append(m_p.group(1).strip())
-        work = work[:m_p.start()].strip()
+def _parse_table_row_label_and_unit(
+    c0_txt: str, *, has_unit_col: bool
+) -> tuple[str, str, list[str], list[tuple[str, str]], list[str], str]:
+    work, parens = _consume_trailing_bracket_groups((c0_txt or "").strip())
 
     row_paren_unit = ""
     analyte_parens = parens
     if parens:
         g0 = parens[0]
         g0_norm = _norm_sup(g0)
-        g0_canon = clinical.canonical_test(g0_norm)
-        g0_score = _ALL_CLAIM_LABEL_MAP.get(g0_norm.lower(), "")
-        if not g0_canon and not g0_score.startswith("score:") and not _ALL_CLAIM_LABEL_RE.search(g0_norm):
-            if not has_unit_col or (_extract_trailing_unit_expr(g0) == g0):
+        g0_hit = _resolve_exact_segment_label(g0_norm)
+        g0_kp, g0_un = _inspect_annotation_group(g0)
+        if g0_hit is None and not g0_kp and not g0_un and not _ALL_CLAIM_LABEL_RE.search(g0_norm):
+            if not has_unit_col or (_extract_trailing_unit_expr(g0) == g0) or (g0.strip().lower() in _UNIT_SKIP_LOWER):
                 row_paren_unit = g0
                 analyte_parens = parens[1:]
 
     base_canon = clinical.canonical_test(_norm_sup(work))
-    if not base_canon and not row_paren_unit:
+    if not base_canon and not row_paren_unit and not analyte_parens:
         base_canon = clinical.canonical_test(_norm_sup(c0_txt))
     paren_canons: list[str] = []
-    for gp in analyte_parens:
-        gp_norm = _norm_sup(gp)
-        c_whole = clinical.canonical_test(gp_norm)
-        if c_whole:
-            paren_canons.append(c_whole)
-        else:
-            for m_gp in _ALL_CLAIM_LABEL_RE.finditer(gp_norm):
-                k_gp = _ALL_CLAIM_LABEL_MAP.get(m_gp.group("label").lower(), "")
-                if k_gp.startswith("lab:"):
-                    paren_canons.append(k_gp.split(":", 1)[1])
-    return work, base_canon, paren_canons, row_paren_unit
+    paren_pairs: list[tuple[str, str]] = []
+    paren_unknowns: list[str] = []
+    for gp in reversed(analyte_parens):
+        kp_g, un_g = _inspect_annotation_group(gp)
+        paren_pairs.extend(kp_g)
+        paren_unknowns.extend(un_g)
+        for _, l_key in kp_g:
+            if l_key.startswith("lab:"):
+                paren_canons.append(l_key.split(":", 1)[1])
+    return work, base_canon, paren_canons, paren_pairs, paren_unknowns, row_paren_unit
 
 
 def _parse_visible_claim_number(vis_txt: str) -> tuple[float | None, str | None]:
@@ -1157,17 +1626,26 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             full_matches = list(_ALL_CLAIM_LABEL_RE.finditer(full_norm))
             local_pre_grp = _collect_trailing_label_group(local_norm, local_matches)
             local_trimmed = re.sub(r"[\s:：=为是达当前最新峰值实算约≈~>=<≥≤＞＜]+$", "", local_norm)
-            m_pre_par = re.search(r"((?:\s*[（(\[【][^()（）\[\]【】]*[)）\]】])+)\s*$", local_trimmed)
+            local_trimmed = re.sub(r"[\s(（\[［【〔〖]+$", "", local_trimmed)
+            head_before_par, pre_par_groups_rev = _consume_trailing_bracket_groups(local_trimmed)
             pre_par_pairs: list[tuple[str, str]] = []
             pre_par_unknowns: list[str] = []
             pre_head_grp: list[re.Match] = []
-            if m_pre_par:
-                head_before_par = local_trimmed[:m_pre_par.start()]
+            if pre_par_groups_rev:
                 pre_head_grp = _collect_trailing_label_group(
                     head_before_par, list(_ALL_CLAIM_LABEL_RE.finditer(head_before_par))
                 )
-                pre_par_pairs, pre_par_unknowns, _ = _extract_attached_paren_annotations(m_pre_par.group(1))
-            local_clause_before = re.split(r"[。!！?？\n]+", local_before)[-1]
+                for gp_in in reversed(pre_par_groups_rev):
+                    kp_p, un_p = _inspect_annotation_group(gp_in)
+                    pre_par_pairs.extend(kp_p)
+                    pre_par_unknowns.extend(un_p)
+            tail_head_cl = _split_top_level(head_before_par, _CLAUSE_SPLIT_RE)[-1][0].strip()
+            if tail_head_cl and len(_split_top_level(tail_head_cl, _COORD_SPLIT_RE)) >= 2:
+                kp_th, un_th = _inspect_annotation_group(tail_head_cl)
+                if kp_th and un_th:
+                    pre_par_pairs.extend(kp_th)
+                    pre_par_unknowns.extend(un_th)
+            local_clause_before = _split_top_level(local_before, re.compile(r"[。!！?？\n]+"))[-1][0]
             pre_exp_pairs, pre_exp_unknowns, _ = _extract_explicit_item_annotations(local_clause_before)
 
             inner_vis = anchor_items[c_ord][1] if c_ord < len(anchor_items) else ""
@@ -1183,11 +1661,15 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             has_next = idx_sp + 1 < len(anc_list)
             cand_post_matches = after_matches
             after_cand_end = len(after_norm)
-            if has_next and after_matches and _NEXT_PRE_TAIL_RE.match(after_norm[after_matches[-1].end():]):
+            if (
+                has_next
+                and after_matches
+                and _NEXT_PRE_TAIL_RE.match(_strip_balanced_brackets(after_norm[after_matches[-1].end():])[0])
+            ):
                 next_grp = _collect_trailing_label_group(after_norm, after_matches)
                 next_grp_start = len(after_matches) - len(next_grp)
                 gap_before_next = after_norm[:after_matches[next_grp_start].start()]
-                in_parens_next = bool(next_grp_start == 0 and re.match(r"^\s*[（(\[【]", gap_before_next))
+                in_parens_next = _unclosed_bracket_depth(gap_before_next) > 0
                 clause_brk_next = bool(re.search(r"[,，;；。!！?？\n]", gap_before_next))
                 if not in_parens_next and (next_grp_start > 0 or has_local_pre or clause_brk_next):
                     cand_post_matches = after_matches[:next_grp_start]
@@ -1195,10 +1677,11 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
 
             after_cand_slice = after_norm[:after_cand_end]
             trailing_par_pairs, par_unknowns, par_consumed_end = _extract_attached_paren_annotations(after_cand_slice)
-            sent_parts = re.split(r"[。!！?？\n]+", after_cand_slice)
+            sent_parts = [sp[0] for sp in _split_top_level(after_cand_slice, re.compile(r"[。!！?？\n]+"))]
             post_exp_pairs, post_exp_unknowns, post_exp_end = _extract_explicit_item_annotations(sent_parts[0])
             for extra_sent in sent_parts[1:]:
-                if re.match(r"^\s*(?:[（(\[【]\s*)?(?:" + _STRONG_ITEM_FIELD_CUE_RE.pattern + r")", extra_sent, re.IGNORECASE):
+                ex_inner = _strip_balanced_brackets(extra_sent)[0] or extra_sent
+                if _parse_item_field_clause(ex_inner) is not None or _extract_explicit_item_annotations(extra_sent)[0]:
                     ep2, eu2, _ = _extract_explicit_item_annotations(extra_sent)
                     post_exp_pairs.extend(ep2)
                     post_exp_unknowns.extend(eu2)
@@ -1207,18 +1690,27 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             if cand_post_matches:
                 m0 = cand_post_matches[0]
                 gap0 = after_norm[:m0.start()]
+                gap0_no_close = re.sub(r"^[\s)）\]］】〕〗]+", "", gap0)
+                _, gap0_b_end = _consume_leading_bracket_groups(gap0_no_close)
+                gap0_rem = gap0_no_close[gap0_b_end:]
                 unlabeled_comma_attach = (
                     not has_local_pre
                     and not full_matches
-                    and bool(re.match(r"^\s*[,，:：\-—]\s*$", gap0))
+                    and bool(re.match(r"^\s*[,，:：\-—]\s*$", gap0_rem))
                 )
                 bare_trailing_label_only = (
                     not has_next
-                    and bool(re.match(r"^\s*[,，;；]\s*$", gap0))
-                    and bool(re.match(r"^\s*[.。!！?？;；)）\]】]*$", after_norm[cand_post_matches[-1].end():]))
+                    and bool(re.match(r"^\s*[,，;；]\s*$", gap0_rem))
+                    and bool(re.match(r"^\s*[.。!！?？;；)）\]］】〕〗]*$", after_norm[cand_post_matches[-1].end():]))
                 )
-                if _DIRECT_POST_GAP_RE.match(gap0) or _EXPLICIT_POST_CUE_RE.match(gap0) or unlabeled_comma_attach or bare_trailing_label_only:
+                if _has_direct_post_gap(gap0) or _has_explicit_post_cue_gap(gap0) or unlabeled_comma_attach or bare_trailing_label_only:
                     post_ms = _collect_forward_label_group(after_norm, cand_post_matches, 0)
+                    first_post_cl = _split_top_level(sent_parts[0], _CLAUSE_SPLIT_RE)[0][0].strip()
+                    if first_post_cl and len(_split_top_level(first_post_cl, _COORD_SPLIT_RE)) >= 2:
+                        kp_pc, un_pc = _inspect_annotation_group(first_post_cl)
+                        if kp_pc and un_pc:
+                            post_exp_pairs.extend(kp_pc)
+                            post_exp_unknowns.extend(un_pc)
 
             consumed_rel = max(
                 par_consumed_end,
@@ -1605,18 +2097,21 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
         is_lab_claim = ckey.startswith("lab") or ckey.startswith("derived:lab_harmonized")
         raw_test_low = (truth.get("test") or "").strip().lower()
         vis_lead_clean = re.sub(r"[\s:：=为是达当前最新峰值实算约]+$", "", vis_lead or "").strip()
+        vis_lead_clean = re.sub(r"^[\s(（\[［【〔〖]+$", "", vis_lead_clean)
         vis_lead_matched = False
         if vis_lead_clean:
             lead_norm = _norm_sup(vis_lead_clean)
             lead_ms = _collect_trailing_label_group(lead_norm, list(_ALL_CLAIM_LABEL_RE.finditer(lead_norm)))
+            lh_txt, lp_groups_rev = _consume_trailing_bracket_groups(lead_norm)
             lead_head_ms: list[re.Match] = []
             lead_par_pairs: list[tuple[str, str]] = []
             lead_par_unks: list[str] = []
-            m_lp = re.search(r"((?:\s*[（(\[【][^()（）\[\]【】]*[)）\]】])+)\s*$", lead_norm)
-            if m_lp:
-                lh_txt = lead_norm[:m_lp.start()]
+            if lp_groups_rev:
                 lead_head_ms = _collect_trailing_label_group(lh_txt, list(_ALL_CLAIM_LABEL_RE.finditer(lh_txt)))
-                lead_par_pairs, lead_par_unks, _ = _extract_attached_paren_annotations(m_lp.group(1))
+                for gp_lp in reversed(lp_groups_rev):
+                    kp_lp, un_lp = _inspect_annotation_group(gp_lp)
+                    lead_par_pairs.extend(kp_lp)
+                    lead_par_unks.extend(un_lp)
             lead_exp_pairs, lead_exp_unks, _ = _extract_explicit_item_annotations(vis_lead_clean)
             lead_pairs = [
                 (m.group("label"), _ALL_CLAIM_LABEL_MAP.get(m.group("label").lower(), ""))
@@ -1646,17 +2141,17 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
 
         if tctx is not None:
             row_lbl = tctx["label_txt"]
-            work_lbl, base_canon, paren_canons, row_p_unit = _parse_table_row_label_and_unit(
+            work_lbl, base_canon, paren_canons, row_par_pairs, row_par_unks, row_p_unit = _parse_table_row_label_and_unit(
                 row_lbl, has_unit_col=tctx["has_unit_col"]
             )
             row_exp_pairs, row_exp_unks, _ = _extract_explicit_item_annotations(row_lbl)
-            for r_raw, r_key in row_exp_pairs:
+            for r_raw, r_key in [*row_exp_pairs, *row_par_pairs]:
                 if r_key and not _label_matches_claim(r_key, ckey, truth):
                     violations.append(
                         f"table row explicit item label '{r_raw[:32]}' ({r_key}) contradicts claim '{ckey}'"
                     )
                     claim_ok = False
-            for r_unk in row_exp_unks:
+            for r_unk in [*row_exp_unks, *row_par_unks]:
                 if not (is_lab_claim and raw_test_low and r_unk.lower() == raw_test_low):
                     violations.append(
                         f"table row explicit item label '{r_unk[:32]}' contradicts claim '{ckey}'"

@@ -1,5 +1,5 @@
 """Bypass-proof 10-gate clinical & engineering auditor (`medcare.checker.v1`, C0-C9)."""
-import csv, hashlib, io, json, os, re
+import csv, hashlib, io, json, os, re, unicodedata
 from pathlib import Path
 from . import __version__, clinical, packs, planner, probe, profiles, reconcile
 from .viewer import ENGINE_ROOT
@@ -396,166 +396,206 @@ _CSV_PURE_META_COLS = frozenset({
 _FAMILY_BEDSIDE_SRC_PREFIXES = ("家属床旁打卡", "家属居家记录", "患者居家自测", "family_bedside_log")
 
 
+_FIELD_START_BOUNDARY = r"(?:^|(?<=[\s,;()\[\]【】〔〕〖〗|「」『』\"'。!?—]))"
+_ZH_VALID_ID_FIELD_BODY = (
+    r"(?:(?:门诊|住院|急诊|本院|外院|院内|本次|正式|最终|复核|联合|放射|影像|超声|病理|内镜|核医学|CT|MR|MRI|US|DR|PET)\s*)*"
+    r"(?:(?:报告|检查|检验|化验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引)(?:单|据|编|代)?号"
+    r"|(?:报告|检查|检验|化验|影像|申请)(?:编号|代号)|单号|编号|代号|片号)"
+)
+_EN_COLON_ID_FIELD_BODY = (
+    r"(?:(?:(?:current|final|official|outpatient|inpatient|hospital|clinic)[\s_-]+)*"
+    r"(?:(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order|case|doc|document|"
+    r"ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]+)*(?:id|no\.?|num|number|code|ref|#)"
+    r"|reportid|examid|studyid|accession)"
+)
+_EN_SPACE_ID_FIELD_BODY = (
+    r"(?:(?:report|exam|examination|study|accession|ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]+(?:id|no\.?|num|number|code|ref|#)"
+    r"|reportid|examid|studyid)"
+)
+_OPT_ID_KEY_GLOSS = r"(?:\s*(?:\([^()\r\n]{1,32}\)|\[[^\[\]\r\n]{1,32}\]))?"
 _REPORT_ID_FIELD_LABEL_BODY = (
-    r"(?:"
-    r"(?<![A-Za-z0-9_:：\-/.#+~@])(?:"
-    r"(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order|case|doc|document)"
-    r"(?:[\s_-]+(?:id|no\.?|num|number|code|ref)|#)?|"
-    r"(?:ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]*(?:report[\s_-]*)?(?:id|no\.?|num|number|ref|#)|"
-    r"reportid|examid|studyid|no\.?"
-    r")"
-    r"|(?:报告|检查|检验|化验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编|代)(?:单|据|编|代)?号"
-    r"|(?:报告|检查|检验|化验|影像|申请)(?:编号|代号)"
-    r")"
+    rf"{_FIELD_START_BOUNDARY}(?:{_EN_COLON_ID_FIELD_BODY}|{_ZH_VALID_ID_FIELD_BODY}){_OPT_ID_KEY_GLOSS}"
 )
 _REPORT_ID_FIELD_LABEL_RE = re.compile(_REPORT_ID_FIELD_LABEL_BODY + r"\s*$", re.IGNORECASE)
 _PURE_DIGIT_ID_CUE_BODY = (
-    r"(?:"
-    r"(?<![A-Za-z0-9_:：\-/.#+~@])(?:"
-    r"(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order)"
-    r"(?:[\s_-]*(?:id|no\.?|num|number|code|#))?|"
-    r"(?:ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]*(?:report[\s_-]*)?(?:id|no\.?|num|number|ref|#)|"
-    r"(?:id|no\.?)(?=\s*[:：=#.])"
+    rf"{_FIELD_START_BOUNDARY}(?:"
+    rf"{_EN_COLON_ID_FIELD_BODY}{_OPT_ID_KEY_GLOSS}\s*[:=#][\s:=#.]*"
+    rf"|{_EN_SPACE_ID_FIELD_BODY}\s*(?:[:=#.][\s:=#.]*|\s+)"
+    rf"|{_ZH_VALID_ID_FIELD_BODY}{_OPT_ID_KEY_GLOSS}\s*(?:[:=#.][\s:=#.]*|(?:为|(?<!不)是)\s*|\s+)"
     r")"
-    r"|(?:报告|检查|检验|化验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引|片|单|编|代)(?:单|据|编|代)?号"
-    r"|(?:报告|检查|检验|化验|影像|申请)(?:编号|代号)"
-    r")\s*(?:[:：=#.][\s:：=#.]*|\s+)"
 )
 _PURE_DIGIT_ID_CUE_RE = re.compile(_PURE_DIGIT_ID_CUE_BODY + r"$", re.IGNORECASE)
-_EXPLICIT_REPORT_ID_EXTRACT_RE = re.compile(
-    _PURE_DIGIT_ID_CUE_BODY
-    + r"([A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
-    + r"[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\-_./:#+~@：－／–·]*)",
+_PAREN_SERIES_HEADER_ID_RE = re.compile(
+    r"[(\[【〔〖]\s*([^()\[\]【】〔〕〖〗\r\n]+?)\s*,\s*(?:Se|Series|Im|Img)\s*\d+",
     re.IGNORECASE,
 )
-_PAREN_SERIES_HEADER_ID_RE = re.compile(
-    r"[（(\[【]\s*([A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
-    r"[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\-_./:#+~@：－／–·]*?)"
-    r"\s*[,，]\s*(?:Se|Series|Im|Img)\s*\d+",
+_LEADING_ID_LABEL_STRIP_RE = re.compile(r"^" + _PURE_DIGIT_ID_CUE_BODY, re.IGNORECASE)
+_TYPO_OR_NEGATED_ID_CTX_RE = re.compile(
+    r"(?:误写|错写|笔误|误记|误录|曾误|并非|不是|非本|作废|废弃|废止|无效|旧号|历史误|"
+    r"\b(?:typo|miswritten|mistyped|incorrect|wrong|invalid|obsolete|superseded)\b)",
     re.IGNORECASE,
 )
 _FOLLOWING_MEAS_UNIT_RE = re.compile(
     r"^\s*(?:hu|mm|cm|ml|l|mg|g|kg|ug|μg|ng|pg|mmol|μmol|umol|iu|u/l|bpm|mmhg|kpa|%|℃|°c|岁|天|日|月|年|次|分|秒|行|帧|层)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
-_ASCII_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-_TIGHT_ID_JOIN_CHARS = frozenset("-_./#+~@－／–·")
-_COLON_ID_JOIN_CHARS = frozenset(":：")
+_TIGHT_ID_JOIN_CHARS = frozenset("-_./#+~@·")
+_COLON_ID_JOIN_CHARS = frozenset(":")
 _ALL_ID_JOIN_CHARS = _TIGHT_ID_JOIN_CHARS | _COLON_ID_JOIN_CHARS
 
 
-def _is_cjk_id_char(ch: str) -> bool:
-    return bool(ch) and (
-        "\u3400" <= ch <= "\u4dbf"
-        or "\u4e00" <= ch <= "\u9fff"
-        or "\uf900" <= ch <= "\ufaff"
-    )
+def _normalize_id_text(s: str) -> str:
+    return unicodedata.normalize("NFKC", s or "").replace("–", "-")
+
+
+def _normalize_report_id(val: str) -> str:
+    return _normalize_id_text((val or "").strip())
 
 
 def _is_any_id_char(ch: str) -> bool:
-    return ch in _ASCII_ID_CHARS or _is_cjk_id_char(ch)
+    return bool(ch) and (ch.isalnum() or ch == "_")
 
 
-def _norm_rid_colons(val: str) -> str:
-    return (val or "").replace("：", ":").replace("－", "-").replace("／", "/")
+def _is_ascii_id_char(ch: str) -> bool:
+    return bool(ch) and ch.isascii() and (ch.isalnum() or ch == "_")
 
 
-def _build_rid_pattern(rid: str) -> str:
-    out: list[str] = []
-    for ch in rid:
-        if ch in ":：":
-            out.append("[:：]")
-        elif ch in "-－":
-            out.append("[-－]")
-        elif ch in "/／":
-            out.append("[/／]")
-        else:
-            out.append(re.escape(ch))
-    return "".join(out)
+def _clause_prefix_is_negated_id(ntext: str, pos: int) -> bool:
+    cl_start = max(
+        0,
+        pos - 48,
+        ntext.rfind("\n", 0, pos) + 1,
+        ntext.rfind("。", 0, pos) + 1,
+        ntext.rfind(";", 0, pos) + 1,
+    )
+    return bool(_TYPO_OR_NEGATED_ID_CTX_RE.search(ntext[cl_start:pos]))
 
 
-def _contains_exact_report_id_token(text: str, rid: str) -> bool:
-    if not text or not rid or re.fullmatch(r"(?:se|im)\d+", rid, re.IGNORECASE):
-        return False
-    if not any(ch.isdigit() for ch in rid):
-        return False
-    if re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[:：]\d{2}(?:[:：]\d{2})?|\d+\.\d+", rid):
-        return False
-    pat_rid = _build_rid_pattern(rid)
-    for m in re.finditer(pat_rid, text):
+def _match_exact_report_id_spans(text: str, rid: str, *, reject_negated_ctx: bool = False) -> list[tuple[int, int]]:
+    ntext = _normalize_id_text(text)
+    nrid = _normalize_report_id(rid)
+    if not ntext or not nrid or re.fullmatch(r"(?:se|im)\d+", nrid, re.IGNORECASE):
+        return []
+    if not any(ch.isdigit() for ch in nrid):
+        return []
+    if re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?|\d+\.\d+", nrid):
+        return []
+    hits: list[tuple[int, int]] = []
+    for m in re.finditer(re.escape(nrid), ntext):
         s_i, e_i = m.start(), m.end()
         if s_i > 0:
-            prev_ch = text[s_i - 1]
-            if prev_ch in _ASCII_ID_CHARS:
+            prev_ch = ntext[s_i - 1]
+            if _is_ascii_id_char(prev_ch):
                 continue
-            if _is_cjk_id_char(prev_ch) and not _REPORT_ID_FIELD_LABEL_RE.search(text[:s_i]):
+            if _is_any_id_char(prev_ch) and not _REPORT_ID_FIELD_LABEL_RE.search(ntext[:s_i]):
                 continue
             j = s_i - 1
-            while j >= 0 and text[j] in _ALL_ID_JOIN_CHARS:
+            while j >= 0 and ntext[j] in _ALL_ID_JOIN_CHARS:
                 j -= 1
-            if j < s_i - 1 and j >= 0 and _is_any_id_char(text[j]):
-                delim_slice = text[j + 1:s_i]
+            if j < s_i - 1 and j >= 0 and _is_any_id_char(ntext[j]):
+                delim_slice = ntext[j + 1:s_i]
                 is_field_delim = bool(
-                    re.fullmatch(r"[:：=#.]+", delim_slice)
-                    and _REPORT_ID_FIELD_LABEL_RE.search(text[:j + 1])
+                    re.fullmatch(r"[:=#.]+", delim_slice)
+                    and _REPORT_ID_FIELD_LABEL_RE.search(ntext[:j + 1])
                 )
                 if not is_field_delim:
                     continue
-        preceded_by_field_label = bool(_PURE_DIGIT_ID_CUE_RE.search(text[:s_i]))
-        if e_i < len(text):
-            next_ch = text[e_i]
+        preceded_by_field_label = bool(_PURE_DIGIT_ID_CUE_RE.search(ntext[:s_i]))
+        if e_i < len(ntext):
+            next_ch = ntext[e_i]
             if _is_any_id_char(next_ch):
                 continue
             k = e_i
-            while k < len(text) and text[k] in _ALL_ID_JOIN_CHARS:
+            while k < len(ntext) and ntext[k] in _ALL_ID_JOIN_CHARS:
                 k += 1
-            if k > e_i and k < len(text) and _is_any_id_char(text[k]):
-                right_delim = text[e_i:k]
-                if any(ch in _TIGHT_ID_JOIN_CHARS for ch in right_delim) or text[k] in _ASCII_ID_CHARS:
+            if k > e_i and k < len(ntext) and _is_any_id_char(ntext[k]):
+                right_delim = ntext[e_i:k]
+                if any(ch in _TIGHT_ID_JOIN_CHARS for ch in right_delim) or _is_ascii_id_char(ntext[k]):
                     continue
                 m_end = k
-                while m_end < len(text) and _is_any_id_char(text[m_end]):
+                while m_end < len(ntext) and _is_any_id_char(ntext[m_end]):
                     m_end += 1
-                right_seg = text[k:m_end]
-                after_seg = text[m_end:]
+                right_seg = ntext[k:m_end]
+                after_seg = ntext[m_end:]
                 if (
-                    any(ch in _ASCII_ID_CHARS for ch in right_seg)
+                    any(_is_ascii_id_char(ch) for ch in right_seg)
                     or (after_seg[:1] in _ALL_ID_JOIN_CHARS)
-                    or (
-                        preceded_by_field_label
-                        and len(right_seg) <= 12
-                        and (not after_seg or after_seg[0] in " \t\r\n,，;；)）]】|")
-                    )
-                    or bool(re.match(r"^\s*[,，]\s*(?:Se|Series|Im|Img)\s*\d+", after_seg, re.IGNORECASE))
+                    or preceded_by_field_label
+                    or (not after_seg or after_seg[0] in "\r\n,;)([【〔〖］]】〕〗|")
+                    or bool(re.match(r"^\s*,\s*(?:Se|Series|Im|Img)\s*\d+", after_seg, re.IGNORECASE))
                 ):
                     continue
-        if rid.isdigit():
-            if _FOLLOWING_MEAS_UNIT_RE.match(text[e_i:]):
+        if nrid.isdigit():
+            if _FOLLOWING_MEAS_UNIT_RE.match(ntext[e_i:]):
                 continue
             has_id_cue = bool(
                 preceded_by_field_label
-                or re.match(r"^\s*[,，]\s*(?:Se|Series|Im|Img)\s*\d+", text[e_i:], re.IGNORECASE)
+                or re.match(r"^\s*,\s*(?:Se|Series|Im|Img)\s*\d+", ntext[e_i:], re.IGNORECASE)
             )
             if not has_id_cue:
                 continue
-        return True
-    return False
+        if reject_negated_ctx and _clause_prefix_is_negated_id(ntext, s_i):
+            continue
+        hits.append((s_i, e_i))
+    return hits
+
+
+def _contains_exact_report_id_token(text: str, rid: str) -> bool:
+    return bool(_match_exact_report_id_spans(text, rid, reject_negated_ctx=False))
+
+
+def _scan_id_value_at(ntext: str, start: int) -> str:
+    n = len(ntext)
+    pos = start
+    if pos >= n or not _is_any_id_char(ntext[pos]):
+        return ""
+    while pos < n:
+        ch = ntext[pos]
+        if _is_any_id_char(ch):
+            pos += 1
+            continue
+        if ch in _ALL_ID_JOIN_CHARS:
+            nxt = pos + 1
+            while nxt < n and ntext[nxt] in _ALL_ID_JOIN_CHARS:
+                nxt += 1
+            if nxt < n and _is_any_id_char(ntext[nxt]):
+                pos = nxt
+                continue
+        break
+    return ntext[start:pos].rstrip(".:-_/#+~@·")
 
 
 def _extract_explicit_report_ids(text: str) -> set[str]:
-    if not text:
+    ntext = _normalize_id_text(text)
+    if not ntext:
         return set()
     found: set[str] = set()
-    for rx in (_EXPLICIT_REPORT_ID_EXTRACT_RE, _PAREN_SERIES_HEADER_ID_RE):
-        for m in rx.finditer(text):
-            cand = m.group(1).rstrip(".:：-_/#+~@－／")
-            if ":" in cand or "：" in cand:
-                parts = re.split(r"([:：])", cand)
-                if len(parts) >= 3 and all(_is_cjk_id_char(c) for c in parts[-1]) and len(parts[-1]) > 12:
-                    cand = "".join(parts[:-2]).rstrip(".:：-_/#+~@－／")
-            if cand and _contains_exact_report_id_token(text, cand):
-                found.add(cand)
+    cue_re = re.compile(_PURE_DIGIT_ID_CUE_BODY, re.IGNORECASE)
+    for m in cue_re.finditer(ntext):
+        if _clause_prefix_is_negated_id(ntext, m.start()):
+            continue
+        cand = _scan_id_value_at(ntext, m.end())
+        if cand and _contains_exact_report_id_token(ntext, cand):
+            found.add(cand)
+    for mp in _PAREN_SERIES_HEADER_ID_RE.finditer(ntext):
+        if _clause_prefix_is_negated_id(ntext, mp.start()):
+            continue
+        raw_in = _LEADING_ID_LABEL_STRIP_RE.sub("", mp.group(1).strip()).strip()
+        cand_p = _scan_id_value_at(raw_in, 0)
+        if cand_p and cand_p == raw_in.rstrip(".:-_/#+~@·") and _contains_exact_report_id_token(ntext, cand_p):
+            found.add(cand_p)
     return found
+
+
+def _doc_backs_report_id(doc_txt: str, doc_exp_norm: set[str], cand_rid: str, all_exp_norm: set[str]) -> bool:
+    ncand = _normalize_report_id(cand_rid)
+    if not ncand or not doc_txt:
+        return False
+    if doc_exp_norm:
+        return ncand in doc_exp_norm
+    if any(ncand != eid and ncand in eid for eid in all_exp_norm):
+        return False
+    return bool(_match_exact_report_id_spans(doc_txt, cand_rid, reject_negated_ctx=True))
 
 
 def _parse_explicit_line_range(loc_tok: str) -> tuple[int, int] | None:
@@ -732,21 +772,38 @@ def _verify_csv_source_reference(
         return None
 
     if not has_source_col and "report_id" in row and not sep_f and not dig:
-        norm_src_id = _norm_rid_colons(src_val)
-        norm_vids = {_norm_rid_colons(vid) for vid in verified_img_ids}
-        norm_known_ids = norm_vids | {_norm_rid_colons(eid) for eid in explicit_doc_rids}
-        if any(norm_src_id != nkid and norm_src_id in nkid for nkid in norm_known_ids):
-            if norm_src_id not in norm_known_ids and not (
-                _contains_exact_report_id_token(img_rep_txt, src_val)
-                or any(_contains_exact_report_id_token(dt, src_val) for dt in draft_texts)
+        norm_src_id = _normalize_report_id(src_val)
+        norm_vids = {_normalize_report_id(vid) for vid in verified_img_ids}
+        norm_doc_exp = {_normalize_report_id(eid) for eid in explicit_doc_rids}
+        img_exp_norm = {_normalize_report_id(x) for x in _extract_explicit_report_ids(img_rep_txt)}
+        draft_exp_norms = [{_normalize_report_id(x) for x in _extract_explicit_report_ids(dt)} for dt in draft_texts]
+
+        if rel == "imaging/index.csv":
+            if norm_doc_exp:
+                if norm_src_id in norm_doc_exp:
+                    return None
+                if any(norm_src_id != eid and norm_src_id in eid for eid in norm_doc_exp):
+                    return f"{rel}#row{row_idx}: partial/truncated report_id {src_val!r} does not match full explicit identifier"
+                return f"{rel}#row{row_idx}: report_id {src_val!r} does not match explicit document identifier(s) {sorted(norm_doc_exp)}"
+            if _doc_backs_report_id(img_rep_txt, set(), src_val, set()) or any(
+                _doc_backs_report_id(dt, set(), src_val, set()) for dt in draft_texts
             ):
-                return f"{rel}#row{row_idx}: partial/truncated report_id {src_val!r} does not match full verified identifier"
-        if (
-            norm_src_id in norm_vids
-            or _contains_exact_report_id_token(img_rep_txt, src_val)
-            or any(_contains_exact_report_id_token(dt, src_val) for dt in draft_texts)
-        ):
-            return None
+                return None
+        else:
+            authoritative_rids = norm_vids | norm_doc_exp
+            if authoritative_rids:
+                if norm_src_id in authoritative_rids:
+                    return None
+                if any(norm_src_id != aid and norm_src_id in aid for aid in authoritative_rids):
+                    return f"{rel}#row{row_idx}: partial/truncated report_id {src_val!r} does not match full verified identifier"
+                return (
+                    f"{rel}#row{row_idx}: report_id {src_val!r} does not match authoritative explicit identifier(s) "
+                    f"{sorted(authoritative_rids)}"
+                )
+            if _doc_backs_report_id(img_rep_txt, img_exp_norm, src_val, set()) or any(
+                _doc_backs_report_id(dt, d_exp, src_val, set()) for dt, d_exp in zip(draft_texts, draft_exp_norms)
+            ):
+                return None
 
     return f"{rel}#row{row_idx}: unresolved source {src_val!r} (does not match any existing inbox file or workspace source record)"
 
@@ -785,9 +842,12 @@ def audit_records_csv_safety_and_provenance(
         if (raw_img_rep.strip() and not any(m in raw_img_rep for m in (*planner._TEMPLATE_MARKERS, "YYYY-MM-DD")))
         else ""
     )
-    explicit_doc_rids: set[str] = set(_extract_explicit_report_ids(img_rep_txt))
+    img_exp_rids = _extract_explicit_report_ids(img_rep_txt)
+    explicit_doc_rids: set[str] = set(img_exp_rids)
     for dt_item in d_texts:
         explicit_doc_rids.update(_extract_explicit_report_ids(dt_item))
+    norm_doc_exp_all = {_normalize_report_id(eid) for eid in explicit_doc_rids}
+    img_exp_norm_all = {_normalize_report_id(eid) for eid in img_exp_rids}
     verified_img_ids: set[str] = set()
     if "imaging/index.csv" in files and files["imaging/index.csv"].strip():
         try:
@@ -795,14 +855,20 @@ def audit_records_csv_safety_and_provenance(
                 rid = str(ir.get("report_id") or "").strip()
                 ist = str(ir.get("status") or "").strip()
                 ial = str(ir.get("local_study_alias") or "").strip()
+                nrid = _normalize_report_id(rid)
+                doc_ok = (
+                    (nrid in norm_doc_exp_all)
+                    if norm_doc_exp_all
+                    else (
+                        _doc_backs_report_id(img_rep_txt, set(), rid, set())
+                        or any(_doc_backs_report_id(dt, set(), rid, set()) for dt in d_texts)
+                    )
+                )
                 if (
                     rid
                     and not any(m in rid for m in planner._TEMPLATE_MARKERS)
                     and (ist.lower() in planner.VERIFIED_IMAGING_INDEX_STATUSES or ist in planner.VERIFIED_IMAGING_INDEX_STATUSES)
-                    and (
-                        _contains_exact_report_id_token(img_rep_txt, rid)
-                        or any(_contains_exact_report_id_token(dt, rid) for dt in d_texts)
-                    )
+                    and doc_ok
                     and (ist.lower() == "report_only_verified" or valid_imaging_aliases is None or ial in valid_imaging_aliases)
                 ):
                     verified_img_ids.add(rid)
