@@ -904,6 +904,20 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             finally:
                 os.chmod(dest_dir, 0o2750)
 
+        # Unreadable non-0750 leaf dir (O_PATH probe branch) MUST fail closed BEFORE VM config sudo lookup
+        os.chmod(dest_dir, 0o0100)
+        os.chmod(vm_cfg, 0o0000)
+        try:
+            r_unreadable = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_unreadable.returncode, 2, r_unreadable.stdout + r_unreadable.stderr)
+            self.assertFalse(sudo_log.exists(), "preflight must reject unreadable bad-mode leaf before sudo")
+        finally:
+            os.chmod(dest_dir, 0o2750)
+            os.chmod(vm_cfg, 0o0640)
+
         # 5. Privileged fallback MUST require real root euid=0, reject unknown service user without writes, and enforce root:svc_gid on new content
         (repo / "records/timeline.md").write_text("# Fresh Commit For Privileged Fallback\n", encoding="utf-8")
         sha_p2 = _git_init_and_commit(repo, "second profile commit")
@@ -962,15 +976,24 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             encoding="utf-8",
         )
         sudo_shim.chmod(0o755)
-        pre_state = (sorted(str(p.relative_to(dest_dir)) for p in dest_dir.rglob("*")), prof_rec.read_bytes(), rt_f.read_bytes())
+        def _tree_snapshot(root: Path):
+            rst = os.lstat(root)
+            entries = [(".", rst.st_mode, rst.st_uid, rst.st_gid, None)]
+            for p in sorted(root.rglob("*")):
+                st = os.lstat(p)
+                body = p.read_bytes() if p.is_file() and not p.is_symlink() else None
+                entries.append((str(p.relative_to(root)), st.st_mode, st.st_uid, st.st_gid, body))
+            return entries
+
+        pre_state = _tree_snapshot(dest_dir)
         r_nouser = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
             env={**env_ref, "MEDCARE_SERVICE_USER": "__medcare_no_such_user__", "MEDCARE_READER_GROUP": ""},
             capture_output=True, text=True,
         )
         self.assertEqual(r_nouser.returncode, 2, r_nouser.stdout + r_nouser.stderr)
-        post_state = (sorted(str(p.relative_to(dest_dir)) for p in dest_dir.rglob("*")), prof_rec.read_bytes(), rt_f.read_bytes())
-        self.assertEqual(post_state, pre_state)
+        self.assertEqual(_tree_snapshot(dest_dir), pre_state)
+        self.assertEqual(json.loads(chown_log.read_text(encoding="utf-8")), [])
 
         r_grp = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],

@@ -13,56 +13,18 @@ if [[ -n "${MEDCARE_PROFILE:-}" ]]; then
 fi
 PY="${MEDCARE_PYTHON:-$ROOT/.venv/bin/python}"
 [[ -x "$PY" ]] || PY="python3"
-REQ_PROFILE="$(PYTHONPATH="$ROOT/src" "$PY" -B -c '
-import sys
-from medcare_engine import profiles, site_config
-env_p = profiles.effective_selector(None, use_env=True)
-cfg_path = site_config.resolve_vm_config_path(sys.argv[1])
-cfg_p = profiles.read_vm_config_profile(cfg_path, allow_privilege_escalation=True, interactive_sudo=True)
-if env_p is not None and cfg_p is not None and env_p != cfg_p:
-    sys.stderr.write(f"MEDCARE_PROFILE ({env_p}) disagrees with VM config profile ({cfg_p})\n")
-    sys.exit(2)
-print(env_p or cfg_p or "")
-' "$DEST_DIR")"
-tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
-PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.cli sync "$PATIENT_DIR" pull --repo "$EXPECTED_REPO" >/dev/null
-PUB_ARGS=("$tmp/records.json" --patient-dir "$PATIENT_DIR" --repo "$EXPECTED_REPO")
-if [[ -n "$REQ_PROFILE" ]]; then
-  PUB_ARGS+=(--profile "$REQ_PROFILE")
-fi
-PUB_JSON="$(PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.gateway publish "${PUB_ARGS[@]}")"
-echo "$PUB_JSON"
-EFF_PROFILE="$(PYTHONPATH="$ROOT/src" "$PY" -B -c '
-import json, re, sys
-from pathlib import Path
-from medcare_engine import profiles, sync
-pub = json.loads(sys.argv[1])
-repo_root = sync.patient_root(sys.argv[2])
-snap = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
-mf = profiles.load_manifest_from_git_tree(repo_root, pub["commit"], reject_untracked_disk_manifest=True)
-eff = pub.get("profile") or ""
-if eff and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", eff):
-    sys.stderr.write(f"invalid effective profile slug: {eff}\n")
-    sys.exit(2)
-meta = {
-    "schema": profiles.VM_ROUTING_SCHEMA,
-    "commit": snap["commit"],
-    "profile": eff,
-    "default_profile": mf["default_profile"] if eff else None,
-    "profile_root": snap.get("profile_root"),
-    "workspace_id": snap.get("workspace_id"),
-}
-Path(sys.argv[4]).write_text(json.dumps(meta) + "\n", encoding="utf-8")
-print(eff)
-' "$PUB_JSON" "$PATIENT_DIR" "$tmp/records.json" "$tmp/publish_meta.json")"
+SVC_USER="${MEDCARE_SERVICE_USER:-mcview}"
+READER_GROUP="${MEDCARE_READER_GROUP:-}"
+SYS_PY="/usr/bin/python3"
+[[ -x "$SYS_PY" ]] || SYS_PY="python3"
 
 PUBLISH_PY=$(cat <<'PYEOF'
 import errno, grp, json, os, pwd, re, secrets, stat, sys
 
 mode, dest_raw, rec_src, meta_src, svc_user, reader_group = sys.argv[1:7]
+is_preflight = (mode == "preflight")
 is_priv = (mode == "privileged")
-meta = json.loads(open(meta_src, "r", encoding="utf-8").read())
+meta = {} if is_preflight else json.loads(open(meta_src, "r", encoding="utf-8").read())
 eff = meta.get("profile") or ""
 if eff and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", eff):
     sys.stderr.write(f"invalid effective profile slug: {eff}\n")
@@ -128,8 +90,6 @@ def _reject_posix_acl(fd: int, label: str, *, is_opath: bool = False) -> None:
         attrs = set(os.listxattr(target))
     except OSError as exc:
         if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENODATA):
-            return
-        if is_opath and exc.errno in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.EBADF):
             return
         sys.stderr.write(f"failed checking extended attributes on {label}: {exc}\n")
         sys.exit(2)
@@ -447,6 +407,8 @@ try:
     dest_fd, dest_norm = _open_pinned_dest(dest_raw)
     fst_dest = os.fstat(dest_fd)
     _check_dir_safety(fst_dest, dest_norm, fd=dest_fd)
+    if is_preflight:
+        sys.exit(0)
     direct_ok = True if is_priv else _dir_direct_eligible(fst_dest, dest_norm, fd=dest_fd)
 
     # Pre-check existing targets and subdirs before reading/mutating so unsafe paths fail closed with exit 2.
@@ -529,10 +491,57 @@ finally:
 PYEOF
 )
 
-SVC_USER="${MEDCARE_SERVICE_USER:-mcview}"
-READER_GROUP="${MEDCARE_READER_GROUP:-}"
-SYS_PY="/usr/bin/python3"
-[[ -x "$SYS_PY" ]] || SYS_PY="python3"
+set +e
+"$PY" -B -c "$PUBLISH_PY" "preflight" "$DEST_DIR" "" "" "$SVC_USER" "$READER_GROUP"
+PRE_RC=$?
+set -e
+if [[ $PRE_RC != 0 && $PRE_RC != 10 ]]; then
+  exit "$PRE_RC"
+fi
+
+REQ_PROFILE="$(PYTHONPATH="$ROOT/src" "$PY" -B -c '
+import sys
+from medcare_engine import profiles, site_config
+env_p = profiles.effective_selector(None, use_env=True)
+cfg_path = site_config.resolve_vm_config_path(sys.argv[1])
+cfg_p = profiles.read_vm_config_profile(cfg_path, allow_privilege_escalation=True, interactive_sudo=True)
+if env_p is not None and cfg_p is not None and env_p != cfg_p:
+    sys.stderr.write(f"MEDCARE_PROFILE ({env_p}) disagrees with VM config profile ({cfg_p})\n")
+    sys.exit(2)
+print(env_p or cfg_p or "")
+' "$DEST_DIR")"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.cli sync "$PATIENT_DIR" pull --repo "$EXPECTED_REPO" >/dev/null
+PUB_ARGS=("$tmp/records.json" --patient-dir "$PATIENT_DIR" --repo "$EXPECTED_REPO")
+if [[ -n "$REQ_PROFILE" ]]; then
+  PUB_ARGS+=(--profile "$REQ_PROFILE")
+fi
+PUB_JSON="$(PYTHONPATH="$ROOT/src" "$PY" -B -m medcare_engine.gateway publish "${PUB_ARGS[@]}")"
+echo "$PUB_JSON"
+EFF_PROFILE="$(PYTHONPATH="$ROOT/src" "$PY" -B -c '
+import json, re, sys
+from pathlib import Path
+from medcare_engine import profiles, sync
+pub = json.loads(sys.argv[1])
+repo_root = sync.patient_root(sys.argv[2])
+snap = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+mf = profiles.load_manifest_from_git_tree(repo_root, pub["commit"], reject_untracked_disk_manifest=True)
+eff = pub.get("profile") or ""
+if eff and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", eff):
+    sys.stderr.write(f"invalid effective profile slug: {eff}\n")
+    sys.exit(2)
+meta = {
+    "schema": profiles.VM_ROUTING_SCHEMA,
+    "commit": snap["commit"],
+    "profile": eff,
+    "default_profile": mf["default_profile"] if eff else None,
+    "profile_root": snap.get("profile_root"),
+    "workspace_id": snap.get("workspace_id"),
+}
+Path(sys.argv[4]).write_text(json.dumps(meta) + "\n", encoding="utf-8")
+print(eff)
+' "$PUB_JSON" "$PATIENT_DIR" "$tmp/records.json" "$tmp/publish_meta.json")"
 
 set +e
 "$PY" -B -c "$PUBLISH_PY" "direct" "$DEST_DIR" "$tmp/records.json" "$tmp/publish_meta.json" "$SVC_USER" "$READER_GROUP"
