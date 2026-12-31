@@ -108,21 +108,28 @@ def _normalize_dest(raw: str) -> tuple[str, list[str]]:
     if not raw or "\x00" in raw:
         sys.stderr.write(f"invalid publish destination: {raw!r}\n")
         sys.exit(2)
-    trimmed = raw.rstrip("/") if raw != "/" else "/"
-    abs_p = trimmed if trimmed.startswith("/") else os.path.join(os.getcwd(), trimmed)
+    if raw.startswith("/"):
+        trimmed = raw.rstrip("/") or "/"
+        abs_p = trimmed
+    else:
+        trimmed = raw.rstrip("/")
+        abs_p = os.path.join(os.getcwd(), trimmed)
     segs = [s for s in abs_p.split("/") if s and s != "."]
     if ".." in segs or len(segs) < 2:
         sys.stderr.write(f"refusing root, top-level, or traversal publish destination: {raw}\n")
         sys.exit(2)
     return "/" + "/".join(segs), segs
 
-def _reject_posix_acl(fd: int, label: str) -> None:
+def _reject_posix_acl(fd: int, label: str, *, is_opath: bool = False) -> None:
     if not hasattr(os, "listxattr"):
         return
+    target = f"/proc/self/fd/{fd}" if is_opath else fd
     try:
-        attrs = set(os.listxattr(fd))
+        attrs = set(os.listxattr(target))
     except OSError as exc:
         if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENODATA):
+            return
+        if is_opath and exc.errno in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.EBADF):
             return
         sys.stderr.write(f"failed checking extended attributes on {label}: {exc}\n")
         sys.exit(2)
@@ -140,6 +147,14 @@ def _svc_can_search_dir(st: os.stat_result) -> bool:
     if st.st_gid in svc_gids:
         return bool(st.st_mode & 0o010)
     return bool(st.st_mode & 0o001)
+
+def _check_ancestor_access(fd: int, label: str, *, is_opath: bool = False) -> None:
+    if svc_pw is None:
+        return
+    if not _svc_can_search_dir(os.fstat(fd)):
+        sys.stderr.write(f"service user {svc_user!r} cannot traverse ancestor {label!r}\n")
+        sys.exit(2)
+    _reject_posix_acl(fd, label, is_opath=is_opath)
 
 def _check_dir_safety(st: os.stat_result, label: str, fd: int | None = None) -> None:
     if not stat.S_ISDIR(st.st_mode):
@@ -169,11 +184,14 @@ def _dir_direct_eligible(st: os.stat_result, label: str, fd: int | None = None) 
 
 def _open_pinned_dest(raw: str) -> tuple[int, str]:
     norm, segs = _normalize_dest(raw)
+    root_is_opath = bool(o_path)
     cur_fd = os.open("/", (o_path or os.O_RDONLY) | o_dir)
     try:
+        _check_ancestor_access(cur_fd, "/", is_opath=root_is_opath)
         for idx, seg in enumerate(segs):
             is_leaf = (idx == len(segs) - 1)
             is_darwin_root_link = (sys.platform == "darwin" and idx == 0 and seg in ("var", "tmp", "etc"))
+            use_opath = (not is_leaf) and bool(o_path)
             base_open = os.O_RDONLY if is_leaf else (o_path or os.O_RDONLY)
             flags = base_open | o_dir | (0 if is_darwin_root_link else o_nofollow)
             try:
@@ -181,13 +199,14 @@ def _open_pinned_dest(raw: str) -> tuple[int, str]:
             except FileNotFoundError:
                 if not is_priv:
                     sys.exit(10)
+                if not is_leaf:
+                    sys.stderr.write(f"refusing privileged publish: missing ancestor {seg!r} of {raw}\n")
+                    sys.exit(2)
                 pst = os.fstat(cur_fd)
-                if not ((pst.st_mode & 0o022) == 0 or (pst.st_uid == 0 and bool(pst.st_mode & stat.S_ISVTX))):
-                    sys.stderr.write(f"refusing privileged mkdir under writable parent for {raw}\n")
+                if pst.st_uid != 0 or not ((pst.st_mode & 0o022) == 0 or bool(pst.st_mode & stat.S_ISVTX)):
+                    sys.stderr.write(f"refusing privileged mkdir under untrusted or writable parent for {raw}\n")
                     sys.exit(2)
-                if not _svc_can_search_dir(pst):
-                    sys.stderr.write(f"service user {svc_user!r} cannot traverse parent of {raw}\n")
-                    sys.exit(2)
+                _check_ancestor_access(cur_fd, os.path.dirname(norm), is_opath=bool(o_path))
                 os.mkdir(seg, 0o750, dir_fd=cur_fd)
                 nxt = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
                 nst = os.fstat(nxt)
@@ -198,8 +217,31 @@ def _open_pinned_dest(raw: str) -> tuple[int, str]:
                 _reject_posix_acl(nxt, seg)
                 os.fchown(nxt, 0, priv_gid)
                 os.fchmod(nxt, 0o750)
+                nst = os.fstat(nxt)
+                if nst.st_uid != 0 or nst.st_gid != priv_gid or stat.S_IMODE(nst.st_mode) != 0o750:
+                    os.close(nxt)
+                    sys.stderr.write(f"unable to enforce root:{priv_gid} 0750 on newly created {seg}\n")
+                    sys.exit(2)
             except PermissionError:
                 if not is_priv:
+                    if is_leaf:
+                        probe_fd = -1
+                        try:
+                            if o_path:
+                                probe_fd = os.open(seg, o_path | o_dir | o_nofollow, dir_fd=cur_fd)
+                                pst_leaf = os.fstat(probe_fd)
+                            else:
+                                pst_leaf = os.lstat(seg, dir_fd=cur_fd)
+                        except OSError as pexc:
+                            if pexc.errno in (errno.ELOOP, errno.ENOTDIR):
+                                sys.stderr.write(f"refusing symlink or non-directory publish destination: {raw}\n")
+                                sys.exit(2)
+                            pst_leaf = None
+                        finally:
+                            if probe_fd >= 0:
+                                os.close(probe_fd)
+                        if pst_leaf is not None and not (pst_leaf.st_uid == euid and stat.S_IMODE(pst_leaf.st_mode) == 0):
+                            _check_dir_safety(pst_leaf, raw)
                     sys.exit(10)
                 sys.stderr.write(f"permission denied opening publish destination: {raw}\n")
                 sys.exit(2)
@@ -209,10 +251,8 @@ def _open_pinned_dest(raw: str) -> tuple[int, str]:
                     sys.exit(2)
                 sys.stderr.write(f"failed opening publish destination {raw}: {exc}\n")
                 sys.exit(2)
-            if not is_leaf and svc_pw is not None and not _svc_can_search_dir(os.fstat(nxt)):
-                os.close(nxt)
-                sys.stderr.write(f"service user {svc_user!r} cannot traverse ancestor {seg!r} of {raw}\n")
-                sys.exit(2)
+            if not is_leaf:
+                _check_ancestor_access(nxt, seg, is_opath=use_opath)
             os.close(cur_fd)
             cur_fd = nxt
         out = cur_fd

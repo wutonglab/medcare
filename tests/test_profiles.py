@@ -866,8 +866,8 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             finally:
                 rt_f.write_bytes(rt_saved)
 
-        # 4. Unsafe/unreadable directory modes (2770, 0700 even with wrong group), root/top-level dest, and untraversable ancestor MUST fail closed (exit 2, zero sudo)
-        for bad_dest in ("/", "/opt"):
+        # 4. Unsafe/unreadable directory modes (2770, 0700 even with wrong group), root/top-level/double-slash dest, and untraversable ancestor MUST fail closed (exit 2, zero sudo)
+        for bad_dest in ("/", "//", "/opt"):
             r_top = subprocess.run(
                 ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
                 env={**env_ref, "MEDCARE_INSTALL_DEST": bad_dest}, capture_output=True, text=True,
@@ -924,7 +924,8 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertTrue(sudo_log.exists())
         self.assertEqual(json.loads(prof_rec.read_text(encoding="utf-8"))["commit"], sha_p)
 
-        # 5b. Virtual-root sudo shim: unknown service user fails closed (exit 2, zero writes); valid service user publishes NEW sha_p2 with root:dest_gid
+        # 5b. Virtual-root sudo shim: unknown service user fails closed (exit 2, zero writes); valid service user publishes NEW sha_p2 with raw fchown(0, svc_primary_gid)
+        cur_svc_primary_gid = pwd.getpwnam(cur_user_name).pw_gid
         chown_log = self.base / "vroot_chown.json"
         sudo_shim.write_text(
             f"#!{sys.executable}\n"
@@ -941,7 +942,7 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             "        \"    st = ofstat(fd); k = (st.st_dev, st.st_ino)\\n\"\n"
             "        \"    cu, cg = vown.get(k, (st.st_uid, st.st_gid))\\n\"\n"
             "        \"    nu, ng = (cu if u < 0 else u), (cg if g < 0 else g)\\n\"\n"
-            "        \"    vown[k] = (nu, ng); ev.append({'ino': st.st_ino, 'uid': nu, 'gid': ng})\\n\"\n"
+            "        \"    vown[k] = (nu, ng); ev.append({'ino': st.st_ino, 'raw_uid': u, 'raw_gid': g, 'uid': nu, 'gid': ng})\\n\"\n"
             "        \"def vfstat(fd):\\n\"\n"
             "        \"    st = ofstat(fd); k = (st.st_dev, st.st_ino)\\n\"\n"
             "        \"    if k in vown:\\n\"\n"
@@ -961,13 +962,15 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             encoding="utf-8",
         )
         sudo_shim.chmod(0o755)
+        pre_state = (sorted(str(p.relative_to(dest_dir)) for p in dest_dir.rglob("*")), prof_rec.read_bytes(), rt_f.read_bytes())
         r_nouser = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
             env={**env_ref, "MEDCARE_SERVICE_USER": "__medcare_no_such_user__", "MEDCARE_READER_GROUP": ""},
             capture_output=True, text=True,
         )
         self.assertEqual(r_nouser.returncode, 2, r_nouser.stdout + r_nouser.stderr)
-        self.assertEqual(json.loads(prof_rec.read_text(encoding="utf-8"))["commit"], sha_p)
+        post_state = (sorted(str(p.relative_to(dest_dir)) for p in dest_dir.rglob("*")), prof_rec.read_bytes(), rt_f.read_bytes())
+        self.assertEqual(post_state, pre_state)
 
         r_grp = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
@@ -979,6 +982,6 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertEqual(os.lstat(rt_f).st_mode & 0o777, 0o640)
         chown_events = json.loads(chown_log.read_text(encoding="utf-8"))
         self.assertTrue(chown_events)
-        self.assertTrue(all(e["uid"] == 0 and e["gid"] == dest_gid for e in chown_events))
+        self.assertTrue(all(e["raw_uid"] == 0 and e["raw_gid"] == cur_svc_primary_gid for e in chown_events))
         self.assertIn(os.lstat(prof_rec).st_ino, {e["ino"] for e in chown_events})
         self.assertIn(os.lstat(rt_f).st_ino, {e["ino"] for e in chown_events})
