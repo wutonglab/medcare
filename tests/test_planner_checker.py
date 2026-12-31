@@ -2674,6 +2674,118 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
         self.assertEqual(planner.count_open_fds(), fds0)
 
+    def test_pr12_r2_pdf_sample_vs_report_date_binding(self):
+        def _ascii_pdf(lines: list[str]) -> bytes:
+            ops = ["BT /F1 12 Tf 36 750 Td"] + [
+                (f"0 -18 Td ({ln})" if i else f"({ln})") + " Tj" for i, ln in enumerate(lines)
+            ] + ["ET"]
+            st = "\n".join(ops).encode("latin-1")
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                f"5 0 obj\n<< /Length {len(st)} >>\nstream\n".encode() + st + b"\nendstream\nendobj\n",
+            ]
+            out, offs = bytearray(b"%PDF-1.4\n"), [0]
+            for o in objs:
+                offs.append(len(out))
+                out.extend(o)
+            xp = len(out)
+            out.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+            for off in offs[1:]:
+                out.extend(f"{off:010d} 00000 n \n".encode())
+            out.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xp}\n%%EOF\n".encode())
+            return bytes(out)
+
+        ws = self.base / "case-pr12-r2-pdf"
+        _provision_golden_workspace(ws)
+        slip_sha = hashlib.sha256((ws / "inbox/clinic-slip.txt").read_bytes()).hexdigest()[:16]
+        ref_s = f"inbox/clinic-slip.txt@{slip_sha}"
+        (ws / "records/labs/results.csv").write_text(
+            "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+            f"2026-02-10,08:00,血清,肝功,总胆红素,μmol/L,20.0,3.4-20.5,原单核对,{ref_s},row1\n"
+            f"2026-02-10,08:00,血清,肝功,直接胆红素,μmol/L,6.0,0-6.8,原单核对,{ref_s},row2\n"
+            f"2026-02-10,08:00,血清,肝功,间接胆红素,μmol/L,14.0,1.7-13.7,原单核对,{ref_s},row3\n"
+            f"2026-02-10,08:00,血清,肝功,ALT,U/L,31.0,0-40,原单核对,{ref_s},row4\n"
+            f"2026-02-12,08:00,血清,肝功,ALT,U/L,85.0,0-40,原单核对,{ref_s},row5\n",
+            encoding="utf-8",
+        )
+        cli.cmd_prepare(cli.argparse.Namespace(patient_dir=str(ws), dicom_dir="", state_dir="", records_out="", allow_folder_dicom=True, strict_git=False, repo="", profile=None))
+        cm, fl = ward._load_case_files(ws)
+        family.build_zero_layer_papers(fl, cm, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+        ledger = reconcile.build_ground_truth_ledger(fl, cm, age=65.0, sex="F", state_dir=ws / "state")
+        card_p = ws / "reports/03-card.pdf"
+        if shutil.which("pdftotext"):
+            for bad_lines in (
+                ["Sample date: 2026-02-10", "Report date: 2026-02-12", "ALT    85.0    U/L    0-40"],
+                ["Report date: 2026-02-12", "Issued date: 2026-02-12", "ALT    85.0    U/L    0-40"],
+                ["Sample date: 2026-02-10", "Print date: 2026-02-12", "ALT    85.0    U/L    0-40"],
+            ):
+                card_p.write_bytes(_ascii_pdf(bad_lines))
+                self.assertEqual(reconcile.check6_report_manifests(ws / "reports", expected_commit=cm, files=fl, age=65.0, sex="F", state_dir=ws / "state")["verdict"], "FAIL", bad_lines)
+                chk_f = checker.run_check(ws, strict_clinical=True)
+                self.assertEqual(chk_f["overall_verdict"], "FAIL", bad_lines)
+                self.assertEqual(next(c for c in chk_f["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL", bad_lines)
+            card_p.write_bytes(_ascii_pdf(["Sample date: 2026-02-10", "Report date: 2026-02-12", "ALT    31.0    U/L    0-40"]))
+            self.assertEqual(reconcile.check6_report_manifests(ws / "reports", expected_commit=cm, files=fl, age=65.0, sex="F", state_dir=ws / "state")["verdict"], "PASS")
+            chk_p = checker.run_check(ws, strict_clinical=True)
+            self.assertEqual(chk_p["overall_verdict"], "PASS")
+            self.assertEqual(next(c for c in chk_p["checks"] if c["id"] == "C1_numeric_traceability")["status"], "PASS")
+            card_p.unlink()
+        for zh_val, exp_ok in (("85.0", False), ("31.0", True)):
+            zh_txt = f"采样日期：2026-02-10\n报告日期：2026-02-12\n签发日期：2026-02-12\n打印日期：2026-02-12\n审核日期：2026-02-12\nALT    {zh_val}    U/L    0-40\n"
+            with patch("medcare_engine.reconcile.shutil.which", return_value="/usr/bin/true"), \
+                 patch("medcare_engine.reconcile.subprocess.run", return_value=subprocess.CompletedProcess(["pdftotext"], 0, stdout=zh_txt.encode("utf-8"), stderr=b"")):
+                v_zh, e_zh = reconcile.verify_pdf_deliverable_against_ledger(b"%PDF-1.4\n%%EOF\n", ledger, strict_deliverable=True)
+            self.assertEqual(bool(v_zh) and not e_zh, exp_ok, zh_val)
+
+    def test_pr12_r2_delta_check_sample_time_range_parity(self):
+        for t1, rev_order in (("09:00-09:10", False), ("9:00-9:10", True), ("09:00~09:10", False)):
+            rows_txt = [
+                f"2026-02-10,{t1},血液,电解质,血钾,mmol/L,3.8,3.5-5.3,原单核对,s1,r1",
+                "2026-02-10,13:00,血液,电解质,血钾,mmol/L,6.0↑,3.5-5.3,原单核对,s1,r2",
+            ]
+            if rev_order:
+                rows_txt.reverse()
+            fl = {"records/labs/results.csv": "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n" + "\n".join(rows_txt) + "\n"}
+            c1 = reconcile.check1_conservation(fl)
+            self.assertEqual((c1["verdict"], c1["temporal_causality_violations"], len(c1["delta_check_alerts"])), ("PASS", [], 1), (t1, rev_order))
+            al0 = c1["delta_check_alerts"][0]
+            self.assertEqual((al0["rule"], al0["interval_hours"], al0["from_value"], al0["to_value"]), ("DELTA_POTASSIUM_SHORT_INTERVAL", 4.0, 3.8, 6.0))
+            self.assertIn("不代替医疗诊断", al0["non_diagnostic_notice"])
+        bad_rng = {
+            "records/labs/results.csv": (
+                "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+                "2026-02-10,09:00-99:99,血液,电解质,血钾,mmol/L,3.8,3.5-5.3,原单核对,s1,r1\n"
+            )
+        }
+        self.assertEqual(reconcile.check1_conservation(bad_rng)["verdict"], "FAIL")
+
+    def test_pr12_r2_unexecuted_planned_vs_completed_surgery_priority(self):
+        postop_csv = (
+            "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+            "2026-02-12,08:00,血液,术后肝功,ALT,U/L,85.0,0-40,原单核对,s1,r1\n"
+        )
+        for et, ti, plan_detail in (
+            ("手术", "右半肝切除术", "计划于下周手术，待麻醉评估顺利后安排"),
+            ("surgery", "Right hepatectomy", "Scheduled to be performed next week"),
+            ("手术", "右半肝切除术", "拟于下周行手术，术前评估已完成"),
+        ):
+            ev_p = f"date,time,event_type,title,details,source,review\n2026-02-12,09:00,{et},{ti},{plan_detail},op1,原单核对\n"
+            c1_p = reconcile.check1_conservation({"records/labs/results.csv": postop_csv, "records/events.csv": ev_p})
+            self.assertEqual((c1_p["verdict"], c1_p["temporal_causality_violations"]), ("PASS", []), plan_detail)
+        for et, ti, done_detail in (
+            ("手术", "右半肝切除术", "按计划完成，顺利"),
+            ("手术", "右半肝切除术", "手术顺利完成"),
+            ("surgery", "Right hepatectomy", "Completed as planned"),
+            ("surgery", "Right hepatectomy", "Originally planned for morning; was performed without complications"),
+        ):
+            ev_d = f"date,time,event_type,title,details,source,review\n2026-02-12,09:00,{et},{ti},{done_detail},op1,原单核对\n"
+            c1_d = reconcile.check1_conservation({"records/labs/results.csv": postop_csv, "records/events.csv": ev_d})
+            self.assertEqual(c1_d["verdict"], "FAIL", done_detail)
+            self.assertIn("postop_lab_before_surgery", {v["kind"] for v in c1_d["temporal_causality_violations"]})
+
 
 if __name__ == "__main__":
     unittest.main()

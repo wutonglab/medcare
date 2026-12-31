@@ -384,36 +384,59 @@ def _parse_date_flexible(date_s: str) -> datetime.date | None:
     return None
 
 
+_CLOCK_PLACEHOLDERS = frozenset({"待定", "拟定", "待排期", "tbd", "pending", "planned", "scheduled"})
+_CLOCK_SINGLE_RE = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?$", re.IGNORECASE)
+
+
+def _parse_single_clock_token(tok: str) -> tuple[int | None, bool]:
+    m = _CLOCK_SINGLE_RE.fullmatch(tok.strip())
+    if not m:
+        return (None, True) if re.search(r"\d+\s*:\s*\d+", tok) else (None, False)
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or "0")
+    ampm = (m.group(4) or "").lower()
+    if ampm:
+        if not (1 <= hh <= 12):
+            return None, True
+        hh = (0 if hh == 12 else hh) + (12 if ampm == "pm" else 0)
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None, True
+    return hh * 3600 + mm * 60 + ss, False
+
+
+def parse_clock_seconds(tm_raw: str) -> tuple[int | None, bool]:
+    s = (tm_raw or "").strip().replace("：", ":")
+    if not s or s.lower() in _CLOCK_PLACEHOLDERS:
+        return None, False
+    parts = re.split(r"[-–—−~～至]", s, maxsplit=1)
+    sec0, bad0 = _parse_single_clock_token(parts[0])
+    if sec0 is None:
+        return None, bad0
+    if len(parts) == 2:
+        sec1, _ = _parse_single_clock_token(parts[1])
+        if sec1 is None:
+            return None, True
+    return sec0, False
+
+
 def _parse_row_datetime(date_s: str, time_s: str) -> tuple[datetime.datetime | None, bool]:
     d_obj = _parse_date_flexible(date_s)
     t_clean = (time_s or "").strip().replace("：", ":")
     if t_clean:
-        m_iso = re.fullmatch(
-            r"(?:(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[\sT]+)?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?",
-            t_clean,
-            re.IGNORECASE,
-        )
-        if not m_iso:
-            return None, False
-        if m_iso.group(1):
+        m_dt = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[\sT]+(.*)$", t_clean)
+        if m_dt:
             try:
-                t_date = datetime.date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+                t_date = datetime.date(int(m_dt.group(1)), int(m_dt.group(2)), int(m_dt.group(3)))
             except ValueError:
                 return None, False
             if d_obj is not None and t_date != d_obj:
                 return None, False
             d_obj = t_date
-        if d_obj is None:
+            t_clean = m_dt.group(4).strip()
+    if t_clean:
+        sec, bad = parse_clock_seconds(t_clean)
+        if sec is None or bad or d_obj is None:
             return None, False
-        hh, mm, ss = int(m_iso.group(4)), int(m_iso.group(5)), int(m_iso.group(6) or "0")
-        ampm = (m_iso.group(7) or "").lower()
-        if ampm:
-            if not (1 <= hh <= 12):
-                return None, False
-            hh = (0 if hh == 12 else hh) + (12 if ampm == "pm" else 0)
-        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
-            return None, False
-        return datetime.datetime(d_obj.year, d_obj.month, d_obj.day, hh, mm, ss), True
+        return datetime.datetime(d_obj.year, d_obj.month, d_obj.day) + datetime.timedelta(seconds=sec), True
     if d_obj is None:
         return None, False
     return datetime.datetime(d_obj.year, d_obj.month, d_obj.day, 0, 0, 0), False

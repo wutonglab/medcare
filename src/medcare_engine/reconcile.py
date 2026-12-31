@@ -3189,6 +3189,57 @@ _PDF_ROW_LAB_RE = re.compile(
     r"(?:\t+|\s{2,})(?P<val>(?:≈|~|>=|<=|≥|≤|>|＞|<|＜)?[-+]?\d+(?:\.\d+)?(?:\s*[↑↓HL])?)"
     r"(?:(?:\t+|\s+)(?:(?P<arrow>[↑↓HL])\s+)?(?P<rest>[^\r\n]{1,64}))?\s*$"
 )
+_PDF_NON_SAMPLE_DATE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?:检验报告|检查报告|出报告|报告|签发|打印|印制|审核|核准|批准|签字|发布|出单|生成|制表|导出|核收|接收|收标本|送达|开单|申请|入院|出院|出生)\s*(?:日期|时间)"
+    r"|(?:报告|签发|打印|审核|核准|生成|制表|导出|发布)\s*[:=：]"
+    r"|\b(?:date|time)\s+of\s+(?:report(?:ing)?|issue|issuance|print(?:ing)?|verif(?:ication|ying)|review|sign(?:ing)?|release)"
+    r"|\b(?:report(?:ed|ing)?|issue(?:d)?|print(?:ed)?|verif(?:y|ied)|review(?:ed)?|audit(?:ed)?|sign(?:ed)?|"
+    r"approv(?:al|ed)|releas(?:e|ed)|generat(?:ed)?|export(?:ed)?|publish(?:ed)?|receiv(?:ed)?|receipt|"
+    r"admi(?:ssion|tted)|discharg(?:e|ed)|birth|dob)\s*(?:date|time|datetime|dt|at|on)\b"
+    r"|\b(?:report(?:ed)?|issued|printed|verified|reviewed|signed|approved|released|generated|exported)\s*[:=：]"
+    r")\s*[:=：\-—]?\s*$",
+    re.IGNORECASE,
+)
+_PDF_SAMPLE_DATE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"(?:采样|采检|标本(?:采集)?|样本(?:采集)?|采血|抽血|采集|送检)\s*(?:日期|时间)?"
+    r"|(?:检验|检查|复查|化验|测定|检测)\s*(?:日期|时间)"
+    r"|\b(?:date|time)\s+of\s+(?:sampl(?:e|ing)|specimen|collection|blood\s+draw|draw)"
+    r"|\b(?:sampl(?:e|ed|ing)(?:\s+collection)?|specimen(?:\s+collection)?|collection|blood\s+draw|draw|"
+    r"test(?:ing)?|assay)\s*(?:date|time|datetime|dt)\b"
+    r"|\b(?:sampl(?:e|ed|ing)|collected|drawn)(?:\s+(?:on|at))?\s*[:=：]"
+    r"|\b(?:collected|sampled|drawn)\s+(?:on|at)\b"
+    r")\s*[:=：\-—]?\s*$",
+    re.IGNORECASE,
+)
+_PDF_NON_SAMPLE_COL_HDR_RE = re.compile(
+    r"^(?:(?:检验|出)?报告|签发|打印|审核|核准|生成|制表|导出|接收|核收)(?:日期|时间)?$"
+    r"|^(?:report(?:ed|ing)?|issue(?:d)?|print(?:ed)?|verif(?:y|ied)|review(?:ed)?|generat(?:ed)?|export(?:ed)?)"
+    r"(?:\s*(?:date|time|datetime|dt))?$",
+    re.IGNORECASE,
+)
+
+
+def _extract_pdf_dates_with_roles(txt: str, known_years: list[str]) -> list[tuple[str, str, int, int, str]]:
+    raw_dts = _extract_pdf_dates_in_text(txt, known_years)
+    if not raw_dts:
+        return []
+    norm_c = (txt or "").replace("：", ":")
+    out: list[tuple[str, str, int, int, str]] = []
+    prev_end = 0
+    for d_iso, tm_s, s_i, e_i in raw_dts:
+        ln_start = norm_c.rfind("\n", 0, s_i) + 1
+        seg_pre = norm_c[max(prev_end, ln_start, s_i - 64):s_i]
+        if _PDF_NON_SAMPLE_DATE_PREFIX_RE.search(seg_pre):
+            role = "non_sample"
+        elif _PDF_SAMPLE_DATE_PREFIX_RE.search(seg_pre):
+            role = "sample"
+        else:
+            role = "generic"
+        out.append((d_iso, tm_s, s_i, e_i, role))
+        prev_end = e_i
+    return out
 
 
 def verify_pdf_deliverable_against_ledger(
@@ -3249,8 +3300,13 @@ def verify_pdf_deliverable_against_ledger(
             else:
                 verified.append({"claim": f"imaging:{u_norm}", "kind": "source", "value": float(d_pm), "source": "imaging"})
 
-    all_doc_dates = {d_i for d_i, _, _, _ in _extract_pdf_dates_in_text(scrubbed, known_years) if not d_i.startswith("INVALID_")}
-    req_multiday = strict_deliverable or len(all_doc_dates) > 1
+    doc_dts_roled = _extract_pdf_dates_with_roles(scrubbed, known_years)
+    all_doc_dates = {d_i for d_i, _, _, _, _ in doc_dts_roled if not d_i.startswith("INVALID_")}
+    req_multiday = (
+        strict_deliverable
+        or len(all_doc_dates) > 1
+        or any(r_i == "non_sample" for _, _, _, _, r_i in doc_dts_roled)
+    )
 
     active_doc_date = ""
     active_doc_time = ""
@@ -3275,6 +3331,11 @@ def verify_pdf_deliverable_against_ledger(
                 and sum(1 for a in parsed_acols[1:] if a is not None) >= 1
                 and all(a is not None or any(k in cols[idx].lower() for k in ("时间", "备注", "核验", "time", "review", "note")) for idx, a in enumerate(parsed_acols[1:], 1))
             ):
+                if _PDF_NON_SAMPLE_COL_HDR_RE.match(cols[0].strip()):
+                    violations.append(f"{label}: PDF lab table cannot bind sampling dates from non-sampling column '{cols[0]}'")
+                    active_analyte_cols = None
+                    active_date_cols = None
+                    continue
                 active_analyte_cols = parsed_acols
                 active_date_cols = None
                 continue
@@ -3355,21 +3416,30 @@ def verify_pdf_deliverable_against_ledger(
                 continue
             active_date_cols = None
 
-        ln_dates = _extract_pdf_dates_in_text(ln_strip, known_years)
-        line_date = ln_dates[0][0] if len(ln_dates) == 1 else ""
-        line_time = ln_dates[0][1] if len(ln_dates) == 1 else ""
+        ln_dates_roled = _extract_pdf_dates_with_roles(ln_strip, known_years)
+        sample_ln_dates = [d for d in ln_dates_roled if d[4] == "sample"]
+        generic_ln_dates = [d for d in ln_dates_roled if d[4] == "generic"]
+        cand_ln_dates = sample_ln_dates if sample_ln_dates else generic_ln_dates
+        ambig_ln_dates = len(sample_ln_dates) > 1 or (
+            len(sample_ln_dates) == 1 and bool(generic_ln_dates)
+        ) or (not sample_ln_dates and len(generic_ln_dates) > 1)
+        line_date = cand_ln_dates[0][0] if (len(cand_ln_dates) == 1 and not ambig_ln_dates) else ""
+        line_time = cand_ln_dates[0][1] if (len(cand_ln_dates) == 1 and not ambig_ln_dates) else ""
         work_ln = ln_strip
-        if len(ln_dates) == 1 and ln_dates[0][2] == 0:
-            work_ln = ln_strip[ln_dates[0][3]:].strip(" \t|,-—:：")
+        if len(cand_ln_dates) == 1 and not ambig_ln_dates:
+            d0_s, d0_e, d0_r = cand_ln_dates[0][2], cand_ln_dates[0][3], cand_ln_dates[0][4]
+            if d0_s == 0 or (d0_r == "sample" and _PDF_SAMPLE_DATE_PREFIX_RE.fullmatch(ln_strip[:d0_s].replace("：", ":"))):
+                work_ln = ln_strip[d0_e:].strip(" \t|,-—:：")
 
         m_rl = _PDF_ROW_LAB_RE.match(work_ln)
         row_handled = False
         if m_rl:
             t_raw = m_rl.group("test").strip()
-            t_dts = _extract_pdf_dates_in_text(t_raw, known_years)
-            if t_dts and not line_date:
-                line_date, line_time = t_dts[0][0], t_dts[0][1]
-                t_raw = (t_raw[:t_dts[0][2]] + " " + t_raw[t_dts[0][3]:]).strip(" ()（）[],，:：")
+            t_dts_roled = _extract_pdf_dates_with_roles(t_raw, known_years)
+            t_cands = [d for d in t_dts_roled if d[4] == "sample"] or [d for d in t_dts_roled if d[4] == "generic"]
+            if len(t_cands) == 1 and not line_date and not ambig_ln_dates:
+                line_date, line_time = t_cands[0][0], t_cands[0][1]
+                t_raw = (t_raw[:t_cands[0][2]] + " " + t_raw[t_cands[0][3]:]).strip(" ()（）[],，:：")
             t_info = _parse_table_header_analyte(t_raw)
             if t_info is not None and t_info["canon"] and not any(sk in t_raw for sk in ("日期", "时间", "姓名", "年龄", "床号", "标本")):
                 val_s = m_rl.group("val").strip()
@@ -3390,7 +3460,7 @@ def verify_pdf_deliverable_against_ledger(
                     d_cand = _extract_source_decimal(val_s, float(parsed_c["value"]))
                     eff_d = line_date or active_doc_date
                     eff_t = line_time if line_date else active_doc_time
-                    if len(ln_dates) > 1:
+                    if ambig_ln_dates:
                         violations.append(f"{label}: ambiguous multiple dates on PDF lab row '{ln_strip[:48]}'")
                     else:
                         hit_r, err_r = _verify_lab_candidate_against_ledger(
@@ -3446,12 +3516,15 @@ def verify_pdf_deliverable_against_ledger(
                 if lbl_key.startswith("lab:"):
                     canon = lbl_key.split(":", 1)[1]
                     before_cl = re.split(r"[;；。!！?？]", ln_strip[:m_pc.start()])[-1]
-                    cl_dts = _extract_pdf_dates_in_text(before_cl, known_years)
+                    cl_roled = _extract_pdf_dates_with_roles(before_cl, known_years)
+                    cl_samples = [d for d in cl_roled if d[4] == "sample"]
+                    cl_generics = [d for d in cl_roled if d[4] == "generic"]
+                    cl_cands = cl_samples if cl_samples else cl_generics
                     is_peak_q = bool(re.search(r"(?:峰值|最高)", before_cl + conn))
-                    if cl_dts:
-                        eff_pd, eff_pt = cl_dts[-1][0], cl_dts[-1][1]
-                    elif len(ln_dates) == 1 and not is_peak_q:
-                        eff_pd, eff_pt = ln_dates[0][0], ln_dates[0][1]
+                    if cl_cands and not is_peak_q:
+                        eff_pd, eff_pt = cl_cands[-1][0], cl_cands[-1][1]
+                    elif len(cand_ln_dates) == 1 and not ambig_ln_dates and not is_peak_q:
+                        eff_pd, eff_pt = cand_ln_dates[0][0], cand_ln_dates[0][1]
                     elif not is_peak_q:
                         eff_pd, eff_pt = active_doc_date, active_doc_time
                     else:
@@ -3479,10 +3552,11 @@ def verify_pdf_deliverable_against_ledger(
                     else:
                         verified.append({"claim": lbl_key, "kind": "derived", "value": float(d_pc), "source": st_rec["source"]})
 
-            if len(ln_dates) == 1 and not had_prose_claim:
-                active_doc_date, active_doc_time = ln_dates[0][0], ln_dates[0][1]
-            elif len(ln_dates) > 1 and not had_prose_claim:
-                active_doc_date, active_doc_time = "", ""
+            if not had_prose_claim and sample_ln_dates:
+                if len(sample_ln_dates) == 1 and not generic_ln_dates:
+                    active_doc_date, active_doc_time = sample_ln_dates[0][0], sample_ln_dates[0][1]
+                else:
+                    active_doc_date, active_doc_time = "", ""
 
     if strict_deliverable and not verified and not violations and (labs_by_canon or imaging_meas):
         violations.append(f"{label}: PDF deliverable contains zero verifiable ground-truth clinical claims")
@@ -3660,18 +3734,37 @@ _SURGERY_UNEXECUTED_STATUS = frozenset({
 })
 _SURGERY_CANCELLED_RE = re.compile(
     r"(?:因故取消|手术取消|已取消|暂缓(?:手术)?|推迟(?:手术)?|延期(?:手术)?|未行(?:手术)?|未实施(?:手术)?|拒绝手术|放弃手术|"
-    r"\b(?:cancell?ed|postponed|deferred|aborted\s+before\s+incision|not\s+performed|declined)\b)",
+    r"\b(?:cancell?ed|postponed|deferred|aborted\s+before\s+incision|not\s+(?:yet\s+)?performed|declined)\b)",
     re.IGNORECASE,
 )
-_SURGERY_COMPLETED_RE = re.compile(
-    r"(?:已完成|顺利完成|按(?:原)?计划完成|按(?:原)?计划(?:实施|行)|成功完成|手术完成|已实施|已行|手术顺利|术程顺利|过程顺利|"
-    r"术毕|关腹|安返(?:病房|ICU|恢复室)|转入ICU|麻醉满意|术中见|术中出血|实际出血|(?<![不未])顺利|"
-    r"\b(?:completed|performed|executed|underwent|accomplished|uneventful|tolerated\s+well|transferred\s+to\s+(?:pacu|icu|ward)|estimated\s+blood\s+loss)\b)",
+_SURGERY_NON_OP_DONE_SCRUB_RE = re.compile(
+    r"(?:(?:术前|麻醉|心肺|营养)?(?:评估|检查|准备|会诊|讨论|谈话|签字|知情同意)(?:已)?(?:顺利)?(?:完成|通过)|"
+    r"\b(?:to\s+be|will\s+be|not(?:\s+yet)?|never)\s+(?:completed|performed|executed|done|carried\s+out)\b|"
+    r"\b(?:pre[-_ ]?op(?:erative)?|anesthesia|cardiac|preanesthetic|consent|workup|evaluation|assessment|clearance)"
+    r"\s+(?:was\s+|is\s+|has\s+been\s+)?completed\b)",
+    re.IGNORECASE,
+)
+_SURGERY_EXPLICIT_COMPLETED_RE = re.compile(
+    r"(?:(?<![不未没])(?:已完成|已顺利完成|顺利完成|成功完成|已实施|已施行)|"
+    r"按(?:原|既定)?计划(?:顺利)?(?:完成|实施|施行|进行|行)|"
+    r"(?:手术|术程|手术过程)(?:已)?(?:顺利)?(?:完成|结束)|"
+    r"(?:手术|术程|手术过程)顺利|(?<![不未拟待])已行|"
+    r"术毕|关腹|安返(?:病房|ICU|恢复室)|转入(?:ICU|监护室|恢复室)|麻醉满意|术中见|术中出血|实际出血|"
+    r"\b(?:completed(?:\s+as\s+(?:planned|scheduled))?|"
+    r"(?:was|were|has\s+been|had\s+been|successfully)\s+(?:performed|completed|executed|done|carried\s+out)|"
+    r"underwent|accomplished|tolerated\s+(?:the\s+procedure\s+)?well|"
+    r"transferred\s+to\s+(?:pacu|icu|ward)|estimated\s+blood\s+loss)\b)",
     re.IGNORECASE,
 )
 _SURGERY_UNEXECUTED_PLAN_RE = re.compile(
-    r"(?:拟行|拟于|拟定|拟择期|待行|待期|待排期|待安排|择期拟|计划于|计划行|计划在|计划明日|计划下周|预约(?:于|行)?|已预约|预计于|预计行|"
-    r"\b(?:plan(?:ned)?\s+(?:for|to\s+undergo|on)|scheduled\s+(?:for|on|to\s+undergo)|to\s+be\s+(?:performed|scheduled)|proposed|tentative|pending\s+surgery|awaiting\s+surgery|booked\s+for)\b)",
+    r"(?:拟行|拟于|拟定|拟择期|拟在|待行|待期|待排期|待安排|"
+    r"待[^\n，,。；;]{0,24}?(?:后|时)?(?:安排|行|实施|手术|择期)|"
+    r"择期(?:拟|行|安排|手术)|计划于|计划行|计划在|计划明日|计划下周|计划择期|原计划于|"
+    r"预约(?:于|行|手术)?|已预约|预计于|预计行|预计在|预计明日|预计下周|尚未(?:行|实施|完成|手术)|"
+    r"\b(?:plan(?:ned|ning)?\s+(?:for|to\b|on\b)|scheduled\s+(?:for|on|to\b)|"
+    r"to\s+be\s+(?:performed|scheduled|completed|done|carried\s+out|undergone)|"
+    r"will\s+(?:be\s+(?:performed|scheduled|done)|undergo)|"
+    r"proposed|tentative|pending\s+surgery|awaiting\s+(?:surgery|clearance|evaluation)|booked\s+for)\b)",
     re.IGNORECASE,
 )
 _SURGERY_UNEXECUTED_HEAD_RE = re.compile(
@@ -3696,18 +3789,19 @@ def _is_unexecuted_planned_surgery(er: dict) -> bool:
     et_e = (er.get("event_type") or "").strip()
     ti_e = (er.get("title") or "").strip()
     de_e = (er.get("details") or "").strip()
-    has_completion = bool(_SURGERY_COMPLETED_RE.search(f"{ti_e} {de_e}"))
-    if _SURGERY_CANCELLED_RE.search(f"{et_e} {ti_e} {de_e}") and not has_completion:
+    td_scrub = _SURGERY_NON_OP_DONE_SCRUB_RE.sub(" ", f"{ti_e} {de_e}")
+    has_explicit_completion = bool(_SURGERY_EXPLICIT_COMPLETED_RE.search(td_scrub))
+    if _SURGERY_CANCELLED_RE.search(f"{et_e} {ti_e} {de_e}") and not has_explicit_completion:
         return True
-    if has_completion:
-        return False
-    if (
+    has_unexecuted_plan = bool(
         _SURGERY_UNEXECUTED_PLAN_RE.search(f"{tm_e} {et_e} {ti_e} {de_e}")
         or _SURGERY_UNEXECUTED_HEAD_RE.search(et_e)
         or _SURGERY_UNEXECUTED_HEAD_RE.search(ti_e)
+        or re.search(r"(?:手术计划|治疗计划|\b(?:surgical|surgery|operative)\s+plan\b)", f"{et_e} {ti_e}", re.IGNORECASE)
         or tm_e.lower() in ("待定", "拟定", "待排期", "tbd", "pending", "planned", "scheduled")
-    ):
-        return True
+    )
+    if has_unexecuted_plan:
+        return not has_explicit_completion
     return False
 
 
@@ -3716,17 +3810,7 @@ def _norm_unit_lookup(raw_u: str) -> str:
 
 
 def _parse_clock_seconds(tm_raw: str) -> tuple[int | None, bool]:
-    s = (tm_raw or "").strip().replace("：", ":")
-    if not s or s.lower() in ("待定", "拟定", "待排期", "tbd", "pending", "planned", "scheduled"):
-        return None, False
-    head = re.split(r"[-~～至]", s, maxsplit=1)[0].strip()
-    m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", head)
-    if not m:
-        return (None, True) if re.search(r"\d+\s*:\s*\d+", head) else (None, False)
-    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or "0")
-    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
-        return None, True
-    return hh * 3600 + mm * 60 + ss, False
+    return clinical.parse_clock_seconds(tm_raw)
 
 
 def _parse_iso_datetime_str(raw_dt: str, fallback_date: str) -> tuple[str, int | None, bool]:
