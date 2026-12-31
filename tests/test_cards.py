@@ -269,6 +269,13 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertIn(ok_sub, vis_card)
 
         forbidden_lines = [
+            "请问医生是否需要空腹（已决定今天先做腹部CT）？",
+            "请问医生是否需要带旧片（这次核磁不做了）？",
+            "请问医生是否需要空腹——今天先做腹部CT？",
+            "请问医生是否需要带旧片：这次核磁不做了？",
+            "请问医生是否需要空腹以便今天先做腹部CT？",
+            "请问医生是否需要带旧片本次门诊放弃核磁共振？",
+            "Ask the physician whether fasting is needed (already decided to do an abdominal CT today)?",
             "带上旧片即可免除本次核磁。",
             "出示旧片后到放射科完成腹部CT。",
             "带上旧片即可省去检查单。",
@@ -319,6 +326,10 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（已决定今天先做腹部CT）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（这次核磁不做了）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹——今天先做腹部CT？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片：这次核磁不做了？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "带上旧片即可免除本次核磁。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "出示旧片后到放射科完成腹部CT。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "带上旧片后做腹部CT，再请医生看结果。"),
