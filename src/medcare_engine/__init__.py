@@ -15,5 +15,7 @@ __all__ = [
     "probe",
     "intake_local",
     "plotter",
+    "planner",
+    "checker",
     "cli",
 ]
