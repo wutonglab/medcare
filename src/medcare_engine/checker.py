@@ -396,37 +396,61 @@ _CSV_PURE_META_COLS = frozenset({
 _FAMILY_BEDSIDE_SRC_PREFIXES = ("家属床旁打卡", "家属居家记录", "患者居家自测", "family_bedside_log")
 
 
-_FIELD_START_BOUNDARY = r"(?:^|(?<=[\s,;()\[\]【】〔〕〖〗|「」『』\"'。!?—]))"
+_FIELD_START_BOUNDARY = r"(?:^|(?<=[\s,、;()\[\]【】〔〕〖〗《》〈〉|「」『』\"'。!?—*>]))"
+_ZH_ID_MODALITY_ACRONYM = (
+    r"(?:PET[-/]?CT|PET[-/]?MR|SPECT|CBCT|MRCP|ERCP|PACS|CTA|CTV|MRI|MRA|MRV|DSA|ECG|EKG|EEG|EMG|EUS|ECT|RIS|LIS|HIS|CT|MR|US|DR|CR|DX|XR|MG|NM|PET)"
+)
+_ZH_ID_FIELD_QUALIFIER = (
+    r"(?:门诊|住院|急诊|体检|会诊|随访|转诊|复诊|本院|外院|院内|院外|临床|医疗|医学|专科|中心|本次|原始|正式|最终|审核|复核|复查|联合|电子|云端|数字|归档"
+    r"|检查|检验|化验|实验室|实验|辅助|医技|诊断|报告|申请|预约|登记|送检"
+    r"|影像学|影像|放射科|放射|普放|摄片|拍片|造影|增强|平扫|三维|云胶片|胶片|钼靶|乳腺|胸片|平片"
+    r"|超声科|超声|彩超|B超|病理科|病理|活检|穿刺|冰冻|内窥镜|内镜|胃镜|肠镜|支气管镜|腔镜|核医学科|核医学"
+    r"|生化|免疫|微生物|临检|血常规|尿常规|凝血|血气|骨髓|心电图|心电|脑电图|脑电|肌电图|肌电|肺功能|骨密度|介入|手术"
+    rf"|{_ZH_ID_MODALITY_ACRONYM})"
+)
+_ZH_SPECIFIC_ID_HEAD = (
+    r"(?:(?:报告|检查|检验|化验|诊断|影像|放射|超声|彩超|B超|病理|活检|内镜|胃镜|肠镜|核医学|心电图|心电|脑电图|脑电|肌电图|肌电"
+    r"|申请|登记|预约|流水|单据|文书|档案|索引|归档|云胶片|胶片|切片|蜡块|标本|样本|条形码|条码|识别)"
+    r"(?:单|据|表|书)?(?:(?:编|代)?号|编号|代号|号码)"
+    rf"|{_ZH_ID_MODALITY_ACRONYM}\s*(?:(?:单|编|代)?号|编号|单号))"
+)
+_ZH_GENERIC_ID_PREFIX = (
+    r"(?:门诊|住院|急诊|本次|正式|最终|复核|联合|报告|检查|检验|化验|影像|放射|超声|彩超|病理|内镜|核医学|申请|登记|流水|单据|档案|索引"
+    rf"|{_ZH_ID_MODALITY_ACRONYM})"
+)
 _ZH_VALID_ID_FIELD_BODY = (
-    r"(?:(?:门诊|住院|急诊|本院|外院|院内|本次|正式|最终|复核|联合|放射|影像|超声|病理|内镜|核医学|CT|MR|MRI|US|DR|PET)\s*)*"
-    r"(?:(?:报告|检查|检验|化验|影像|放射|超声|病理|内镜|核医学|申请|登记|流水|单据|档案|索引)(?:单|据|编|代)?号"
-    r"|(?:报告|检查|检验|化验|影像|申请)(?:编号|代号)|单号|编号|代号|片号)"
+    rf"(?:(?:{_ZH_ID_FIELD_QUALIFIER}\s*){{0,8}}{_ZH_SPECIFIC_ID_HEAD}"
+    rf"|(?:{_ZH_GENERIC_ID_PREFIX}\s*){{0,4}}(?:单号|编号|代号|片号))"
 )
 _EN_COLON_ID_FIELD_BODY = (
-    r"(?:(?:(?:current|final|official|outpatient|inpatient|hospital|clinic)[\s_-]+)*"
-    r"(?:(?:report|exam|examination|study|imaging|radiology|pathology|endoscopy|accession|reference|ref|order|case|doc|document|"
-    r"ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]+)*(?:id|no\.?|num|number|code|ref|#)"
+    r"(?:(?:(?:current|final|official|outpatient|inpatient|hospital|clinic|clinical|diagnostic)[\s_-]+){0,4}"
+    r"(?:(?:report|exam|examination|study|imaging|radiology|pathology|ultrasound|sonography|endoscopy|nuclear|"
+    r"lab|laboratory|requisition|application|accession|reference|ref|order|case|doc|document|"
+    r"ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]+){0,6}(?:id|no\.?|num|number|code|ref|#)"
     r"|reportid|examid|studyid|accession)"
 )
 _EN_SPACE_ID_FIELD_BODY = (
-    r"(?:(?:report|exam|examination|study|accession|ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]+(?:id|no\.?|num|number|code|ref|#)"
+    r"(?:(?:(?:exam|examination|lab|laboratory|imaging|radiology|pathology|ultrasound|endoscopy|"
+    r"ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]+){0,3}"
+    r"(?:report|exam|examination|study|accession|ct|mr|mri|us|dr|dx|xr|pet|nm)[\s_-]+(?:id|no\.?|num|number|code|ref|#)"
     r"|reportid|examid|studyid)"
 )
-_OPT_ID_KEY_GLOSS = r"(?:\s*(?:\([^()\r\n]{1,32}\)|\[[^\[\]\r\n]{1,32}\]))?"
+_OPT_ID_KEY_GLOSS = r"(?:\s*(?:\([^()\r\n]{1,32}\)|\[[^\[\]\r\n]{1,32}\]))?(?:\*{1,2})?"
 _REPORT_ID_FIELD_LABEL_BODY = (
     rf"{_FIELD_START_BOUNDARY}(?:{_EN_COLON_ID_FIELD_BODY}|{_ZH_VALID_ID_FIELD_BODY}){_OPT_ID_KEY_GLOSS}"
 )
 _REPORT_ID_FIELD_LABEL_RE = re.compile(_REPORT_ID_FIELD_LABEL_BODY + r"\s*$", re.IGNORECASE)
 _PURE_DIGIT_ID_CUE_BODY = (
     rf"{_FIELD_START_BOUNDARY}(?:"
-    rf"{_EN_COLON_ID_FIELD_BODY}{_OPT_ID_KEY_GLOSS}\s*[:=#][\s:=#.]*"
-    rf"|{_EN_SPACE_ID_FIELD_BODY}\s*(?:[:=#.][\s:=#.]*|\s+)"
-    rf"|{_ZH_VALID_ID_FIELD_BODY}{_OPT_ID_KEY_GLOSS}\s*(?:[:=#.][\s:=#.]*|(?:为|(?<!不)是)\s*|\s+)"
+    rf"{_EN_COLON_ID_FIELD_BODY}{_OPT_ID_KEY_GLOSS}\s*[:=#][\s:=#*]*|"
+    rf"{_EN_SPACE_ID_FIELD_BODY}(?:\*{{1,2}})?\s*(?:[:=#.][\s:=#*]*|\s+)|"
+    rf"{_ZH_VALID_ID_FIELD_BODY}{_OPT_ID_KEY_GLOSS}\s*(?:[:=#.][\s:=#*]*|(?:为|(?<!不)是)\s*|\s+)"
     r")"
 )
 _PURE_DIGIT_ID_CUE_RE = re.compile(_PURE_DIGIT_ID_CUE_BODY + r"$", re.IGNORECASE)
+_EXPLICIT_ID_CUE_SCAN_RE = re.compile(_PURE_DIGIT_ID_CUE_BODY, re.IGNORECASE)
 _PAREN_SERIES_HEADER_ID_RE = re.compile(
-    r"[(\[【〔〖]\s*([^()\[\]【】〔〕〖〗\r\n]+?)\s*,\s*(?:Se|Series|Im|Img)\s*\d+",
+    r"[(\[【〔〖]\s*([^()\[\]【】〔〕〖〗\r\n]+?)\s*[,、]\s*(?:Se|Series|Im|Img)\s*\d+",
     re.IGNORECASE,
 )
 _LEADING_ID_LABEL_STRIP_RE = re.compile(r"^" + _PURE_DIGIT_ID_CUE_BODY, re.IGNORECASE)
@@ -487,7 +511,9 @@ def _match_exact_report_id_spans(text: str, rid: str, *, reject_negated_ctx: boo
             prev_ch = ntext[s_i - 1]
             if _is_ascii_id_char(prev_ch):
                 continue
-            if _is_any_id_char(prev_ch) and not _REPORT_ID_FIELD_LABEL_RE.search(ntext[:s_i]):
+            if _is_any_id_char(prev_ch) and not (
+                _REPORT_ID_FIELD_LABEL_RE.search(ntext[:s_i]) or _PURE_DIGIT_ID_CUE_RE.search(ntext[:s_i])
+            ):
                 continue
             j = s_i - 1
             while j >= 0 and ntext[j] in _ALL_ID_JOIN_CHARS:
@@ -521,8 +547,8 @@ def _match_exact_report_id_spans(text: str, rid: str, *, reject_negated_ctx: boo
                     any(_is_ascii_id_char(ch) for ch in right_seg)
                     or (after_seg[:1] in _ALL_ID_JOIN_CHARS)
                     or preceded_by_field_label
-                    or (not after_seg or after_seg[0] in "\r\n,;)([【〔〖］]】〕〗|")
-                    or bool(re.match(r"^\s*,\s*(?:Se|Series|Im|Img)\s*\d+", after_seg, re.IGNORECASE))
+                    or (not after_seg or after_seg[0] in "\r\n,、;)([【〔〖］]】〕〗|")
+                    or bool(re.match(r"^\s*[,、]\s*(?:Se|Series|Im|Img)\s*\d+", after_seg, re.IGNORECASE))
                 ):
                     continue
         if nrid.isdigit():
@@ -570,13 +596,16 @@ def _extract_explicit_report_ids(text: str) -> set[str]:
     if not ntext:
         return set()
     found: set[str] = set()
-    cue_re = re.compile(_PURE_DIGIT_ID_CUE_BODY, re.IGNORECASE)
-    for m in cue_re.finditer(ntext):
+    last_val_end = 0
+    for m in _EXPLICIT_ID_CUE_SCAN_RE.finditer(ntext):
+        if m.start() < last_val_end:
+            continue
         if _clause_prefix_is_negated_id(ntext, m.start()):
             continue
         cand = _scan_id_value_at(ntext, m.end())
         if cand and _contains_exact_report_id_token(ntext, cand):
             found.add(cand)
+            last_val_end = m.end() + len(cand)
     for mp in _PAREN_SERIES_HEADER_ID_RE.finditer(ntext):
         if _clause_prefix_is_negated_id(ntext, mp.start()):
             continue

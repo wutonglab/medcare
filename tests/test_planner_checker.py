@@ -1968,6 +1968,77 @@ class PlannerCheckerLoopTests(unittest.TestCase):
             self.assertEqual(next(c for c in chk_bad_idx["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL", bad_rids[0])
             self.assertEqual(chk_bad_idx["overall_verdict"], "FAIL", bad_rids[0])
 
+    def test_round9_c2_compound_report_id_fields_fullwidth_and_truncation_guards(self):
+        ws = self.base / "case-r9-c2"
+        _provision_golden_workspace(ws)
+        idx_f, ex_f, rep_f = ws / "imaging/index.csv", ws / "records/exams.csv", ws / "imaging/reports.md"
+
+        def _apply_rep(rep_header: str, idx_rid: str, exam_rid: str, *, repo_aud: bool = False) -> dict:
+            idx_f.write_text(
+                f"report_id,modality,region,report_date,reported_locator,local_study_alias,status\n{idx_rid},CT,Upper Abdomen,2026-02-10,Se2 Im2,Study01,matched_raw_dicom\n",
+                encoding="utf-8",
+            )
+            rep_f.write_text(
+                f"# Synthetic Imaging Report\n{rep_header}\n- Verbatim hospital CT note (Se2 Im2): focal region 18.0 mm (45 HU) for attending review.\n",
+                encoding="utf-8",
+            )
+            ex_f.write_text(
+                f"date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{exam_rid},原单核对\n",
+                encoding="utf-8",
+            )
+            cli.cmd_prepare(cli.argparse.Namespace(
+                patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+                allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+            ))
+            c_r, f_r = ward._load_case_files(ws)
+            family.build_zero_layer_papers(f_r, c_r, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+            return checker.run_check(ws, repo_audit=repo_aud, strict_clinical=True)
+
+        for hdr, ok_pairs, bad_rids in (
+            (
+                "检查报告号：ACT-20260314-731",
+                (("ACT-20260314-731", "ACT-20260314-731"),),
+                ("CT-20260314-731", "ACT-20260314", "20260314-731", "731"),
+            ),
+            (
+                "检查报告号：ＡCT-20260314-731",
+                (("ＡCT-20260314-731", "ＡCT-20260314-731"), ("ＡCT-20260314-731", "ACT-20260314-731"), ("ACT-20260314-731", "ACT-20260314-731")),
+                ("CT-20260314-731", "ACT-20260314", "20260314-731"),
+            ),
+            (
+                "检查报告号：ACT-20260314-731；注：原草稿误写 CT-20260314-731 已作废",
+                (("ACT-20260314-731", "ACT-20260314-731"),),
+                ("CT-20260314-731", "20260314-731"),
+            ),
+            (
+                "检查报告号：20260314：731：影像中心门诊复核联合检查编号",
+                (("20260314：731：影像中心门诊复核联合检查编号", "20260314:731:影像中心门诊复核联合检查编号"),),
+                ("20260314:731", "20260314：731", "731"),
+            ),
+        ):
+            for idx_ok, ex_ok in ok_pairs:
+                res_ok = _apply_rep(hdr, idx_ok, ex_ok, repo_aud=(idx_ok == ok_pairs[0][0]))
+                self.assertEqual(res_ok["overall_verdict"], "PASS", (hdr, idx_ok, ex_ok, res_ok["checks"]))
+            for b_rid in bad_rids:
+                res_bad_ex = _apply_rep(hdr, ok_pairs[0][0], b_rid)
+                by_id = {c["id"]: c["status"] for c in res_bad_ex["checks"]}
+                self.assertEqual((by_id["C0_real_clinical_utility"], by_id["C1_numeric_traceability"], by_id["C2_four_way_separation_and_safety"]), ("PASS", "PASS", "FAIL"), (hdr, b_rid))
+                self.assertEqual(res_bad_ex["overall_verdict"], "FAIL", (hdr, b_rid))
+            res_bad_both = _apply_rep(hdr, bad_rids[0], bad_rids[0])
+            by_both = {c["id"]: c["status"] for c in res_bad_both["checks"]}
+            self.assertEqual((by_both["C0_real_clinical_utility"], by_both["C1_numeric_traceability"], by_both["C2_four_way_separation_and_safety"]), ("PASS", "PASS", "FAIL"), hdr)
+            self.assertEqual(res_bad_both["overall_verdict"], "FAIL", hdr)
+
+        for fld in (
+            "检验报告号", "影像报告号", "病理报告号", "超声报告号", "检查报告编号", "检验报告编号", "影像报告编号",
+            "检查报告单号", "报告单号", "检查单号", "检验单号", "申请单号", "检查编号", "检验编号", "门诊CT检查报告号（Report No.）",
+        ):
+            self.assertEqual(checker._extract_explicit_report_ids(f"{fld}：ＡCT-20260314-731"), {"ACT-20260314-731"}, fld)
+        self.assertEqual(checker._extract_explicit_report_ids("- CT note (检查报告号：ＡCT-20260314-731, Se2 Im2)"), {"ACT-20260314-731"})
+        self.assertEqual(checker._extract_explicit_report_ids("报告号: 影像检查编号:20260314:731"), {"影像检查编号:20260314:731"})
+        for non_rep_fld in ("住院号", "门诊号", "床号", "序列号", "患者编号", "科室编号"):
+            self.assertEqual(checker._extract_explicit_report_ids(f"{non_rep_fld}：ACT-20260314-731"), set(), non_rep_fld)
+
 
 if __name__ == "__main__":
     unittest.main()
