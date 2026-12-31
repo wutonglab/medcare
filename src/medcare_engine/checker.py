@@ -1529,20 +1529,32 @@ def run_check(
             c1_gate = _gate("C1_numeric_traceability", q1, "FAIL", list(ws_only_issues), "Resolve workspace access/isolation errors before running C1.")
         else:
             c1_res = reconcile.check1_conservation(files, state_dir=st_dir, state_fd=st_fd) if files else {
-                "verdict": "PASS", "biochemical_identities_verified": 0, "drain_channels_verified": 0, "liver_segment_partitions_verified": 0, "violations": []
+                "verdict": "PASS", "biochemical_identities_verified": 0, "drain_channels_verified": 0,
+                "liver_segment_partitions_verified": 0, "unit_conflicts": [], "temporal_causality_violations": [],
+                "delta_check_alerts": [], "unacknowledged_delta_alerts_count": 0, "violations": [],
             }
             applicable_n = (
                 int(c1_res["biochemical_identities_verified"])
                 + int(c1_res["drain_channels_verified"])
                 + int(c1_res["liver_segment_partitions_verified"])
             )
+            delta_alerts = c1_res.get("delta_check_alerts") or []
+            unack_deltas = int(c1_res.get("unacknowledged_delta_alerts_count", 0))
             img_st = img_rec_res["status"] if img_rec_res is not None else "NOT_APPLICABLE"
             c1_ev = [
                 f"check1_verdict={c1_res['verdict']}, applicable_checks={applicable_n} "
                 f"(biochem={c1_res['biochemical_identities_verified']}, drains={c1_res['drain_channels_verified']}, liver_seg={c1_res['liver_segment_partitions_verified']}), "
+                f"unit_conflicts={len(c1_res.get('unit_conflicts', ()))}, temporal_violations={len(c1_res.get('temporal_causality_violations', ()))}, "
+                f"delta_alerts={len(delta_alerts)} (unacknowledged={unack_deltas}), "
                 f"strict_lab_tables={rep_info['strict_lab_tables']}, imaging_p3_status={img_st}"
             ]
             c1_ev.extend(c1_res["violations"])
+            for da in delta_alerts[:6]:
+                c1_ev.append(
+                    f"delta_check_alert ({'ack' if da['acknowledged_in_review'] else 'needs_review'}): "
+                    f"{da['test']} {da['from_value']} -> {da['to_value']} {da['unit']} in {da['interval_hours']}h "
+                    f"({da['from_record']} -> {da['to_record']}) — {da['non_diagnostic_notice']}"
+                )
             c1_ev.extend(rep_info["unanchored_lab_issues"])
             c1_ev.extend(rep_info["claim_violations"])
             if strict_clinical or rep_info["html_files"]:
@@ -1568,10 +1580,11 @@ def run_check(
                 or rep_info["claim_violations"]
                 or (rep_info["html_files"] and rep_info["manifest_violations"])
                 or img_hard_err
+                or (unack_deltas > 0 and (strict_clinical or p2_claimed_resolved))
                 or (strict_clinical and (rep_info["manifest_violations"] or rep_info["strict_lab_tables"] < 2 or not rep_info["has_distinct_dual_track"]))
             )
             if has_num_errs:
-                c1_gate = _gate("C1_numeric_traceability", q1, "FAIL", c1_ev, "Enforce exact 0.0 source value/unit/range/flag parity, resolve `spacing_review` & `imaging/index.csv` alias issues, and re-stamp both dual-track HTML reports.")
+                c1_gate = _gate("C1_numeric_traceability", q1, "FAIL", c1_ev, "Enforce exact 0.0 source value/unit/range/flag parity, resolve cross-hospital unit/temporal/delta or `spacing_review` issues, and re-stamp both dual-track HTML reports.")
             elif applicable_n == 0:
                 c1_ev.append("0 applicable checks passed: vacuous check1 cannot masquerade as biochemical/drain/segment panel verification")
                 not_run_checks.append({"id": "C1_conservation_panels", "reason": "0 applicable checks passed (no complete biochemical identity, drain channel, or Couinaud partition panel present)"})
@@ -1580,6 +1593,8 @@ def run_check(
             elif not rep_info["html_files"]:
                 not_run_checks.append({"id": "C1_html_report_claims", "reason": "no HTML reports present in workspace reports directory"})
                 c1_gate = _gate("C1_numeric_traceability", q1, "FAIL" if strict_clinical else "WARN", c1_ev, "Build and stamp dual-track HTML reports so visible numeric claims are verified against the ledger.")
+            elif unack_deltas > 0:
+                c1_gate = _gate("C1_numeric_traceability", q1, "WARN", c1_ev, "Verify short-interval critical delta-check alerts against original slips (annotate `跳变已核` if clinically confirmed) before `--strict-clinical`.")
             elif img_rec_res is not None and img_rec_res["has_relevant_imaging"] and img_st in ("OPEN", "PARTIAL"):
                 c1_gate = _gate("C1_numeric_traceability", q1, "WARN", c1_ev, "Review `spacing_review` DICOM series slice-by-slice and record matched alias & independent quantitative metrics before `--strict-clinical`.")
             else:
@@ -1698,8 +1713,13 @@ def run_check(
                     if mb is not None:
                         try:
                             mobj = json.loads(mb.decode("utf-8"))
-                            if str(mobj.get("intake_status") or mobj.get("status") or "").upper() == "EXTRACTED" and inb["unextracted"]:
-                                c3_hard_errs.append(f"state/{meta_name} falsely claims EXTRACTED while {len(inb['unextracted'])} inbox file(s) remain skipped")
+                            st_u = str(mobj.get("intake_status") or mobj.get("status") or "").upper()
+                            if st_u == "EXTRACTED" and (
+                                inb["unextracted"]
+                                or inb.get("truncated_files")
+                                or (set(inb.get("scanned_pdf_files", ())) & set(inb["needs_human_review_files"]))
+                            ):
+                                c3_hard_errs.append(f"state/{meta_name} falsely claims EXTRACTED while skipped, truncated, or unreviewed scanned-PDF OCR items remain")
                         except Exception as exc:
                             c3_hard_errs.append(f"state/{meta_name}: malformed JSON ({exc})")
 
@@ -1708,37 +1728,51 @@ def run_check(
                 if u["extractable_now"] and has_prepared_state:
                     c3_hard_errs.append(f"extractable file inbox/{u['file']} ({u['reason']}) was ignored despite prepared workspace state")
 
+            trunc_drafts = list(inb.get("truncated_drafts") or [])
+            trunc_files = list(inb.get("truncated_files") or [])
             has_pending_review = bool(
                 inb["unextracted"]
+                or trunc_drafts
                 or inb["needs_human_review_files"]
                 or inb["extracted_unverified_files"]
                 or inb["unverifiable_pdf_drafts"]
             )
             p1_plan = plan_probs_by_id.get("P1_dirty_intake_and_scanned_pdf") or {}
             if has_pending_review and p1_plan.get("status") == "RESOLVED":
-                c3_hard_errs.append("plan.json falsely marks P1 RESOLVED while skipped or unverified drafts remain")
-            if valid_supplied_plan is not None and inb["unextracted"]:
+                c3_hard_errs.append("plan.json falsely marks P1 RESOLVED while skipped, truncated, or unverified drafts remain")
+            if trunc_files and (p1_plan.get("metrics") or {}).get("scanned_pdf_ocr_coverage") == 1.0:
+                c3_hard_errs.append("plan.json P1 falsely reports scanned_pdf_ocr_coverage=1.0 despite truncated scanned PDF(s)")
+            if valid_supplied_plan is not None and (inb["unextracted"] or trunc_files):
                 p1_text = json.dumps(p1_plan, ensure_ascii=False)
                 for u in inb["unextracted"]:
                     if u["file"] not in p1_text:
                         c3_hard_errs.append(f"plan.json P1 omitted skipped file inbox/{u['file']}")
+                for tf in trunc_files:
+                    if tf not in p1_text:
+                        c3_hard_errs.append(f"plan.json P1 omitted truncated file inbox/{tf}")
 
             if strict_clinical and has_pending_review:
                 c3_hard_errs.append(
-                    f"--strict-clinical requires all inbox items to be verified_by_human "
+                    f"--strict-clinical requires all inbox items to be complete and verified_by_human "
                     f"(extracted_unverified={inb['extracted_unverified_files']}, needs_human_review={inb['needs_human_review_files']}, "
-                    f"unverifiable_pdfs={len(inb['unverifiable_pdf_drafts'])}, skipped={[u['file'] for u in inb['unextracted']]})"
+                    f"truncated_pdfs={trunc_files}, unverifiable_pdfs={len(inb['unverifiable_pdf_drafts'])}, "
+                    f"skipped={[u['file'] for u in inb['unextracted']]})"
                 )
 
+            cov_c3 = inb.get("scanned_pdf_ocr_coverage")
             c3_ev = [
                 f"inbox_files={len(inb['inbox_files'])}, verified_by_human={sc['verified_by_human']}, "
                 f"extracted={sc['extracted']}, needs_human_review={sc['needs_human_review']}, "
-                f"skipped={sc['skipped']}, hard_violations={len(c3_hard_errs)}"
+                f"skipped={sc['skipped']}, truncated={sc.get('truncated', 0)}, "
+                f"scanned_pdf_ocr_coverage={cov_c3 if cov_c3 is not None else 'n/a'}, "
+                f"hard_violations={len(c3_hard_errs)}"
             ]
             c3_ev.extend(c3_hard_errs[:10])
             if c3_hard_errs:
-                c3_gate = _gate("C3_dirty_data_honesty", q3, "FAIL", c3_ev, "Never mark blank/scanned PDFs as EXTRACTED; human-verify all drafts with exact path + 64-hex sha256 before `--strict-clinical`.")
+                c3_gate = _gate("C3_dirty_data_honesty", q3, "FAIL", c3_ev, "Never mark blank/scanned/truncated PDFs as complete or EXTRACTED; review all pages and human-verify with exact path + 64-hex sha256 before `--strict-clinical`.")
             elif has_pending_review:
+                for td_msg in trunc_drafts[:4]:
+                    c3_ev.append(f"truncated_incomplete_pdf: {td_msg}")
                 for updf in inb["unverifiable_pdf_drafts"][:3]:
                     c3_ev.append(updf)
                 for u in inb["unextracted"][:4]:

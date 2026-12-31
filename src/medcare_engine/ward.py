@@ -334,10 +334,25 @@ def build_mdt_deck_html(
         f"<tr><td><strong>{html_lib.escape(e.get('date',''))}</strong></td><td>{html_lib.escape(e.get('event_type',''))}</td><td>{html_lib.escape(e.get('title',''))}</td><td>{html_lib.escape(e.get('details',''))}</td></tr>"
         for e in cov.get("events", [])[-8:]
     )
-    abn_rows = "".join(
-        f"<tr><td>{html_lib.escape(a['dt'])}</td><td><strong>{html_lib.escape(a['test'])}</strong></td><td style='color:#991b1b;font-weight:700'>{html_lib.escape(a['raw'])}</td><td>{html_lib.escape(a['unit'])}</td><td>{html_lib.escape(a.get('review',''))}</td></tr>"
-        for a in cov["lab_summary"]["latest_abnormals"][:12]
-    )
+    from . import reconcile as rec_mod
+    abn_rows_list = []
+    for a in cov["lab_summary"]["latest_abnormals"][:12]:
+        parsed_abn = clinical.parse_lab_value(a["raw"], a["unit"])
+        if parsed_abn["value"] is not None:
+            dec_abn = rec_mod._extract_source_decimal(a["raw"], float(parsed_abn["value"]))
+            td_abn = (
+                f"<td style='color:#991b1b;font-weight:700' data-mc-claim=\"lab_row:{html_lib.escape(a['record'])}\" "
+                f"data-mc-val=\"{dec_abn}\" data-mc-src=\"{html_lib.escape(a['record'])}\" "
+                f"data-mc-unit=\"{html_lib.escape(a['unit'])}\" data-mc-flag=\"{html_lib.escape(parsed_abn['flag'])}\">"
+                f"{html_lib.escape(a['raw'])}</td>"
+            )
+        else:
+            td_abn = f"<td style='color:#991b1b;font-weight:700'>{html_lib.escape(a['raw'])}</td>"
+        abn_rows_list.append(
+            f"<tr><td>{html_lib.escape(a['dt'])}</td><td><strong>{html_lib.escape(a['test'])}</strong></td>"
+            f"{td_abn}<td>{html_lib.escape(a['unit'])}</td><td>{html_lib.escape(a.get('review',''))}</td></tr>"
+        )
+    abn_rows = "".join(abn_rows_list)
     exam_rows = "".join(
         f"<tr><td>{html_lib.escape(ex.get('date',''))}</td><td><strong>{html_lib.escape(ex.get('exam_type',''))}</strong></td><td>{html_lib.escape(ex.get('key_metrics',''))}</td><td>{html_lib.escape(ex.get('conclusion_verbatim',''))}</td></tr>"
         for ex in cov.get("specialist_exams", [])
@@ -396,10 +411,10 @@ def build_mdt_deck_html(
     <div class="s-head"><h1>1 / 4 · 病程时间轴与关键医疗事件总览</h1><span style="font-size:13px;color:#0f766e;font-weight:700">{html_lib.escape(case_title)}</span></div>
     <div class="s-body">
       <div class="kpi-row">
-        <div class="kpi"><div class="k-lbl">检验数据规模</div><div class="k-val">{cov['lab_summary']['total_rows']} 行 / {cov['lab_summary']['total_tracks']} 轨</div></div>
-        <div class="kpi"><div class="k-lbl">最新 ALBI 肝储备</div><div class="k-val">{albi_lat.get('albi_score','—')} ({albi_lat.get('albi_grade','—')})</div></div>
-        <div class="kpi"><div class="k-lbl">MELD-Na / eGFR</div><div class="k-val">{meld_lat.get('meld_na','—')} / {renal.get('ckd_epi_2021_egfr_ml_min_173m2','—')}</div></div>
-        <div class="kpi"><div class="k-lbl">Onodera PNI 营养指数</div><div class="k-val">{pni_lat.get('pni_onodera','—')}</div></div>
+        <div class="kpi"><div class="k-lbl">检验数据规模</div><div class="k-val"><span data-mc-claim="derived:labs_total_rows" data-mc-claim-kind="derived" data-mc-val="{cov['lab_summary']['total_rows']}">{cov['lab_summary']['total_rows']}</span> 行 / {cov['lab_summary']['total_tracks']} 轨</div></div>
+        <div class="kpi"><div class="k-lbl">最新 ALBI 肝储备</div><div class="k-val">{f'<span data-mc-claim="score:albi" data-mc-claim-kind="derived" data-mc-val="{albi_lat["albi_score"]}">{albi_lat["albi_score"]}</span>' if albi_lat.get('albi_score') is not None else '—'} ({albi_lat.get('albi_grade','—')})</div></div>
+        <div class="kpi"><div class="k-lbl">MELD-Na / eGFR</div><div class="k-val">{meld_lat.get('meld_na','—')} / {f'<span data-mc-claim="score:egfr" data-mc-claim-kind="derived" data-mc-val="{renal["ckd_epi_2021_egfr_ml_min_173m2"]}">{renal["ckd_epi_2021_egfr_ml_min_173m2"]}</span>' if renal.get('ckd_epi_2021_egfr_ml_min_173m2') is not None else '—'}</div></div>
+        <div class="kpi"><div class="k-lbl">Onodera PNI 营养指数</div><div class="k-val">{f'<span data-mc-claim="score:pni" data-mc-claim-kind="derived" data-mc-val="{pni_lat["pni_onodera"]}">{pni_lat["pni_onodera"]}</span>' if pni_lat.get('pni_onodera') is not None else '—'}</div></div>
       </div>
       <table><thead><tr><th style="width:14%">日期</th><th style="width:16%">事件类别</th><th style="width:28%">医疗里程碑</th><th>关键记录详情（区分院方原文与家属计划）</th></tr></thead><tbody>{ev_rows}</tbody></table>
     </div>
