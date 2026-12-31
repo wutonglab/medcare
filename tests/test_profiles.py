@@ -654,3 +654,119 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         (p_link / "labs").symlink_to(outside)
         with self.assertRaises(ValueError):
             profiles.init_profile(repo, "case-link", name="CaseLink")
+
+    def test_refresh_sh_direct_publish_without_sudo_and_symlink_guard(self):
+        repo = self.base / "nosudo_repo"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(repo), orca_bot_dir="", server_name="medcare"))
+        (repo / "records/timeline.md").write_text("# Direct No-Sudo Legacy\n", encoding="utf-8")
+        sha_leg = _git_init_and_commit(repo, "legacy commit")
+        bare = self.base / "nosudo_origin.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/org/synth.git"], cwd=repo, check=True)
+        subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        bin_shim = self.base / "nosudo_shim"
+        bin_shim.mkdir()
+        sudo_log = self.base / "sudo_called.log"
+        sudo_shim = bin_shim / "sudo"
+        sudo_shim.write_text(
+            f"#!/usr/bin/env bash\necho \"$*\" >> {str(sudo_log)!r}\nexit 99\n",
+            encoding="utf-8",
+        )
+        sudo_shim.chmod(0o755)
+        gh_shim = bin_shim / "gh"
+        gh_shim.write_text("#!/usr/bin/env bash\necho 'org/synth true'\n", encoding="utf-8")
+        gh_shim.chmod(0o755)
+        git_shim = bin_shim / "git"
+        git_shim.write_text(
+            f"#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do\n"
+            f"  if [[ \"$a\" == \"origin\" && \" $* \" == *\" fetch \"* ]]; then args+=(\"{bare}\"); else args+=(\"$a\"); fi\n"
+            f"done\nexec /usr/bin/git \"${{args[@]}}\"\n",
+            encoding="utf-8",
+        )
+        git_shim.chmod(0o755)
+
+        dest_dir = self.base / "owned_dest"
+        dest_dir.mkdir(mode=0o750)
+        os.chmod(dest_dir, 0o2750)
+        vm_cfg = self.base / "owned_vm.json"
+        vm_cfg.write_text(json.dumps({"source": "storage:/exp", "mount": str(self.base / "mnt")}), encoding="utf-8")
+        vm_cfg.chmod(0o640)
+        env_ref = {
+            **os.environ,
+            "PATH": f"{bin_shim}:{os.environ.get('PATH', '')}",
+            "MEDCARE_PYTHON": sys.executable,
+            "MEDCARE_INSTALL_DEST": str(dest_dir),
+            "MEDCARE_VM_CONFIG": str(vm_cfg),
+        }
+        env_ref.pop("MEDCARE_PROFILE", None)
+
+        # 1. Legacy single-profile refresh on owner-writable setgid dest MUST invoke zero sudo
+        r1 = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env=env_ref, capture_output=True, text=True,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertFalse(sudo_log.exists(), "sudo must not be invoked for owner-writable dest")
+        rec_f = dest_dir / "records.json"
+        rt_f = dest_dir / "active_profile.json"
+        self.assertEqual(json.loads(rec_f.read_text(encoding="utf-8"))["commit"], sha_leg)
+        self.assertEqual(os.lstat(rec_f).st_mode & 0o777, 0o640)
+        self.assertEqual(os.lstat(rt_f).st_mode & 0o777, 0o640)
+        self.assertEqual(os.lstat(rec_f).st_gid, os.lstat(dest_dir).st_gid)
+
+        # 2. Multi-profile refresh on owner-writable dest MUST also invoke zero sudo and preserve 0750/0640
+        profiles.init_profile(repo, "case-alpha", name="CaseAlpha", root=".")
+        sha_p = _git_init_and_commit(repo, "enable profile")
+        subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        r2 = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env=env_ref, capture_output=True, text=True,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertFalse(sudo_log.exists(), "sudo must not be invoked for profile refresh on owner-writable dest")
+        prof_rec = dest_dir / "profiles/case-alpha/records.json"
+        self.assertEqual(json.loads(prof_rec.read_text(encoding="utf-8"))["commit"], sha_p)
+        self.assertEqual(os.lstat(prof_rec).st_mode & 0o777, 0o640)
+        self.assertEqual(os.lstat(dest_dir / "profiles").st_mode & 0o050, 0o050)
+        self.assertEqual(os.lstat(dest_dir / "profiles").st_mode & 0o007, 0)
+
+        # 3. Symlink destination or symlink target file MUST fail closed without falling back to sudo
+        sym_dest = self.base / "sym_dest"
+        sym_dest.symlink_to(dest_dir)
+        r_sym = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env={**env_ref, "MEDCARE_INSTALL_DEST": str(sym_dest)}, capture_output=True, text=True,
+        )
+        self.assertEqual(r_sym.returncode, 2, r_sym.stdout + r_sym.stderr)
+        self.assertFalse(sudo_log.exists())
+
+        rec_saved = prof_rec.read_bytes()
+        prof_rec.unlink()
+        prof_rec.symlink_to(self.base / "outside_records.json")
+        try:
+            r_sym_rec = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertEqual(r_sym_rec.returncode, 2, r_sym_rec.stdout + r_sym_rec.stderr)
+            self.assertFalse(sudo_log.exists())
+            self.assertFalse((self.base / "outside_records.json").exists())
+        finally:
+            prof_rec.unlink()
+            prof_rec.write_bytes(rec_saved)
+
+        rt_saved = rt_f.read_bytes()
+        rt_f.unlink()
+        rt_f.symlink_to(self.base / "outside_target.json")
+        try:
+            r_sym_rt = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env=env_ref, capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_sym_rt.returncode, 0, r_sym_rt.stdout + r_sym_rt.stderr)
+            self.assertFalse(sudo_log.exists())
+            self.assertFalse((self.base / "outside_target.json").exists())
+        finally:
+            rt_f.unlink()
+            rt_f.write_bytes(rt_saved)

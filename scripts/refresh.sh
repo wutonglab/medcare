@@ -65,9 +65,219 @@ else:
 Path(sys.argv[5]).write_text(json.dumps(rt) + "\n", encoding="utf-8")
 print(eff or "")
 ' "$PUB_JSON" "$PATIENT_DIR" "$tmp/records.json" "$DEST_DIR" "$tmp/active_profile.json")"
-sudo install -d -o root -g mcview -m 0750 "$DEST_DIR"
 if [[ -n "$EFF_PROFILE" ]]; then
   [[ "$EFF_PROFILE" =~ ^[a-z0-9][a-z0-9_-]{0,47}$ ]] || { echo "invalid effective profile slug: $EFF_PROFILE" >&2; exit 2; }
+fi
+set +e
+"$PY" -B -c '
+import errno, os, secrets, stat, sys
+
+dest_path, rec_src, rt_src, eff_prof = sys.argv[1:5]
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_dir = getattr(os, "O_DIRECTORY", 0)
+euid = os.geteuid()
+caller_gids = {os.getegid(), *os.getgroups()}
+
+try:
+    st_dest = os.lstat(dest_path)
+except FileNotFoundError:
+    sys.exit(10)
+except PermissionError:
+    sys.exit(10)
+
+if stat.S_ISLNK(st_dest.st_mode) or not stat.S_ISDIR(st_dest.st_mode):
+    sys.stderr.write(f"refusing non-directory or symlink publish destination: {dest_path}\n")
+    sys.exit(2)
+
+dest_gid = st_dest.st_gid
+can_chgrp = dest_gid in caller_gids
+has_setgid = bool(st_dest.st_mode & stat.S_ISGID)
+
+def _dir_writable_by_owner(st: os.stat_result) -> bool:
+    return (
+        st.st_uid == euid
+        and (st.st_mode & 0o300) == 0o300
+        and not (st.st_mode & 0o002)
+        and not (st.st_mode & stat.S_ISVTX)
+    )
+
+if not _dir_writable_by_owner(st_dest) or not (can_chgrp or has_setgid):
+    sys.exit(10)
+
+try:
+    dest_fd = os.open(dest_path, os.O_RDONLY | o_dir | o_nofollow)
+except OSError as exc:
+    if exc.errno == errno.ELOOP:
+        sys.stderr.write(f"refusing symlink publish destination: {dest_path}\n")
+        sys.exit(2)
+    sys.exit(10)
+
+def _check_existing_subdir(parent_fd: int, name: str) -> int | None:
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return None
+    except PermissionError:
+        sys.exit(10)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        sys.stderr.write(f"refusing non-directory or symlink publish subdir: {name}\n")
+        sys.exit(2)
+    if not _dir_writable_by_owner(st) or st.st_gid != dest_gid or not (can_chgrp or bool(st.st_mode & stat.S_ISGID)):
+        sys.exit(10)
+    try:
+        fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.stderr.write(f"refusing symlink publish subdir: {name}\n")
+            sys.exit(2)
+        sys.exit(10)
+    fst = os.fstat(fd)
+    if not _dir_writable_by_owner(fst) or fst.st_gid != dest_gid or not (can_chgrp or bool(fst.st_mode & stat.S_ISGID)):
+        os.close(fd)
+        sys.exit(10)
+    return fd
+
+def _ensure_subdir(parent_fd: int, name: str, inherit_setgid: bool) -> int:
+    fd = _check_existing_subdir(parent_fd, name)
+    if fd is not None:
+        return fd
+    try:
+        os.mkdir(name, 0o750, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=parent_fd)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISDIR(fst.st_mode) or fst.st_uid != euid:
+            raise PermissionError(f"unexpected ownership on created subdir {name}")
+        if can_chgrp and fst.st_gid != dest_gid:
+            os.fchown(fd, -1, dest_gid)
+            fst = os.fstat(fd)
+        want_mode = 0o2750 if (inherit_setgid and can_chgrp) else None
+        if want_mode is not None and (fst.st_mode & 0o7777) != want_mode:
+            os.fchmod(fd, want_mode)
+            fst = os.fstat(fd)
+        elif can_chgrp and (fst.st_mode & 0o777) != 0o750:
+            os.fchmod(fd, 0o750)
+            fst = os.fstat(fd)
+        if (
+            fst.st_gid != dest_gid
+            or (fst.st_mode & 0o050) != 0o050
+            or (fst.st_mode & 0o007) != 0
+            or (not can_chgrp and not (fst.st_mode & stat.S_ISGID))
+        ):
+            raise PermissionError(f"unable to preserve group/mode on created subdir {name}")
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+def _check_target_regular_or_missing(parent_fd: int, target_name: str) -> None:
+    try:
+        tst = os.lstat(target_name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode):
+        sys.stderr.write(f"refusing symlink or non-regular target file: {target_name}\n")
+        sys.exit(2)
+
+def _atomic_install(parent_fd: int, target_name: str, src_path: str) -> None:
+    _check_target_regular_or_missing(parent_fd, target_name)
+    with open(src_path, "rb") as sf:
+        data = sf.read()
+    tmp_name = f".{target_name}.next.{os.getpid()}.{secrets.token_hex(6)}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=parent_fd)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(tfd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        fst = os.fstat(tfd)
+        if can_chgrp and fst.st_gid != dest_gid:
+            os.fchown(tfd, -1, dest_gid)
+            fst = os.fstat(tfd)
+        os.fchmod(tfd, 0o640)
+        os.fsync(tfd)
+        fst = os.fstat(tfd)
+        if fst.st_gid != dest_gid or (fst.st_mode & 0o777) != 0o640:
+            raise PermissionError(f"unable to preserve group={dest_gid} mode=0640 on {target_name}")
+        os.close(tfd)
+        tfd = -1
+        os.replace(tmp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        try:
+            os.fsync(parent_fd)
+        except OSError:
+            pass
+    except BaseException:
+        if tfd >= 0:
+            try:
+                os.close(tfd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
+
+profs_fd = -1
+target_fd = -1
+try:
+    fst_dest = os.fstat(dest_fd)
+    if not _dir_writable_by_owner(fst_dest) or fst_dest.st_gid != dest_gid:
+        sys.exit(10)
+    # Pre-check existing subdirs and target files before mutating anything.
+    _check_target_regular_or_missing(dest_fd, "active_profile.json")
+    if eff_prof:
+        chk_p = _check_existing_subdir(dest_fd, "profiles")
+        if chk_p is not None:
+            try:
+                chk_t = _check_existing_subdir(chk_p, eff_prof)
+                if chk_t is not None:
+                    try:
+                        _check_target_regular_or_missing(chk_t, "records.json")
+                    finally:
+                        os.close(chk_t)
+            finally:
+                os.close(chk_p)
+    else:
+        _check_target_regular_or_missing(dest_fd, "records.json")
+    old_umask = os.umask(0o027)
+    try:
+        if eff_prof:
+            profs_fd = _ensure_subdir(dest_fd, "profiles", has_setgid)
+            target_fd = _ensure_subdir(profs_fd, eff_prof, has_setgid)
+            _atomic_install(target_fd, "records.json", rec_src)
+        else:
+            _atomic_install(dest_fd, "records.json", rec_src)
+        _atomic_install(dest_fd, "active_profile.json", rt_src)
+    finally:
+        os.umask(old_umask)
+finally:
+    for fd in (target_fd, profs_fd, dest_fd):
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+' "$DEST_DIR" "$tmp/records.json" "$tmp/active_profile.json" "$EFF_PROFILE"
+DIRECT_RC=$?
+set -e
+if [[ $DIRECT_RC == 0 ]]; then
+  if [[ -n "$EFF_PROFILE" ]]; then
+    echo "Published to $DEST_DIR/profiles/$EFF_PROFILE/records.json (profile=$EFF_PROFILE). Verify patient_files.commit on the client."
+  else
+    echo "Published to $DEST_DIR/records.json. Verify patient_files.commit on the client."
+  fi
+  exit 0
+elif [[ $DIRECT_RC != 10 ]]; then
+  exit "$DIRECT_RC"
+fi
+sudo install -d -o root -g mcview -m 0750 "$DEST_DIR"
+if [[ -n "$EFF_PROFILE" ]]; then
   TARGET_DIR="$DEST_DIR/profiles/$EFF_PROFILE"
   sudo install -d -o root -g mcview -m 0750 "$DEST_DIR/profiles" "$TARGET_DIR"
   sudo install -o root -g mcview -m 0640 "$tmp/records.json" "$TARGET_DIR/records.next"
