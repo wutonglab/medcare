@@ -235,7 +235,7 @@ _LAB_OR_UNIT_RES = (
     re.compile(r"(?<!\d)\d{2,3}/\d{2,3}(?!\d)"),
 )
 _INLINE_HL_RE = re.compile(r"==([^=\r\n]{1,48})==")
-_CJK_TAIL_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{3,4}[。！？!?；;，,、）》”’)\]]*)$")
+_CJK_TAIL_RE = re.compile(r"([\u4e00-\u9fff]{3,4}(?:&quot;|&#x27;|[。！？!?；;，,、）》”’\"')\]])*)$")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 _RELEASE_ID_RE = re.compile(r"^rel-[0-9]+-[0-9]+-[0-9a-f]{8}$")
 _MAX_RETAINED_RELEASES = 5
@@ -246,16 +246,16 @@ _SUBCLAUSE_SPLIT_RE = re.compile(
     r"[，,]+"
     r"|(?:\s+[—·]\s+)"
     r"|(?:\s*(?:并且|而且|以及|同时|然后|接着|随后|顺便|另外|此外|外加|以便|为了|因为|由于|既然|毕竟|反正|但|不过|并请|并向|并问|并咨询|并询问|再请|再问|再向|后请|后再)\s*)"
-    r"|(?<=[\u4e00-\u9fffA-Za-z0-9])后(?=(?:把|将|到|去|前往|完成|免除|做|拍|照|扫|查|抽|采|验|开|行|再|先|安排|进行|预约|补|加))"
     r"|(?<=[\u4e00-\u9fffA-Za-z0-9])并(?=(?:请问|请教|请|问|询问|咨询|确认|备|带|携|拿|呈|出|递|把|将|先|再|去|来|做|拍|照|扫|查|抽|开|行|安排|预约|补|加))"
     r"|\b(?:and\s+then|and\s+please\s+ask|and\s+ask|then\s+ask|after\s+doing|before\s+asking|while\s+asking|along\s+with|in\s+order\s+to|since\s+we|because\s+we|but)\b",
     re.IGNORECASE,
 )
 
 _SPECIFIC_MODALITY_PAT = (
-    r"(?:核磁(?:共振)?|磁共振|(?<![A-Za-z])(?:MRI|MR|CT|DR|MRCP|PET)(?![A-Za-z])|"
-    r"X\s*[光线]|胸片|平片|拍片|摄片|彩超|B\s*超|超声|造影|增强(?:扫描)?|"
-    r"胃镜|肠镜|内镜|活检|穿刺|抽血|采血|验血|血常规|尿常规|便常规|肝肾功(?:能)?|肝功(?:能)?|肾功(?:能)?|"
+    r"(?:核磁(?:共振)?|磁共振|(?<![A-Za-z])(?:MRI|MR|CT|CTA|MRA|DR|MRCP|PET|ECT|SPECT)(?![A-Za-z])|"
+    r"X\s*[光线]|胸片|平片|拍片|摄片|钼靶|彩超|B\s*超|超声|造影|增强(?:扫描)?|"
+    r"胃镜|肠镜|胶囊内镜|内镜|镜检|活检|穿刺|骨密度|肌电图|脑电图|肺功能|呼气试验|试验|测定|检测|筛查|显像|"
+    r"抽血|采血|验血|血常规|尿常规|便常规|肝肾功(?:能)?|肝功(?:能)?|肾功(?:能)?|"
     r"生化(?:全套)?|凝血|肿瘤标志物|心电图|复扫|重扫|重拍|再拍|加拍|补拍|检查单)"
 )
 
@@ -345,6 +345,18 @@ _EXAM_POLARITY_DISQUALIFIER_RES = (
         r"(?:mri|ct|x-?ray|ultrasound|cbc|liver\s+panel|blood\s+panel))(?![A-Za-z])",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"(?:(?:已决定|已经决定|决定了|自行决定|商定先|定下先|已安排|已经安排|自行安排|已约好|约好了)"
+        r"[^，。！？；\n]{0,18}|"
+        r"(?:今天|今日|本次|上午|下午)\s*先做(?![一二三四五六七八九十\d]+件事)|"
+        r"(?:本次|这次|今天|今日|上午|下午|门诊|复诊)\s*(?:就\s*|先\s*)?"
+        r"(?:不做|不拍|不查|不扫|不检|免做|免除|免掉|省掉|省了|跳过|取消|缓做|暂缓)\s*[\u4e00-\u9fffA-Za-z0-9]{1,14}|"
+        r"(?:去|到|前往)(?:放射科|影像科|超声科|检验科|内镜室|功能科|核医学科|B超室|CT室|核磁室|抽血处)[^，。！？；\n]{0,14}|"
+        r"(?<![A-Za-z])(?:already\s+decided\s+to|decided\s+to\s+(?:do|get|take|have|undergo|skip|omit|cancel|schedule)|"
+        r"(?:skip|skipping|omit|omitting|cancel|cancelling)\s+(?:this|today'?s|the)\s+[a-z0-9\s-]{2,28}|"
+        r"(?:will|going\s+to)\s+(?:do|get|take|have|undergo|skip|omit)\s+(?:a|an|the)\s+[a-z0-9\s-]{2,28})(?![A-Za-z]))",
+        re.IGNORECASE,
+    ),
 )
 
 _PRIOR_MODIFIER_ATOM = (
@@ -399,7 +411,7 @@ _BRANCH_1B_HISTORY_FULLMATCH_RE = re.compile(
 )
 
 _QUESTION_FORBIDDEN_ASSERTION_RE = re.compile(
-    r"(?:[()（）\[\]［］【】「」『』《》〈〉{}—－:：]|"
+    r"(?:[()（）\[\]［］【】「」『』《》〈〉{}“”‘’\"＂—－:：]|"
     r"已决定|已经决定|决定了|已定|定下|已约|约好|已安排|已经安排|"
     r"不做了|不拍了|不查了|不扫了|省了|省掉|省去|省略|免了|免掉|免除|免做|跳过|算了|取消了|暂缓|推迟|自行|"
     r"\b(?:already\s+decided|decided\s+to|going\s+to|will\s+(?:do|take|skip|omit)|skipping|omitting)\b)",
@@ -420,17 +432,27 @@ _CLOSED_POLARITY_PRED = (
     r"(?:已经|已|完全|足够)?(?:够用|够看|足够|达标|合格|清晰|清晰可用|需要空腹|空腹|需要憋尿|憋尿|需要完善|完善|需要复查|需要重拍|需要复扫)"
     r"|"
     r"(?:可以|能够|需要|需|要|应该|应当|只需|仅需|还需|还需要)?\s*"
-    r"(?:(?:先|再|今天|今日|本次)?\s*(?:把|将)\s*" + _MODALITY_GROUP_PAT + r"\s*(?:安排在|放在)(?:今天|今日|本次|上午|下午)(?:做|拍|查)?|"
-    r"(?:不|免|先|再)?(?:拍|做|查|开|扫|抽|重拍|复扫|复查|加做|加拍|加查|补充|带|携带|出示)\s*"
+    r"(?:(?:带齐|携带|自带|带上|带来|备好|备齐|出示|呈交|递交|拿上|带)\s*"
+    r"(?:" + _PRIOR_MODIFIER_ATOM + r"{0,8}" + _PRIOR_ARTIFACT_HEAD + r")"
+    r"(?:\s*[、和与及或]\s*" + _PRIOR_MODIFIER_ATOM + r"{0,8}" + _PRIOR_ARTIFACT_HEAD + r"){0,2}|"
+    r"(?:先|再|今天|今日|本次)?\s*(?:把|将)\s*" + _MODALITY_GROUP_PAT + r"\s*(?:安排在|放在)(?:今天|今日|本次|上午|下午)(?:做|拍|查)?|"
+    r"(?:不|免|先|再)?(?:拍|做|查|开|扫|抽|重拍|复扫|复查|加做|加拍|加查|补充)\s*"
     r"(?:一|两|1|2|\d+)?\s*(?:项|个|张|次|份)?\s*"
     r"(?:" + _MODALITY_GROUP_PAT + r"|检查|化验|旧片|原片|光盘|报告)"
     r"(?:\s*或\s*(?:重拍|复扫|加做|加查|补充)\s*(?:" + _MODALITY_GROUP_PAT + r"|检查|化验))?)"
     r")"
 )
 _CLOSED_WH_PRED = (
-    r"(?:(?:还|今天|本次)?(?:需要|需)?(?:补充|完善|加做|做|查|开)?(?:哪些|哪几项|什么)(?:检查|化验|项目)(?:项目)?|"
+    r"(?:"
+    r"(?:下次|术后|本次|今天|今日|目前|还)?\s*(?:需要|需|要|应该|应当)?\s*"
+    r"(?:补充|完善|加做|做|拍|查|开|复查)?\s*(?:哪些|哪几项|什么)\s*"
+    r"(?:" + _MODALITY_GROUP_PAT + r"|检查|化验|项目|影像)?(?:项目|方案)?|"
+    r"(?:下次|术后|出院后|用药后)?\s*(?:何时|什么时候|多久|隔多久|几号|哪天)\s*"
+    r"(?:来|回院|到院|门诊)?\s*(?:复查|复诊|随访|复扫|看结果)"
+    r"(?:\s*(?:" + _MODALITY_GROUP_PAT + r"|项目|一次))?|"
     r"(?:面诊后)?需完善的检查项目|"
-    r"(?:各项|检查|化验)?(?:报告|结果)?(?:预计)?(?:何时|多久|几点|什么时候)?(?:出具|出结果)(?:时间)?)"
+    r"(?:各项|检查|化验)?(?:报告|结果)?(?:预计)?(?:何时|多久|几点|什么时候)?(?:出具|出结果)(?:时间)?"
+    r")"
 )
 
 _BRANCH_2A_PHYSICIAN_LED_FULLMATCH_RE = re.compile(
@@ -469,23 +491,39 @@ _BRANCH_2C_META_FULLMATCH_RE = re.compile(
 )
 
 _BRANCH_EN_FULLMATCH_RE = re.compile(
-    r"^(?:(?:please\s+)?(?:bring|carry|present|organize|prepare)\s+"
+    r"^(?:"
+    r"(?:please\s+)?(?:bring|carry|present|organize|prepare)\s+"
     r"(?:all\s+|any\s+|your\s+|the\s+)?(?:prior|previous|outside|existing|original)\s+"
     r"(?:[a-z0-9\s/-]{0,24}\s+)?(?:films?|scans?|discs?|dicom|reports?|records?|slips?|imaging)"
     r"(?:\s+(?:for|to)\s+(?:the\s+|your\s+)?(?:attending\s+)?(?:doctor|physician|clinician)"
-    r"(?:\s+to\s+(?:review|inspect|evaluate|verify))?)?[.!]*|"
+    r"(?:\s+to\s+(?:review|inspect|evaluate|verify))?)?[.!]*"
+    r"|"
     r"(?:please\s+)?(?:ask|consult|confirm\s+with|verify\s+with|check\s+with)\s+"
     r"(?:the\s+|your\s+)?(?:attending\s+|clinic\s+)?(?:doctor|physician|clinician)\s+"
-    r"(?:whether|if)\s+(?:we|i|the\s+patient)?\s*(?:only\s+)?(?:can|could|should|need\s+to|need|may)?\s*"
-    r"(?:skip\s+repeating|repeat|retake|do|order|bring|schedule)?\s*"
-    r"(?:a|an|the|one|two|prior|baseline|standing|abdominal|chest|follow-up|\s){0,5}"
-    r"(?:mri|ct|x-?ray|ultrasound|scan|exams?|tests?|films?|labs?)"
-    r"(?:\s+(?:today|at\s+this\s+visit))?\?)$",
+    r"(?:"
+    r"(?:whether|if)\s+(?:we|i|the\s+patient)?\s*(?:only\s+|still\s+)?(?:can|could|should|need\s+to|needs\s+to|need|may)?\s*"
+    r"(?:skip\s+repeating|repeat|retake|do|order|bring|carry|schedule|have|get)?\s*"
+    r"(?:a|an|the|any|one|two|prior|previous|outside|existing|baseline|standing|abdominal|chest|follow-up|mri|ct|x-?ray|ultrasound|lab|blood|\s){0,6}"
+    r"(?:mri|ct|x-?ray|ultrasound|scan|scans|imaging|exams?|tests?|films?|discs?|reports?|labs?)"
+    r"(?:\s+(?:today|at\s+this\s+visit|first))?"
+    r"|"
+    r"(?:which|what)\s+(?:(?:additional|follow-up|baseline|imaging|lab|blood)\s+){0,2}"
+    r"(?:tests?|exams?|scans?|labs?|imaging|films?|records?)\s+"
+    r"(?:(?:we|i|the\s+patient)\s+(?:still\s+)?(?:need|needs|should\s+(?:do|get|have|bring)|must\s+bring)|"
+    r"(?:are|is)\s+(?:needed|required|necessary))(?:\s+(?:today|next|at\s+this\s+visit))?"
+    r"|"
+    r"(?:when|how\s+soon|how\s+often)\s+"
+    r"(?:to\s+(?:repeat|follow\s+up|recheck|return|schedule)|"
+    r"(?:we|i|the\s+patient)\s+should\s+(?:repeat|follow\s+up|recheck|return))"
+    r"(?:\s+(?:(?:the|a|an|mri|ct|chest|abdominal|follow-up|prior|blood|lab)\s+){0,3}"
+    r"(?:mri|ct|x-?ray|ultrasound|scan|scans|imaging|tests?|exams?|labs?|visit))?"
+    r")\?"
+    r")$",
     re.IGNORECASE,
 )
 
 _ZH_POLARITY_INQUIRY_RE = re.compile(
-    r"(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该|够不够|可不可以|能不能|行不行|哪些|哪几项|什么检查)"
+    r"(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该|够不够|可不可以|能不能|行不行|哪些|哪几项|什么|何时|什么时候|多久)"
 )
 _ZH_DOCTOR_INQUIRY_CTX_RE = re.compile(
     r"(?:请问|请教|咨询|询问|向[^，。！？\n]{0,12}(?:医生|医师|主任|大夫)|"
@@ -558,12 +596,23 @@ _PAIRED_BRACKETS = {
     "〈": "〉",
     "《": "》",
     "{": "}",
+    "\u201c": "\u201d",
+    "\u2018": "\u2019",
 }
+_SYMMETRIC_QUOTES = {'"', "\uff02"}
 _CLOSING_BRACKETS = set(_PAIRED_BRACKETS.values())
-_DASH_COLON_ASIDE_SPLIT_RE = re.compile(r"(?:——+|--+|[—－]+|(?<!\d)[:：](?!\d))")
+_DASH_COLON_ASIDE_SPLIT_RE = re.compile(r"(?:——+|--+|(?<!\s)[—－]+|(?<!\d)[:：](?!\d))")
 _BARE_DOCTOR_SALUTATION_RE = re.compile(
     r"^(?:\d+\s*[.、]?\s*)?(?:第[一二三四五六七八九十\d]+问\s*)?"
     r"(?:请问|请教|咨询|请)(?:接诊|主诊|门诊)?(?:医生|医师|主任|大夫)$"
+)
+_SAFE_STATIC_ASIDE_NOTE_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9\s.@#/+°℃%-]{1,24}[。.]*$")
+_ASIDE_FORBIDDEN_ACTION_RE = re.compile(
+    r"(?:做|拍|照(?!顾|护)|扫|查|抽|采|验|开|行|检|测|定|决定|安排|预约|完成|进行|接受|执行|体验|"
+    r"放弃|免|省|跳|算了|取消|暂缓|推迟|缓做|不|勿|别|无|没|先|再|去|到|前往|改|换|停|加|补|"
+    r"\b(?:do|doing|did|done|take|taking|get|getting|have|having|undergo|skip|skipping|"
+    r"omit|omitting|cancel|decided|decide|will|going|today|first|not|no|never|order|schedule|perform|book)\b)",
+    re.IGNORECASE,
 )
 _ZH_LOCAL_POLARITY_BRIDGE_RE = re.compile(
     r"^(?:\s*(?:可以|能够|需要|需|要|应该|应当|还需|还需要|目前|今天|今日|本次|这次)?\s*"
@@ -579,11 +628,30 @@ _EN_LOCAL_POLARITY_BRIDGE_RE = re.compile(
 
 
 def _extract_bracket_asides_and_skeleton(text: str) -> tuple[str, list[str]]:
-    """Recursively extract all bracketed/quoted spans so each aside is audited in full isolation."""
+    """Recursively extract all bracketed and quoted spans (including “...”, ‘...’, \"...\") for isolated auditing."""
     asides: list[str] = []
     stack: list[tuple[str, list[str]]] = []
     outer: list[str] = []
-    for ch in text:
+    n_len = len(text)
+    for idx, ch in enumerate(text):
+        if ch in _SYMMETRIC_QUOTES:
+            if stack and stack[-1][0] == ch:
+                _, inner_chars = stack.pop()
+                inner_txt = "".join(inner_chars).strip()
+                if inner_txt:
+                    asides.append(inner_txt)
+            else:
+                stack.append((ch, []))
+            continue
+        if ch == "\u2019" and (not stack or stack[-1][0] != "\u2019"):
+            prev_alpha = idx > 0 and text[idx - 1].isascii() and text[idx - 1].isalpha()
+            next_alpha = idx + 1 < n_len and text[idx + 1].isascii() and text[idx + 1].isalpha()
+            if prev_alpha and next_alpha:
+                if stack:
+                    stack[-1][1].append(ch)
+                else:
+                    outer.append(ch)
+                continue
         if ch in _PAIRED_BRACKETS:
             stack.append((_PAIRED_BRACKETS[ch], []))
         elif stack and ch == stack[-1][0]:
@@ -611,15 +679,21 @@ def _extract_bracket_asides_and_skeleton(text: str) -> tuple[str, list[str]]:
     return "".join(outer).strip(), asides
 
 
-def _split_dash_colon_segments(sent: str) -> list[str]:
+def _split_dash_colon_segments(sent: str) -> list[tuple[str, bool]]:
+    """Return list of (segment_text, is_appended_aside)."""
     if _BRANCH_2C_META_FULLMATCH_RE.fullmatch(sent.strip()):
-        return [sent.strip()]
+        return [(sent.strip(), False)]
     parts = [p.strip() for p in _DASH_COLON_ASIDE_SPLIT_RE.split(sent) if p and p.strip()]
     if len(parts) <= 1:
-        return parts
+        return [(p, False) for p in parts]
     if len(parts) == 2 and _BARE_DOCTOR_SALUTATION_RE.fullmatch(parts[0]):
-        return [f"{parts[0]}，{parts[1]}"]
-    return parts
+        return [(f"{parts[0]}，{parts[1]}", False)]
+    first_is_question = bool(
+        _ZH_DOCTOR_INQUIRY_CTX_RE.search(parts[0])
+        or _EN_DOCTOR_INQUIRY_CTX_RE.search(parts[0])
+        or _ZH_POLARITY_INQUIRY_RE.search(parts[0])
+    )
+    return [(parts[0], False), *((p, first_is_question) for p in parts[1:])]
 
 
 def _is_match_governed_by_inquiry(clause: str, match: re.Match[str], sentence: str) -> bool:
@@ -665,21 +739,38 @@ def _clause_passes_positive_exam_allowlist(clause: str, sentence: str) -> bool:
     return False
 
 
-def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> None:
-    """Enforce isolated aside auditing + Deny-by-Default closed fullmatch grammar on exam/imaging clauses."""
+def _aside_clause_passes_strict_allowlist(clause: str, sentence: str) -> bool:
+    """Deny-by-Default for extracted asides: only 3-branch positive grammar OR verb-free static notes pass."""
+    if _clause_passes_positive_exam_allowlist(clause, sentence):
+        return True
+    if _EXAM_ENTITY_RE.search(clause):
+        return False
+    if _ASIDE_FORBIDDEN_ACTION_RE.search(clause):
+        return False
+    return bool(_SAFE_STATIC_ASIDE_NOTE_RE.fullmatch(clause))
+
+
+def validate_card_clinical_humility(
+    text: str,
+    *,
+    field_label: str = "card",
+    is_aside: bool = False,
+) -> None:
+    """Enforce Deny-by-Default aside auditing + closed fullmatch grammar on exam/imaging/decision clauses."""
     if not text or not text.strip():
         return
     plain = _INLINE_HL_RE.sub(r"\1", text)
     skeleton_raw, extracted_asides = _extract_bracket_asides_and_skeleton(plain)
     for idx_a, aside in enumerate(extracted_asides, 1):
-        validate_card_clinical_humility(aside, field_label=f"{field_label}.aside[{idx_a}]")
+        validate_card_clinical_humility(aside, field_label=f"{field_label}.aside[{idx_a}]", is_aside=True)
 
     nfkc = unicodedata.normalize("NFKC", skeleton_raw)
-    if not nfkc.strip():
+    if not nfkc.strip() or re.fullmatch(r"[。！？!?；;，,、.\s]+", nfkc):
         return
 
     for raw_sent in _iter_sentences(nfkc):
-        for sent in _split_dash_colon_segments(raw_sent):
+        for sent, seg_is_aside in _split_dash_colon_segments(raw_sent):
+            eff_aside = is_aside or seg_is_aside
             m_uncond = _EXAM_UNCONDITIONAL_DISQUALIFIER_RE.search(sent)
             if m_uncond:
                 raise ClinicalCardOverreachError(
@@ -688,7 +779,7 @@ def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> 
                 )
             for sub in _SUBCLAUSE_SPLIT_RE.split(sent):
                 cl = sub.strip()
-                if not cl:
+                if not cl or re.fullmatch(r"[。！？!?；;，,、.\s]+", cl):
                     continue
                 for rx_pol in _EXAM_POLARITY_DISQUALIFIER_RES:
                     for m_p in rx_pol.finditer(cl):
@@ -697,7 +788,13 @@ def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> 
                                 f"clinical humility violation in {field_label}: subjective exam/imaging directive "
                                 f"{m_p.group(0)!r} outside a predicate-local physician inquiry is forbidden"
                             )
-                if _EXAM_ENTITY_RE.search(cl) and not _clause_passes_positive_exam_allowlist(cl, sent):
+                if eff_aside:
+                    if not _aside_clause_passes_strict_allowlist(cl, sent):
+                        raise ClinicalCardOverreachError(
+                            f"clinical humility violation in {field_label}: extracted aside {cl!r} fails "
+                            "Deny-by-Default aside allowlist"
+                        )
+                elif _EXAM_ENTITY_RE.search(cl) and not _clause_passes_positive_exam_allowlist(cl, sent):
                     raise ClinicalCardOverreachError(
                         f"clinical humility violation in {field_label}: exam/imaging clause {cl!r} fails positive "
                         "allowlist (must either state objective prior records/bring-films or ask/defer to physician)"

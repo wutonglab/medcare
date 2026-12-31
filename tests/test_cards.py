@@ -1,6 +1,7 @@
 """Zero-PHI unit tests for MedCare v2.1 deterministic mobile card workflow (`medcare build-cards`)."""
 import contextlib
 import hashlib
+import html
 import io
 import json
 import os
@@ -239,11 +240,21 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "带齐外院已做的核磁原片，请接诊医生当面看片判断。",
             "既往已查血常规，带上化验单请医生复核。",
             "既往未查腹部彩超，请医生评估是否需要完善？",
+            "请问医生何时复查？",
+            "请问医生多久复诊一次？",
+            "请问医生是否需要带上既往核磁原片？",
+            "请问医生要不要携带外院CT报告？",
             "请问医生目前是否只需做一项检查？",
             "请问接诊医生，是否可以不拍核磁？",
             "请医生判断是否需要把核磁安排在今天？",
             "请问医生是否可以把腹部CT放在今天做？",
             "请医生判断旧片是否够用、是否需要重拍核磁？",
+            "请问医生是否需要空腹（「带上外院旧片供医生看片」）？",
+            "请问医生是否需要空腹（\u201c带上外院旧片供医生看片\u201d）？",
+            '请问医生是否需要空腹（"带上外院旧片供医生看片"）？',
+            "Ask the physician which tests I need?",
+            "Ask the doctor when to repeat the CT scan?",
+            "Please ask the doctor whether I need to bring prior MRI films?",
             "Ask the physician whether we only need one baseline exam today?",
             "Please ask the attending doctor whether we can skip repeating the MRI?",
         ]
@@ -253,6 +264,11 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         for idx_g, ok_sub in enumerate((
             "请医生判断是否需要把核磁安排在今天？",
             "既往已查血常规，带上化验单请医生复核。",
+            "请问医生何时复查？",
+            "请问医生是否需要带上既往核磁原片？",
+            "Ask the physician which tests I need?",
+            "请问医生是否需要空腹（\u201c带上外院旧片供医生看片\u201d）？",
+            '请问医生是否需要空腹（"带上外院旧片供医生看片"）？',
             "请问接诊医生，是否可以不拍核磁？",
             "请问医生目前是否只需做一项检查？",
         )):
@@ -265,10 +281,18 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(rc_gq, 0, err_gq)
             mf_gq = json.loads(out_gq)
             self.assertTrue(mf_gq["clinical_humility_verified"])
-            vis_card = re.sub(r"<[^>]+>", "", (g_out / mf_gq["cards"][1]["html_file"]).read_text(encoding="utf-8"))
+            raw_card_html = (g_out / mf_gq["cards"][1]["html_file"]).read_text(encoding="utf-8")
+            vis_card = html.unescape(re.sub(r"<[^>]+>", "", raw_card_html))
             self.assertIn(ok_sub, vis_card)
 
         forbidden_lines = [
+            "请问医生是否需要空腹（已决定今天先做乳腺钼靶）？",
+            "请问医生是否需要带旧片（本次不做乳腺钼靶）？",
+            "请问医生是否需要空腹（已决定今天先做胶囊内镜）？",
+            "请问医生是否需要带旧片（本次不做前庭冷热试验）？",
+            "请问医生是否需要空腹（今天先去体验眼底广角摄影）？",
+            "请问医生是否需要空腹（\u201c已决定今天先做前庭冷热试验\u201d）？",
+            '请问医生是否需要空腹（"已决定今天先做前庭冷热试验"）？',
             "请问医生是否需要空腹（已决定今天先做腹部CT）？",
             "请问医生是否需要带旧片（这次核磁不做了）？",
             "请问医生是否需要空腹——今天先做腹部CT？",
@@ -276,6 +300,7 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "请问医生是否需要空腹以便今天先做腹部CT？",
             "请问医生是否需要带旧片本次门诊放弃核磁共振？",
             "Ask the physician whether fasting is needed (already decided to do an abdominal CT today)?",
+            "Ask the physician which tests I need (skipping mammography today)?",
             "带上旧片即可免除本次核磁。",
             "出示旧片后到放射科完成腹部CT。",
             "带上旧片即可省去检查单。",
@@ -326,6 +351,12 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（已决定今天先做乳腺钼靶）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（本次不做乳腺钼靶）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（已决定今天先做胶囊内镜）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（本次不做前庭冷热试验）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（\u201c已决定今天先做前庭冷热试验\u201d）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", '请问医生是否需要空腹（"已决定今天先做前庭冷热试验"）？'),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（已决定今天先做腹部CT）？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（这次核磁不做了）？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹——今天先做腹部CT？"),
