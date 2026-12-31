@@ -686,9 +686,13 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         )
         git_shim.chmod(0o755)
 
+        import grp
+
         dest_dir = self.base / "owned_dest"
         dest_dir.mkdir(mode=0o750)
         os.chmod(dest_dir, 0o2750)
+        dest_gid = os.lstat(dest_dir).st_gid
+        dest_group_name = grp.getgrgid(dest_gid).gr_name
         vm_cfg = self.base / "owned_vm.json"
         vm_cfg.write_text(json.dumps({"source": "storage:/exp", "mount": str(self.base / "mnt")}), encoding="utf-8")
         vm_cfg.chmod(0o640)
@@ -698,10 +702,11 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             "MEDCARE_PYTHON": sys.executable,
             "MEDCARE_INSTALL_DEST": str(dest_dir),
             "MEDCARE_VM_CONFIG": str(vm_cfg),
+            "MEDCARE_READER_GROUP": dest_group_name,
         }
         env_ref.pop("MEDCARE_PROFILE", None)
 
-        # 1. Legacy single-profile refresh on owner-writable setgid dest MUST invoke zero sudo
+        # 1. Legacy single-profile refresh on owner-writable 2750 dest MUST invoke zero sudo
         r1 = subprocess.run(
             ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
             env=env_ref, capture_output=True, text=True,
@@ -713,9 +718,10 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         self.assertEqual(json.loads(rec_f.read_text(encoding="utf-8"))["commit"], sha_leg)
         self.assertEqual(os.lstat(rec_f).st_mode & 0o777, 0o640)
         self.assertEqual(os.lstat(rt_f).st_mode & 0o777, 0o640)
-        self.assertEqual(os.lstat(rec_f).st_gid, os.lstat(dest_dir).st_gid)
+        self.assertEqual(os.lstat(rec_f).st_gid, dest_gid)
+        self.assertEqual(os.lstat(rt_f).st_gid, dest_gid)
 
-        # 2. Multi-profile refresh on owner-writable dest MUST also invoke zero sudo and preserve 0750/0640
+        # 2. Multi-profile refresh MUST invoke zero sudo and preserve exact 2750 on both subdirs + 0640/gid on files
         profiles.init_profile(repo, "case-alpha", name="CaseAlpha", root=".")
         sha_p = _git_init_and_commit(repo, "enable profile")
         subprocess.run(["git", "push", str(bare), "main:refs/heads/main"], cwd=repo, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -728,30 +734,34 @@ class MultiProfileAndTriageTests(unittest.TestCase):
         prof_rec = dest_dir / "profiles/case-alpha/records.json"
         self.assertEqual(json.loads(prof_rec.read_text(encoding="utf-8"))["commit"], sha_p)
         self.assertEqual(os.lstat(prof_rec).st_mode & 0o777, 0o640)
-        self.assertEqual(os.lstat(dest_dir / "profiles").st_mode & 0o050, 0o050)
-        self.assertEqual(os.lstat(dest_dir / "profiles").st_mode & 0o007, 0)
+        self.assertEqual(os.lstat(prof_rec).st_gid, dest_gid)
+        self.assertEqual(os.lstat(rt_f).st_gid, dest_gid)
+        self.assertEqual(os.lstat(dest_dir / "profiles").st_mode & 0o7777, 0o2750)
+        self.assertEqual(os.lstat(dest_dir / "profiles/case-alpha").st_mode & 0o7777, 0o2750)
 
-        # 3. Symlink destination or symlink target file MUST fail closed without falling back to sudo
+        # 3. Symlink dest (including trailing slash & symlink ancestor) + symlink targets MUST exit 2 with zero sudo
         sym_dest = self.base / "sym_dest"
         sym_dest.symlink_to(dest_dir)
-        r_sym = subprocess.run(
-            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-            env={**env_ref, "MEDCARE_INSTALL_DEST": str(sym_dest)}, capture_output=True, text=True,
-        )
-        self.assertEqual(r_sym.returncode, 2, r_sym.stdout + r_sym.stderr)
-        self.assertFalse(sudo_log.exists())
+        for bad_dest in (str(sym_dest), str(sym_dest) + "/", str(sym_dest / "profiles")):
+            r_sym = subprocess.run(
+                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                env={**env_ref, "MEDCARE_INSTALL_DEST": bad_dest}, capture_output=True, text=True,
+            )
+            self.assertEqual(r_sym.returncode, 2, f"{bad_dest}: {r_sym.stdout}{r_sym.stderr}")
+            self.assertFalse(sudo_log.exists())
 
         rec_saved = prof_rec.read_bytes()
         prof_rec.unlink()
         prof_rec.symlink_to(self.base / "outside_records.json")
         try:
-            r_sym_rec = subprocess.run(
-                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                env=env_ref, capture_output=True, text=True,
-            )
-            self.assertEqual(r_sym_rec.returncode, 2, r_sym_rec.stdout + r_sym_rec.stderr)
-            self.assertFalse(sudo_log.exists())
-            self.assertFalse((self.base / "outside_records.json").exists())
+            for check_env in (env_ref, {**env_ref, "MEDCARE_READER_GROUP": "root"}):
+                r_sym_rec = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=check_env, capture_output=True, text=True,
+                )
+                self.assertEqual(r_sym_rec.returncode, 2, r_sym_rec.stdout + r_sym_rec.stderr)
+                self.assertFalse(sudo_log.exists())
+                self.assertFalse((self.base / "outside_records.json").exists())
         finally:
             prof_rec.unlink()
             prof_rec.write_bytes(rec_saved)
@@ -764,9 +774,30 @@ class MultiProfileAndTriageTests(unittest.TestCase):
                 ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
                 env=env_ref, capture_output=True, text=True,
             )
-            self.assertNotEqual(r_sym_rt.returncode, 0, r_sym_rt.stdout + r_sym_rt.stderr)
+            self.assertEqual(r_sym_rt.returncode, 2, r_sym_rt.stdout + r_sym_rt.stderr)
             self.assertFalse(sudo_log.exists())
             self.assertFalse((self.base / "outside_target.json").exists())
         finally:
             rt_f.unlink()
             rt_f.write_bytes(rt_saved)
+
+        # 4. Unsafe/unreadable directory modes (2770 group-writable, 0700 blocks reader group) MUST fail closed (exit 2, zero sudo)
+        for bad_mode in (0o2770, 0o0700):
+            os.chmod(dest_dir, bad_mode)
+            try:
+                r_mode = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env=env_ref, capture_output=True, text=True,
+                )
+                self.assertEqual(r_mode.returncode, 2, f"mode {oct(bad_mode)}: {r_mode.stdout}{r_mode.stderr}")
+                self.assertFalse(sudo_log.exists())
+            finally:
+                os.chmod(dest_dir, 0o2750)
+
+        # 5. Mismatched service reader group MUST NOT silently direct-publish (falls back to sudo)
+        r_grp = subprocess.run(
+            ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+            env={**env_ref, "MEDCARE_READER_GROUP": "root"}, capture_output=True, text=True,
+        )
+        self.assertEqual(r_grp.returncode, 99, r_grp.stdout + r_grp.stderr)
+        self.assertTrue(sudo_log.exists())
