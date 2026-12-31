@@ -353,7 +353,7 @@ def _validate_existing_medcare_servers(
             )
 
 
-_SAFE_PY_PRE_M_FLAGS = frozenset({"-B", "-s", "-I", "-E", "-u", "-P", "-O", "-OO"})
+_SAFE_PY_PRE_M_FLAGS = frozenset({"-B", "-s", "-u", "-P", "-O", "-OO"})
 _FORBIDDEN_MCP_ENV_KEYS = frozenset({
     "PYTHONSTARTUP",
     "PYTHONINSPECT",
@@ -409,11 +409,19 @@ def _validate_effective_python_entrypoint_and_search_root(
     m_idx = arg_strs.index("-m")
     pre_flags = arg_strs[:m_idx]
     post_args = arg_strs[m_idx + 1:]
+    pypath_ignoring = [
+        f for f in pre_flags
+        if f in ("-I", "-E") or (f.startswith("-") and not f.startswith("--") and any(c in f[1:] for c in ("I", "E")))
+    ]
+    if pypath_ignoring:
+        raise ValueError(
+            f"MCP server {sname!r} passes Python flag(s) {pypath_ignoring} that ignore PYTHONPATH, breaking engine module resolution"
+        )
     bad_flags = [f for f in pre_flags if f not in _SAFE_PY_PRE_M_FLAGS]
     if bad_flags:
         raise ValueError(f"MCP server {sname!r} contains disallowed interpreter arguments before -m: {bad_flags}")
-    if "-s" not in pre_flags and "-I" not in pre_flags:
-        raise ValueError(f"MCP server {sname!r} missing '-s' or '-I' user-site isolation flag before -m")
+    if "-s" not in pre_flags:
+        raise ValueError(f"MCP server {sname!r} missing '-s' user-site isolation flag before -m")
     if post_args != ["medcare_engine.server"]:
         raise ValueError(
             f"MCP server {sname!r} effective module entrypoint must be ['medcare_engine.server'], got {post_args!r}"
@@ -459,6 +467,7 @@ def _validate_effective_python_entrypoint_and_search_root(
     if srv_entry.is_symlink() or not srv_entry.is_file():
         raise ValueError(f"MCP server {sname!r} module entrypoint missing or symlinked at {srv_entry}")
 
+    eff_cwd: str | None = None
     for cwd_key in ("cwd", "workingDirectory", "working_directory"):
         if cwd_key in sdef and sdef[cwd_key] is not None:
             raw_cwd = str(sdef[cwd_key]).strip()
@@ -470,6 +479,44 @@ def _validate_effective_python_entrypoint_and_search_root(
                 raise ValueError(f"MCP server {sname!r} {cwd_key} ({cwd_res}) outside bound workspace/engine")
             if (cwd_res / "medcare_engine").exists() or (cwd_res / "medcare_engine.py").exists():
                 raise ValueError(f"MCP server {sname!r} {cwd_key} ({cwd_res}) shadows medcare_engine package")
+            eff_cwd = str(cwd_res)
+
+    probe_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("PYTHON", "MEDCARE_", "LD_", "DYLD_"))
+    }
+    probe_env.update({str(k): str(v) for k, v in s_env.items() if v is not None})
+    probe_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    probe_code = (
+        "import importlib.util, json, sys\n"
+        "sp = importlib.util.find_spec('medcare_engine.server')\n"
+        "print(json.dumps({'sys_path': sys.path, 'origin': sp.origin if sp else None}))\n"
+    )
+    run_cwd = eff_cwd or (exp_pdir if Path(exp_pdir).is_dir() else str(ENGINE_ROOT))
+    proc = subprocess.run(
+        [str(resolved_cmd), *pre_flags, "-c", probe_code],
+        env=probe_env,
+        cwd=run_cwd,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ValueError(
+            f"MCP server {sname!r} effective interpreter search-root probe failed (exit {proc.returncode})"
+        )
+    p_info = json.loads(proc.stdout.strip())
+    norm_sys_path = [str(Path(p).resolve(strict=False)) for p in (p_info.get("sys_path") or []) if p]
+    if str(exp_src) not in norm_sys_path:
+        raise ValueError(
+            f"MCP server {sname!r} effective sys.path omits expected engine root {str(exp_src)!r}"
+        )
+    got_origin = p_info.get("origin")
+    if not got_origin or Path(str(got_origin)).resolve(strict=True) != srv_entry.resolve(strict=True):
+        raise ValueError(
+            f"MCP server {sname!r} effective medcare_engine.server resolves to {got_origin!r} != {str(srv_entry)!r}"
+        )
 
 
 def validate_complete_local_mcp_servers(

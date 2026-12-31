@@ -638,10 +638,28 @@ def inspect_inbox_and_drafts(
             src_rel = str(obj.get("source_relpath") or "").strip().replace("\\", "/").lstrip("./")
             if src_rel.startswith("inbox/"):
                 src_rel = src_rel[len("inbox/"):]
-            status_val = str(obj.get("status") or "EXTRACTED").upper()
+            status_val = str(obj.get("status") or "EXTRACTED").strip().upper()
+            rev_status = str(obj.get("review_status") or "").strip().lower()
             if not isinstance(ext_txt, str) or not ext_txt.strip():
-                if status_val not in ("SKIPPED", "NEEDS_REVIEW", "NEEDS_HUMAN_REVIEW") and not status_val.startswith("SKIPPED_"):
-                    false_extracted_drafts.append(f"{d_rel}: blank/empty extracted_text persisted as {status_val}")
+                if status_val == "SKIPPED" or status_val.startswith("SKIPPED_"):
+                    continue
+                if status_val in ("NEEDS_REVIEW", "NEEDS_HUMAN_REVIEW", "PENDING_REVIEW", "CONFLICT") and src_rel and ".." not in Path(src_rel).parts:
+                    draft_sha_empty = str(obj.get("sha256") or "").strip().lower()
+                    empty_info = {
+                        "draft_rel": d_rel,
+                        "source_relpath": src_rel,
+                        "sha256": draft_sha_empty,
+                        "method": str(obj.get("method") or ""),
+                        "extracted_chars": 0,
+                        "candidate_lab_rows_count": 0,
+                        "flagged_for_attention": 0,
+                        "pdf_independently_reverified": False,
+                        "disposition": "needs_human_review",
+                    }
+                    draft_entries.append(empty_info)
+                    draft_by_rel[src_rel] = empty_info
+                    continue
+                false_extracted_drafts.append(f"{d_rel}: blank/empty extracted_text persisted as {status_val}")
                 continue
             if not src_rel or ".." in Path(src_rel).parts:
                 corrupt_drafts.append(f"{d_rel}: missing or unsafe source_relpath")
@@ -692,7 +710,6 @@ def inspect_inbox_and_drafts(
 
             vis_ver = obj.get("visual_verification") if isinstance(obj.get("visual_verification"), dict) else {}
             flagged_n = int(vis_ver.get("flagged_for_attention") or 0)
-            rev_status = str(obj.get("review_status") or "").strip().lower()
             flags_resolved = obj.get("flags_resolved") is True
             ver_sha_field = str(obj.get("verified_sha256") or "").strip().lower()
 
@@ -700,41 +717,45 @@ def inspect_inbox_and_drafts(
             if csv_digs and live_sha and any(not live_sha.startswith(d) for d in csv_digs):
                 stale_sha_mismatches.append(f"inbox/{src_rel}: CSV source digest mismatch against current inbox file")
 
+            term_draft_statuses = ("VERIFIED_BY_HUMAN", "HUMAN_VERIFIED", "CLINICIAN_VERIFIED")
+            term_rev_statuses = ("verified_by_human", "human_verified", "clinician_verified")
+            explicit_pending_or_conflict = (
+                status_val not in ("EXTRACTED", *term_draft_statuses)
+                or (bool(rev_status) and rev_status not in term_rev_statuses)
+                or obj.get("needs_human_review") is True
+                or obj.get("conflict") is True
+                or obj.get("review_conflict") is True
+                or (flagged_n > 0 and not flags_resolved)
+                or (bool(ver_sha_field) and (not _SHA256_FULL_RE.fullmatch(ver_sha_field) or ver_sha_field != live_sha))
+            )
+
             has_csv_blocker = (src_rel in csv_unverified_refs)
             explicit_draft_human_ok = (
-                rev_status in ("verified_by_human", "human_verified", "clinician_verified")
-                and (flagged_n == 0 or flags_resolved)
+                not explicit_pending_or_conflict
+                and (rev_status in term_rev_statuses or status_val in term_draft_statuses)
                 and (not ver_sha_field or ver_sha_field == live_sha)
             )
             explicit_csv_human_ok = (
-                bool(csv_digs)
+                not explicit_pending_or_conflict
+                and bool(csv_digs)
                 and bool(live_sha)
                 and all(live_sha.startswith(d) for d in csv_digs)
                 and src_rel not in csv_digestless_refs
                 and flagged_n == 0
-                and rev_status in ("", "verified_by_human", "human_verified", "clinician_verified")
             )
 
-            can_be_verified = (
-                has_valid_sha
-                and sha_matches_live
-                and not pdf_false
-                and not pdf_unverifiable_backend
-                and not has_csv_blocker
-            )
-            if can_be_verified and (explicit_draft_human_ok or explicit_csv_human_ok):
-                disposition = "verified_by_human"
-            elif (
-                not has_valid_sha
+            if (
+                explicit_pending_or_conflict
+                or not has_valid_sha
                 or not sha_matches_live
                 or pdf_false
                 or pdf_unverifiable_backend
                 or has_csv_blocker
                 or src_rel in csv_digestless_refs
-                or flagged_n > 0
-                or (rev_status and rev_status not in ("verified_by_human", "human_verified", "clinician_verified"))
             ):
                 disposition = "needs_human_review"
+            elif explicit_draft_human_ok or explicit_csv_human_ok:
+                disposition = "verified_by_human"
             else:
                 disposition = "extracted"
 
@@ -798,12 +819,22 @@ def inspect_inbox_and_drafts(
             "reason": reason,
         })
 
-    verified_list = [d["source_relpath"] for d in draft_entries if d["disposition"] == "verified_by_human"]
-    extracted_unverified = [d["source_relpath"] for d in draft_entries if d["disposition"] == "extracted"]
-    needs_review_list = [d["source_relpath"] for d in draft_entries if d["disposition"] == "needs_human_review"]
+    src_disps: dict[str, set[str]] = {}
+    for d in draft_entries:
+        src_disps.setdefault(d["source_relpath"], set()).add(d["disposition"])
+    for d in draft_entries:
+        ds = src_disps[d["source_relpath"]]
+        if len(ds) > 1 or "needs_human_review" in ds:
+            if "needs_human_review" in ds or len(ds) > 1:
+                d["disposition"] = "needs_human_review"
+
+    verified_list = sorted({d["source_relpath"] for d in draft_entries if d["disposition"] == "verified_by_human"})
+    extracted_unverified = sorted({d["source_relpath"] for d in draft_entries if d["disposition"] == "extracted"})
+    needs_review_list = sorted({d["source_relpath"] for d in draft_entries if d["disposition"] == "needs_human_review"})
 
     return {
         "inbox_files": inbox_files,
+        "inbox_sha_by_rel": inbox_sha_by_rel,
         "inbox_symlinks": inbox_syms + draft_syms,
         "inbox_irregulars": inbox_irreg + draft_irreg,
         "drafts_count": len(draft_entries),
@@ -1763,7 +1794,7 @@ def inspect_license_and_packs(
                     if local_hw_tier is None:
                         local_hw_tier = packs.detect_hardware_tier().get("detected_tier", "cpu")
                     miss_gw = [rm for m in req_models for rm in ((m.get("dispatch") or {}).get("runtime_modules") or []) if not probed_mods.get(rm, False)]
-                    if local_hw_tier == "cpu" or miss_gw or not gpu_target["plugin_enabled"]:
+                    if local_hw_tier == "cpu" or miss_gw:
                         unavailable_packs.append(
                             f"{pid} (status=unavailable, exit_code=3: remote MEDCARE_GPU_SSH/ssh not configured and local GPU worker unavailable)"
                         )
@@ -1783,7 +1814,7 @@ def inspect_license_and_packs(
                             if local_hw_tier is None:
                                 local_hw_tier = packs.detect_hardware_tier().get("detected_tier", "cpu")
                             miss_m = [rm for rm in (disp.get("runtime_modules") or []) if not probed_mods.get(rm, False)]
-                            if not has_gpu_dir or local_hw_tier == "cpu" or miss_m or not gpu_target["plugin_enabled"]:
+                            if not has_gpu_dir or local_hw_tier == "cpu" or miss_m:
                                 missing_local.append("gpu_worker_ssh_or_local_cuda")
                         continue
                     if dmode == "subprocess_gpu":
@@ -1908,6 +1939,48 @@ _PHYS_METRIC_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:mm|cm|mL|ml|cm3|HU|ADC)\b")
 _SE_IM_LOC_RE = re.compile(r"\bSe\s*(\d+)(?:\s*Im\s*(\d+))?\b", re.IGNORECASE)
 
 
+def _verify_raw_dicom_member_stream(
+    prof_fd: int,
+    prof_dir: Path,
+    rel_path: str,
+) -> tuple[str | None, dict | None, str | None]:
+    import numpy as np
+    import pydicom
+    from . import viewer
+
+    try:
+        with _open_rel_file_stream_nofollow(prof_fd, prof_dir, rel_path) as fobj:
+            h = hashlib.sha256()
+            while True:
+                chunk = fobj.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+            fobj.seek(0)
+            ds = pydicom.dcmread(fobj, stop_before_pixels=True)
+            orient = viewer.vec(ds, "ImageOrientationPatient")
+            origin = viewer.vec(ds, "ImagePositionPatient")
+            spacing = viewer.vec(ds, "PixelSpacing")
+            size = [int(ds.Rows), int(ds.Columns)] if ("Rows" in ds and "Columns" in ds) else []
+            count = int(ds.get("NumberOfFrames", 1))
+            pos_z = None
+            if count == 1 and len(orient) == 6 and len(origin) == 3:
+                norm_v = np.cross(orient[:3], orient[3:])
+                if np.isclose(np.linalg.norm(norm_v), 1.0, atol=1e-3):
+                    pos_z = float(np.dot(norm_v, origin))
+            return h.hexdigest(), {
+                "orient": orient,
+                "origin": origin,
+                "spacing": spacing,
+                "size": size,
+                "count": count,
+                "position": pos_z,
+                "slice_thickness_mm": viewer.first(ds.get("SliceThickness")),
+            }, None
+    except Exception as exc:
+        return None, None, str(exc)
+
+
 def inspect_imaging_reconciliation(
     prof_fd: int | None,
     prof_dir: Path | None,
@@ -1921,6 +1994,7 @@ def inspect_imaging_reconciliation(
 ) -> dict:
     raw_reg, raw_syms, raw_irreg = scan_tree_at_fd(prof_fd, "raw") if prof_fd is not None else ([], [], [])
     dcm_files = [r for r in raw_reg if not Path(r).name.startswith(".")]
+    live_raw_set = {r[len("raw/"):] for r in dcm_files if r.startswith("raw/")}
     raw_study_folders = {
         Path(r[len("raw/"):]).parts[0]
         for r in raw_reg
@@ -1928,6 +2002,8 @@ def inspect_imaging_reconciliation(
     }
 
     cat_map: dict[str, dict] = {}
+    cat_sr_list: list[dict] = []
+    cat_obj: dict | None = None
     catalog_err: str | None = None
     cat_b = catalog_bytes
     if cat_b is None and st_fd is not None and st_dir is not None:
@@ -1937,10 +2013,13 @@ def inspect_imaging_reconciliation(
             catalog_err = f"state/catalog.json read error: {exc}"
     if cat_b is not None:
         try:
-            cat_obj = json.loads(cat_b.decode("utf-8"))
-            raw_cat = cat_obj.get("catalog") if isinstance(cat_obj, dict) else None
+            parsed_cat = json.loads(cat_b.decode("utf-8"))
+            cat_obj = parsed_cat if isinstance(parsed_cat, dict) else None
+            raw_cat = cat_obj.get("catalog") if cat_obj is not None else None
             if isinstance(raw_cat, dict):
                 cat_map = {str(k): v for k, v in raw_cat.items() if isinstance(v, dict)}
+                if isinstance(cat_obj.get("sr"), list):
+                    cat_sr_list = [x for x in cat_obj["sr"] if isinstance(x, dict)]
             else:
                 catalog_err = "state/catalog.json missing valid 'catalog' mapping"
         except Exception as exc:
@@ -1948,12 +2027,93 @@ def inspect_imaging_reconciliation(
 
     cat_series_n = len(cat_map)
     spacing_series: list[str] = []
+    stale_catalog_issues: list[str] = []
+    stale_series_ids: set[str] = set()
+    indexed_raw_rels: set[str] = set()
     by_alias: dict[str, list[dict]] = {}
     by_se_num: dict[str, list[dict]] = {}
+
+    root_mismatch = False
+    if prof_dir is not None and cat_obj is not None and cat_obj.get("root"):
+        exp_raw_root = str((prof_dir / "raw").resolve(strict=False))
+        got_raw_root = str(Path(str(cat_obj["root"])).resolve(strict=False))
+        if got_raw_root != exp_raw_root:
+            root_mismatch = True
+            stale_catalog_issues.append(
+                f"state/catalog.json root {got_raw_root!r} does not match workspace raw directory {exp_raw_root!r}"
+            )
 
     for sid, g in sorted(cat_map.items()):
         if g.get("spacing_review"):
             spacing_series.append(sid)
+        series_stale = root_mismatch
+        g_rows = g.get("rows") if isinstance(g.get("rows"), list) else []
+        live_zs: list[float] = []
+        if prof_fd is not None and prof_dir is not None:
+            if not g_rows:
+                series_stale = True
+                stale_catalog_issues.append(f"series {sid}: catalog entry contains zero member rows")
+            for r_item in g_rows:
+                rpath = str(r_item.get("path") or "").strip() if isinstance(r_item, dict) else ""
+                if not rpath or ".." in Path(rpath).parts:
+                    series_stale = True
+                    stale_catalog_issues.append(f"series {sid}: invalid member path {rpath!r}")
+                    continue
+                indexed_raw_rels.add(rpath)
+                if rpath not in live_raw_set:
+                    series_stale = True
+                    stale_catalog_issues.append(f"series {sid}: indexed raw member 'raw/{rpath}' is missing on disk")
+                    continue
+                got_sha, got_hdr, h_err = _verify_raw_dicom_member_stream(prof_fd, prof_dir, f"raw/{rpath}")
+                if h_err is not None or got_sha is None or got_hdr is None:
+                    series_stale = True
+                    stale_catalog_issues.append(f"series {sid}: raw member 'raw/{rpath}' unreadable ({h_err})")
+                    continue
+                exp_sha = str(r_item.get("sha256") or "").strip().lower()
+                if not _SHA256_FULL_RE.fullmatch(exp_sha) or got_sha != exp_sha:
+                    series_stale = True
+                    stale_catalog_issues.append(f"series {sid}: raw member 'raw/{rpath}' sha256 changed since catalog build")
+                cat_or = [round(float(x), 5) for x in (g.get("orientation") or [])]
+                got_or = [round(float(x), 5) for x in got_hdr["orient"]]
+                cat_og = [round(float(x), 5) for x in (r_item.get("origin") or [])]
+                got_og = [round(float(x), 5) for x in got_hdr["origin"]]
+                cat_sp = [round(float(x), 5) for x in (r_item.get("spacing") or [])]
+                got_sp = [round(float(x), 5) for x in got_hdr["spacing"]]
+                cat_th, got_th = g.get("slice_thickness_mm"), got_hdr["slice_thickness_mm"]
+                th_diff = (cat_th is not None or got_th is not None) and (
+                    cat_th is None or got_th is None or round(float(cat_th), 5) != round(float(got_th), 5)
+                )
+                if (
+                    got_or != cat_or
+                    or got_og != cat_og
+                    or got_sp != cat_sp
+                    or got_hdr["size"] != list(r_item.get("size") or [])
+                    or got_hdr["count"] != int(r_item.get("count", 0))
+                    or th_diff
+                ):
+                    series_stale = True
+                    stale_catalog_issues.append(
+                        f"series {sid}: raw member 'raw/{rpath}' slice geometry/dimensions drifted from state/catalog.json"
+                    )
+                if got_hdr["position"] is not None:
+                    live_zs.append(got_hdr["position"])
+            zs_uniq = sorted({round(z, 3) for z in live_zs})
+            if len(zs_uniq) >= 4:
+                import numpy as np
+                steps = np.diff(zs_uniq)
+                if float(max(steps)) > 1.5 * float(np.median(steps)):
+                    if sid not in spacing_series:
+                        spacing_series.append(sid)
+                    if not g.get("spacing_review"):
+                        series_stale = True
+                        stale_catalog_issues.append(
+                            f"series {sid}: live raw DICOM z-step irregularity requires spacing_review=True (catalog is stale)"
+                        )
+
+        if series_stale:
+            stale_series_ids.add(sid)
+            continue
+
         se_s = str(g.get("series_number", "")).strip()
         if se_s:
             by_se_num.setdefault(se_s, []).append(g)
@@ -1962,16 +2122,46 @@ def inspect_imaging_reconciliation(
         if st_hash:
             by_alias.setdefault(st_hash, []).append(g)
         folders_for_g: set[str] = set()
-        for r_item in g.get("rows") or []:
+        for r_item in g_rows:
             if isinstance(r_item, dict) and r_item.get("path"):
                 rparts = Path(str(r_item["path"])).parts
                 if rparts:
                     folders_for_g.add(rparts[0])
         for fld in sorted(folders_for_g):
-            if not raw_study_folders or fld in raw_study_folders:
+            if prof_fd is None or fld in raw_study_folders:
                 by_alias.setdefault(fld, []).append(g)
                 if se_s:
                     by_alias.setdefault(f"{fld}:Se{se_s}", []).append(g)
+
+    if prof_fd is not None and prof_dir is not None:
+        for sr_item in cat_sr_list:
+            sr_path = str(sr_item.get("path") or "").strip()
+            if not sr_path or ".." in Path(sr_path).parts:
+                stale_catalog_issues.append(f"catalog SR entry has invalid path {sr_path!r}")
+                continue
+            indexed_raw_rels.add(sr_path)
+            if sr_path not in live_raw_set:
+                stale_catalog_issues.append(f"catalog SR member 'raw/{sr_path}' is missing on disk")
+                continue
+            sr_sha, _, sr_err = _verify_raw_dicom_member_stream(prof_fd, prof_dir, f"raw/{sr_path}")
+            if sr_err is not None or sr_sha != str(sr_item.get("sha256") or "").strip().lower():
+                stale_catalog_issues.append(f"catalog SR member 'raw/{sr_path}' changed since catalog build")
+
+        if cat_series_n > 0:
+            for un_r in sorted(live_raw_set - indexed_raw_rels):
+                if Path(un_r).name == "DICOMDIR":
+                    continue
+                is_dcm_cand = (
+                    Path(un_r).suffix.lower() in (".dcm", ".ima")
+                    or un_r.lower().startswith("dicom/")
+                    or "/dicom/" in un_r.lower()
+                )
+                if not is_dcm_cand:
+                    with contextlib.suppress(Exception), _open_rel_file_stream_nofollow(prof_fd, prof_dir, f"raw/{un_r}") as f_un:
+                        f_un.seek(128)
+                        is_dcm_cand = f_un.read(4) == b"DICM"
+                if is_dcm_cand:
+                    stale_catalog_issues.append(f"raw/{un_r}: unindexed raw DICOM file absent from state/catalog.json")
 
     has_cached_masks = False
     if st_fd is not None:
@@ -2060,7 +2250,7 @@ def inspect_imaging_reconciliation(
                 if any(1 <= im_val <= int(g.get("frames", 0)) for g in se_cands):
                     has_independent_record_quant = True
                     break
-            if not has_independent_record_quant and any(sid in ln for sid in cat_map):
+            if not has_independent_record_quant and any(sid in ln for sid in cat_map if sid not in stale_series_ids):
                 has_independent_record_quant = True
             if has_independent_record_quant:
                 break
@@ -2068,7 +2258,7 @@ def inspect_imaging_reconciliation(
             break
 
     has_independent_html_quant = False
-    if rep_info and not rep_info.get("claim_violations"):
+    if rep_info and not rep_info.get("claim_violations") and not stale_series_ids:
         for mdt_secs in (rep_info.get("mdt_4way_sections") or {}).values():
             for sec in mdt_secs:
                 if sec["role"] == "quantitative_model" and sec["slices"] and _PHYS_METRIC_RE.search(sec["body_text"]):
@@ -2079,13 +2269,15 @@ def inspect_imaging_reconciliation(
 
     ev = [
         f"raw_files={len(dcm_files)}, indexed_series={cat_series_n}, spacing_review_flags={spacing_flags}, "
-        f"matched_index_rows={matched_index_rows}, imaging_reports_populated={has_real_img_report}, "
-        f"independent_quant_evidence={has_quant_evidence}"
+        f"stale_catalog_issues={len(stale_catalog_issues)}, matched_index_rows={matched_index_rows}, "
+        f"imaging_reports_populated={has_real_img_report}, independent_quant_evidence={has_quant_evidence}"
     ]
     if catalog_err:
         ev.append(catalog_err)
     if raw_syms or raw_irreg:
         ev.append(f"symlinks/irregulars in raw/: {raw_syms + raw_irreg}")
+    for st_iss in stale_catalog_issues[:6]:
+        ev.append(f"stale_catalog: {st_iss}")
     if spacing_flags > 0:
         ev.append(
             f"spacing_review=True on {spacing_flags} series ({sorted(relevant_spacing_series)}): irregular z-step forbids unreviewed 3D volumetric sign-off"
@@ -2095,11 +2287,14 @@ def inspect_imaging_reconciliation(
     if unmatched_index_rows > 0 and cat_series_n > 0 and not alias_issues:
         ev.append(f"imaging/index.csv has {unmatched_index_rows} unmatched/template study row(s)")
 
-    has_relevant_imaging = bool(dcm_files or cat_series_n > 0 or has_real_img_report or matched_index_rows > 0 or alias_issues)
+    has_relevant_imaging = bool(
+        dcm_files or cat_series_n > 0 or has_real_img_report or matched_index_rows > 0 or alias_issues or stale_catalog_issues
+    )
     if raw_syms or raw_irreg or catalog_err or (dcm_files and cat_series_n == 0):
         status = "OPEN"
     elif cat_series_n > 0 and (
-        spacing_flags > 0
+        bool(stale_catalog_issues)
+        or spacing_flags > 0
         or matched_index_rows == 0
         or unmatched_index_rows > 0
         or bool(alias_issues)
@@ -2123,6 +2318,8 @@ def inspect_imaging_reconciliation(
         "raw_files_count": len(dcm_files),
         "raw_symlinks": raw_syms + raw_irreg,
         "catalog_error": catalog_err,
+        "stale_catalog_issues": stale_catalog_issues,
+        "valid_aliases": sorted(by_alias.keys()),
         "indexed_series_count": cat_series_n,
         "spacing_review_flags": spacing_flags,
         "spacing_review_series": sorted(relevant_spacing_series),

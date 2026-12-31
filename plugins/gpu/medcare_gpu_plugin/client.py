@@ -965,8 +965,8 @@ def dispatch_pack_gpu_run(
             os.environ.pop("MEDCARE_PROFILE", None)
         if verified_model_root:
             os.environ["MEDCARE_MODEL_ROOT"] = verified_model_root
-        plg_state = plugin_loader.read_plugin_config()
-        gcfg = resolve_gpu_config((plg_state.get("configs") or {}).get("gpu"))
+        gpu_target = plugin_loader.resolve_effective_gpu_target()
+        gcfg = gpu_target["gpu_config"]
 
         if dispatch["mode"] == "gpu_worker":
             act = dispatch["action"]
@@ -975,7 +975,7 @@ def dispatch_pack_gpu_run(
                 or model_entry.get("license_classification") == "non_commercial_research_only"
                 or act in worker.NONCOMMERCIAL_WORKER_ACTIONS
             )
-            is_remote = bool(gcfg["ssh"])
+            is_remote = bool(gpu_target["is_remote_ssh"])
             upstream_loader_actions = {"merlin_3d", "xray_18", "ocr"}
             remote_ping_meta: dict = {}
 

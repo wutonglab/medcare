@@ -196,11 +196,24 @@ def build_ground_truth_ledger(
         variants.append(rec)
         metrics[dkey] = dict(rec, variants=variants)
         if r["sample_time"]:
-            metrics[f"lab:{c}:{r['date']}:{r['sample_time']}"] = rec
-        metrics[f"lab_latest:{c}"] = rec
+            dt_key_claim = f"lab:{c}:{r['date']}:{r['sample_time']}"
+            prev_dt = metrics.get(dt_key_claim)
+            dt_vars = list(prev_dt.get("variants", [prev_dt])) if prev_dt else []
+            dt_vars.append(rec)
+            metrics[dt_key_claim] = dict(rec, variants=dt_vars)
+        lat_key = f"lab_latest:{c}"
+        prev_lat = metrics.get(lat_key)
+        if prev_lat and (prev_lat.get("date"), prev_lat.get("sample_time")) == (r["date"], r["sample_time"]):
+            lat_vars = list(prev_lat.get("variants", [prev_lat])) + [rec]
+            metrics[lat_key] = dict(rec, variants=lat_vars)
+        else:
+            metrics[lat_key] = dict(rec, variants=[rec])
         pk = f"lab_peak:{c}"
-        if pk not in metrics or dec >= Decimal(metrics[pk]["decimal"]):
-            metrics[pk] = rec
+        if pk not in metrics or dec > Decimal(metrics[pk]["decimal"]):
+            metrics[pk] = dict(rec, variants=[rec])
+        elif dec == Decimal(metrics[pk]["decimal"]):
+            pk_vars = list(metrics[pk].get("variants", [metrics[pk]])) + [rec]
+            metrics[pk] = dict(rec, variants=pk_vars)
         if r["harmonized_value"] is not None:
             hv = round(float(r["harmonized_value"]), 4)
             hrec = dict(
@@ -210,9 +223,16 @@ def build_ground_truth_ledger(
                 decimal=str(Decimal(str(hv))),
                 unit=(r["harmonized_unit"] or "").strip(),
                 source=r["record"],
+                date=r["date"],
+                sample_time=r["sample_time"],
+                canonical=c,
             )
-            metrics[f"derived:lab_harmonized:{c}:{r['date']}"] = hrec
-            metrics[f"derived:lab_harmonized_latest:{c}"] = hrec
+            hd_key = f"derived:lab_harmonized:{c}:{r['date']}"
+            prev_hd = metrics.get(hd_key)
+            hd_vars = list(prev_hd.get("variants", [prev_hd])) if prev_hd else []
+            hd_vars.append(hrec)
+            metrics[hd_key] = dict(hrec, variants=hd_vars)
+            metrics[f"derived:lab_harmonized_latest:{c}"] = dict(hrec, variants=[hrec])
 
     metrics["derived:labs_total_rows"] = dict(
         kind="derived", max_tol="0", value=float(len(rows)), decimal=str(len(rows)), unit="", source="clinical.labs_overview"
@@ -421,6 +441,37 @@ def _build_prose_claim_regex() -> tuple[re.Pattern, dict[str, str]]:
 
 _PROSE_CLAIM_RE, _PROSE_LABEL_MAP = _build_prose_claim_regex()
 
+_HTML_BLOCK_TAGS = frozenset({
+    "p", "div", "li", "ul", "ol", "dl", "dt", "dd", "table", "thead", "tbody", "tfoot",
+    "tr", "td", "th", "caption", "figure", "figcaption", "blockquote", "pre",
+    "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer",
+    "aside", "main", "nav", "br", "hr",
+})
+_TRAILING_UNIT_EXPR_RE = re.compile(
+    r"^\s*(?:[↑↓]\s*)?(?:[\[(（]\s*)?"
+    r"(?P<uexpr>"
+    r"mL/min/1\.73m[²2]|mL/min|10(?:\^9|⁹|\^12|¹²)\s*/\s*L|"
+    r"(?!(?:and/or|w/o|s/p|c/o|h/o)\b)[A-Za-zμµ%°℃][A-Za-z0-9μµ²³⁹¹⁰^._]{0,9}(?:\s*/\s*[A-Za-z0-9μµ²³⁹¹⁰^._]{1,10})+|"
+    r"(?:mol|mmol|umol|μmol|µmol|nmol|pmol|meq|mg|ug|μg|µg|ng|pg|iu|ku|mmhg|kpa)\b|"
+    r"%|比值"
+    r")",
+    re.IGNORECASE,
+)
+_COL_DATETIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?$")
+
+
+def _extract_trailing_unit_expr(after_txt: str) -> str:
+    m = _TRAILING_UNIT_EXPR_RE.match(after_txt or "")
+    return re.sub(r"\s+", " ", m.group("uexpr")).strip() if m else ""
+
+
+def _normalize_lab_row_src(src: str) -> str | None:
+    fp, sep, loc = (src or "").strip().partition("#")
+    if not fp or not sep:
+        return None
+    m_r = re.fullmatch(r"(?:row|l|line)?\s*(\d+)", loc.strip(), re.IGNORECASE)
+    return f"{fp}#row{int(m_r.group(1))}" if m_r else None
+
 
 def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict]]:
     from html.parser import HTMLParser
@@ -432,19 +483,58 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
             self.items: list[tuple[dict[str, str], str]] = []
             self.tables: list[dict] = []
             self.prose_runs: list[dict] = []
+            self._cur_prose_frags: list[dict] = []
 
         def _in_skip_tag(self) -> bool:
             return any(n["tag"] in ("script", "style", "head", "title") for n in self.stack)
 
+        def _flush_prose_run(self) -> None:
+            if not self._cur_prose_frags:
+                return
+            frags = self._cur_prose_frags
+            self._cur_prose_frags = []
+            full_txt = "".join(f["text"] for f in frags)
+            if not full_txt.strip():
+                return
+            spans: list[tuple[int, int, int | None, bool]] = []
+            pos = 0
+            for f in frags:
+                ln = len(f["text"])
+                co = f["claim_order"]
+                sl = f["in_slice"]
+                if (co is not None or sl) and ln > 0:
+                    if spans and spans[-1][1] == pos and spans[-1][2] == co and spans[-1][3] == sl:
+                        spans[-1] = (spans[-1][0], pos + ln, co, sl)
+                    else:
+                        spans.append((pos, pos + ln, co, sl))
+                pos += ln
+            self.prose_runs.append({
+                "text": full_txt,
+                "in_caption": any(f["in_caption"] for f in frags),
+                "in_table_cell": any(f["in_table_cell"] for f in frags),
+                "anchored_spans": spans,
+            })
+
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             t = tag.lower()
+            if t in _HTML_BLOCK_TAGS:
+                self._flush_prose_run()
             amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
             tracked = any(
                 k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val", "data-mc-ref")
             )
-            node = {"tag": t, "attrs": amap, "tracked": tracked, "buf": [], "order": len(self.items)}
+            order_idx = len(self.items)
+            inh_src = ""
+            if "data-mc-claim" in amap and not amap.get("data-mc-src"):
+                for anc in reversed(self.stack):
+                    anc_s = anc["attrs"].get("data-mc-src", "")
+                    if anc_s and anc["tag"] in ("td", "th", "tr", "p", "li", "span", "strong", "b", "em", "i"):
+                        inh_src = anc_s
+                        break
+            eff_amap = dict(amap, _inherited_src=inh_src) if inh_src else amap
+            node = {"tag": t, "attrs": eff_amap, "tracked": tracked, "buf": [], "order": order_idx}
             if tracked:
-                self.items.append((amap, ""))
+                self.items.append((eff_amap, ""))
             if t == "table":
                 node["tbl"] = {"attrs": amap, "rows": []}
             elif t == "tr":
@@ -457,9 +547,19 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
             elif t in ("th", "td"):
                 for anc in reversed(self.stack):
                     if "tr" in anc:
-                        cell_obj = {"tag": t, "attrs": amap, "buf": [], "child_claims": [], "child_refs": []}
+                        cell_obj = {
+                            "tag": t, "attrs": amap, "buf": [],
+                            "child_claims": [], "child_refs": [], "anchor_orders": [],
+                        }
+                        if tracked:
+                            cell_obj["anchor_orders"].append(order_idx)
                         node["cell"] = cell_obj
                         anc["tr"]["cells"].append(cell_obj)
+                        break
+            if tracked and t not in ("th", "td"):
+                for anc in reversed(self.stack):
+                    if "cell" in anc:
+                        anc["cell"]["anchor_orders"].append(order_idx)
                         break
             if amap.get("data-mc-claim"):
                 for anc in reversed(self.stack):
@@ -474,9 +574,17 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
             self.stack.append(node)
 
         def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t in _HTML_BLOCK_TAGS:
+                self._flush_prose_run()
             amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
             if any(k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val", "data-mc-ref")):
+                order_idx = len(self.items)
                 self.items.append((amap, ""))
+                for anc in reversed(self.stack):
+                    if "cell" in anc:
+                        anc["cell"]["anchor_orders"].append(order_idx)
+                        break
 
         def handle_data(self, data: str) -> None:
             if self._in_skip_tag():
@@ -486,7 +594,6 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                     node["buf"].append(data)
                 if "cell" in node:
                     node["cell"]["buf"].append(data)
-            in_claim = any("data-mc-claim" in n["attrs"] or "data-mc-slice" in n["attrs"] for n in self.stack)
             in_strict_tbl = any(
                 n["tag"] == "table" and n["attrs"].get("data-mc-lab-table", "").lower() == "strict"
                 for n in self.stack
@@ -496,23 +603,32 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                 or n["attrs"].get("data-mc-evidence-role", "").lower() == "hospital_verbatim"
                 for n in self.stack
             )
-            if not in_claim and not in_strict_tbl and data.strip():
-                in_cap = any(
-                    n["tag"] == "figcaption"
-                    or "fig-cap" in n["attrs"].get("class", "")
-                    or n["attrs"].get("data-mc-role", "").lower() == "caption"
-                    for n in self.stack
-                )
-                in_td = any(n["tag"] in ("td", "th") for n in self.stack)
-                self.prose_runs.append({
-                    "text": data,
-                    "in_caption": in_cap,
-                    "in_verbatim": in_verbatim_q,
-                    "in_table_cell": in_td,
-                })
+            if in_strict_tbl:
+                return
+            if in_verbatim_q:
+                self._flush_prose_run()
+                return
+            claim_node = next((n for n in reversed(self.stack) if "data-mc-claim" in n["attrs"]), None)
+            in_slice = any("data-mc-slice" in n["attrs"] for n in self.stack)
+            in_cap = any(
+                n["tag"] == "figcaption"
+                or "fig-cap" in n["attrs"].get("class", "")
+                or n["attrs"].get("data-mc-role", "").lower() == "caption"
+                for n in self.stack
+            )
+            in_td = any(n["tag"] in ("td", "th") for n in self.stack)
+            self._cur_prose_frags.append({
+                "text": data,
+                "claim_order": claim_node["order"] if claim_node is not None else None,
+                "in_slice": in_slice,
+                "in_caption": in_cap,
+                "in_table_cell": in_td,
+            })
 
         def handle_endtag(self, tag: str) -> None:
             t_low = tag.lower()
+            if t_low in _HTML_BLOCK_TAGS:
+                self._flush_prose_run()
             for idx in range(len(self.stack) - 1, -1, -1):
                 if self.stack[idx]["tag"] == t_low:
                     popped = self.stack.pop(idx)
@@ -524,6 +640,7 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
 
     parser = _DomAuditParser()
     parser.feed(_strip_manifest_block(html_txt))
+    parser._flush_prose_run()
     for rem_node in reversed(parser.stack):
         if rem_node["tracked"]:
             parser.items[rem_node["order"]] = (rem_node["attrs"], "".join(rem_node["buf"]).strip())
@@ -584,7 +701,7 @@ def _parse_visible_claim_details(vis_txt: str) -> tuple[Decimal | None, str, str
         return None, cmp_n, vis_flag, "", vis_ref, f"ambiguous multiple numbers in visible cell '{clean[:40]}'"
 
     cand_u = tail_no_flag.strip(" ()（）[],，;；")
-    vis_unit = cand_u if _UNIT_TOKEN_RE.match(cand_u) else ""
+    vis_unit = cand_u
     return dec, cmp_n, vis_flag, vis_unit, vis_ref, None
 
 
@@ -611,16 +728,32 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
     role_meta, _ = _extract_explicit_report_role(html_txt)
     is_strict_paper = role_meta is not None or ('class="paper"' in html_txt)
 
+    trailing_unit_by_order: dict[int, str] = {}
+    for pr in prose_runs:
+        seg_txt = pr["text"]
+        for _, sp_end, c_ord, _ in pr.get("anchored_spans") or []:
+            if c_ord is not None:
+                ext_u = _extract_trailing_unit_expr(seg_txt[sp_end:])
+                if ext_u:
+                    trailing_unit_by_order[c_ord] = ext_u
+
+    col_dt_by_order: dict[int, tuple[str, str]] = {}
+    cell_src_by_order: dict[int, str] = {}
     for tbl in tables:
         is_strict_tbl = tbl["attrs"].get("data-mc-lab-table", "").lower() == "strict"
         unit_col: int | None = None
         ref_col: int | None = None
         write_cols: set[int] = set()
+        date_cols: dict[int, tuple[str, str]] = {}
         for r_obj in tbl["rows"]:
             cells = r_obj["cells"]
             if cells and all(c["tag"] == "th" for c in cells):
                 for cidx, th_c in enumerate(cells):
-                    th_txt = re.sub(r"\s+", " ", "".join(th_c["buf"])).strip().lower()
+                    th_txt_raw = re.sub(r"\s+", " ", "".join(th_c["buf"])).strip()
+                    th_txt = th_txt_raw.lower()
+                    m_cdt = _COL_DATETIME_RE.match(th_txt_raw)
+                    if m_cdt:
+                        date_cols[cidx] = (m_cdt.group(1), m_cdt.group(2) or "")
                     if th_txt in ("单位", "unit", "units"):
                         unit_col = cidx
                     elif any(k in th_txt for k in ("参考", "区间", "ref", "range")):
@@ -646,16 +779,22 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             if unit_col is None and row_lab_truths:
                 c0_txt = re.sub(r"\s+", " ", "".join(cells[0]["buf"])).strip()
                 m_u0 = re.search(r"[（(]([^()（）]+)[)）]\s*$", c0_txt)
-                if m_u0 and _UNIT_TOKEN_RE.match(m_u0.group(1).strip()):
+                if m_u0:
                     u0 = m_u0.group(1).strip()
+                    u0_alias_canon = clinical.canonical_test(u0.replace("⁺", "+").replace("⁻", "-"))
                     for rt in row_lab_truths:
-                        if rt.get("unit") and u0 != rt["unit"]:
+                        if u0 and u0_alias_canon != rt.get("canonical") and u0 != (rt.get("unit") or ""):
                             violations.append(
-                                f"unit mismatch in table row '{c0_txt[:32]}': row declares '{u0}' != source '{rt['unit']}' ({rt['source']})"
+                                f"unit mismatch in table row '{c0_txt[:32]}': row declares '{u0}' != source '{rt.get('unit', '')}' ({rt['source']})"
                             )
 
             for cidx, cell in enumerate(cells[1:], start=1):
                 cattrs = cell["attrs"]
+                for a_ord in cell.get("anchor_orders") or []:
+                    if cidx in date_cols:
+                        col_dt_by_order[a_ord] = date_cols[cidx]
+                    if cattrs.get("data-mc-src"):
+                        cell_src_by_order.setdefault(a_ord, cattrs["data-mc-src"])
                 c_cls = cattrs.get("class", "")
                 if cidx in write_cols or "col-write" in c_cls or "write-cell" in c_cls:
                     continue
@@ -663,9 +802,9 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 if cidx == unit_col:
                     if plain and plain not in ("—", "-") and row_lab_truths:
                         for rt in row_lab_truths:
-                            if rt.get("unit") and plain != rt["unit"]:
+                            if plain != (rt.get("unit") or ""):
                                 violations.append(
-                                    f"unit column mismatch: HTML shows '{plain}' != source '{rt['unit']}' ({rt['source']})"
+                                    f"unit column mismatch: HTML shows '{plain}' != source '{rt.get('unit', '')}' ({rt['source']})"
                                 )
                     if not plain or plain.lower() in _UNIT_SKIP_LOWER:
                         continue
@@ -696,17 +835,18 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                         f"unverified numeric cell in strict lab table (missing data-mc-claim; data-mc-src alone is insufficient): '{plain[:40]}'"
                     )
 
-    for attrs, vis_txt in anchor_items:
-        src = attrs.get("data-mc-src", "")
-        if src:
-            fp, _, loc = src.partition("#")
+    for item_order, (attrs, vis_txt) in enumerate(anchor_items):
+        src = attrs.get("data-mc-src", "") or cell_src_by_order.get(item_order, "") or attrs.get("_inherited_src", "")
+        if attrs.get("data-mc-src", ""):
+            raw_src_chk = attrs["data-mc-src"]
+            fp, _, loc = raw_src_chk.partition("#")
             if fp not in file_lines:
-                violations.append(f"broken source file reference '{src}' (not in snapshot)")
+                violations.append(f"broken source file reference '{raw_src_chk}' (not in snapshot)")
             elif loc:
                 nums = [int(n) for n in re.findall(r"\d+", loc)]
                 max_ln = file_lines[fp]
                 if nums and (min(nums) < 1 or max(nums) > max_ln):
-                    violations.append(f"out-of-range source line '{src}' (valid 1..{max_ln})")
+                    violations.append(f"out-of-range source line '{raw_src_chk}' (valid 1..{max_ln})")
 
         slc = attrs.get("data-mc-slice", "")
         if slc:
@@ -755,14 +895,72 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             continue
 
         truth = metrics[ckey]
-        if src and f"lab_row:{src}" in metrics and truth.get("kind") == "source":
-            row_truth = metrics[f"lab_row:{src}"]
+        cand_truths = list(truth.get("variants") or [truth])
+        if src and (truth.get("kind") == "source" or ckey.startswith("derived:lab_harmonized")):
+            norm_row_src = _normalize_lab_row_src(src)
+            if norm_row_src is None:
+                violations.append(
+                    f"claim '{ckey}' has non-record-specific data-mc-src='{src}' (expected '<csv>#row<N>')"
+                )
+                continue
+            row_truth = metrics.get(f"lab_row:{norm_row_src}")
+            if row_truth is None:
+                violations.append(
+                    f"claim '{ckey}' data-mc-src='{src}' does not resolve to any lab record in ground-truth ledger"
+                )
+                continue
             if truth.get("canonical") and row_truth.get("canonical") != truth.get("canonical"):
                 violations.append(
                     f"claim '{ckey}' source row '{src}' belongs to analyte '{row_truth.get('canonical')}', not '{truth.get('canonical')}'"
                 )
                 continue
-            truth = row_truth
+            bound_cands = [
+                ct for ct in cand_truths
+                if ct.get("source") == norm_row_src
+                and ct.get("date") == row_truth.get("date")
+                and ct.get("sample_time") == row_truth.get("sample_time")
+            ]
+            if not bound_cands:
+                exp_ids = [(ct.get("source"), ct.get("date"), ct.get("sample_time")) for ct in cand_truths]
+                violations.append(
+                    f"claim '{ckey}' record/timestamp mismatch against data-mc-src='{src}': "
+                    f"claim binds to {exp_ids}, whereas '{src}' is ({row_truth.get('date')}, {row_truth.get('sample_time')})"
+                )
+                continue
+            cand_truths = bound_cands
+            truth = bound_cands[0]
+
+        want_dt = attrs.get("data-mc-date", "")
+        want_tm = attrs.get("data-mc-sample-time", "") or attrs.get("data-mc-time", "")
+        col_dt = col_dt_by_order.get(item_order)
+        if col_dt and truth.get("kind") == "source" and ckey.startswith("lab"):
+            col_d, col_t = col_dt
+            col_cands = [
+                ct for ct in cand_truths
+                if ct.get("date") == col_d and (not col_t or ct.get("sample_time") == col_t)
+            ]
+            if not col_cands:
+                violations.append(
+                    f"claim '{ckey}' date/time {[(ct.get('date'), ct.get('sample_time')) for ct in cand_truths]} "
+                    f"contradicts table column header '{col_d}{(' ' + col_t) if col_t else ''}'"
+                )
+                continue
+            cand_truths = col_cands
+            truth = col_cands[0]
+        if (want_dt or want_tm) and (truth.get("kind") == "source" or ckey.startswith("derived:lab_harmonized")):
+            dt_cands = [
+                ct for ct in cand_truths
+                if (not want_dt or ct.get("date") == want_dt)
+                and (not want_tm or ct.get("sample_time") == want_tm)
+            ]
+            if not dt_cands:
+                violations.append(
+                    f"claim '{ckey}' date/time attribute ({want_dt!r}, {want_tm!r}) does not match bound record(s) "
+                    f"{[(ct.get('source'), ct.get('date'), ct.get('sample_time')) for ct in cand_truths]}"
+                )
+                continue
+            cand_truths = dt_cands
+            truth = dt_cands[0]
 
         if has_lab_val and "data-mc-val" in attrs:
             d_lv = _parse_decimal_strict(attrs["data-mc-lab-val"])
@@ -822,6 +1020,8 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 eff_tol = max_tol
 
         vis_dec, vis_cmp, vis_flag, vis_unit, vis_ref, vis_err = _parse_visible_claim_details(vis_txt)
+        ext_vis_unit = trailing_unit_by_order.get(item_order, "")
+        eff_vis_unit = vis_unit or ext_vis_unit
         if vis_dec is None:
             violations.append(f"claim '{ckey}' visible value check failed ({vis_err}) vs declared {claimed_dec}")
             claim_ok = False
@@ -831,7 +1031,6 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             )
             claim_ok = False
 
-        cand_truths = truth.get("variants") or [truth]
         truth_decs = [Decimal(str(ct["decimal"])) for ct in cand_truths]
         diff = min(abs(claimed_dec - td) for td in truth_decs)
         vis_diff = min(abs(vis_dec - td) for td in truth_decs) if vis_dec is not None else Decimal("0")
@@ -843,52 +1042,50 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
             claim_ok = False
 
         if is_source_claim:
-            matched_ct = next((ct for ct in cand_truths if Decimal(str(ct["decimal"])) == claimed_dec), truth)
-            exp_flag = matched_ct.get("flag", "")
-            exp_cmp = matched_ct.get("comparator", "")
-            exp_unit = matched_ct.get("unit", "")
-            exp_ref = matched_ct.get("ref_range", "")
+            val_cands = [ct for ct in cand_truths if Decimal(str(ct["decimal"])) == claimed_dec] or [truth]
 
-            if "data-mc-flag" in attrs:
-                attr_f = _extract_vis_flag_safe(attrs["data-mc-flag"]) or attrs["data-mc-flag"].strip()
-                if attr_f != exp_flag:
-                    violations.append(
-                        f"claim '{ckey}' abnormal-flag attribute mismatch: {attrs['data-mc-flag']!r} != source {exp_flag!r}"
-                    )
+            def _record_meta_errors(ct: dict) -> list[str]:
+                m_errs: list[str] = []
+                exp_flag = ct.get("flag", "")
+                exp_cmp = ct.get("comparator", "")
+                exp_unit = ct.get("unit", "")
+                exp_ref = ct.get("ref_range", "")
+                if "data-mc-flag" in attrs:
+                    attr_f = _extract_vis_flag_safe(attrs["data-mc-flag"]) or attrs["data-mc-flag"].strip()
+                    if attr_f != exp_flag:
+                        m_errs.append(f"claim '{ckey}' abnormal-flag attribute mismatch: {attrs['data-mc-flag']!r} != source {exp_flag!r}")
+                if vis_dec is not None and vis_flag != exp_flag:
+                    m_errs.append(f"claim '{ckey}' visible abnormal-flag mismatch: visible '{vis_txt[:32]}' (flag={vis_flag!r}) != source {exp_flag!r}")
+                if vis_dec is not None and vis_cmp != exp_cmp:
+                    m_errs.append(f"claim '{ckey}' comparator mismatch: visible {vis_cmp!r} != source {exp_cmp!r}")
+                if "data-mc-unit" in attrs and attrs["data-mc-unit"].strip() != exp_unit:
+                    m_errs.append(f"claim '{ckey}' data-mc-unit mismatch: {attrs['data-mc-unit']!r} != source {exp_unit!r}")
+                if eff_vis_unit and eff_vis_unit != exp_unit:
+                    m_errs.append(f"claim '{ckey}' visible unit mismatch: {eff_vis_unit!r} != source {exp_unit!r}")
+                if "data-mc-ref" in attrs and _norm_ref_str(attrs["data-mc-ref"]) != _norm_ref_str(exp_ref):
+                    m_errs.append(f"claim '{ckey}' data-mc-ref mismatch: {attrs['data-mc-ref']!r} != source {exp_ref!r}")
+                if vis_ref and _norm_ref_str(vis_ref) != _norm_ref_str(exp_ref):
+                    m_errs.append(f"claim '{ckey}' visible reference-range mismatch: {vis_ref!r} != source {exp_ref!r}")
+                return m_errs
+
+            matched_ct = next((ct for ct in val_cands if not _record_meta_errors(ct)), None)
+            if matched_ct is None:
+                violations.extend(_record_meta_errors(val_cands[0]))
+                claim_ok = False
+                matched_ct = val_cands[0]
+            truth = matched_ct
+        else:
+            exp_d_unit = truth.get("unit", "")
+            if "data-mc-unit" in attrs and attrs["data-mc-unit"].strip() != exp_d_unit:
+                violations.append(f"derived claim '{ckey}' unit mismatch: {attrs['data-mc-unit']!r} != {exp_d_unit!r}")
+                claim_ok = False
+            if eff_vis_unit:
+                if exp_d_unit and eff_vis_unit != exp_d_unit:
+                    violations.append(f"derived claim '{ckey}' visible unit mismatch: {eff_vis_unit!r} != {exp_d_unit!r}")
                     claim_ok = False
-            if vis_dec is not None and vis_flag != exp_flag:
-                violations.append(
-                    f"claim '{ckey}' visible abnormal-flag mismatch: visible '{vis_txt[:32]}' (flag={vis_flag!r}) != source {exp_flag!r}"
-                )
-                claim_ok = False
-            if vis_dec is not None and vis_cmp != exp_cmp:
-                violations.append(
-                    f"claim '{ckey}' comparator mismatch: visible {vis_cmp!r} != source {exp_cmp!r}"
-                )
-                claim_ok = False
-            if "data-mc-unit" in attrs and attrs["data-mc-unit"].strip() != exp_unit:
-                violations.append(
-                    f"claim '{ckey}' data-mc-unit mismatch: {attrs['data-mc-unit']!r} != source {exp_unit!r}"
-                )
-                claim_ok = False
-            if vis_unit and exp_unit and vis_unit != exp_unit:
-                violations.append(
-                    f"claim '{ckey}' visible unit mismatch: {vis_unit!r} != source {exp_unit!r}"
-                )
-                claim_ok = False
-            if "data-mc-ref" in attrs and _norm_ref_str(attrs["data-mc-ref"]) != _norm_ref_str(exp_ref):
-                violations.append(
-                    f"claim '{ckey}' data-mc-ref mismatch: {attrs['data-mc-ref']!r} != source {exp_ref!r}"
-                )
-                claim_ok = False
-            if vis_ref and _norm_ref_str(vis_ref) != _norm_ref_str(exp_ref):
-                violations.append(
-                    f"claim '{ckey}' visible reference-range mismatch: {vis_ref!r} != source {exp_ref!r}"
-                )
-                claim_ok = False
-        elif "data-mc-unit" in attrs and truth.get("unit") and attrs["data-mc-unit"].strip() != truth["unit"]:
-            violations.append(f"derived claim '{ckey}' unit mismatch: {attrs['data-mc-unit']!r} != {truth['unit']!r}")
-            claim_ok = False
+                elif not exp_d_unit and eff_vis_unit.lower() not in ("分", "pts", "pt", "points", "行"):
+                    violations.append(f"derived claim '{ckey}' unexpected visible unit {eff_vis_unit!r} on dimensionless metric")
+                    claim_ok = False
 
         if claim_ok and vis_dec is not None:
             verified.append(dict(
@@ -900,14 +1097,22 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 source=src or truth["source"],
             ))
 
-    # Prose & figure-caption numeric claim verification
+    # Prose & figure-caption numeric claim verification across full inline-concatenated visible runs
     for pr in prose_runs:
         seg = pr["text"]
         in_cap = pr["in_caption"]
-        if pr["in_verbatim"]:
-            continue
+        anc_spans = pr.get("anchored_spans") or []
+
+        def _overlaps_anchored(s_idx: int, e_idx: int, *, include_slice: bool = False) -> bool:
+            return any(
+                (co is not None or (include_slice and sl)) and max(s_idx, a0) < min(e_idx, a1)
+                for a0, a1, co, sl in anc_spans
+            )
+
         if in_cap or (is_strict_paper and not pr["in_table_cell"]):
             for m_pm in _PHYS_MEAS_RE.finditer(seg):
+                if _overlaps_anchored(m_pm.start(1), m_pm.end(1), include_slice=True):
+                    continue
                 d_pm = _parse_decimal_strict(m_pm.group(1))
                 u_pm = m_pm.group(2)
                 u_norm = "ml" if u_pm.lower() == "ml" else (u_pm.upper() if u_pm.upper() == "HU" else u_pm.lower())
@@ -918,31 +1123,34 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
         if pr["in_table_cell"] and not in_cap:
             continue
         for m_pc in _PROSE_CLAIM_RE.finditer(seg):
+            if _overlaps_anchored(m_pc.start("num"), m_pc.end("num"), include_slice=False):
+                continue
             conn = (m_pc.group("conn") or "")
             unit_p = (m_pc.group("unit") or "").strip()
             cmp_p = (m_pc.group("cmp") or "").strip()
             flag_p = (m_pc.group("flag") or "").strip()
             num_s = m_pc.group("num")
+            after_seg = seg[m_pc.end():m_pc.end() + 24]
+            if not unit_p:
+                unit_p = _extract_trailing_unit_expr(after_seg)
             if not conn.strip() and not unit_p and not cmp_p and not flag_p:
-                # Require explicit connector, comparator, flag, or unit unless separated by whitespace without hyphenated code
                 if not conn:
                     continue
-            after_seg = seg[m_pc.end():m_pc.end() + 18]
             if cmp_p and re.match(r"^\s*(?:分|点|pts?)?\s*(?:提示|建议|需|考虑|属于|定义为|indicates|suggests)", after_seg, re.IGNORECASE):
                 continue
             if re.match(r"^\s*[-/]\s*\d", after_seg):
-                # Date or range interval rather than standalone patient claim
                 continue
             d_pc = _parse_decimal_strict(num_s)
             if d_pc is None:
                 continue
             lbl_key = _PROSE_LABEL_MAP.get(m_pc.group("label").lower(), "")
+            disp_m = (m_pc.group(0) + (" " + unit_p if unit_p and unit_p not in m_pc.group(0) else "")).strip()
             if lbl_key.startswith("lab:"):
                 canon = lbl_key.split(":", 1)[1]
                 c_recs = labs_by_canon.get(canon) or []
                 if not c_recs:
                     violations.append(
-                        f"unbacked prose/caption lab claim '{m_pc.group(0).strip()}' (analyte '{canon}' absent from ledger)"
+                        f"unbacked prose/caption lab claim '{disp_m}' (analyte '{canon}' absent from ledger)"
                     )
                     continue
                 exact_hit = next(
@@ -956,27 +1164,28 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 )
                 if exact_hit is None:
                     violations.append(
-                        f"prose/caption lab value/unit/flag mismatch '{m_pc.group(0).strip()}' against ground-truth ledger"
+                        f"prose/caption lab value/unit/flag mismatch '{disp_m}' against ground-truth ledger"
                     )
                 elif is_strict_paper or in_cap:
                     violations.append(
                         f"unanchored clinical numeric claim in {'figure caption' if in_cap else 'prose'} "
-                        f"(wrap in data-mc-claim): '{m_pc.group(0).strip()}'"
+                        f"(wrap in data-mc-claim): '{disp_m}'"
                     )
             elif lbl_key.startswith("score:"):
                 if lbl_key not in metrics:
-                    violations.append(f"unbacked prose/caption score claim '{m_pc.group(0).strip()}' ({lbl_key} absent from ledger)")
+                    violations.append(f"unbacked prose/caption score claim '{disp_m}' ({lbl_key} absent from ledger)")
                     continue
                 st_rec = metrics[lbl_key]
                 st_tol = Decimal(str(st_rec.get("max_tol", "0.05")))
-                if abs(d_pc - Decimal(str(st_rec["decimal"]))) > st_tol:
+                st_unit = st_rec.get("unit", "")
+                if abs(d_pc - Decimal(str(st_rec["decimal"]))) > st_tol or (unit_p and unit_p != st_unit):
                     violations.append(
-                        f"prose/caption score mismatch '{m_pc.group(0).strip()}' != ledger {st_rec['decimal']} ({lbl_key})"
+                        f"prose/caption score mismatch '{disp_m}' != ledger {st_rec['decimal']} {st_unit} ({lbl_key})"
                     )
                 elif is_strict_paper or in_cap:
                     violations.append(
                         f"unanchored score claim in {'figure caption' if in_cap else 'prose'} "
-                        f"(wrap in data-mc-claim): '{m_pc.group(0).strip()}'"
+                        f"(wrap in data-mc-claim): '{disp_m}'"
                     )
 
     return verified, violations

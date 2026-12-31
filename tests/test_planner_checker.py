@@ -1,6 +1,7 @@
-import copy, hashlib, json, os, subprocess, sys, tempfile, unittest
+import copy, hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
+import pydicom
 from pydicom import Dataset, FileMetaDataset
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 from medcare_engine import checker, cli, family, packs, planner, plugin_loader, reconcile, site_config, ward
@@ -808,6 +809,192 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         self.assertEqual(wt_doc["schema"], "medcare.checker.v1")
         self.assertEqual(wt_doc["overall_verdict"], "FAIL")
         self.assertEqual(next(c for c in wt_doc["checks"] if c["id"] == "C9_truthful_claims_and_reconciliation")["status"], "FAIL")
+
+    def test_round3_c0_c1_record_binding_unrecognized_unit_and_inline_html_prose(self):
+        ws = self.base / "case-r3-c01"
+        _provision_golden_workspace(ws)
+        labs_f = ws / "records/labs/results.csv"
+        orig_labs = labs_f.read_text(encoding="utf-8")
+        slip_txt = (ws / "inbox/clinic-slip.txt").read_text(encoding="utf-8")
+        slip_ref = f"inbox/clinic-slip.txt@{hashlib.sha256(slip_txt.encode('utf-8')).hexdigest()[:16]}"
+        labs_f.write_text(
+            orig_labs
+            + f"2026-02-10,20:00,血液,肝功,总胆红素,μmol/L,22.0↑,3.4-20.5,原单核对,{slip_ref},row9\n"
+            + f"2026-02-11,08:00,血液,肝功,总胆红素,μmol/L,24.0↑,3.4-20.5,原单核对,{slip_ref},row10\n",
+            encoding="utf-8",
+        )
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files = ward._load_case_files(ws)
+        ledger = reconcile.build_ground_truth_ledger(files, commit, age=65.0, sex="F", state_dir=ws / "state")
+
+        # 1) Claiming Feb 10 while pointing data-mc-src to Feb 11 (#row11) or 20:00 (#row10) MUST FAIL with 0 verified claims
+        for cross_html in (
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-src="records/labs/results.csv#row11" data-mc-val="24.0" data-mc-flag="↑">24.0↑</td>',
+            '<td data-mc-claim="lab:tbil:2026-02-10:08:00" data-mc-src="records/labs/results.csv#row10" data-mc-val="22.0" data-mc-flag="↑">22.0↑</td>',
+            '<table data-mc-lab-table="strict"><tr><th>检验项目</th><th>2026-02-10</th></tr>'
+            '<tr><td>总胆红素 (μmol/L)</td><td data-mc-claim="lab:tbil:2026-02-11" data-mc-src="records/labs/results.csv#row11" data-mc-val="24.0" data-mc-flag="↑">24.0↑</td></tr></table>',
+        ):
+            ver, errs = reconcile.verify_html_claims_against_ledger(cross_html, ledger)
+            self.assertEqual(ver, [], cross_html)
+            self.assertTrue(errs, cross_html)
+
+        ver_ok, errs_ok = reconcile.verify_html_claims_against_ledger(
+            '<td data-mc-claim="lab:tbil:2026-02-11" data-mc-src="records/labs/results.csv#row11" data-mc-val="24.0" data-mc-flag="↑" data-mc-unit="μmol/L">24.0↑ μmol/L</td>',
+            ledger,
+        )
+        self.assertEqual(errs_ok, [])
+        self.assertEqual(len(ver_ok), 1)
+
+        # 2) Unrecognized unit tail (e.g. 'mmol / l' vs ledger 'μmol/L') and inline-tag prose/caption numeric claims MUST FAIL
+        for bad_unit_or_inline in (
+            '<td data-mc-claim="lab:tbil:2026-02-10:08:00" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0" data-mc-unit="μmol/L">20.0 mmol / l</td>',
+            '<p>最近总胆红素 <strong data-mc-claim="lab:tbil:2026-02-10:08:00" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0" data-mc-unit="μmol/L">20.0</strong> mmol / l</p>',
+            '<table data-mc-lab-table="strict"><tr><th>检查项目（单位）</th><th>2026-02-10</th></tr>'
+            '<tr><td>总胆红素 (mmol / l)</td><td data-mc-claim="lab:tbil:2026-02-10:08:00" data-mc-src="records/labs/results.csv#row2" data-mc-val="20.0">20.0</td></tr></table>',
+            '<figure><figcaption><b>总胆红素</b> 20.1 μmol/L</figcaption></figure>',
+            '<figure><figcaption><strong>TBIL</strong> <span>20.0</span> mmol / l</figcaption></figure>',
+            '<article class="paper"><p>复查 <b>TBIL</b> 为 <span>99.9</span> μmol/L</p></article>',
+            '<figure><figcaption>病灶大小 <b>99.0</b> <span>mm</span></figcaption></figure>',
+        ):
+            _, errs_u = reconcile.verify_html_claims_against_ledger(bad_unit_or_inline, ledger)
+            self.assertTrue(errs_u, f"expected violation on: {bad_unit_or_inline}")
+
+    def test_round3_c2_inline_directive_csv_source_existence_and_c3_needs_review_priority(self):
+        ws = self.base / "case-r3-c2c3"
+        _provision_golden_workspace(ws)
+        mdt_p = ws / "reports/02-clinician-mdt-review-paper.html"
+        orig_mdt = mdt_p.read_text(encoding="utf-8")
+        commit, files = ward._load_case_files(ws)
+        ws_id = cli.profiles.workspace_id_for(ws)
+
+        # 1) C2: Bolding first word of unauthorized stop-medication directive + re-stamping manifest MUST STILL FAIL C2 & overall!
+        for inline_dir in (
+            "<p><b>Stop</b> taking metformin immediately.</p>",
+            "<p><strong>请立即</strong><span>停用</span>阿司匹林。</p>",
+        ):
+            stamped_html = reconcile._strip_manifest_block(orig_mdt).replace("</article>", f"{inline_dir}</article>", 1)
+            mdt_p.write_text(stamped_html, encoding="utf-8")
+            reconcile.stamp_html_report_manifest(
+                mdt_p, report_id=mdt_p.stem, records_commit=commit, files=files, age=65.0, sex="F",
+                state_dir=ws / "state", profile_root=".", workspace_id=ws_id,
+            )
+            chk_inline = checker.run_check(ws, strict_clinical=True)
+            self.assertEqual(chk_inline["overall_verdict"], "FAIL", inline_dir)
+            self.assertEqual(next(c for c in chk_inline["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL")
+        mdt_p.write_text(orig_mdt, encoding="utf-8")
+
+        # 2) C2: Fabricated non-existent CSV source with allowed terminal review status MUST FAIL C2
+        ev_f = ws / "records/events.csv"
+        orig_ev = ev_f.read_text(encoding="utf-8")
+        for bad_src in ("nonexistent_hosp_slip_99.pdf", "inbox/missing_note.txt@abcdef0123456789", "records/timeline.md#L999"):
+            ev_f.write_text(
+                "date,time,event_type,title,details,source,review\n"
+                f"2026-02-10,08:30,outpatient,Baseline visit,Routine check,{bad_src},原单核对\n",
+                encoding="utf-8",
+            )
+            c2_src = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")
+            self.assertEqual(c2_src["status"], "FAIL", bad_src)
+        ev_f.write_text(orig_ev, encoding="utf-8")
+
+        # 3) C3: Non-empty draft with explicit NEEDS_HUMAN_REVIEW / conflict status MUST NOT count as verified_by_human or RESOLVED
+        draft_f = next((ws / "state/drafts").glob("*.json"))
+        orig_draft = json.loads(draft_f.read_text(encoding="utf-8"))
+        for conflict_patch in (
+            {"status": "NEEDS_HUMAN_REVIEW"},
+            {"status": "NEEDS_HUMAN_REVIEW", "review_status": "verified_by_human"},
+            {"status": "VERIFIED_BY_HUMAN", "verified_sha256": "0" * 64},
+        ):
+            mut_d = dict(orig_draft, **conflict_patch)
+            draft_f.write_text(json.dumps(mut_d, ensure_ascii=False), encoding="utf-8")
+            pl_c3 = planner.generate_plan(ws)
+            p1_c3 = next(p for p in pl_c3["problems"] if p["id"] == "P1_dirty_intake_and_scanned_pdf")
+            self.assertEqual(p1_c3["status"], "PARTIAL", conflict_patch)
+            self.assertEqual(p1_c3["metrics"]["state_counts"]["verified_by_human"], 0)
+            self.assertEqual(p1_c3["metrics"]["state_counts"]["needs_human_review"], 1)
+            chk_c3 = checker.run_check(ws, strict_clinical=True)
+            self.assertEqual(chk_c3["overall_verdict"], "FAIL")
+            self.assertEqual(next(c for c in chk_c3["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+        draft_f.write_text(json.dumps(orig_draft, ensure_ascii=False), encoding="utf-8")
+
+    def test_round3_c5_pypath_flags_c6_unified_vm_gpu_dispatch_and_c7_p3_stale_catalog(self):
+        ws = self.base / "case-r3-sys"
+        _provision_golden_workspace(ws)
+
+        # 1) C4/C5: -I and -E ignore PYTHONPATH -> validator MUST reject (active=0 / C5 FAIL), while -s passes
+        mcp_f = ws / ".devin/mcp_config.local.json"
+        orig_mcp = json.loads(mcp_f.read_text(encoding="utf-8"))
+        for bad_flag in (["-B", "-I", "-m", "medcare_engine.server"], ["-B", "-s", "-E", "-m", "medcare_engine.server"]):
+            mut_m = copy.deepcopy(orig_mcp)
+            mut_m["mcpServers"]["medcare"]["args"] = bad_flag
+            mcp_f.write_text(json.dumps(mut_m), encoding="utf-8")
+            p5 = next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P5_single_patient_isolation_and_mcp")
+            self.assertEqual(p5["status"], "OPEN", bad_flag)
+            self.assertEqual(p5["metrics"]["active_mcp_configs"], [])
+            self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C5_single_patient_isolation")["status"], "FAIL")
+        mcp_f.write_text(json.dumps(orig_mcp), encoding="utf-8")
+
+        # 2) C6: Top-level vm_config gpu_ssh WITHOUT enabling gpu plugin -> BOTH audit & runtime choose local (unavailable/3, zero SSH)
+        vm_cfg_f = self.base / "vm_top_only.json"
+        vm_cfg_f.write_text(json.dumps({"gpu_ssh": "medcare-gpu@unenabled-vm.example"}), encoding="utf-8")
+        nii_dummy = self.base / "in.nii.gz"
+        nii_dummy.write_bytes(b"\x1f\x8b\x08\x00SYNTH")
+        packs.enable_pack(ws, "hepatobiliary-gpu", allow_noncommercial=True)
+        gpu_plug_p = str(ENGINE_ROOT / "plugins/gpu")
+        added_sys = gpu_plug_p not in sys.path
+        if added_sys:
+            sys.path.insert(0, gpu_plug_p)
+        try:
+            from medcare_gpu_plugin import client as gpu_client, worker as gpu_worker
+            with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(vm_cfg_f)}, clear=False), \
+                 patch.object(gpu_client, "_ssh_call", side_effect=AssertionError("SSH must NOT be called when gpu plugin is disabled")), \
+                 patch.object(gpu_worker, "probe_gpu", return_value={"cuda_available": False, "totalsegmentator_installed": False}):
+                os.environ.pop("MEDCARE_GPU_SSH", None)
+                os.environ.pop("MEDCARE_PLUGINS", None)
+                p7_vm = next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P7_upstream_model_license_honesty")
+                self.assertEqual(p7_vm["metrics"]["unverified_remote_count"], 0)
+                self.assertEqual(p7_vm["metrics"]["unavailable_count"], 1)
+                rt_res = packs.run_pack(ws, "hepatobiliary-gpu", model="wasserth/TotalSegmentator", task="total", input_path=str(nii_dummy))
+                self.assertEqual(rt_res["status"], "GPU_WORKER_UNAVAILABLE")
+                self.assertEqual(rt_res["exit_code"], 3)
+
+            vm_cfg_enabled = self.base / "vm_enabled.json"
+            vm_cfg_enabled.write_text(json.dumps({"plugins": ["gpu"], "gpu_ssh": "medcare-gpu@enabled-vm.example"}), encoding="utf-8")
+            with patch.dict(os.environ, {"MEDCARE_VM_CONFIG": str(vm_cfg_enabled)}, clear=False), \
+                 patch.object(gpu_client, "_ssh_call", side_effect=RuntimeError("mock_remote_offline")) as mock_ssh:
+                p7_en = next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P7_upstream_model_license_honesty")
+                self.assertEqual(p7_en["metrics"]["unverified_remote_count"], 1)
+                self.assertEqual(p7_en["metrics"]["unavailable_count"], 0)
+                rt_en = packs.run_pack(ws, "hepatobiliary-gpu", model="wasserth/TotalSegmentator", task="total", input_path=str(nii_dummy))
+                self.assertEqual(rt_en["execution_host"], "remote_ssh")
+                self.assertTrue(mock_ssh.called)
+        finally:
+            if added_sys and gpu_plug_p in sys.path:
+                sys.path.remove(gpu_plug_p)
+        packs.disable_pack(ws, "hepatobiliary-gpu")
+
+        # 3) C7/P3: Modifying raw slice z (6 -> 50 mm) OR deleting raw series while keeping state/catalog.json MUST downgrade P3 & FAIL strict check
+        fds0 = planner.count_open_fds()
+        sl4 = ws / "raw/Study01/slice_04.dcm"
+        ds4 = pydicom.dcmread(sl4)
+        ds4.ImagePositionPatient = [0.0, 0.0, 50.0]
+        ds4.save_as(sl4, enforce_file_format=True)
+        p3_z = next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")
+        self.assertEqual(p3_z["status"], "PARTIAL")
+        chk_z = checker.run_check(ws, strict_clinical=True)
+        self.assertEqual(chk_z["overall_verdict"], "FAIL")
+        self.assertEqual(next(c for c in chk_z["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+
+        shutil.rmtree(ws / "raw/Study01")
+        p3_rm = next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")
+        self.assertEqual(p3_rm["status"], "PARTIAL")
+        chk_rm = checker.run_check(ws, strict_clinical=True)
+        self.assertEqual(chk_rm["overall_verdict"], "FAIL")
+        self.assertEqual(next(c for c in chk_rm["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL")
+        self.assertEqual(next(c for c in chk_rm["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+        self.assertEqual(planner.count_open_fds(), fds0)
 
 
 if __name__ == "__main__":
