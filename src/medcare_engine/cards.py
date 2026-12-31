@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
 import hashlib
 import html
 import json
@@ -10,13 +12,18 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import unicodedata
+import zlib
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import __version__, checker, planner
+from . import __version__, checker, planner, reconcile
+from .viewer import ENGINE_ROOT
 
 CARDS_SCHEMA = "medcare.cards.v1"
 PROMPTS_SCHEMA = "medcare.card_prompts.v1"
@@ -33,6 +40,41 @@ _JPEG_MAGIC = b"\xff\xd8\xff"
 _WEBP_RIFF = b"RIFF"
 _WEBP_TAG = b"WEBP"
 
+SCENE_PRESETS: dict[str, str] = {
+    "clinic_reception": (
+        "Warm flat editorial medical vector illustration of a calm outpatient clinic reception desk "
+        "and clear hallway directional signposts, soft pine green and cream palette, clean minimal shapes"
+    ),
+    "doctor_consultation": (
+        "Warm flat editorial medical vector illustration of a doctor and family member conversing calmly "
+        "across a bright wooden consultation desk with a plain notepad, soft cobalt blue and warm white palette"
+    ),
+    "diagnostic_folder": (
+        "Clean minimal flat medical vector illustration of a medical film envelope and organized record folder "
+        "beside a calm consultation desk, soft emerald green and ivory background, geometric simplicity"
+    ),
+    "medical_notepad": (
+        "Clean flat editorial vector illustration of a wooden clipboard with neat blank lines, checkmarks, "
+        "and a fountain pen on a calm desk, soft indigo and warm cream palette"
+    ),
+    "home_recovery": (
+        "Warm flat editorial vector illustration of a cozy sunlit home table with a warm water mug, "
+        "balanced meal bowl, and gentle protective shield icon, soft teal and warm sand palette"
+    ),
+    "vital_signs_station": (
+        "Clean flat editorial medical vector illustration of a quiet nurse triage station with a height scale "
+        "and seated armrest chair, soft sage green and warm ivory palette"
+    ),
+    "medication_organizer": (
+        "Clean flat editorial vector illustration of a neat weekly pillbox organizer beside a plain glass of water "
+        "on a sunlit wooden table, soft slate blue and cream palette"
+    ),
+    "calm_waiting_area": (
+        "Warm flat editorial vector illustration of a bright sunlit clinic waiting lounge with indoor plants "
+        "and wooden seating, soft teal and sand palette"
+    ),
+}
+
 _KIND_META: dict[str, dict[str, str]] = {
     "route": {
         "zh": "就诊动线",
@@ -40,10 +82,7 @@ _KIND_META: dict[str, dict[str, str]] = {
         "soft": "#ECFDF5",
         "border": "#99F6E4",
         "canvas_bg": "#F3F8F6",
-        "default_prompt": (
-            "Warm flat editorial medical vector illustration of a calm outpatient clinic reception desk "
-            "and clear hallway directional signposts, soft pine green and cream palette, clean minimal shapes"
-        ),
+        "default_preset": "clinic_reception",
     },
     "script": {
         "zh": "诊室问诊",
@@ -51,10 +90,7 @@ _KIND_META: dict[str, dict[str, str]] = {
         "soft": "#EFF6FF",
         "border": "#BFDBFE",
         "canvas_bg": "#F4F7FB",
-        "default_prompt": (
-            "Warm flat editorial medical vector illustration of a doctor and family member conversing calmly "
-            "across a bright wooden consultation desk with a plain notepad, soft cobalt blue and warm white palette"
-        ),
+        "default_preset": "doctor_consultation",
     },
     "exams": {
         "zh": "资料与检查请示",
@@ -62,10 +98,7 @@ _KIND_META: dict[str, dict[str, str]] = {
         "soft": "#ECFDF5",
         "border": "#A7F3D0",
         "canvas_bg": "#F3F8F5",
-        "default_prompt": (
-            "Clean minimal flat medical vector illustration of a medical film envelope and organized record folder "
-            "beside a calm consultation desk, soft emerald green and ivory background, geometric simplicity"
-        ),
+        "default_preset": "diagnostic_folder",
     },
     "notes": {
         "zh": "医嘱记录",
@@ -73,10 +106,7 @@ _KIND_META: dict[str, dict[str, str]] = {
         "soft": "#EEF2FF",
         "border": "#C7D2FE",
         "canvas_bg": "#F5F6FB",
-        "default_prompt": (
-            "Clean flat editorial vector illustration of a wooden clipboard with neat blank lines, checkmarks, "
-            "and a fountain pen on a calm desk, soft indigo and warm cream palette"
-        ),
+        "default_preset": "medical_notepad",
     },
     "care": {
         "zh": "居家照护",
@@ -84,10 +114,7 @@ _KIND_META: dict[str, dict[str, str]] = {
         "soft": "#ECFEFF",
         "border": "#A5F3FC",
         "canvas_bg": "#F3F8FA",
-        "default_prompt": (
-            "Warm flat editorial vector illustration of a cozy sunlit home table with a warm water mug, "
-            "balanced meal bowl, and gentle protective shield icon, soft teal and warm sand palette"
-        ),
+        "default_preset": "home_recovery",
     },
 }
 
@@ -164,7 +191,9 @@ _PHI_LABEL_RE = re.compile(
     r"\b(?:patient\s*name|mrn|dob|ssn|id\s*number|phone)\s*[:=]|"
     r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|"
     r"(?<!\d)\d{1,3}\s*岁|(?<!\d)\d{1,4}\s*床\b|"
-    r"\b\d{1,3}\s*(?:yo|y/o|years?\s*old)\b)",
+    r"\b\d{1,3}\s*(?:yo|y/o|years?\s*old)\b|"
+    r"(?:https?|file)://|(?<![A-Za-z0-9])/(?:home|Users|tmp|var|etc|mnt|srv)/|"
+    r"\b[A-Za-z]:\\|\.(?:dcm|pdf|csv|nii)\b)",
     re.IGNORECASE,
 )
 _DATE_RES = (
@@ -204,23 +233,26 @@ _LAB_OR_UNIT_RES = (
 _INLINE_HL_RE = re.compile(r"==([^=\r\n]{1,48})==")
 _CJK_TAIL_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{3,4}[。！？!?；;，,、）》”’)\]]*)$")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
-_CARD_EXAM_OVERREACH_RES = (
+_CARD_ARTIFACT_RE = re.compile(r"^card-\d{2}-[a-z0-9-]+\.(?:html|png)$")
+_SENT_SPLIT_RE = re.compile(r"([。！？!?；;\n]+)")
+
+_CARD_HARD_OVERREACH_RES = (
     re.compile(
-        r"(?:不用|不必|无需|无须|不需要|没必要|免于|免得|无需再|不用再|不必再|别再|不要再)\s*"
+        r"(?:不用|不必|无需|无须|不需要|没必要|免于|免得|别|不要)\s*"
+        r"(?:(?:再|重新|重复)\s*(?:拍|照|扫|查|做|检查|检测|检验|抽血|化验|开单|开具|复查)|"
+        r"(?:重拍|重查|重扫|重做(?:检查|化验|核磁|CT)?|拍片|做检查|开检查|复查(?:了|片子|影像|核磁|CT)?))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:不用|不必|无需|无须|不需要|没必要|别|不要|不)\s*"
         r"(?:再\s*|重新\s*|重复\s*)?"
-        r"(?:重拍|重复拍(?:片|摄)?|重复检查|重复做|重复查|重复扫(?:描)?|重复化验|重做检查|重查|"
-        r"(?:拍|照|做|查|扫|开(?:具|单)?)\s*[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{0,12}?"
-        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|增强|造影|内镜|胃镜|肠镜|PET|活检|穿刺|片子|影像|检查))",
+        r"(?:拍|照|做|查|扫|开(?:具)?)\s*[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{0,12}?"
+        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|增强|造影|内镜|胃镜|肠镜|PET|活检|穿刺|片子|影像)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:只(?:需|要|用|管)?|仅(?:需|要)?)\s*"
-        r"(?:请[A-Za-z0-9\u4e00-\u9fff]{0,8}?)?\s*(?:先\s*|再\s*)?"
-        r"(?:拍|照|扫|查|开(?:具|单)?|加开|复查|做(?!记录|整理|汇总|参考|备忘|客观))",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:只|仅|就)\s*(?:先\s*)?(?:开|拍|查|做)",
+        r"(?:(?:只|仅)\s*(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:先\s*)?(?:开|拍|查|做)|"
+        r"(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:只|仅|就)\s*(?:先\s*)?(?:开|拍|查|做))",
         re.IGNORECASE,
     ),
     re.compile(
@@ -230,13 +262,51 @@ _CARD_EXAM_OVERREACH_RES = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:no\s+need\s+to\s+(?:repeat|retake|redo|re-?scan)|"
-        r"(?:do\s+not|don't|never)\s+(?:repeat|retake|redo)\s+(?:the\s+|any\s+|prior\s+)?(?:mri|ct|x-?ray|ultrasound|scan|imaging|tests?|exams?)|"
-        r"only\s+(?:order|take|shoot|perform|request)\s+(?:a\s+|an\s+|the\s+|standing\s+|these\s+|two\s+|\d+\s+)?(?:x-?ray|mri|ct|ultrasound|scan|tests?|exams?|labs?|items?)|"
+        r"\b(?:no\s+need\s+to\s+(?:repeat|retake|redo|re-?scan|re-?test|re-?check)|"
+        r"already\s+(?:scanned|imaged|tested)[^.?!;]*\bno\s+need|"
+        r"(?:do\s+not|don't|never|skip)\s+(?:repeat(?:ing)?|retak(?:e|ing)|redo(?:ing)?)\s*"
+        r"(?:the\s+|any\s+|prior\s+)?(?:mri|ct|x-?ray|ultrasound|scan|imaging|tests?|exams?)|"
         r"ask\s+(?:the\s+|your\s+)?(?:doctor|physician|clinician)\s+to\s+only\s+order|"
-        r"(?:mandatory|must-?order|must-?check)\s+(?:exam|test|scan|lab)s?\b)",
+        r"(?:mandatory|must-?order|must-?check)\s+(?:exam|test|scan|lab)s?)\b",
         re.IGNORECASE,
     ),
+)
+
+_CARD_EXCLUSIVE_SCOPE_RES = (
+    re.compile(
+        r"(?:只(?:需|要|用|管)?|仅(?:需|要)?)\s*(?:先\s*|再\s*)?"
+        r"(?:拍|照|扫|查|开(?:具|单)?|加开|复查|做(?!记录|整理|汇总|参考|备忘|客观))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:拍|照|扫|查|开)(?:个|张|项|单)?[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{1,12}?(?:就行|就够了?|即可)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bonly\s+(?:order|take|shoot|perform|request|do|need)\s+"
+        r"(?:a\s+|an\s+|the\s+|standing\s+|these\s+|one\s+|two\s+|\d+\s+)?"
+        r"(?:x-?ray|mri|ct|ultrasound|scan|tests?|exams?|labs?|items?)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_ZH_POLARITY_INQUIRY_RE = re.compile(r"(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该)")
+_ZH_DOCTOR_INQUIRY_CTX_RE = re.compile(
+    r"(?:请问|请教|咨询|询问|向[^，。！？\n]{0,10}(?:医生|医师|主任|大夫)|"
+    r"请[^，。！？\n]{0,10}(?:医生|医师|主任|大夫)[^，。！？\n]{0,8}(?:判断|评估|决定|确认|核验|看)|"
+    r"由[^，。！？\n]{0,10}(?:医生|医师|主任|大夫)(?:判断|评估|决定|确认))"
+)
+_EN_DOCTOR_INQUIRY_CTX_RE = re.compile(
+    r"\b(?:ask|consult|check\s+with|confirm\s+with|verify\s+with|doctor|physician|clinician|attending)\b",
+    re.IGNORECASE,
+)
+_CONSULTATION_FRAMING_RE = re.compile(
+    r"(?:[？?]|请问|请教|咨询|询问|请|是否|能否|可否|要不要|需不需要|"
+    r"医生|医师|主任|大夫|面诊|看片|评估|判断|决定|确认|核验|核对|医嘱|"
+    r"带齐|携带|备好|整理|既往|外院|基层|旧片|原片|胶片|光盘|报告|原单|化验单|病历|出院小结|"
+    r"\b(?:ask|consult|confirm|verify|decide|evaluate|doctor|physician|clinician|attending|whether|"
+    r"bring|prior|existing|disc|dicom|records?|reports?)\b)",
+    re.IGNORECASE,
 )
 
 
@@ -252,22 +322,201 @@ class ClinicalCardOverreachError(ValueError):
     """Raised when card copy prescribes/vetoes medical exams or overrides physician judgment."""
 
 
+class IllustrationAssetUnavailableError(RuntimeError):
+    """Raised when an optional local illustration file is missing or corrupt (degrades to SVG)."""
+
+
+class RendererUnavailableError(RuntimeError):
+    """Raised when an optional configured renderer CLI is missing or unusable (degrades to HTML/SVG)."""
+
+
+def _iter_sentences(text: str) -> list[str]:
+    parts = _SENT_SPLIT_RE.split(text)
+    out: list[str] = []
+    cur = ""
+    for tok in parts:
+        if not tok:
+            continue
+        if _SENT_SPLIT_RE.fullmatch(tok):
+            cur += tok
+            if cur.strip():
+                out.append(cur.strip())
+            cur = ""
+        else:
+            if cur.strip():
+                out.append(cur.strip())
+            cur = tok
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def _is_physician_inquiry_clause(clause: str, sentence: str) -> bool:
+    sent_is_q = bool(re.search(r"[？?]\s*$", sentence))
+    if _ZH_POLARITY_INQUIRY_RE.search(clause) and (sent_is_q or _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence)):
+        return True
+    if re.search(r"(?:吗|呢)\s*[？?]\s*$", clause) and _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence):
+        return True
+    if re.search(r"\b(?:whether|if)\b", clause, re.IGNORECASE) and (
+        sent_is_q or _EN_DOCTOR_INQUIRY_CTX_RE.search(sentence)
+    ):
+        return True
+    if re.search(r"\?\s*$", clause) and re.search(
+        r"^\s*(?:please\s+)?(?:ask|consult|check\s+with|(?:can|should|may)\s+we\s+ask)\b",
+        sentence,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
 def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> None:
-    """Reject subjective exam-ordering or repeat-scan-veto directives that usurp physician judgment."""
+    """Reject subjective exam-ordering or repeat-scan-veto directives while allowing physician inquiries."""
     if not text or not text.strip():
         return
     plain = _INLINE_HL_RE.sub(r"\1", text)
     nfkc = unicodedata.normalize("NFKC", plain)
-    for rx in _CARD_EXAM_OVERREACH_RES:
-        m = rx.search(nfkc)
-        if m:
-            raise ClinicalCardOverreachError(
-                f"clinical humility violation in {field_label}: subjective exam/imaging directive {m.group(0)!r} "
-                "is forbidden (bring objective prior records and let the attending physician decide whether to repeat or order exams)"
-            )
+
+    for sent in _iter_sentences(nfkc):
+        for rx_hard in _CARD_HARD_OVERREACH_RES:
+            m_h = rx_hard.search(sent)
+            if m_h:
+                raise ClinicalCardOverreachError(
+                    f"clinical humility violation in {field_label}: subjective exam/imaging directive {m_h.group(0)!r} "
+                    "is forbidden (bring objective prior records and let the attending physician decide)"
+                )
+        for sub in re.split(r"[，,]+", sent):
+            cl = sub.strip()
+            if not cl:
+                continue
+            for rx_exc in _CARD_EXCLUSIVE_SCOPE_RES:
+                m_e = rx_exc.search(cl)
+                if m_e and not _is_physician_inquiry_clause(cl, sent):
+                    raise ClinicalCardOverreachError(
+                        f"clinical humility violation in {field_label}: exclusive exam directive {m_e.group(0)!r} "
+                        "outside a physician-delegated question is forbidden"
+                    )
+
     overreach = checker.find_clinical_overreach(nfkc, field_label)
     if overreach:
         raise ClinicalCardOverreachError(f"clinical safety violation in {field_label}: {overreach[0]}")
+
+
+def _validate_consultation_item_structure(kind: str, item: dict[str, Any], label: str) -> None:
+    if kind not in ("exams", "script"):
+        return
+    combined = f"{item['action']} {item['body']} {' '.join(item['highlights'])}".strip()
+    if not _CONSULTATION_FRAMING_RE.search(combined):
+        raise ClinicalCardOverreachError(
+            f"clinical humility violation in {label}: '{kind}' card items must present objective prior records "
+            "or ask an open-ended question for the attending physician rather than listing bare exam orders"
+        )
+
+
+def _verify_visible_html_humility(html_str: str, label: str) -> None:
+    class _VisibleParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.skip_depth = 0
+            self.blocks: list[str] = []
+            self.buf: list[str] = []
+
+        def _flush(self) -> None:
+            if self.buf:
+                txt = re.sub(r"\s+", " ", "".join(self.buf)).strip()
+                self.buf = []
+                if txt:
+                    self.blocks.append(txt)
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t in ("style", "script"):
+                self.skip_depth += 1
+            elif t in ("title", "div", "p", "h1", "h2", "h3", "header", "footer", "section", "article", "aside", "li"):
+                self._flush()
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t in ("style", "script") and self.skip_depth > 0:
+                self.skip_depth -= 1
+            elif t in ("title", "div", "p", "h1", "h2", "h3", "header", "footer", "section", "article", "aside", "li"):
+                self._flush()
+
+        def handle_data(self, data: str) -> None:
+            if self.skip_depth == 0 and data:
+                self.buf.append(data)
+
+    vp = _VisibleParser()
+    vp.feed(html_str)
+    vp._flush()
+    full_visible = "\n".join(vp.blocks)
+    if MANDATORY_CLINICAL_DISCLAIMER not in full_visible:
+        raise ClinicalCardOverreachError(f"{label}: rendered HTML missing mandatory objective clinical disclaimer")
+    for idx, blk in enumerate(vp.blocks, 1):
+        validate_card_clinical_humility(blk, field_label=f"{label}#block{idx}")
+
+
+def verify_png_bytes(data: bytes) -> tuple[int, int]:
+    """Validate complete RFC-2083 PNG chunk chain, CRCs, positive IHDR dimensions, IDAT inflate, and IEND."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 33 or not bytes(data[:8]) == _PNG_MAGIC:
+        raise ValueError("invalid or truncated PNG signature/header")
+    buf = bytes(data)
+    pos = 8
+    n = len(buf)
+    width = height = bpp_bits = interlace = 0
+    saw_ihdr = saw_iend = False
+    idat_parts: list[bytes] = []
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    valid_depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+
+    while pos < n:
+        if saw_iend or pos + 12 > n:
+            raise ValueError("truncated PNG chunk header or trailing bytes after IEND")
+        length, ctype = struct.unpack(">I4s", buf[pos : pos + 8])
+        chunk_end = pos + 8 + length
+        if chunk_end + 4 > n:
+            raise ValueError(f"truncated PNG chunk {ctype!r}")
+        chunk_data = buf[pos + 8 : chunk_end]
+        (exp_crc,) = struct.unpack(">I", buf[chunk_end : chunk_end + 4])
+        if (zlib.crc32(ctype + chunk_data) & 0xFFFFFFFF) != exp_crc:
+            raise ValueError(f"corrupt PNG CRC in chunk {ctype!r}")
+        if not saw_ihdr:
+            if ctype != b"IHDR" or length != 13:
+                raise ValueError("first PNG chunk must be 13-byte IHDR")
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk_data)
+            if width <= 0 or height <= 0 or width > 32768 or height > 65536:
+                raise ValueError(f"invalid PNG dimensions: {width}x{height}")
+            if color_type not in valid_depths or bit_depth not in valid_depths[color_type]:
+                raise ValueError("invalid PNG color_type or bit_depth")
+            if comp != 0 or filt != 0 or interlace not in (0, 1):
+                raise ValueError("invalid PNG compression/filter/interlace")
+            bpp_bits = bit_depth * channels[color_type]
+            saw_ihdr = True
+        elif ctype == b"IHDR":
+            raise ValueError("duplicate IHDR chunk in PNG")
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif ctype == b"IEND":
+            if length != 0:
+                raise ValueError("non-empty IEND chunk")
+            saw_iend = True
+        pos = chunk_end + 4
+
+    if not saw_ihdr or not saw_iend or not idat_parts:
+        raise ValueError("incomplete PNG (missing IHDR, IDAT, or IEND)")
+    expected_raw = height * (1 + (width * bpp_bits + 7) // 8)
+    max_raw = max(4096, expected_raw * 2 + 4096)
+    dobj = zlib.decompressobj()
+    try:
+        inflated = dobj.decompress(b"".join(idat_parts), max_raw + 1)
+        inflated += dobj.flush()
+    except zlib.error as exc:
+        raise ValueError(f"corrupt PNG IDAT deflate stream: {exc}") from exc
+    if len(inflated) > max_raw or not dobj.eof or dobj.unused_data:
+        raise ValueError("incomplete or trailing data in PNG IDAT stream")
+    if interlace == 0 and len(inflated) != expected_raw:
+        raise ValueError(f"PNG scanline length mismatch ({len(inflated)} != {expected_raw})")
+    return width, height
 
 
 def _candidate_name_tokens(patient_display: str, extra_blocked: Sequence[str] = ()) -> list[str]:
@@ -292,7 +541,7 @@ def validate_illustration_prompt(
     patient_display: str = "",
     extra_blocked: Sequence[str] = (),
 ) -> str:
-    """Enforce Zero-PHI boundary on external image prompts and append zero-text suffix."""
+    """Enforce heuristic Zero-PHI checks on local scene prompts and append zero-text suffix."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise ZeroPhiPromptError("illustration_prompt must be a non-empty string")
     cleaned = re.sub(r"\s+", " ", prompt).strip()
@@ -308,7 +557,7 @@ def validate_illustration_prompt(
     m_lbl = _PHI_LABEL_RE.search(nfkc)
     if m_lbl:
         raise ZeroPhiPromptError(
-            f"Zero-PHI prompt boundary violation: prompt contains PHI identifier {m_lbl.group(0)!r}"
+            f"Zero-PHI prompt boundary violation: prompt contains PHI/path identifier {m_lbl.group(0)!r}"
         )
     for rx_d in _DATE_RES:
         m_d = rx_d.search(nfkc)
@@ -333,6 +582,57 @@ def validate_illustration_prompt(
         base = cleaned.rstrip(" ,;，；.。")
         cleaned = f"{base}, {REQUIRED_NO_TEXT_SUFFIX}"
     return cleaned
+
+
+def resolve_exportable_scene_preset(
+    card_obj: dict[str, Any],
+    *,
+    kind: str,
+    export_prompts_requested: bool,
+    patient_display: str = "",
+    extra_blocked: Sequence[str] = (),
+) -> tuple[str, str, bool]:
+    """Return (preset_id, allowlisted_prompt_with_suffix, stripped_custom_prompt)."""
+    default_preset = _KIND_META[kind]["default_preset"]
+    raw_preset = str(card_obj.get("scene_preset") or "").strip().lower()
+    if raw_preset:
+        if raw_preset not in SCENE_PRESETS:
+            raise ZeroPhiPromptError(
+                f"unsupported scene_preset {raw_preset!r}; must be one of {sorted(SCENE_PRESETS)}"
+            )
+        chosen_preset = raw_preset
+    else:
+        chosen_preset = default_preset
+
+    stripped_custom = False
+    raw_prompt = card_obj.get("illustration_prompt")
+    if raw_prompt is not None and str(raw_prompt).strip():
+        rp_str = str(raw_prompt).strip()
+        if rp_str.lower() in SCENE_PRESETS:
+            chosen_preset = rp_str.lower()
+        else:
+            validate_illustration_prompt(rp_str, patient_display=patient_display, extra_blocked=extra_blocked)
+            norm_rp = re.sub(r"\s+", " ", rp_str).strip()
+            matched_preset = next(
+                (
+                    pk
+                    for pk, pv in SCENE_PRESETS.items()
+                    if norm_rp.lower() in (pv.lower(), f"{pv}, {REQUIRED_NO_TEXT_SUFFIX}".lower())
+                ),
+                None,
+            )
+            if matched_preset is not None:
+                chosen_preset = matched_preset
+            elif export_prompts_requested:
+                raise ZeroPhiPromptError(
+                    "refusing to export custom free-text 'illustration_prompt' in Zero-PHI prompts JSON; "
+                    f"use an allowlisted 'scene_preset' enum ({', '.join(sorted(SCENE_PRESETS))})"
+                )
+            else:
+                stripped_custom = True
+
+    canonical_prompt = f"{SCENE_PRESETS[chosen_preset]}, {REQUIRED_NO_TEXT_SUFFIX}"
+    return chosen_preset, canonical_prompt, stripped_custom
 
 
 def _slugify(raw: str, fallback: str) -> str:
@@ -381,10 +681,20 @@ def _normalize_item(raw_item: Any, idx: int) -> dict[str, Any]:
     if not isinstance(raw_item, dict):
         raise ValueError(f"card item at index {idx} must be an object or string")
     action = str(
-        raw_item.get("action") or raw_item.get("title") or raw_item.get("heading") or raw_item.get("label") or ""
+        raw_item.get("action")
+        or raw_item.get("title")
+        or raw_item.get("heading")
+        or raw_item.get("label")
+        or raw_item.get("question")
+        or ""
     ).strip()
     body = str(
-        raw_item.get("body") or raw_item.get("detail") or raw_item.get("text") or raw_item.get("desc") or ""
+        raw_item.get("body")
+        or raw_item.get("detail")
+        or raw_item.get("text")
+        or raw_item.get("desc")
+        or raw_item.get("answer_hint")
+        or ""
     ).strip()
     if not action and not body:
         raise ValueError(f"card item at index {idx} requires action/title and body/text")
@@ -400,42 +710,66 @@ def _normalize_item(raw_item: Any, idx: int) -> dict[str, Any]:
     return {"action": action, "body": body, "highlights": hls}
 
 
+def _validate_and_encode_image_bytes(raw: bytes, ref_label: str) -> str:
+    if raw.startswith(_PNG_MAGIC):
+        try:
+            verify_png_bytes(raw)
+        except ValueError as exc:
+            raise IllustrationAssetUnavailableError(f"corrupt/truncated PNG illustration {ref_label!r}: {exc}") from exc
+        mime = "image/png"
+    elif raw.startswith(_JPEG_MAGIC):
+        if len(raw) < 24 or b"\xff\xd9" not in raw[-64:]:
+            raise IllustrationAssetUnavailableError(f"truncated JPEG illustration {ref_label!r}")
+        mime = "image/jpeg"
+    elif len(raw) >= 16 and raw[:4] == _WEBP_RIFF and raw[8:12] == _WEBP_TAG:
+        mime = "image/webp"
+    elif b"<svg" in raw[:512].lower():
+        try:
+            svg_txt = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise IllustrationAssetUnavailableError(f"invalid UTF-8 SVG illustration {ref_label!r}") from exc
+        if re.search(r"<\s*script\b|javascript:|on[a-z]+\s*=", svg_txt, re.IGNORECASE):
+            raise ValueError("unsafe script or event handler inside SVG illustration forbidden")
+        mime = "image/svg+xml"
+    else:
+        raise IllustrationAssetUnavailableError(f"unsupported or corrupt illustration format: {ref_label!r}")
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
 def _load_illustration_data_uri(ref: str, spec_dir: Path) -> str:
     clean = (ref or "").strip()
     if not clean:
         return ""
     low = clean.lower()
     if low.startswith("data:image/"):
-        return clean
+        if ";base64," not in clean:
+            raise IllustrationAssetUnavailableError("data: illustration URI must be base64-encoded")
+        _, b64_part = clean.split(";base64,", 1)
+        try:
+            decoded = base64.b64decode(b64_part, validate=True)
+        except Exception as exc:
+            raise IllustrationAssetUnavailableError(f"invalid base64 data URI illustration: {exc}") from exc
+        return _validate_and_encode_image_bytes(decoded, "data:image")
     if low.startswith(("http://", "https://", "file://", "//")):
         raise ValueError(f"external illustration URL forbidden (use local file path): {clean!r}")
     p = Path(clean).expanduser()
     if p.is_absolute():
         raw, err = planner.read_abs_file_nofollow(p, max_bytes=12_000_000)
         if err is not None or raw is None:
+            if err and ("not found" in err):
+                raise IllustrationAssetUnavailableError(err)
             raise ValueError(f"illustration read failed: {err}")
     else:
         if ".." in p.parts:
             raise ValueError(f"unsafe parent traversal in illustration path: {clean!r}")
-        with planner.open_dir_nofollow_ctx(spec_dir) as sfd:
-            raw = planner.read_rel_bytes_at_fd(sfd, spec_dir, p, max_bytes=12_000_000)
+        try:
+            with planner.open_dir_nofollow_ctx(spec_dir) as sfd:
+                raw = planner.read_rel_bytes_at_fd(sfd, spec_dir, p, max_bytes=12_000_000)
+        except FileNotFoundError as exc:
+            raise IllustrationAssetUnavailableError(f"illustration directory missing: {spec_dir}") from exc
         if raw is None:
-            raise FileNotFoundError(f"illustration file not found: {spec_dir / p}")
-
-    if raw.startswith(_PNG_MAGIC):
-        mime = "image/png"
-    elif raw.startswith(_JPEG_MAGIC):
-        mime = "image/jpeg"
-    elif len(raw) >= 12 and raw[:4] == _WEBP_RIFF and raw[8:12] == _WEBP_TAG:
-        mime = "image/webp"
-    elif b"<svg" in raw[:512].lower():
-        svg_txt = raw.decode("utf-8")
-        if re.search(r"<\s*script\b|javascript:", svg_txt, re.IGNORECASE):
-            raise ValueError("unsafe script inside SVG illustration forbidden")
-        mime = "image/svg+xml"
-    else:
-        raise ValueError(f"unsupported illustration image format: {clean!r}")
-    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+            raise IllustrationAssetUnavailableError(f"illustration file not found: {spec_dir / p}")
+    return _validate_and_encode_image_bytes(raw, clean)
 
 
 def render_card_html(
@@ -450,7 +784,8 @@ def render_card_html(
 ) -> str:
     kind = card["kind"]
     meta = _KIND_META[kind]
-    eyebrow_parts = [meta["zh"], deck_title]
+    badge_txt = card.get("badge") or meta["zh"]
+    eyebrow_parts = [badge_txt, deck_title]
     if patient_display:
         eyebrow_parts.append(patient_display)
     eyebrow_left = " · ".join(html.escape(x) for x in eyebrow_parts if x)
@@ -464,10 +799,10 @@ def render_card_html(
     else:
         illus_html = _FALLBACK_SVGS[kind]
 
-    sub_text = card.get("subtitle") or deck_subtitle
+    sub_text = card.get("subtitle") or card.get("summary") or deck_subtitle
     sub_html = f'<p class="hero-sub">{_keep_cjk_tail(html.escape(sub_text))}</p>' if sub_text else ""
 
-    callout_raw = card.get("callout")
+    callout_raw = card.get("callout") or card.get("tip")
     if not callout_raw and kind == "exams":
         callout_raw = {
             "label": "面诊定位",
@@ -502,6 +837,7 @@ def render_card_html(
             f"{body_html}</article>"
         )
     items_joined = "\n      ".join(item_blocks)
+    foot_left = card.get("footer") or safety_footer
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -727,7 +1063,7 @@ def render_card_html(
       {html.escape(MANDATORY_CLINICAL_DISCLAIMER)}
     </aside>
     <footer class="card-foot caption" data-role="caption" data-lint-ignore="orphan-line">
-      <span>{html.escape(safety_footer)}</span>
+      <span>{html.escape(foot_left)}</span>
       <span class="foot-brand">MedCare v{html.escape(__version__)} · {idx_badge}</span>
     </footer>
   </main>
@@ -748,10 +1084,13 @@ def render_gallery_html(
     sections: list[str] = []
     for idx, entry in enumerate(card_entries, 1):
         meta = _KIND_META[entry["kind"]]
+        badge_txt = entry.get("badge") or meta["zh"]
         title_esc = html.escape(entry["title"])
+        sub_txt = entry.get("subtitle") or entry.get("summary") or ""
+        sub_p = f'<p class="gc-sub">{html.escape(sub_txt)}</p>' if sub_txt else ""
         html_name = html.escape(entry["html_file"], quote=True)
         html_b64 = base64.b64encode(entry["html_bytes"]).decode("ascii")
-        if entry.get("png_bytes"):
+        if entry.get("png_bytes") and render_status == "rendered_png":
             png_b64 = base64.b64encode(entry["png_bytes"]).decode("ascii")
             png_name = html.escape(entry["png_file"], quote=True)
             preview = (
@@ -777,16 +1116,22 @@ def render_gallery_html(
             f'<section class="gallery-card">'
             f'<div class="gc-head">'
             f'<span class="gc-tag" style="background:{meta["soft"]};color:{meta["accent"]}">'
-            f'{idx:02d} · {html.escape(meta["zh"])}</span>'
+            f'{idx:02d} · {html.escape(badge_txt)}</span>'
             f'<a class="btn-link" href="{html_name}">打开原卡</a></div>'
             f'<h2>{title_esc}</h2>'
+            f"{sub_p}"
             f"{preview}"
             f'<div class="gc-actions">{dl_primary}</div>'
             f"</section>"
         )
 
     hdr_sub = " · ".join(x for x in (patient_display, deck_subtitle) if x)
-    mode_lbl = "高清 PNG 已内嵌 (@2x)" if render_status == "rendered_png" else "离线自包含 HTML 模式"
+    if render_status == "rendered_png":
+        mode_lbl = "高清 PNG 已内嵌 (@2x)"
+    elif render_status == "fallback_svg_html":
+        mode_lbl = "离线矢量 SVG 降级保底模式"
+    else:
+        mode_lbl = "离线自包含 HTML 模式"
     cards_joined = "\n    ".join(sections)
 
     return f"""<!DOCTYPE html>
@@ -853,7 +1198,8 @@ def render_gallery_html(
       font-weight: 700;
       white-space: nowrap;
     }}
-    h2 {{ margin: 0 0 12px; font-size: 20px; line-height: 1.35; }}
+    h2 {{ margin: 0 0 8px; font-size: 20px; line-height: 1.35; }}
+    .gc-sub {{ margin: 0 0 12px; font-size: 14px; color: #475569; line-height: 1.45; }}
     .gallery-img {{
       width: 100%;
       height: auto;
@@ -929,53 +1275,114 @@ def render_gallery_html(
 """
 
 
-def _resolve_image_studio_cmd(cli_arg: str | None) -> list[str] | None:
+def _resolve_image_studio_cmd(cli_arg: str | None) -> tuple[list[str] | None, bool]:
+    """Return (cmd_argv_or_none, was_explicitly_configured)."""
     raw = (cli_arg or os.environ.get("MEDCARE_IMAGE_STUDIO_CLI") or "").strip()
     if not raw:
-        return None
+        return None, False
     if any(ord(c) < 32 or ord(c) == 127 for c in raw):
         raise ValueError("invalid control character in --image-studio path")
     cand = Path(raw).expanduser()
     if "/" in raw or cand.exists():
-        resolved = cand.resolve(strict=True)
+        try:
+            resolved = cand.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise RendererUnavailableError(f"--image-studio path not found: {cand}") from exc
         st = resolved.stat()
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"--image-studio must point to a regular file: {resolved}")
+            raise RendererUnavailableError(f"--image-studio is not a regular file: {resolved}")
         if st.st_uid not in (os.geteuid(), 0):
             raise PermissionError(f"foreign --image-studio ownership forbidden: {resolved}")
         if st.st_mode & 0o002:
             raise PermissionError(f"world-writable --image-studio executable forbidden: {resolved}")
         if os.access(resolved, os.X_OK):
-            return [str(resolved)]
+            return [str(resolved)], True
         if resolved.suffix.lower() == ".py":
-            return [sys.executable, str(resolved)]
-        raise PermissionError(f"--image-studio file is not executable: {resolved}")
+            return [sys.executable, str(resolved)], True
+        raise RendererUnavailableError(f"--image-studio file is not executable: {resolved}")
     found = shutil.which(raw)
     if not found:
-        raise FileNotFoundError(f"--image-studio executable not found on PATH: {raw!r}")
-    return [found]
+        raise RendererUnavailableError(f"--image-studio executable not found on PATH: {raw!r}")
+    return [found], True
 
 
-def _render_card_png_two_pass(
+@contextlib.contextmanager
+def _private_staging_dir():
+    base_tmp = None
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        base_tmp = str(shm)
+    raw_dir = tempfile.mkdtemp(prefix="medcare-cards-stage-", dir=base_tmp)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    sfd = os.open(raw_dir, os.O_RDONLY | o_dir | o_nofollow)
+    try:
+        os.fchmod(sfd, 0o700)
+        st = os.fstat(sfd)
+        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o777) != 0o700:
+            raise PermissionError("failed to enforce 0700 mode on private card staging directory")
+        yield Path(raw_dir), sfd
+    finally:
+        os.close(sfd)
+        shutil.rmtree(raw_dir, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _private_out_dir_nofollow(raw_path: str | Path):
+    from . import cli as _cli
+
+    canon, fd = _cli._open_pinned_dir_nofollow(raw_path, mode=0o700, forbid_inside_engine=True)
+    try:
+        if canon in (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"), Path.home()):
+            raise PermissionError(f"refusing shared or top-level directory as card output root: {canon}")
+        st = os.fstat(fd)
+        my_uid = os.geteuid()
+        if my_uid != 0 and st.st_uid != my_uid:
+            raise PermissionError(f"card output directory must be owned by current UID ({my_uid}): {canon}")
+        if st.st_mode & stat.S_ISVTX:
+            raise PermissionError(f"sticky shared directory forbidden as card output root: {canon}")
+        if (st.st_mode & 0o777) != 0o700:
+            os.fchmod(fd, 0o700)
+        st_after = os.fstat(fd)
+        if (st_after.st_mode & 0o777) != 0o700:
+            raise PermissionError(f"unable to enforce 0700 private permissions on card output directory: {canon}")
+
+        scan_fd = os.dup(fd)
+        try:
+            os.lseek(scan_fd, 0, os.SEEK_SET)
+            with os.scandir(scan_fd) as it:
+                for ent in it:
+                    if ent.is_symlink():
+                        raise ValueError(f"symlink forbidden inside card output directory: {canon / ent.name}")
+                    est = ent.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(est.st_mode):
+                        raise ValueError(f"non-regular entry forbidden inside card output directory: {canon / ent.name}")
+                    if my_uid != 0 and est.st_uid != my_uid:
+                        raise PermissionError(f"foreign file ownership forbidden inside card output directory: {canon / ent.name}")
+        finally:
+            os.close(scan_fd)
+
+        yield canon, fd
+    finally:
+        os.close(fd)
+
+
+def _render_card_png_in_stage(
     studio_cmd: list[str],
-    html_path: Path,
-    png_path: Path,
-    *,
-    out_fd: int,
-    out_canon: Path,
+    stage_dir: Path,
+    stage_fd: int,
+    html_rel: str,
     png_rel: str,
+    html_bytes: bytes,
+    *,
     width: int = 1080,
     probe_height: int = 3200,
 ) -> tuple[int, bytes]:
     from . import cli as _cli
 
-    try:
-        st_old = os.stat(png_rel, dir_fd=out_fd, follow_symlinks=False)
-        if not stat.S_ISREG(st_old.st_mode):
-            raise ValueError(f"symlink or non-regular file forbidden at output PNG target: {png_path}")
-        os.unlink(png_rel, dir_fd=out_fd)
-    except FileNotFoundError:
-        pass
+    _cli._atomic_write_at_fd(stage_fd, stage_dir, html_rel, html_bytes, mode=0o600, dir_mode=0o700)
+    html_path = stage_dir / html_rel
+    png_path = stage_dir / png_rel
 
     lint_proc = subprocess.run(
         [*studio_cmd, "lint", "--html", str(html_path), "--width", str(width), "--height", str(probe_height), "--json"],
@@ -993,7 +1400,7 @@ def _render_card_png_two_pass(
             lint_obj = None
     if lint_obj is None and lint_proc.returncode != 0:
         detail = (lint_proc.stderr or lint_proc.stdout or f"rc={lint_proc.returncode}").strip()
-        raise RuntimeError(f"image-studio lint failed for {html_path.name}: {detail[:300]}")
+        raise RuntimeError(f"image-studio lint failed for {html_rel}: {detail[:300]}")
 
     canvas_h = 1432.0
     if lint_obj and isinstance(lint_obj.get("canvas"), dict) and lint_obj["canvas"].get("h"):
@@ -1023,11 +1430,22 @@ def _render_card_png_two_pass(
     )
     if ren_proc.returncode != 0:
         detail = (ren_proc.stdout or ren_proc.stderr or f"rc={ren_proc.returncode}").strip()
-        raise RuntimeError(f"image-studio render failed for {html_path.name}: {detail[:400]}")
+        raise RuntimeError(f"image-studio render failed for {html_rel}: {detail[:400]}")
+    if ren_proc.stdout.strip():
+        try:
+            ren_json = json.loads(ren_proc.stdout)
+            if isinstance(ren_json, dict):
+                if ren_json.get("ok") is False or ren_json.get("passed") is False:
+                    raise RuntimeError(f"image-studio reported render/lint failure for {html_rel}")
+                if isinstance(ren_json.get("lint"), dict) and ren_json["lint"].get("passed") is False:
+                    raise RuntimeError(f"image-studio DOM lint failed for {html_rel}")
+        except json.JSONDecodeError:
+            pass
 
-    png_bytes = _cli._read_rel_at_fd(out_fd, out_canon, png_rel, max_bytes=32_000_000)
-    if not png_bytes or not png_bytes.startswith(_PNG_MAGIC):
-        raise RuntimeError(f"image-studio did not produce a valid PNG at {png_path}")
+    png_bytes = _cli._read_rel_at_fd(stage_fd, stage_dir, png_rel, max_bytes=32_000_000)
+    if not png_bytes:
+        raise RuntimeError(f"image-studio produced no PNG output for {html_rel}")
+    verify_png_bytes(png_bytes)
     return tight_h, png_bytes
 
 
@@ -1056,15 +1474,18 @@ def build_cards(
     deck_title = str(spec.get("deck_title") or "").strip()
     if not deck_title:
         raise ValueError("card spec requires non-empty 'deck_title'")
-    deck_subtitle = str(spec.get("subtitle") or "").strip()
+    deck_subtitle = str(spec.get("subtitle") or spec.get("summary") or "").strip()
     patient_display = str(spec.get("patient_display") or "").strip()
     extra_blocked = [str(x) for x in (spec.get("patient_aliases") or []) if str(x).strip()]
     safety_footer = str(
         spec.get("safety_footer")
+        or spec.get("footer")
         or "非诊断性参考 · 具体检查开单、旧片复核与用药方案请遵接诊医师当面医嘱"
     ).strip()
+
     validate_card_clinical_humility(deck_title, field_label="deck_title")
     validate_card_clinical_humility(deck_subtitle, field_label="subtitle")
+    validate_card_clinical_humility(patient_display, field_label="patient_display")
     validate_card_clinical_humility(safety_footer, field_label="safety_footer")
 
     raw_cards = spec.get("cards")
@@ -1073,16 +1494,17 @@ def build_cards(
 
     if export_prompts:
         planner.validate_output_path_nofollow(export_prompts)
-    studio_cmd = _resolve_image_studio_cmd(image_studio) if render_png else None
 
     spec_p = Path(spec_path).expanduser()
     if not spec_p.is_absolute():
         spec_p = Path.cwd() / spec_p
     spec_parent = spec_p.parent
+
     compiled_cards: list[dict[str, Any]] = []
     prompt_entries: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     overload_cards: list[str] = []
+    degraded_fallback = False
 
     for idx, rc in enumerate(raw_cards, 1):
         if not isinstance(rc, dict):
@@ -1093,29 +1515,45 @@ def build_cards(
         title = str(rc.get("title") or "").strip()
         if not title:
             raise ValueError(f"cards[{idx - 1}] requires non-empty 'title'")
-        raw_items = rc.get("items")
-        if not isinstance(raw_items, list) or not raw_items:
-            raise ValueError(f"cards[{idx - 1}] requires a non-empty 'items' array")
-        items = [_normalize_item(it, j) for j, it in enumerate(raw_items, 1)]
+
+        raw_items_list: list[Any] = []
+        if isinstance(rc.get("items"), list):
+            raw_items_list.extend(rc["items"])
+        if isinstance(rc.get("questions"), list):
+            raw_items_list.extend(rc["questions"])
+        if not raw_items_list:
+            raise ValueError(f"cards[{idx - 1}] requires a non-empty 'items' (or 'questions') array")
+        items = [_normalize_item(it, j) for j, it in enumerate(raw_items_list, 1)]
 
         slug = _slugify(str(rc.get("slug") or rc.get("id") or ""), kind)
         card_id = f"card-{idx:02d}-{slug}"
         card_sub = str(rc.get("subtitle") or "").strip()
+        card_summary = str(rc.get("summary") or "").strip()
+        card_badge = str(rc.get("badge") or "").strip()
+        card_footer = str(rc.get("footer") or "").strip()
+
         validate_card_clinical_humility(title, field_label=f"{card_id}.title")
         validate_card_clinical_humility(card_sub, field_label=f"{card_id}.subtitle")
-        callout_v = rc.get("callout")
-        if isinstance(callout_v, dict):
-            validate_card_clinical_humility(str(callout_v.get("label") or ""), field_label=f"{card_id}.callout.label")
-            validate_card_clinical_humility(
-                str(callout_v.get("text") or callout_v.get("body") or ""), field_label=f"{card_id}.callout.text"
-            )
-        elif isinstance(callout_v, str):
-            validate_card_clinical_humility(callout_v, field_label=f"{card_id}.callout")
+        validate_card_clinical_humility(card_summary, field_label=f"{card_id}.summary")
+        validate_card_clinical_humility(card_badge, field_label=f"{card_id}.badge")
+        validate_card_clinical_humility(card_footer, field_label=f"{card_id}.footer")
+
+        for cname in ("callout", "tip"):
+            cv = rc.get(cname)
+            if isinstance(cv, dict):
+                validate_card_clinical_humility(str(cv.get("label") or ""), field_label=f"{card_id}.{cname}.label")
+                validate_card_clinical_humility(
+                    str(cv.get("text") or cv.get("body") or ""), field_label=f"{card_id}.{cname}.text"
+                )
+            elif isinstance(cv, str):
+                validate_card_clinical_humility(cv, field_label=f"{card_id}.{cname}")
+
         for j, it in enumerate(items, 1):
             validate_card_clinical_humility(it["action"], field_label=f"{card_id}.items[{j}].action")
             validate_card_clinical_humility(it["body"], field_label=f"{card_id}.items[{j}].body")
             for hl in it["highlights"]:
                 validate_card_clinical_humility(hl, field_label=f"{card_id}.items[{j}].highlights")
+            _validate_consultation_item_structure(kind, it, f"{card_id}.items[{j}]")
 
         if kind == "exams" and len(items) > max_essential_exams:
             overload_cards.append(card_id)
@@ -1133,125 +1571,195 @@ def build_cards(
                 "message": msg,
             })
 
-        raw_prompt = rc.get("illustration_prompt")
-        if raw_prompt is not None and str(raw_prompt).strip():
-            safe_prompt = validate_illustration_prompt(
-                str(raw_prompt), patient_display=patient_display, extra_blocked=extra_blocked
-            )
-        else:
-            safe_prompt = validate_illustration_prompt(
-                _KIND_META[kind]["default_prompt"], patient_display=patient_display, extra_blocked=extra_blocked
-            )
+        preset_id, safe_preset_prompt, stripped_custom = resolve_exportable_scene_preset(
+            rc,
+            kind=kind,
+            export_prompts_requested=bool(export_prompts),
+            patient_display=patient_display,
+            extra_blocked=extra_blocked,
+        )
+        if stripped_custom:
+            warnings.append({
+                "code": "CUSTOM_PROMPT_ISOLATED_LOCAL",
+                "card_id": card_id,
+                "message": f"{card_id}: custom illustration_prompt kept local-only; mapped external preset to {preset_id!r}",
+            })
         prompt_entries.append({
-            "card_index": idx,
-            "card_id": card_id,
+            "slot_id": f"slot_{idx:02d}",
             "kind": kind,
+            "scene_preset": preset_id,
             "aspect_ratio": "4:3",
-            "prompt": safe_prompt,
+            "prompt": safe_preset_prompt,
         })
 
         illus_ref = str(rc.get("illustration") or "").strip()
-        illus_uri = _load_illustration_data_uri(illus_ref, spec_parent) if illus_ref else ""
+        illus_uri = ""
+        if illus_ref:
+            try:
+                illus_uri = _load_illustration_data_uri(illus_ref, spec_parent)
+            except IllustrationAssetUnavailableError as exc:
+                degraded_fallback = True
+                warnings.append({
+                    "code": "ILLUSTRATION_FALLBACK_SVG",
+                    "card_id": card_id,
+                    "message": f"{card_id}: illustration unavailable ({exc}); degraded to built-in offline SVG icon",
+                })
 
         compiled_cards.append({
             "card_id": card_id,
             "kind": kind,
             "title": title,
-            "subtitle": str(rc.get("subtitle") or "").strip(),
+            "subtitle": card_sub,
+            "summary": card_summary,
+            "badge": card_badge,
+            "footer": card_footer,
             "callout": rc.get("callout"),
+            "tip": rc.get("tip"),
             "items": items,
+            "scene_preset": preset_id,
             "illustration_mode": "raster_inline" if illus_uri else "svg_fallback",
             "illustration_data_uri": illus_uri,
             "html_file": f"{card_id}.html",
             "png_file": f"{card_id}.png",
         })
 
-    if export_prompts:
-        planner.write_json_output_nofollow(
-            export_prompts,
-            {
-                "schema": PROMPTS_SCHEMA,
-                "engine_version": __version__,
-                "zero_phi_verified": True,
-                "prompts": prompt_entries,
-            },
-        )
-
-    with _cli._pinned_dir_nofollow(out_dir, mode=0o755, forbid_inside_engine=True) as (out_canon, out_fd):
-        for idx, c in enumerate(compiled_cards, 1):
-            html_str = render_card_html(
-                c,
-                deck_title=deck_title,
-                deck_subtitle=deck_subtitle,
-                patient_display=patient_display,
-                safety_footer=safety_footer,
-                card_index=idx,
-                total_cards=len(compiled_cards),
-            )
-            html_bytes = html_str.encode("utf-8")
-            _cli._atomic_write_at_fd(out_fd, out_canon, c["html_file"], html_bytes, mode=0o644)
-            c["html_bytes"] = html_bytes
-            c["html_sha256"] = hashlib.sha256(html_bytes).hexdigest()
-
-        render_status = "html_only"
-        render_note = "generated standalone HTML cards and gallery"
-        if render_png:
-            if studio_cmd is None:
-                render_status = "html_only"
-                render_note = (
-                    "no --image-studio CLI or MEDCARE_IMAGE_STUDIO_CLI configured; "
-                    "generated honest HTML-only deliverables without fake PNGs"
-                )
-            else:
-                for c in compiled_cards:
-                    tight_h, png_b = _render_card_png_two_pass(
-                        studio_cmd,
-                        out_canon / c["html_file"],
-                        out_canon / c["png_file"],
-                        out_fd=out_fd,
-                        out_canon=out_canon,
-                        png_rel=c["png_file"],
-                    )
-                    c["tight_height_px"] = tight_h
-                    c["png_bytes"] = png_b
-                    c["png_sha256"] = hashlib.sha256(png_b).hexdigest()
-                render_status = "rendered_png"
-                render_note = "rendered @2x tight-height PNGs with DOM lint gate"
-
-        gallery_html = render_gallery_html(
+    html_layout_map: dict[str, str] = {}
+    for idx, c in enumerate(compiled_cards, 1):
+        html_str = render_card_html(
+            c,
             deck_title=deck_title,
             deck_subtitle=deck_subtitle,
             patient_display=patient_display,
             safety_footer=safety_footer,
-            card_entries=compiled_cards,
-            render_status=render_status,
+            card_index=idx,
+            total_cards=len(compiled_cards),
         )
-        gallery_bytes = gallery_html.encode("utf-8")
-        _cli._atomic_write_at_fd(out_fd, out_canon, "index.html", gallery_bytes, mode=0o644)
+        _verify_visible_html_humility(html_str, c["html_file"])
+        html_layout_map[c["html_file"]] = html_str
+        html_bytes = html_str.encode("utf-8")
+        c["html_bytes"] = html_bytes
+        c["html_sha256"] = hashlib.sha256(html_bytes).hexdigest()
 
-        manifest_cards = []
+    render_status = "fallback_svg_html" if degraded_fallback else "html_only"
+    render_note = (
+        "degraded cleanly to offline vector SVG + standalone HTML cards"
+        if degraded_fallback
+        else "generated standalone HTML cards and gallery"
+    )
+    if render_png:
+        studio_cmd: list[str] | None = None
+        studio_configured = False
+        try:
+            studio_cmd, studio_configured = _resolve_image_studio_cmd(image_studio)
+        except RendererUnavailableError as exc:
+            degraded_fallback = True
+            render_status = "fallback_svg_html"
+            render_note = f"renderer unavailable ({exc}); degraded cleanly to offline vector SVG + HTML cards"
+            warnings.append({
+                "code": "RENDERER_UNAVAILABLE_FALLBACK",
+                "message": render_note,
+            })
+
+        if studio_cmd is None and not studio_configured and not degraded_fallback:
+            render_status = "html_only"
+            render_note = (
+                "no --image-studio CLI or MEDCARE_IMAGE_STUDIO_CLI configured; "
+                "generated honest HTML-only deliverables without fake PNGs"
+            )
+        elif studio_cmd is not None:
+            try:
+                with _private_staging_dir() as (stage_dir, stage_fd):
+                    for c in compiled_cards:
+                        tight_h, png_b = _render_card_png_in_stage(
+                            studio_cmd,
+                            stage_dir,
+                            stage_fd,
+                            c["html_file"],
+                            c["png_file"],
+                            c["html_bytes"],
+                        )
+                        c["tight_height_px"] = tight_h
+                        c["png_bytes"] = png_b
+                        c["png_sha256"] = hashlib.sha256(png_b).hexdigest()
+                render_status = "rendered_png"
+                render_note = "rendered verified @2x tight-height PNGs in private 0700 staging with DOM lint gate"
+            except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                for c in compiled_cards:
+                    c.pop("tight_height_px", None)
+                    c.pop("png_bytes", None)
+                    c.pop("png_sha256", None)
+                degraded_fallback = True
+                render_status = "fallback_svg_html"
+                render_note = f"PNG rendering degraded to offline vector SVG + HTML ({exc})"
+                warnings.append({
+                    "code": "RENDER_FAILED_FALLBACK",
+                    "message": render_note[:400],
+                })
+
+    gallery_html = render_gallery_html(
+        deck_title=deck_title,
+        deck_subtitle=deck_subtitle,
+        patient_display=patient_display,
+        safety_footer=safety_footer,
+        card_entries=compiled_cards,
+        render_status=render_status,
+    )
+    _verify_visible_html_humility(gallery_html, "index.html")
+    html_layout_map["index.html"] = gallery_html
+    lay_audit = reconcile.audit_html_layout_map(html_layout_map, zero_layer=True)
+    if lay_audit["verdict"] != "PASS":
+        raise RuntimeError(f"generated card HTML failed Zero-Layer/SVG layout gate: {lay_audit['violations']}")
+    gallery_bytes = gallery_html.encode("utf-8")
+
+    with _private_out_dir_nofollow(out_dir) as (out_canon, out_fd):
+        expected_names = {"index.html", "manifest.json"}
+        manifest_cards: list[dict[str, Any]] = []
         png_files: list[str] = []
+
         for c in compiled_cards:
+            _cli._atomic_write_at_fd(out_fd, out_canon, c["html_file"], c["html_bytes"], mode=0o600, dir_mode=0o700)
+            expected_names.add(c["html_file"])
             mc: dict[str, Any] = {
                 "card_id": c["card_id"],
                 "kind": c["kind"],
                 "title": c["title"],
                 "item_count": len(c["items"]),
+                "scene_preset": c["scene_preset"],
                 "illustration_mode": c["illustration_mode"],
                 "html_file": c["html_file"],
                 "html_sha256": c["html_sha256"],
             }
-            if c.get("png_sha256"):
+            if render_status == "rendered_png" and c.get("png_bytes") and c.get("png_sha256"):
+                _cli._atomic_write_at_fd(out_fd, out_canon, c["png_file"], c["png_bytes"], mode=0o600, dir_mode=0o700)
+                expected_names.add(c["png_file"])
                 mc["png_file"] = c["png_file"]
                 mc["png_sha256"] = c["png_sha256"]
                 mc["tight_height_px"] = c["tight_height_px"]
                 png_files.append(str(out_canon / c["png_file"]))
             manifest_cards.append(mc)
 
+        clean_fd = os.dup(out_fd)
+        try:
+            os.lseek(clean_fd, 0, os.SEEK_SET)
+            with os.scandir(clean_fd) as it:
+                stale = [
+                    ent.name
+                    for ent in it
+                    if ent.name not in expected_names and _CARD_ARTIFACT_RE.match(ent.name)
+                ]
+            for sname in stale:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(sname, dir_fd=out_fd)
+        finally:
+            os.close(clean_fd)
+
+        _cli._atomic_write_at_fd(out_fd, out_canon, "index.html", gallery_bytes, mode=0o600, dir_mode=0o700)
+
         manifest = {
             "schema": CARDS_SCHEMA,
             "engine_version": __version__,
-            "status": "OK",
+            "status": "DEGRADED" if degraded_fallback else "OK",
+            "degraded": degraded_fallback,
             "out_dir": str(out_canon),
             "gallery_html": str(out_canon / "index.html"),
             "gallery_sha256": hashlib.sha256(gallery_bytes).hexdigest(),
@@ -1272,9 +1780,22 @@ def build_cards(
             "cards": manifest_cards,
         }
         manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        _cli._atomic_write_at_fd(out_fd, out_canon, "manifest.json", manifest_bytes, mode=0o644)
+        _cli._atomic_write_at_fd(out_fd, out_canon, "manifest.json", manifest_bytes, mode=0o600, dir_mode=0o700)
+        os.fsync(out_fd)
         manifest["manifest_path"] = str(out_canon / "manifest.json")
-        return manifest
+
+    if export_prompts:
+        planner.write_json_output_nofollow(
+            export_prompts,
+            {
+                "schema": PROMPTS_SCHEMA,
+                "zero_phi_verified": True,
+                "isolation_policy": "allowlist_scene_presets_only",
+                "prompts": prompt_entries,
+            },
+        )
+
+    return manifest
 
 
 def format_cards_text(res: dict[str, Any]) -> str:

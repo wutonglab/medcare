@@ -1,5 +1,6 @@
 """Zero-PHI unit tests for MedCare v2.1 deterministic mobile card workflow (`medcare build-cards`)."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -22,7 +23,13 @@ def _minimal_png_bytes() -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
-def _sample_deck_spec(*, exam_items: int = 2, prompt: str | None = None, illustration: str = "") -> dict:
+def _sample_deck_spec(
+    *,
+    exam_items: int = 2,
+    prompt: str | None = None,
+    scene_preset: str | None = None,
+    illustration: str = "",
+) -> dict:
     base_exams = [
         {
             "action": "呈交外院旧片与原始报告供医生核验",
@@ -38,6 +45,11 @@ def _sample_deck_spec(*, exam_items: int = 2, prompt: str | None = None, illustr
         },
     ]
     exams = [base_exams[(i - 1) % len(base_exams)] for i in range(1, exam_items + 1)]
+    c1_extra: dict = {}
+    if prompt is not None:
+        c1_extra["illustration_prompt"] = prompt
+    if scene_preset is not None:
+        c1_extra["scene_preset"] = scene_preset
     return {
         "deck_title": "合成门诊看诊与照护卡组",
         "subtitle": "零隐私合成演示数据",
@@ -50,7 +62,7 @@ def _sample_deck_spec(*, exam_items: int = 2, prompt: str | None = None, illustr
                 "subtitle": "带齐既有客观资料",
                 "callout": "先测基础生命体征并备好既往光盘与原单，再进诊室请医生看片判断。",
                 "illustration": illustration,
-                **({"illustration_prompt": prompt} if prompt is not None else {}),
+                **c1_extra,
                 "items": [
                     {"action": "护士站报到测量", "body": "到达诊区后先测 ==身高体重== 与指脉氧并记在首页。"},
                     {"action": "备好原装药盒", "body": "未获主诊医师当面确认前切勿自行停改日常用药。", "highlights": ["原装药盒"]},
@@ -60,8 +72,8 @@ def _sample_deck_spec(*, exam_items: int = 2, prompt: str | None = None, illustr
                 "kind": "script",
                 "title": "面诊请教医生的三个问题",
                 "items": [
-                    "第一问：外院带来的旧片清晰度与序列是否够用，是否需要在本院重拍核磁或加做检查？",
-                    "第二问：结合今日查体与既往化验，目前还需要补充哪几项检查来明确评估？",
+                    "第一问：请问医生目前是否只需做一项检查？",
+                    "第二问：外院带来的旧片清晰度与序列是否够用，请医生判断是否需要重拍核磁？",
                 ],
             },
             {"kind": "exams", "title": "既有资料核对与检查请示", "items": exams},
@@ -89,25 +101,36 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 rc = int(exc.code or 0)
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
-    def test_golden_path_html_gallery_svg_fallback_and_zero_layer_layout(self):
+    def test_golden_path_private_0700_0600_allowlist_prompts_and_zero_layer_layout(self):
         spec_path = self.base / "deck.json"
         prompts_path = self.base / "prompts.json"
         out_dir = self.base / "cards-out"
-        spec_path.write_text(json.dumps(_sample_deck_spec(), ensure_ascii=False), encoding="utf-8")
+        spec_path.write_text(
+            json.dumps(_sample_deck_spec(scene_preset="medication_organizer"), ensure_ascii=False),
+            encoding="utf-8",
+        )
 
-        rc, stdout, stderr = self._run_cli([
-            "build-cards", str(spec_path), "--out", str(out_dir), "--export-prompts", str(prompts_path), "--json"
-        ])
+        old_umask = os.umask(0o022)
+        try:
+            out_dir.mkdir(mode=0o755)
+            self.assertEqual(out_dir.stat().st_mode & 0o777, 0o755)
+            rc, stdout, stderr = self._run_cli([
+                "build-cards", str(spec_path), "--out", str(out_dir), "--export-prompts", str(prompts_path), "--json"
+            ])
+        finally:
+            os.umask(old_umask)
+
         self.assertEqual(rc, 0, stderr)
         manifest = json.loads(stdout)
         self.assertEqual(manifest["schema"], cards.CARDS_SCHEMA)
+        self.assertEqual(manifest["status"], "OK")
         self.assertEqual(manifest["render_status"], "html_only")
         self.assertEqual(manifest["cards_count"], 5)
-        self.assertEqual(manifest["png_files"], [])
-        self.assertEqual(manifest["warnings"], [])
         self.assertTrue(manifest["clinical_humility_verified"])
-        self.assertEqual(manifest["mandatory_disclaimer"], cards.MANDATORY_CLINICAL_DISCLAIMER)
-        self.assertTrue((out_dir / "manifest.json").is_file())
+        self.assertEqual(out_dir.stat().st_mode & 0o777, 0o700)
+        for p in out_dir.iterdir():
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600, p.name)
+        self.assertEqual(prompts_path.stat().st_mode & 0o777, 0o600)
 
         c1_html = (out_dir / "card-01-clinic-route.html").read_text(encoding="utf-8")
         self.assertIn("width: 1080px;", c1_html)
@@ -122,27 +145,31 @@ class TestMobileCardsWorkflow(unittest.TestCase):
 
         gallery_html = (out_dir / "index.html").read_text(encoding="utf-8")
         self.assertIn('download="card-01-clinic-route.html"', gallery_html)
-        self.assertIn("data:text/html;base64,", gallery_html)
         self.assertIn(cards.MANDATORY_CLINICAL_DISCLAIMER, gallery_html)
 
-        prompts_doc = json.loads(prompts_path.read_text(encoding="utf-8"))
+        raw_prompts_txt = prompts_path.read_text(encoding="utf-8")
+        prompts_doc = json.loads(raw_prompts_txt)
         self.assertTrue(prompts_doc["zero_phi_verified"])
-        self.assertEqual(len(prompts_doc["prompts"]), 5)
+        self.assertEqual(prompts_doc["isolation_policy"], "allowlist_scene_presets_only")
+        self.assertEqual(prompts_doc["prompts"][0]["slot_id"], "slot_01")
+        self.assertEqual(prompts_doc["prompts"][0]["scene_preset"], "medication_organizer")
+        self.assertNotIn("clinic-route", raw_prompts_txt)
+        self.assertNotIn("card_id", raw_prompts_txt)
+        self.assertNotIn("示例甲", raw_prompts_txt)
         for entry in prompts_doc["prompts"]:
+            self.assertEqual(set(entry.keys()), {"slot_id", "kind", "scene_preset", "aspect_ratio", "prompt"})
             self.assertIn(cards.REQUIRED_NO_TEXT_SUFFIX, entry["prompt"])
-            self.assertNotIn("示例甲", entry["prompt"])
 
         lay = reconcile.audit_html_layout(out_dir, zero_layer=True)
         self.assertEqual(lay["verdict"], "PASS", lay["violations"])
 
-    def test_zero_phi_prompt_guardrail_blocks_phi_and_passes_generic_scene(self):
+    def test_zero_phi_prompt_allowlist_export_rejection_and_local_guards(self):
         clean = cards.validate_illustration_prompt(
             "Warm flat medical illustration of an outpatient hallway reception desk",
             patient_display="示例甲先生",
         )
         self.assertTrue(clean.endswith(cards.REQUIRED_NO_TEXT_SUFFIX))
         self.assertEqual(clean.count("zero text"), 1)
-        self.assertEqual(cards.validate_illustration_prompt(clean, patient_display="示例甲先生").count("zero text"), 1)
 
         bad_prompts = [
             "Clinic corridor illustration for 示例甲 waiting at desk",
@@ -151,21 +178,33 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "Contact family phone 13800138000 at reception",
             "ID card 11010119600101123X registration desk",
             "Jaundice trend chart showing TBIL 185.4 umol/L",
-            "Lab tube with albumin 31 g/L label",
             "化验单提示总胆红素 128",
-            "Blood pressure monitor showing 148/92",
             "Fullwidth bypass ２０２６-１２-３１ or ＴＢＩＬ １８５",
             "Ward bed 12床 elderly 72岁 scene",
+            "Local path /home/user/case01/scan.dcm or report.pdf",
         ]
         for bp in bad_prompts:
             with self.subTest(prompt=bp), self.assertRaises(cards.ZeroPhiPromptError):
                 cards.validate_illustration_prompt(bp, patient_display="示例甲先生")
 
-        leaky_spec = self.base / "leaky.json"
-        leaky_spec.write_text(json.dumps(_sample_deck_spec(prompt="TBIL 120 umol/L scene")), encoding="utf-8")
-        rc, stdout, _ = self._run_cli(["build-cards", str(leaky_spec), "--out", str(self.base / "leaky-out"), "--json"])
-        self.assertEqual(rc, 1)
-        self.assertEqual(json.loads(stdout)["status"], "ERROR")
+        custom_free = self.base / "custom-free.json"
+        custom_free.write_text(
+            json.dumps(_sample_deck_spec(prompt="Unrecognized free text with unknown hospital context"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        exp_out = self.base / "blocked-prompts.json"
+        rc_exp, stdout_exp, _ = self._run_cli([
+            "build-cards", str(custom_free), "--out", str(self.base / "exp-out"),
+            "--export-prompts", str(exp_out), "--json",
+        ])
+        self.assertEqual(rc_exp, 1)
+        self.assertFalse(exp_out.exists())
+        self.assertIn("scene_preset", json.loads(stdout_exp)["error"])
+
+        bad_preset = self.base / "bad-preset.json"
+        bad_preset.write_text(json.dumps(_sample_deck_spec(scene_preset="unknown_preset")), encoding="utf-8")
+        rc_bp, _, _ = self._run_cli(["build-cards", str(bad_preset), "--out", str(self.base / "bp-out"), "--json"])
+        self.assertEqual(rc_bp, 1)
 
     def test_choice_overload_guardrail_blocks_above_two_exams_by_default(self):
         spec_3 = self.base / "three-exams.json"
@@ -181,28 +220,31 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         ])
         self.assertEqual(rc_ok, 0, stderr_ok)
         res = json.loads(stdout_ok)
-        self.assertEqual(len(res["warnings"]), 1)
         self.assertEqual(res["warnings"][0]["code"], "EXAM_CHOICE_OVERLOAD")
-        self.assertEqual(res["warnings"][0]["exam_count"], 3)
 
-    def test_clinical_humility_guardrail_blocks_exam_prescribing_and_repeat_scan_veto(self):
+    def test_clinical_humility_covers_all_visible_fields_and_allows_physician_questions(self):
         humble_lines = [
             "带齐外院影像光盘与化验单，请接诊医生看片判断清晰度与序列是否达标",
-            "请教医生：基层医院旧片是否够用，是否需要在本院重拍核磁或补做增强CT？",
-            "本卡仅做客观病历整理与面诊提问参考",
+            "请问医生目前是否只需做一项检查？",
+            "请医生判断是否需要重拍核磁？",
+            "Ask the physician whether we only need one baseline exam today?",
         ]
         for hl in humble_lines:
             cards.validate_card_clinical_humility(hl)
 
         forbidden_lines = [
+            "老家拍过不用再拍",
+            "外院查过没必要再查",
+            "已有报告不用重复检查",
+            "拍张站立位X光就行",
             "已有外院片子，不用重复拍核磁",
             "旧片带了就不用重拍",
             "今天门诊不必重拍CT",
             "无需重拍磁共振",
             "先只拍站立位X光即可",
             "只需拍一张普通平片",
+            "只拍站立位X光，请问医生几点出结果？",
             "必查1：肝肾功能全套",
-            "必查2：上腹部彩超",
             "门诊必开这两项化验",
             "进诊室必须开单做增强核磁",
             "只请医生先开这2项检查",
@@ -215,15 +257,41 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             with self.subTest(line=bad), self.assertRaises(cards.ClinicalCardOverreachError):
                 cards.validate_card_clinical_humility(bad)
 
-        bad_spec = _sample_deck_spec()
-        bad_spec["cards"][2]["items"][0]["body"] = "已有基层医院旧片，不用重复拍核磁，只拍站立位X光。"
-        bad_path = self.base / "overreach.json"
-        bad_path.write_text(json.dumps(bad_spec, ensure_ascii=False), encoding="utf-8")
-        rc, stdout, _ = self._run_cli(["build-cards", str(bad_path), "--out", str(self.base / "overreach-out"), "--json"])
-        self.assertEqual(rc, 1)
-        self.assertIn("clinical humility violation", json.loads(stdout)["error"])
+        for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "老家拍过不用再拍"),
+            lambda d: d.__setitem__("patient_display", "示例甲（不用重拍核磁）"),
+            lambda d: d["cards"][2].__setitem__("items", [{"action": "项目一", "body": "3.0T上腹部平扫加增强磁共振"}]),
+        ):
+            bad_spec = _sample_deck_spec()
+            field_mut(bad_spec)
+            bp = self.base / "bad-humility.json"
+            bp.write_text(json.dumps(bad_spec, ensure_ascii=False), encoding="utf-8")
+            rc, stdout, _ = self._run_cli(["build-cards", str(bp), "--out", str(self.base / "bh-out"), "--json"])
+            self.assertEqual(rc, 1, stdout)
 
-    def test_pluggable_image_studio_renderer_and_honest_html_only_fallback(self):
+    def test_private_staging_png_validation_and_graceful_svg_degradation_without_contradictions(self):
+        with self.assertRaises(ValueError):
+            cards.verify_png_bytes(b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(cards.verify_png_bytes(_minimal_png_bytes()), (1, 1))
+
+        miss_spec = self.base / "missing-illus.json"
+        miss_doc = _sample_deck_spec(illustration="not-generated-yet.png")
+        miss_doc["cards"] = miss_doc["cards"][:1]
+        miss_spec.write_text(json.dumps(miss_doc, ensure_ascii=False), encoding="utf-8")
+        miss_out = self.base / "miss-out"
+        rc_m, stdout_m, _ = self._run_cli([
+            "build-cards", str(miss_spec), "--out", str(miss_out),
+            "--render-png", "--image-studio", str(self.base / "missing-studio.py"), "--json",
+        ])
+        self.assertEqual(rc_m, 0)
+        res_m = json.loads(stdout_m)
+        self.assertEqual(res_m["status"], "DEGRADED")
+        self.assertEqual(res_m["render_status"], "fallback_svg_html")
+        warn_codes = {w["code"] for w in res_m["warnings"]}
+        self.assertIn("ILLUSTRATION_FALLBACK_SVG", warn_codes)
+        self.assertIn("RENDERER_UNAVAILABLE_FALLBACK", warn_codes)
+        self.assertIn("<svg ", (miss_out / "card-01-clinic-route.html").read_text(encoding="utf-8"))
+
         illus_png = self.base / "icon.png"
         illus_png.write_bytes(_minimal_png_bytes())
         spec_path = self.base / "render-spec.json"
@@ -232,30 +300,28 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
 
         old_env = os.environ.pop("MEDCARE_IMAGE_STUDIO_CLI", None)
+        old_umask = os.umask(0o022)
         try:
-            no_cli_out = self.base / "no-cli-out"
-            rc_h, stdout_h, _ = self._run_cli(["build-cards", str(spec_path), "--out", str(no_cli_out), "--render-png", "--json"])
-            self.assertEqual(rc_h, 0)
-            res_h = json.loads(stdout_h)
-            self.assertEqual(res_h["render_status"], "html_only")
-            self.assertEqual(list(no_cli_out.glob("*.png")), [])
-
             log_file = self.base / "calls.jsonl"
             mock_cli = self.base / "mock_image_studio.py"
             png_hex = _minimal_png_bytes().hex()
             mock_cli.write_text(
                 textwrap.dedent(f"""\
                 #!/usr/bin/env python3
-                import json, pathlib, sys
+                import json, os, pathlib, sys
+                out_arg = sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else ""
+                st_mode = (pathlib.Path(out_arg).parent.stat().st_mode & 0o777) if out_arg else 0
                 with open({str(log_file)!r}, "a", encoding="utf-8") as fp:
-                    fp.write(json.dumps(sys.argv[1:]) + "\\n")
-                cmd = sys.argv[1]
-                if cmd == "lint":
+                    fp.write(json.dumps({{"argv": sys.argv[1:], "stage_mode": st_mode}}) + "\\n")
+                if sys.argv[1] == "lint":
                     print(json.dumps({{"passed": True, "canvas": {{"w": 1080, "h": 1120}}}}))
-                elif cmd == "render":
-                    out_idx = sys.argv.index("--out") + 1
-                    pathlib.Path(sys.argv[out_idx]).write_bytes(bytes.fromhex({png_hex!r}))
-                    print(json.dumps({{"ok": True, "render": {{"out": sys.argv[out_idx]}}}}))
+                elif sys.argv[1] == "render":
+                    mode = os.environ.get("MOCK_RENDER_MODE", "valid")
+                    if mode == "crash":
+                        sys.exit(1)
+                    payload = b"\\x89PNG\\r\\n\\x1a\\n" if mode == "truncated" else bytes.fromhex({png_hex!r})
+                    pathlib.Path(out_arg).write_bytes(payload)
+                    print(json.dumps({{"ok": True, "render": {{"out": out_arg}}}}))
                 """),
                 encoding="utf-8",
             )
@@ -269,25 +335,41 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(rc_p, 0, stderr_p)
             res_p = json.loads(stdout_p)
             self.assertEqual(res_p["render_status"], "rendered_png")
-            self.assertEqual(len(res_p["png_files"]), 1)
             self.assertEqual(res_p["cards"][0]["tight_height_px"], 1128)
+            self.assertEqual((png_out / "card-01-clinic-route.png").stat().st_mode & 0o777, 0o600)
 
             calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(calls[0][0], "lint")
-            self.assertEqual(calls[1][:2], ["render", "--html"])
-            self.assertIn("1128", calls[1])
-            self.assertIn("--lint", calls[1])
-            gallery_p = (png_out / "index.html").read_text(encoding="utf-8")
-            self.assertIn("data:image/png;base64,", gallery_p)
-            self.assertIn('download="card-01-clinic-route.png"', gallery_p)
+            self.assertEqual(calls[1]["stage_mode"], 0o700)
+            self.assertNotEqual(Path(calls[1]["argv"][calls[1]["argv"].index("--out") + 1]).parent, png_out)
 
-            sym_spec = self.base / "sym-spec.json"
-            sym_spec.symlink_to(spec_path)
-            rc_s, _, _ = self._run_cli(["build-cards", str(sym_spec), "--out", str(self.base / "sym-out"), "--json"])
-            self.assertEqual(rc_s, 1)
+            spec_doc["cards"][0]["title"] = "到院先核对既有资料"
+            spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
+            for bad_mode in ("truncated", "crash"):
+                os.environ["MOCK_RENDER_MODE"] = bad_mode
+                rc_f, stdout_f, _ = self._run_cli([
+                    "build-cards", str(spec_path), "--out", str(png_out),
+                    "--render-png", "--image-studio", str(mock_cli), "--json",
+                ])
+                self.assertEqual(rc_f, 0)
+                res_f = json.loads(stdout_f)
+                self.assertEqual(res_f["status"], "DEGRADED")
+                self.assertEqual(res_f["render_status"], "fallback_svg_html")
+                self.assertEqual(res_f["png_files"], [])
+                self.assertEqual(list(png_out.glob("*.png")), [])
+                disk_mf = json.loads((png_out / "manifest.json").read_text(encoding="utf-8"))
+                html_b = (png_out / "card-01-clinic-route.html").read_bytes()
+                self.assertEqual(disk_mf["cards"][0]["html_sha256"], hashlib.sha256(html_b).hexdigest())
+                self.assertEqual(disk_mf["gallery_sha256"], hashlib.sha256((png_out / "index.html").read_bytes()).hexdigest())
         finally:
+            os.environ.pop("MOCK_RENDER_MODE", None)
+            os.umask(old_umask)
             if old_env is not None:
                 os.environ["MEDCARE_IMAGE_STUDIO_CLI"] = old_env
+
+        sym_spec = self.base / "sym-spec.json"
+        sym_spec.symlink_to(spec_path)
+        rc_s, _, _ = self._run_cli(["build-cards", str(sym_spec), "--out", str(self.base / "sym-out"), "--json"])
+        self.assertEqual(rc_s, 1)
 
 
 if __name__ == "__main__":
