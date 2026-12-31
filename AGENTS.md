@@ -10,7 +10,7 @@ If the user asks you to **"set up MedCare"**, **"deploy this repo"**, or **"anal
 
 ### 1. Bootstrap & Self-Test (`< 30s`, Zero Patient Data Needed)
 ```bash
-bash scripts/setup.sh          # Creates .venv, installs CPU dependencies, runs 21 unit tests
+bash scripts/setup.sh          # Creates .venv, installs core CPU dependencies, runs full unit test suite
 ./bin/medcare demo             # Runs a 100% synthetic 3D CT + lab showcase across all 36 core MCP tools
 ```
 - **Host / VM Minimums (Pure VM Core)**: Linux or macOS, Python `3.11+`, `2–4 vCPU`, `8–16 GiB RAM`, `30 GB` disk, **`0 GPU` required**.
@@ -27,7 +27,7 @@ Place (or ask the user to place) raw materials into the generated folders inside
 ```bash
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude
 ```
-`medcare up` automatically extracts `inbox/` drafts, detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, writes the MCP config, and runs `probe` end-to-end health verification.
+`medcare up` recursively extracts `inbox/` drafts (note `pdftotext` extracts embedded PDF text layers only and does not OCR scanned PDF pages; scanned/blank PDFs or files missing `poppler-utils` `pdftotext` or `rapidocr-onnxruntime`/`tesseract-ocr` are surfaced in `inbox_skipped` / `inbox_skipped_files` separately from MCP `READY`), detects `DICOMDIR` vs folder DICOMs, builds de-identified 3D indexes, merges MCP config (`.mcp.json`, `.devin/mcp_config.local.json`, `.cursor/mcp.json`, `.codex/config.toml`, or an `orca-bot/` configuration scaffold — refusing cross-case rebinding across all MedCare entries under `flock`), installs all 5 built-in Agent Skills (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) via per-file `O_NOFOLLOW` replacement under one pinned workspace `root_fd`, and runs `probe` to verify MCP tool registration and representative calls.
 
 ### 3. Specialty- & Hardware-Aware Model Packs & Optional Stateless GPU Plugin
 Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `voice-clinic-cpu`, `research-rag-cpu`) and optional GPU (`hepatobiliary-gpu`, `spine-mri-gpu`, `dental-cbct-gpu`, `general-multimodal-gpu`) packs matched to present case files and hardware (`auto | cpu | gpu-16g | gpu-24g | uma-128g`):
@@ -36,7 +36,7 @@ Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `v
 ./bin/medcare pack recommend ~/medcare-cases/case-01
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu --model-root /mnt/models/medcare
 ```
-- **License & Shared Model Library Guardrails**: Packs containing non-commercial research weights (`hepatobiliary-gpu` `PANORAMA`/`Qwen2.5-VL-3B`, `spine-mri-gpu` `SpineNet`, `general-multimodal-gpu` `MedSAM2`) hard-block unless `--allow-noncommercial` is passed (and GPU worker sets `MEDCARE_ALLOW_NONCOMMERCIAL=1`). Shared `--model-root` requires a verified `medcare_models_manifest.json`. Multi-profile workspaces accept `--profile <slug>`.
+- **License & Shared Model Library Guardrails**: Packs containing non-commercial research weights (`hepatobiliary-gpu` `PANORAMA`/`Qwen2.5-VL-3B`, `spine-mri-gpu` `SpineNet`, `general-multimodal-gpu` `MedSAM2`) hard-block unless `--allow-noncommercial` is passed (and GPU worker sets `MEDCARE_ALLOW_NONCOMMERCIAL=1`). Shared `--model-root` requires a SHA-256 checksum-verified `medcare_models_manifest.json` or `LEDGER.json` (`SHA256SUMS` alone is rejected). Multi-profile workspaces accept `--profile <slug>`.
 - **High-Isolation Dual-VM Deployment** (`MedCare VM` + read-only NFSv4.1 `Storage VM` + `OpenSSH ForceCommand`): follow [`docs/DEPLOY-VM.md`](docs/DEPLOY-VM.md).
 - **Optional Stateless GPU Plugin (`plugins/gpu` · unlocks 6 deep-learning tools -> 42 MCP tools total)**:
   - **Minimum GPU Memory**: `16 GiB` discrete VRAM (`24 GiB` recommended, + `32 GiB` host RAM with `/dev/shm >= 8 GiB`) OR `32 GiB` Unified Memory (`64–128 GB` recommended, e.g., NVIDIA DGX Spark GB10). Set `MEDCARE_MODEL_ROOT=/mnt/models/medcare` on the GPU worker for shared read-only weights.
@@ -44,6 +44,7 @@ Run the case-inspection recommender to see prioritized CPU-first (`core-cpu`, `v
 
 ### 4. Standardized Cross-Specialty Review & Dual-Track Reporting Skills
 - Follow the 4-step end-to-end journey: **(1) Digital hospital records/cloud-film/CD intake → (2) Agent-driven pure-CPU base setup (`medcare up`) → (3) `medcare pack recommend` specialty- & hardware-aware pack activation → (4) Standardized dual-track Clinician MDT Reference & Patient/Family Communication Reports** (`medcare build-papers` + `medcare verify-all`), bridging IT/AI engineers and clinical teams.
+- Invoke [`medcare-autopilot`](templates/skills/medcare-autopilot/SKILL.md) for the master 6-stage clinical pipeline and [`medcare-pack-ops`](templates/skills/medcare-pack-ops/SKILL.md) for hardware probing, `pack install/manifest/enable/run`, and license guardrails.
 - Invoke [`clinical-review`](templates/skills/clinical-review/SKILL.md) for the 6-step multi-disciplinary clinical & quantitative DICOM review SOP (strict 4-way separation of hospital text, family notes, non-diagnostic DICOM measurements, and physician questions).
 - Invoke [`medical-report-typesetting`](templates/skills/medical-report-typesetting/SKILL.md) and run `./bin/medcare check-layout <html_or_dir> --zero-layer` whenever generating HTML reports.
 

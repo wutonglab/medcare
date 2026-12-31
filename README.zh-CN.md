@@ -9,13 +9,13 @@
 MedCare 立足三大工程与科研准则：
 1. **充分致谢与零权重捆绑尊重上游医疗 AI**：本仓**不打包分发任何第三方模型权重**。全部 `N=24` 款外部模型（横跨 `N=7` 个专科包，完整出处与文献引用见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）均由用户从上游官方源按需拉取或经哈希校验通过（checksum-verified）的只读模型根挂载，严格区分并执行开放商用/署名、独立 `LGPL-3.0-only` CLI 子进程、非商用科研双门禁（`--allow-noncommercial` + Worker `MEDCARE_ALLOW_NONCOMMERCIAL=1`）及具约束力的 `LicenseRef-Google-HAI-DEF` 门控条款。
 2. **自主构建确定性临床计算与零隐私工程底座**：本仓全部临床公式、16-bit 物理测绘、配准、隔离与对账均为自主编写的 `Apache-2.0` 确定性工程代码——含 **36 项纯 CPU 核心 MCP 工具**（`0` GPU 依赖，`check2` 静态严禁 `import torch`）、**Zero-PHI 三层解耦隔离**（纯 CPU 控制面 + 只读 `NFSv4.1 ro,root_squash` DICOM 与哈希校验模型根 + 无状态 GPU 节点）、**`check1..check6` 六原则密码学对账链**及**医患双轨零层平铺报告**。
-3. **Agent 优先开箱即用与 Skill 化工作流**：任何人克隆本仓后只需将一句话交给 **Devin、Cursor、Claude Code、Codex 或 Orca Bot**，`medcare up` 自动写入对应 MCP 配置（`--agent orca` 额外将 `templates/skills/` 下 **3 个内置临床与排版 Skill** `medcare-onboarding`、`clinical-review`、`medical-report-typesetting` 拷入 Bot 工作区，其余 CLI 直接引用本仓 `templates/skills/`），零手工胶水代码跑通端到端交付。
+3. **Agent 优先开箱即用与 Skill 化工作流**：任何人克隆本仓后只需将一句话交给 **Devin、Cursor、Claude Code、Codex 或 Orca Bot**，`medcare up --agent <devin|cursor|claude|codex|orca>` 无损合并写入工作区 MCP 配置（含 Codex `.codex/config.toml` 与 Orca `orca-bot/` 配置脚手架），并在锁定工作区 `root_fd` 下以单文件级 `O_NOFOLLOW` 替换将 `templates/skills/` 下全部 **5 个内置 Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`）安装至各 CLI 原生发现目录（`.devin/skills/`、`.cursor/skills/`、`.claude/skills/`、`.codex/skills/` 及 `orca-bot/` 脚手架）。
 
 | 维度 | 我们致谢引用的上游成果（零捆绑分发权重） | 我们自主构建的确定性底座（`wutonglab/medcare` · `Apache-2.0`） |
 |---|---|---|
-| **临床与三维核心** | 同行评议临床公式（`CKD-EPI 2021`、`MELD-Na`、`ALBI`、`ARISCAT`、`RCRI`、`Caprini`、`NRS-2002`、`ISGPS`、`IBSI`）与开源标准库（`SimpleITK`、`pydicom`、`highdicom`、`OpenCV`、`mcp`）。 | **36 项纯 CPU MCP 工具**：12 组内生生化恒等式、慢病药洗脱冲突、16-bit `HU/ADC/PDFF` 物理值、`SimpleITK` 三维弹性配准、360° 血管接触角、MPR/CPR、离线 WebGL、`DICOM-SEG` 及 `medcare ward` `0700` 多床位隔离看板。 |
+| **临床与三维核心** | 同行评议临床公式（`CKD-EPI 2021`、`MELD-Na`、`ALBI`、`ARISCAT`、`RCRI`、`Caprini`、`NRS-2002`、`ISGPS`、`IBSI`）与开源标准库（`SimpleITK`、`pydicom`、`highdicom`、`OpenCV`、`mcp`）。 | **36 项纯 CPU MCP 工具**：`check1` 守恒对账（`4` 类生化恒等式 + 独立引流非负校验 + 可选缓存肝段和校验，须核对适用计数非零）、慢病药洗脱冲突、16-bit `HU/ADC/PDFF` 物理值、`SimpleITK` 三维弹性配准、360° 血管接触角、MPR/CPR、离线 WebGL、`DICOM-SEG` 及 `medcare ward` `0700` 多床位隔离看板。 |
 | **跨专科模型（`N=24`）** | **7 大包共 24 款独立外部模型**（`TotalSegmentator`、`PANORAMA`*、`PANTHER`、`MONAI DiNTS`、`Merlin`、`TorchXRayVision`、`Qwen2.5-VL-3B`*、`RapidOCR`、`TotalSpineSeg`、`SpineNet`*、`DentalSegmentator`、`ToothFairy2`、`MedSAM`、`MedSAM2`*、`BiomedCLIP`、`SenseVoiceSmall`、`faster-whisper` `small`/`large-v3-turbo`、`MedCPT` 双编码器、`bge-m3`、`MedSigLIP-448`、`MedGemma` `4B`/`27B`）。 | **`medcare pack` 声明式注册与硬件适配引擎**（`26` 条目录项）、`O_NOFOLLOW` 无软链 `medcare_models_manifest.json`/`LEDGER.json` 哈希校验、非商用双层门禁、受限 `OpenSSH ForceCommand`（`exit 126`）与 **+6 项无状态 GPU MCP 工具**（合计 `42` 项）。 |
-| **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集、**3 大内置 Skill**（`templates/skills/`）、`check1..check6` 哈希校验清单及零页签/零弹窗**《临床医生 MDT 参考简报》+《家属门诊沟通单》**（`verify-all` 全单元格验账）。 |
+| **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集、**5 大内置 Skill**（`templates/skills/`）、`check1..check6` 哈希校验清单及零页签/零弹窗**《临床医生 MDT 参考简报》+《家属门诊沟通单》**（`verify-all` 全单元格验账）。 |
 
 ### 端到端四步工作流（连接临床一线与 AI 工程团队）
 1. **数字病历与云胶片/光盘统一归集**：将医院电子报告 PDF、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
@@ -35,7 +35,7 @@ MedCare 立足三大工程与科研准则：
 
 | 直接用通用大模型聊病历的三大痛点 | MedCare 的核心工程与医学解决原理 | 医生与患者家属直接拿到的成果 |
 |---|---|---|
-| **1. 医学算术幻觉与跨院单位错乱**<br>大模型心算 `MELD-Na / ALBI / eGFR` 易出错，常漏看跨院单位跳变（`g/L ↔ mg/L`）或慢病药术前停药窗口（如达格列净酮症风险）。 | **本地确定性临床公式与守恒对账引擎（36项CPU工具）**<br>所有生理量表、12 组内生生化恒等式（如 `TBil = DBil + IBil`）、药检冲突与术后胰瘘/哨兵出血规则均由确定性 Python 代码实算——**零大模型心算**。 | 经过恒等式验账的住院 HIS 式纵向化验总表、`ARISCAT / RCRI / Caprini / NRS-2002` 风险卡及家属门诊大字手写单。 |
+| **1. 医学算术幻觉与跨院单位错乱**<br>大模型心算 `MELD-Na / ALBI / eGFR` 易出错，常漏看跨院单位跳变（`g/L ↔ mg/L`）或慢病药术前停药窗口（如达格列净酮症风险）。 | **本地确定性临床公式与守恒对账引擎（36项CPU工具）**<br>所有生理量表、`check1` 守恒核验（`4` 类内生生化恒等式：`TBil = DBil + IBil`、`TP = Alb + Glb`、`A/G`、`WBC` 五分类和，零适用项 `PASS` 不代表已核验化验；另含独立引流与可选缓存肝段校验）、药检冲突与术后胰瘘/哨兵出血规则均由确定性 Python 代码实算——**零大模型心算**。 | 经过恒等式验账的住院 HIS 式纵向化验总表、`ARISCAT / RCRI / Caprini / NRS-2002` 风险卡及家属门诊大字手写单。 |
 | **2. 普通截图丢失 16-bit 物理值与三维空间**<br>截图丢失原始 `HU / ADC / PDFF` 定量，多期增强存在屏气错层，无法测算肿瘤与胰周血管的三维净距和接触弧度。 | **16-bit 原像素物理测绘 + 可选跨模态 3D AI 互证**<br>直读原始 DICOM 体素，用 `SimpleITK` 做三维呼吸弹性配准与 360° 血管接触角扫描，并融合 CT（`PANORAMA`）与 MR（`PANTHER`）生成**外科切缘不确定性警戒环**。 | 零层平铺 Paper 级外科主任简报（**附医院 PACS 精确序列与层号**）、免插件 360° 可旋转 **3D WebGL 模型**与标准 **`DICOM-SEG`**。 |
 | **3. 上传原始光盘与拍单泄露患者隐私**<br>带姓名的住院单上传公有云 OCR 或把整套光盘发到公网会导致严重隐私泄露。 | **本地只读专卷 + 无状态短进程 GPU 协处理**<br>三维工具在内存剥离 DICOM 身份标签后传输匿名体素流（优先使用可写 `/dev/shm` `0700` 临时目录，不可写时回退系统 `tempdir`）；拍单可走本机纯 CPU `RapidOCR` 零出机，或走受控内网双路核对并在外发在线大模型前由调用方完成脱敏。 | 原始影像只读防篡改、不出内网，每份交付件均带不可变 Git 提交与 `SHA-256` 哈希对账清单（`check1..check6`）。 |
 
@@ -54,7 +54,7 @@ MedCare 立足三大工程与科研准则：
 git clone https://github.com/wutonglab/medcare.git && cd medcare
 bash scripts/setup.sh && ./bin/medcare demo
 
-# 2. 在代码仓外部创建患者独立目录（自动写入 MCP 配置；--agent orca 额外复制 templates/skills/ 下三大 Skill）：
+# 2. 在代码仓外部创建患者独立目录（自动写入 MCP 配置并以 O_NOFOLLOW 原子安装全部 5 个内置 Skill）：
 ./bin/medcare up ~/medcare-cases/case-01 --agent claude   # 可选：orca | devin | claude | cursor | codex
 
 # 3. 把手头文件直接放进两个目录，再跑一次 medcare up 即自动读取：
@@ -69,7 +69,7 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu
 ./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial      # 可选：--model-root <dir>
 ./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # 完整命令见 docs/ARCHITECTURE.md
-./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial
+./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial --accept-gated-terms   # 仅在已接受上游门控条款后使用
 
 # 5. 一键生成跨专科双轨零层平铺《家属门诊沟通单》与《临床医生 MDT 参考简报》并全栈对账：
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F

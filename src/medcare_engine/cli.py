@@ -1,56 +1,439 @@
 """Unified CLI for MedCare: initialize a patient workspace, ingest/audit reports & DICOMs, wire up Orca/Devin/Codex/Claude."""
-import argparse, asyncio, json, os, shutil, sys
+import argparse, asyncio, contextlib, errno, fcntl, json, os, re, secrets, shutil, stat, sys
 from pathlib import Path
-from . import clinical, intake_local, packs, plugin_loader, probe, profiles, site_config, sync, viewer
+from . import __version__, clinical, intake_local, packs, plugin_loader, probe, profiles, site_config, sync, viewer
 from .viewer import ENGINE_ROOT
 
+AGENT_LOCK_FILENAME = ".medcare_agent.lock"
 
-def cmd_init(args):
-    target = Path(args.patient_dir).resolve()
-    if target.is_relative_to(ENGINE_ROOT):
+BUILTIN_SKILLS = (
+    "medcare-autopilot",
+    "medcare-onboarding",
+    "medcare-pack-ops",
+    "clinical-review",
+    "medical-report-typesetting",
+)
+AGENT_SKILL_SUBDIRS = {
+    "devin": (".devin/skills",),
+    "claude": (".claude/skills",),
+    "cursor": (".cursor/skills",),
+    "codex": (".codex/skills",),
+    "orca": ("skills", ".devin/skills"),
+}
+_SOUL_PATIENT_RE = re.compile(r"当前患者数据目录\*\*：`([^`\r\n]+)`")
+
+
+def _assert_owned_dir_stat(st: os.stat_result, label: str | Path) -> None:
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"non-directory component in path: {label}")
+    my_uid = os.geteuid()
+    if st.st_uid not in (my_uid, 0):
+        raise PermissionError(f"foreign directory ownership forbidden (uid={st.st_uid} != {my_uid}): {label}")
+    if st.st_mode & 0o002:
+        raise PermissionError(f"world-writable workspace directory forbidden: {label}")
+
+
+def _open_pinned_dir_nofollow(
+    raw_path: str | Path,
+    *,
+    mode: int = 0o700,
+    forbid_inside_engine: bool = False,
+) -> tuple[Path, int]:
+    raw_s = "" if raw_path is None else str(raw_path)
+    if not raw_s.strip() or any(ord(c) < 32 or ord(c) == 127 for c in raw_s) or "\\" in raw_s:
+        raise ValueError(f"invalid directory path: {raw_path!r}")
+    p = Path(raw_s).expanduser()
+    if ".." in p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_path!r}")
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    if ".." in p.parts:
+        raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_path!r}")
+    cand = p.resolve(strict=False)
+    if cand == Path("/") or any(cand == Path(sp) or cand.is_relative_to(Path(sp)) for sp in ("/proc", "/sys", "/dev")):
+        raise ValueError(f"unsafe system directory forbidden: {cand}")
+    if forbid_inside_engine and cand.is_relative_to(ENGINE_ROOT):
         raise ValueError("create patient workspace outside the medcare program repository")
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(p.anchor, os.O_RDONLY | o_dir)
+    cur_path = Path(p.anchor)
+    try:
+        for idx, part in enumerate(p.parts[1:]):
+            next_label = cur_path / part
+            if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc") and next_label.is_symlink():
+                resolved_root = next_label.resolve(strict=True)
+                next_fd = os.open(str(resolved_root), os.O_RDONLY | o_dir | o_nofollow)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                cur_path = resolved_root
+                continue
+            try:
+                next_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"symlink or non-directory forbidden in path: {next_label}") from exc
+                    raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory forbidden in path: {next_label}") from exc
+                raise
+            ist = os.fstat(next_fd)
+            if ist.st_uid not in (os.geteuid(), 0):
+                os.close(next_fd)
+                raise PermissionError(f"foreign ancestor directory ownership forbidden (uid={ist.st_uid}): {next_label}")
+            if (ist.st_mode & 0o002) and not (ist.st_mode & stat.S_ISVTX):
+                os.close(next_fd)
+                raise PermissionError(f"non-sticky world-writable ancestor directory forbidden: {next_label}")
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = next_label
+
+        st = os.fstat(cur_fd)
+        _assert_owned_dir_stat(st, cur_path)
+        proc_fd = Path(f"/proc/self/fd/{cur_fd}")
+        canon = Path(os.readlink(proc_fd)) if proc_fd.exists() else cur_path.resolve(strict=True)
+        if forbid_inside_engine and canon.is_relative_to(ENGINE_ROOT):
+            raise ValueError("create patient workspace outside the medcare program repository")
+        return canon, cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+@contextlib.contextmanager
+def _pinned_dir_nofollow(raw_path: str | Path, *, mode: int = 0o700, forbid_inside_engine: bool = False):
+    canon, fd = _open_pinned_dir_nofollow(raw_path, mode=mode, forbid_inside_engine=forbid_inside_engine)
+    try:
+        yield canon, fd
+    finally:
+        os.close(fd)
+
+
+def _verify_pinned_root_identity(expected_path: Path, pinned_fd: int, expected_id: tuple[int, int]) -> None:
+    st_fd = os.fstat(pinned_fd)
+    if (st_fd.st_dev, st_fd.st_ino) != expected_id:
+        raise ValueError(f"pinned workspace descriptor changed unexpectedly: {expected_path}")
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(expected_path.anchor, os.O_RDONLY | o_dir)
+    cur_label = Path(expected_path.anchor)
+    try:
+        for idx, part in enumerate(expected_path.parts[1:]):
+            cur_label = cur_label / part
+            if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc") and cur_label.is_symlink():
+                res_r = cur_label.resolve(strict=True)
+                nfd = os.open(str(res_r), os.O_RDONLY | o_dir | o_nofollow)
+                os.close(cur_fd)
+                cur_fd = nfd
+                cur_label = res_r
+                continue
+            try:
+                nfd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            except OSError as exc:
+                raise ValueError(f"workspace path changed or replaced during provisioning: {cur_label}") from exc
+            ist = os.fstat(nfd)
+            if ist.st_uid not in (os.geteuid(), 0) or ((ist.st_mode & 0o002) and not (ist.st_mode & stat.S_ISVTX)):
+                os.close(nfd)
+                raise PermissionError(f"unsafe ancestor ownership/permissions during provisioning: {cur_label}")
+            os.close(cur_fd)
+            cur_fd = nfd
+        leaf_st = os.fstat(cur_fd)
+        _assert_owned_dir_stat(leaf_st, expected_path)
+        if (leaf_st.st_dev, leaf_st.st_ino) != expected_id:
+            raise ValueError(f"patient workspace root was replaced during provisioning: {expected_path}")
+    finally:
+        os.close(cur_fd)
+
+
+@contextlib.contextmanager
+def _agent_provision_lock_at_fd(agent_fd: int, agent_path: Path):
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lfd = os.open(AGENT_LOCK_FILENAME, os.O_RDWR | os.O_CREAT | o_nofollow, 0o600, dir_fd=agent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink forbidden at agent lock file: {agent_path / AGENT_LOCK_FILENAME}") from exc
+        raise
+    try:
+        st = os.fstat(lfd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular agent lock file forbidden: {agent_path / AGENT_LOCK_FILENAME}")
+        if st.st_uid not in (os.geteuid(), 0):
+            raise PermissionError(f"foreign agent lock file ownership forbidden: {agent_path / AGENT_LOCK_FILENAME}")
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
+
+
+def _walk_parent_at_fd(
+    root_fd: int,
+    root_path: Path,
+    parts: list[str],
+    *,
+    create_dirs: bool,
+    dir_mode: int = 0o700,
+) -> int:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.dup(root_fd)
+    cur_label = root_path
+    try:
+        _assert_owned_dir_stat(os.fstat(dfd), cur_label)
+        for seg in parts:
+            cur_label = cur_label / seg
+            if create_dirs:
+                try:
+                    os.mkdir(seg, dir_mode, dir_fd=dfd)
+                except FileExistsError:
+                    pass
+            try:
+                next_dfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory forbidden in path: {cur_label}") from exc
+                raise
+            _assert_owned_dir_stat(os.fstat(next_dfd), cur_label)
+            os.close(dfd)
+            dfd = next_dfd
+        return dfd
+    except BaseException:
+        os.close(dfd)
+        raise
+
+
+def _ensure_subdir_at_fd(root_fd: int, root_path: Path, rel_path: str | Path, *, mode: int = 0o700) -> None:
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative path: {rel_path!r}")
+    parts = [pt for pt in rel.parts if pt not in ("", ".")]
+    dfd = _walk_parent_at_fd(root_fd, root_path, parts, create_dirs=True, dir_mode=mode)
+    os.close(dfd)
+
+
+def _read_rel_at_fd(root_fd: int, root_path: Path, rel_path: str | Path, *, max_bytes: int = 2_000_000) -> bytes | None:
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative path: {rel_path!r}")
+    parts = [pt for pt in rel.parts if pt not in ("", ".")]
+    if not parts:
+        raise ValueError(f"empty relative target path: {rel_path!r}")
+    try:
+        dfd = _walk_parent_at_fd(root_fd, root_path, parts[:-1], create_dirs=False)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            ffd = os.open(parts[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"symlink forbidden at target: {root_path / rel}") from exc
+            raise
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"symlink or non-regular file forbidden at target: {root_path / rel}")
+            if st.st_uid not in (os.geteuid(), 0):
+                raise PermissionError(f"foreign file ownership forbidden: {root_path / rel}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"config file exceeds size cap: {root_path / rel}")
+            chunks = []
+            rem = st.st_size
+            while rem > 0:
+                buf = os.read(ffd, min(65536, rem))
+                if not buf:
+                    break
+                chunks.append(buf)
+                rem -= len(buf)
+            return b"".join(chunks)
+        finally:
+            os.close(ffd)
+    finally:
+        os.close(dfd)
+
+
+def _atomic_write_at_fd(
+    root_fd: int,
+    root_path: Path,
+    rel_path: str | Path,
+    payload: bytes,
+    *,
+    mode: int = 0o644,
+    dir_mode: int = 0o700,
+    overwrite: bool = True,
+) -> tuple[Path, bool]:
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative path: {rel_path!r}")
+    parts = [pt for pt in rel.parts if pt not in ("", ".")]
+    if not parts:
+        raise ValueError(f"empty relative target path: {rel_path!r}")
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dfd = _walk_parent_at_fd(root_fd, root_path, parts[:-1], create_dirs=True, dir_mode=dir_mode)
+    try:
+        leaf = parts[-1]
+        dst_path = root_path / rel
+        try:
+            st = os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"symlink or non-regular file forbidden at target: {dst_path}")
+            if st.st_uid not in (os.geteuid(), 0):
+                raise PermissionError(f"foreign file ownership forbidden at target: {dst_path}")
+            if not overwrite:
+                return dst_path, False
+        tmp_name = f".{leaf}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, mode, dir_fd=dfd)
+        try:
+            os.fchmod(tfd, mode)
+            mv = memoryview(payload)
+            while mv:
+                written = os.write(tfd, mv)
+                mv = mv[written:]
+            os.fsync(tfd)
+            os.close(tfd)
+            tfd = -1
+            os.replace(tmp_name, leaf, src_dir_fd=dfd, dst_dir_fd=dfd)
+            os.fsync(dfd)
+        except BaseException:
+            if tfd >= 0:
+                os.close(tfd)
+            try:
+                os.unlink(tmp_name, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            raise
+        return dst_path, True
+    finally:
+        os.close(dfd)
+
+
+def _install_agent_skills_at_fd(target_fd: int, target_dir: Path, agent: str) -> list[str]:
+    rel_bases = AGENT_SKILL_SUBDIRS.get(agent, ())
+    if not rel_bases:
+        return []
+    tpl_skills = packs.assert_strict_dir_no_symlinks(ENGINE_ROOT / "templates/skills", expand_user=False)
+    discovered = {p.parent.name for p in tpl_skills.glob("*/SKILL.md") if not p.parent.is_symlink()}
+    missing = [s for s in BUILTIN_SKILLS if s not in discovered]
+    if missing:
+        raise RuntimeError(f"missing built-in skills in {tpl_skills}: {missing}")
+    ordered_skills = list(BUILTIN_SKILLS) + sorted(discovered - set(BUILTIN_SKILLS))
+    skill_payloads = {}
+    for sname in ordered_skills:
+        raw = packs._read_rel_regular_bytes(tpl_skills, f"{sname}/SKILL.md")
+        if raw is None:
+            raise RuntimeError(f"missing SKILL.md for built-in skill: {sname}")
+        skill_payloads[sname] = raw
+    installed = []
+    for sname in sorted(skill_payloads):
+        for base_sub in rel_bases:
+            dst, _ = _atomic_write_at_fd(
+                target_fd, target_dir, f"{base_sub}/{sname}/SKILL.md", skill_payloads[sname], mode=0o644, dir_mode=0o700, overwrite=True
+            )
+            installed.append(str(dst))
+    return installed
+
+
+def _init_patient_workspace_at_fd(target_fd: int, target: Path) -> list[str]:
     for sub in ("inbox", "raw", "state", "records/labs", "records/followup", "records/updates", "imaging"):
-        p = target / sub
-        p.mkdir(mode=0o700 if sub in ("inbox", "raw", "state") else 0o755, parents=True, exist_ok=True)
+        _ensure_subdir_at_fd(target_fd, target, sub, mode=0o700 if sub in ("inbox", "raw", "state") else 0o755)
     tpl_root = ENGINE_ROOT / "templates/patient"
     created = []
     for src in sorted(tpl_root.rglob("*")):
         if src.is_file():
             rel = src.relative_to(tpl_root)
-            dst = target / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if not dst.exists():
-                dst.write_bytes(src.read_bytes())
+            _, wrote = _atomic_write_at_fd(target_fd, target, rel, src.read_bytes(), mode=0o644, dir_mode=0o755, overwrite=False)
+            if wrote:
                 created.append(rel.as_posix())
-    gitignore = target / ".gitignore"
-    if not gitignore.exists():
-        gitignore.write_text("inbox/\nraw/\nstate/\n*.dcm\nDICOMDIR\n*.sqlite\n*.audit\n.DS_Store\n", encoding="utf-8")
+    _, gitignore_wrote = _atomic_write_at_fd(
+        target_fd, target, ".gitignore",
+        b"inbox/\nraw/\nstate/\n*.dcm\nDICOMDIR\n*.sqlite\n*.audit\n.medcare_agent.lock\n.DS_Store\n",
+        mode=0o644, dir_mode=0o700, overwrite=False,
+    )
+    if gitignore_wrote:
         created.append(".gitignore")
-    bot_files = []
-    if args.orca_bot_dir:
-        bdir = Path(args.orca_bot_dir).resolve()
-        bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        soul_dst = bdir / "SOUL.md"
-        if not soul_dst.exists():
+    return created
+
+
+def _provision_orca_scaffold_at_fd(
+    bdir_fd: int,
+    bdir: Path,
+    target: Path,
+    *,
+    server_name: str,
+    profile: str | None = None,
+) -> list[str]:
+    norm_target = str(target.resolve(strict=False))
+    with _agent_provision_lock_at_fd(bdir_fd, bdir):
+        existing_soul = _read_rel_at_fd(bdir_fd, bdir, "SOUL.md")
+        if existing_soul is not None:
+            soul_txt = existing_soul.decode("utf-8", errors="replace")
+            m = _SOUL_PATIENT_RE.search(soul_txt)
+            if m:
+                bound_pdir = str(Path(m.group(1)).resolve(strict=False))
+                if bound_pdir != norm_target:
+                    raise ValueError(
+                        f"Orca agent directory {bdir} SOUL.md is already bound to another case ({bound_pdir} != {norm_target}); refusing to rebind"
+                    )
+            elif f"`{norm_target}`" not in soul_txt:
+                raise ValueError(
+                    f"Orca agent directory {bdir} already contains a SOUL.md not bound to {norm_target}; refusing to rebind"
+                )
+
+        existing_mcp = _read_rel_at_fd(bdir_fd, bdir, ".devin/mcp_config.local.json")
+        cfg = site_config.local_client(target, python_executable=sys.executable, server_name=server_name, profile=profile)
+        eff_prof_check = cfg["mcpServers"][server_name].get("env", {}).get("MEDCARE_PROFILE")
+        if existing_soul is not None and eff_prof_check is not None and (existing_mcp is None or not existing_mcp.strip()):
+            raise ValueError(
+                f"Orca agent directory {bdir} has SOUL.md without MCP profile binding; refusing ambiguous bind for profile {eff_prof_check!r}"
+            )
+        merged_mcp_bytes = site_config.merge_json_mcp_config(
+            existing_mcp, cfg, server_name=server_name, expected_patient_dir=target
+        )
+
+        bot_files: list[str] = []
+        if existing_soul is None:
             soul_text = (ENGINE_ROOT / "templates/orca-bot/SOUL.md").read_text(encoding="utf-8")
-            soul_text = soul_text.replace("{{PATIENT_DIR}}", str(target)).replace("{{ENGINE_DIR}}", str(ENGINE_ROOT)).replace("{{SERVER_NAME}}", args.server_name)
-            soul_dst.write_text(soul_text, encoding="utf-8")
-            bot_files.append(str(soul_dst))
-        tpl_skills = ENGINE_ROOT / "templates/skills"
-        for s_file in sorted(tpl_skills.glob("*/SKILL.md")):
-            sname = s_file.parent.name
-            for base_sub in ("skills", ".devin/skills"):
-                skill_dst = bdir / base_sub / sname / "SKILL.md"
-                skill_dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                if not skill_dst.exists():
-                    skill_dst.write_bytes(s_file.read_bytes())
-                    bot_files.append(str(skill_dst))
-        mcp_dst = bdir / ".devin/mcp_config.local.json"
-        cfg = site_config.local_client(target, python_executable=sys.executable, server_name=args.server_name)
-        mcp_dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        os.chmod(mcp_dst, 0o600)
+            soul_text = soul_text.replace("{{PATIENT_DIR}}", str(target)).replace("{{ENGINE_DIR}}", str(ENGINE_ROOT)).replace("{{SERVER_NAME}}", server_name)
+            soul_dst, soul_wrote = _atomic_write_at_fd(
+                bdir_fd, bdir, "SOUL.md", soul_text.encode("utf-8"), mode=0o600, dir_mode=0o700, overwrite=False
+            )
+            if soul_wrote:
+                bot_files.append(str(soul_dst))
+        bot_files.extend(_install_agent_skills_at_fd(bdir_fd, bdir, "orca"))
+        mcp_dst, _ = _atomic_write_at_fd(
+            bdir_fd, bdir, ".devin/mcp_config.local.json", merged_mcp_bytes, mode=0o600, dir_mode=0o700, overwrite=True
+        )
         bot_files.append(str(mcp_dst))
+        return bot_files
+
+
+def cmd_init(args):
+    with _pinned_dir_nofollow(args.patient_dir, mode=0o700, forbid_inside_engine=True) as (target, target_fd):
+        created = _init_patient_workspace_at_fd(target_fd, target)
+        bot_files = []
+        if args.orca_bot_dir:
+            with _pinned_dir_nofollow(args.orca_bot_dir, mode=0o700) as (bdir, bdir_fd):
+                bot_files = _provision_orca_scaffold_at_fd(
+                    bdir_fd, bdir, target, server_name=args.server_name, profile=getattr(args, "profile", None)
+                )
     return {
         "patient_dir": str(target),
         "inbox_dir": str(target / "inbox"),
@@ -62,7 +445,11 @@ def cmd_init(args):
 
 
 def cmd_prepare(args):
-    repo_dir = sync.patient_root(args.patient_dir)
+    exp_root_id = getattr(args, "expected_root_id", None)
+    prof_fd = getattr(args, "prof_fd", None)
+    state_fd = getattr(args, "state_fd", None)
+    raw_fd = getattr(args, "raw_fd", None)
+    repo_dir = sync.patient_root(args.patient_dir, expected_root_id=exp_root_id)
     prof = profiles.effective_selector(getattr(args, "profile", None))
     if args.strict_git:
         eff_prof, rel_root = profiles.resolve_profile_in_git(
@@ -71,6 +458,8 @@ def cmd_prepare(args):
         pdir = profiles.resolve_rel_root(repo_dir, rel_root)
     else:
         eff_prof, pdir = profiles.resolve_profile(repo_dir, prof)
+    if exp_root_id is not None:
+        profiles.verify_dir_identity(repo_dir, exp_root_id)
     if args.state_dir:
         st_in = Path(args.state_dir)
         if st_in.is_symlink():
@@ -78,26 +467,73 @@ def cmd_prepare(args):
         state_dir = st_in.resolve()
     else:
         state_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(state_dir, 0o700)
+    if state_fd is not None:
+        st_l = os.lstat(state_dir)
+        st_f = os.fstat(state_fd)
+        if (st_l.st_dev, st_l.st_ino) != (st_f.st_dev, st_f.st_ino):
+            raise ValueError(f"state directory identity changed before prepare: {state_dir}")
+        os.fchmod(state_fd, 0o700)
+    else:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(state_dir, 0o700)
+    st_dev_ino = (os.fstat(state_fd).st_dev, os.fstat(state_fd).st_ino) if state_fd is not None else None
     os.environ["MEDCARE_HOME"] = str(state_dir)
     os.environ.pop("MEDCARE_VM_CONFIG", None)
-    records_out = Path(args.records_out).resolve() if args.records_out else (state_dir / "records.json")
-    snap = sync.publish_snapshot(repo_dir, records_out, strict_git=args.strict_git, expected_repo=args.repo, profile=eff_prof)
-    if args.dicom_dir:
-        dc_in = Path(args.dicom_dir)
-        if dc_in.is_symlink():
-            raise ValueError(f"symlink forbidden: {dc_in}")
-        raw_dir = dc_in.resolve(strict=True)
-    else:
-        raw_dir = profiles.assert_no_symlinks_in_relpath(pdir, "raw")
-    imaging_res = {"indexed": False, "reason": "no_subdirectories_in_raw"}
-    if raw_dir.is_dir() and any(x.is_dir() and not x.name.startswith(".") for x in raw_dir.iterdir()):
-        aud = viewer.audit(raw_dir, allow_unindexed=args.allow_folder_dicom)
-        if aud["summary"]["errors"]:
-            raise ValueError(f"DICOM audit failed: {aud['summary']['errors']} (pass --allow-folder-dicom if exported folders have no DICOMDIR)")
-        built = viewer.build(aud["token"], profile=eff_prof)
-        imaging_res = {"indexed": True, **built, "discs": aud["summary"]["discs"]}
+    old_exp_st = os.environ.get("MEDCARE_EXPECTED_STATE_ID")
+    if st_dev_ino is not None:
+        os.environ["MEDCARE_EXPECTED_STATE_ID"] = f"{st_dev_ino[0]}:{st_dev_ino[1]}"
+    try:
+        records_out = Path(args.records_out).resolve() if args.records_out else (state_dir / "records.json")
+        snap = sync.publish_snapshot(
+            repo_dir,
+            records_out,
+            strict_git=args.strict_git,
+            expected_repo=args.repo,
+            profile=eff_prof,
+            expected_root_id=exp_root_id,
+            prof_fd=prof_fd,
+            state_fd=state_fd if not args.records_out else None,
+        )
+        if args.dicom_dir:
+            dc_in = Path(args.dicom_dir)
+            if dc_in.is_symlink():
+                raise ValueError(f"symlink forbidden: {dc_in}")
+            raw_dir = dc_in.resolve(strict=True)
+            eff_raw_fd = None
+        else:
+            exp_prof_id = (os.fstat(prof_fd).st_dev, os.fstat(prof_fd).st_ino) if prof_fd is not None else None
+            raw_dir = profiles.assert_no_symlinks_in_relpath(pdir, "raw", expected_root_id=exp_prof_id)
+            eff_raw_fd = raw_fd
+        imaging_res = {"indexed": False, "reason": "no_subdirectories_in_raw"}
+        if eff_raw_fd is not None:
+            st_rl = os.lstat(raw_dir)
+            st_rf = os.fstat(eff_raw_fd)
+            if not stat.S_ISDIR(st_rl.st_mode) or (st_rl.st_dev, st_rl.st_ino) != (st_rf.st_dev, st_rf.st_ino):
+                raise ValueError(f"raw directory identity changed before DICOM audit: {raw_dir}")
+            os.lseek(eff_raw_fd, 0, os.SEEK_SET)
+            with os.scandir(eff_raw_fd) as it:
+                has_raw_subdirs = any(not e.name.startswith(".") and not e.is_symlink() and e.is_dir(follow_symlinks=False) for e in it)
+        else:
+            has_raw_subdirs = raw_dir.is_dir() and any(x.is_dir() and not x.name.startswith(".") for x in raw_dir.iterdir())
+        if has_raw_subdirs:
+            if exp_root_id is not None:
+                profiles.verify_dir_identity(repo_dir, exp_root_id)
+            aud = viewer.audit(
+                raw_dir, allow_unindexed=args.allow_folder_dicom,
+                raw_fd=eff_raw_fd, state_fd=state_fd if not args.state_dir else None,
+            )
+            if aud["summary"]["errors"]:
+                raise ValueError(f"DICOM audit failed: {aud['summary']['errors']} (pass --allow-folder-dicom if exported folders have no DICOMDIR)")
+            built = viewer.build(
+                aud["token"], profile=eff_prof,
+                raw_fd=eff_raw_fd, state_fd=state_fd if not args.state_dir else None,
+            )
+            imaging_res = {"indexed": True, **built, "discs": aud["summary"]["discs"]}
+    finally:
+        if old_exp_st is None:
+            os.environ.pop("MEDCARE_EXPECTED_STATE_ID", None)
+        else:
+            os.environ["MEDCARE_EXPECTED_STATE_ID"] = old_exp_st
     out = {"patient_dir": str(repo_dir), "records": snap, "imaging": imaging_res}
     if eff_prof is not None:
         out["profile"] = eff_prof
@@ -129,12 +565,31 @@ def cmd_mcp_config(args):
 
 
 def cmd_probe(args):
-    pdir = sync.patient_root(args.patient_dir)
+    exp_root_id = getattr(args, "expected_root_id", None)
+    exp_state_id = getattr(args, "expected_state_id", None)
+    pdir = sync.patient_root(args.patient_dir, expected_root_id=exp_root_id)
     cfg = site_config.local_client(
         pdir, python_executable=sys.executable,
         server_name=args.server_name, profile=getattr(args, "profile", None),
     )
-    return asyncio.run(asyncio.wait_for(probe.probe(cfg, expected=args.expected_commit, server_name=args.server_name), 120))
+    if exp_root_id is not None:
+        cfg["mcpServers"][args.server_name]["env"]["MEDCARE_EXPECTED_ROOT_ID"] = f"{exp_root_id[0]}:{exp_root_id[1]}"
+    if exp_state_id is not None:
+        cfg["mcpServers"][args.server_name]["env"]["MEDCARE_EXPECTED_STATE_ID"] = f"{exp_state_id[0]}:{exp_state_id[1]}"
+    try:
+        return asyncio.run(asyncio.wait_for(probe.probe(cfg, expected=args.expected_commit, server_name=args.server_name), 120))
+    except BaseExceptionGroup as eg:
+        leaves: list[BaseException] = []
+        def _collect(grp: BaseExceptionGroup) -> None:
+            for sub_e in grp.exceptions:
+                if isinstance(sub_e, BaseExceptionGroup):
+                    _collect(sub_e)
+                else:
+                    leaves.append(sub_e)
+        _collect(eg)
+        if len(leaves) == 1 and isinstance(leaves[0], Exception):
+            raise leaves[0] from None
+        raise
 
 
 def cmd_add_labs(args):
@@ -206,84 +661,185 @@ def cmd_add_labs(args):
     }
 
 
+def _group_loose_dicoms_and_detect_folder_mode_at_fd(prof_fd: int, prof_dir: Path) -> bool:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    raw_fd = _walk_parent_at_fd(prof_fd, prof_dir, ["raw"], create_dirs=True, dir_mode=0o700)
+    try:
+        os.lseek(raw_fd, 0, os.SEEK_SET)
+        with os.scandir(raw_fd) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        loose_names: list[str] = []
+        subdir_names: list[str] = []
+        for ent in entries:
+            if ent.name.startswith("."):
+                continue
+            if ent.is_symlink():
+                raise ValueError(f"symlink forbidden in patient raw directory: {prof_dir / 'raw' / ent.name}")
+            if ent.is_file(follow_symlinks=False) and Path(ent.name).suffix.lower() in (".dcm", ".dicom"):
+                loose_names.append(ent.name)
+            elif ent.is_dir(follow_symlinks=False):
+                subdir_names.append(ent.name)
+        if loose_names:
+            try:
+                os.mkdir("imported_study", 0o700, dir_fd=raw_fd)
+            except FileExistsError:
+                pass
+            imp_fd = os.open("imported_study", os.O_RDONLY | o_dir | o_nofollow, dir_fd=raw_fd)
+            try:
+                _assert_owned_dir_stat(os.fstat(imp_fd), prof_dir / "raw/imported_study")
+                for fn in loose_names:
+                    try:
+                        dst_st = os.stat(fn, dir_fd=imp_fd, follow_symlinks=False)
+                        if not stat.S_ISREG(dst_st.st_mode):
+                            raise ValueError(f"symlink or non-regular file at {prof_dir / 'raw/imported_study' / fn}")
+                    except FileNotFoundError:
+                        pass
+                    os.rename(fn, fn, src_dir_fd=raw_fd, dst_dir_fd=imp_fd)
+                os.fsync(imp_fd)
+                os.fsync(raw_fd)
+            finally:
+                os.close(imp_fd)
+            if "imported_study" not in subdir_names:
+                subdir_names.append("imported_study")
+
+        need_folder_mode = False
+        for sd_name in subdir_names:
+            sd_fd = os.open(sd_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=raw_fd)
+            try:
+                try:
+                    dd_st = os.stat("DICOMDIR", dir_fd=sd_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(dd_st.st_mode):
+                        raise ValueError(f"symlink or non-regular DICOMDIR forbidden: {prof_dir / 'raw' / sd_name / 'DICOMDIR'}")
+                except FileNotFoundError:
+                    need_folder_mode = True
+            finally:
+                os.close(sd_fd)
+        return need_folder_mode
+    finally:
+        os.close(raw_fd)
+
+
 def cmd_up(args):
-    """One-command Golden Path: init -> offline inbox extract -> auto-detect DICOMDIR/folder raw -> wire Agent MCP -> probe."""
-    pdir = Path(args.patient_dir).resolve()
-    orca_dir = ""
-    if args.agent == "orca":
-        orca_dir = args.agent_dir or str(pdir / "orca-bot")
-    init_res = cmd_init(argparse.Namespace(patient_dir=str(pdir), orca_bot_dir=orca_dir, server_name=args.server_name))
-    eff_prof, prof_dir = profiles.resolve_profile(pdir, getattr(args, "profile", None))
-    st_dir = profiles.default_state_dir(pdir, eff_prof, prof_dir)
-
-    # Auto-group loose top-level .dcm files dropped directly in raw/ into raw/imported_study/
-    raw_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "raw")
-    loose_dcms = [f for f in raw_dir.iterdir() if f.is_file() and f.suffix.lower() in (".dcm", ".dicom")] if raw_dir.is_dir() else []
-    if loose_dcms:
-        imp_sub = raw_dir / "imported_study"
-        imp_sub.mkdir(mode=0o700, exist_ok=True)
-        for lf in loose_dcms:
-            shutil.move(str(lf), str(imp_sub / lf.name))
-
-    inbox_dir = profiles.assert_no_symlinks_in_relpath(prof_dir, "inbox")
-    inbox_res = {"processed": 0, "items": []}
-    if inbox_dir.is_dir() and any(f.is_file() and not f.name.startswith(".") for f in inbox_dir.iterdir()):
-        inbox_res = intake_local.extract_inbox(prof_dir, state_dir=st_dir)
-
-    subdirs = [x for x in raw_dir.iterdir() if x.is_dir() and not x.name.startswith(".")] if raw_dir.is_dir() else []
-    need_folder_mode = any(not (sd / "DICOMDIR").is_file() for sd in subdirs)
-
-    prep_res = cmd_prepare(argparse.Namespace(
-        patient_dir=str(pdir), dicom_dir="", state_dir="", records_out="",
-        allow_folder_dicom=need_folder_mode, strict_git=False, repo="", profile=eff_prof,
-    ))
-
-    agent_target = Path(args.agent_dir).resolve() if args.agent_dir else pdir
+    """One-command Golden Path: init -> wire Agent MCP & 5 Skills -> offline inbox extract -> index raw DICOMs -> probe (single pinned root_fd)."""
     mcp_written = None
-    if args.agent == "orca":
-        mcp_dst = Path(orca_dir).resolve() / ".devin/mcp_config.local.json"
-        if eff_prof is not None:
-            cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name, profile=eff_prof)
-            mcp_dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-            os.chmod(mcp_dst, 0o600)
-        mcp_written = str(mcp_dst)
-    elif args.agent in ("devin", "claude", "cursor", "codex"):
-        cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name, profile=eff_prof)
-        if args.agent == "devin":
-            dst = agent_target / ".devin/mcp_config.local.json"
-            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        elif args.agent == "claude":
-            dst = agent_target / ".mcp.json"
-            dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-            dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        elif args.agent == "cursor":
-            dst = agent_target / ".cursor/mcp.json"
-            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            dst.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-        else:
-            dst = agent_target / "codex_mcp.toml"
-            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            dst.write_text(site_config.to_codex_toml(cfg, server_name=args.server_name) + "\n", encoding="utf-8")
-        os.chmod(dst, 0o600)
-        mcp_written = str(dst)
+    skills_written = []
+    with _pinned_dir_nofollow(args.patient_dir, mode=0o700, forbid_inside_engine=True) as (pdir, pdir_fd):
+        root_st = os.fstat(pdir_fd)
+        root_id = (root_st.st_dev, root_st.st_ino)
+        created_files = _init_patient_workspace_at_fd(pdir_fd, pdir)
+        _verify_pinned_root_identity(pdir, pdir_fd, root_id)
+        eff_prof, prof_dir = profiles.resolve_profile(pdir, getattr(args, "profile", None))
+        prof_rel_parts = [] if prof_dir == pdir else list(prof_dir.relative_to(pdir).parts)
+        st_dir = profiles.default_state_dir(pdir, eff_prof, prof_dir)
+        st_rel_parts = list(st_dir.relative_to(pdir).parts)
 
-    probe_res = cmd_probe(argparse.Namespace(
-        patient_dir=str(pdir), server_name=args.server_name,
-        expected_commit=prep_res["records"]["commit"], profile=eff_prof,
-    ))
-    return {
+        prof_fd = _walk_parent_at_fd(pdir_fd, pdir, prof_rel_parts, create_dirs=False)
+        st_fd = _walk_parent_at_fd(pdir_fd, pdir, st_rel_parts, create_dirs=True, dir_mode=0o700)
+        raw_fd = _walk_parent_at_fd(prof_fd, prof_dir, ["raw"], create_dirs=True, dir_mode=0o700)
+        try:
+            st_stat = os.fstat(st_fd)
+            state_id = (st_stat.st_dev, st_stat.st_ino)
+
+            if args.agent == "orca":
+                if args.agent_dir:
+                    orca_ctx = _pinned_dir_nofollow(args.agent_dir, mode=0o700)
+                else:
+                    @contextlib.contextmanager
+                    def _sub_orca():
+                        ofd = _walk_parent_at_fd(pdir_fd, pdir, ["orca-bot"], create_dirs=True, dir_mode=0o700)
+                        try:
+                            yield pdir / "orca-bot", ofd
+                        finally:
+                            os.close(ofd)
+                    orca_ctx = _sub_orca()
+                with orca_ctx as (bdir, bdir_fd):
+                    bot_files = _provision_orca_scaffold_at_fd(
+                        bdir_fd, bdir, pdir, server_name=args.server_name, profile=eff_prof
+                    )
+                    skills_written = [f for f in bot_files if f.endswith("/SKILL.md")]
+                    mcp_written = str(bdir / ".devin/mcp_config.local.json")
+            elif args.agent in ("devin", "claude", "cursor", "codex"):
+                agent_ctx = _pinned_dir_nofollow(args.agent_dir, mode=0o700) if args.agent_dir else contextlib.nullcontext((pdir, pdir_fd))
+                with agent_ctx as (agent_target, agent_fd):
+                    with _agent_provision_lock_at_fd(agent_fd, agent_target):
+                        cfg = site_config.local_client(pdir, python_executable=sys.executable, server_name=args.server_name, profile=eff_prof)
+                        if args.agent == "codex":
+                            mcp_rel = ".codex/config.toml"
+                            existing_b = _read_rel_at_fd(agent_fd, agent_target, mcp_rel)
+                            mcp_payload = site_config.merge_codex_config_toml(
+                                existing_b, cfg, server_name=args.server_name, expected_patient_dir=pdir
+                            )
+                        else:
+                            mcp_rel = {
+                                "devin": ".devin/mcp_config.local.json",
+                                "claude": ".mcp.json",
+                                "cursor": ".cursor/mcp.json",
+                            }[args.agent]
+                            existing_b = _read_rel_at_fd(agent_fd, agent_target, mcp_rel)
+                            mcp_payload = site_config.merge_json_mcp_config(
+                                existing_b, cfg, server_name=args.server_name, expected_patient_dir=pdir
+                            )
+                        skills_written = _install_agent_skills_at_fd(agent_fd, agent_target, args.agent)
+                        dst, _ = _atomic_write_at_fd(
+                            agent_fd, agent_target, mcp_rel, mcp_payload, mode=0o600, dir_mode=0o700, overwrite=True
+                        )
+                        mcp_written = str(dst)
+
+            _verify_pinned_root_identity(pdir, pdir_fd, root_id)
+            need_folder_mode = _group_loose_dicoms_and_detect_folder_mode_at_fd(prof_fd, prof_dir)
+
+            _verify_pinned_root_identity(pdir, pdir_fd, root_id)
+            inbox_res = intake_local.extract_inbox(prof_dir, state_dir=st_dir, root_fd=prof_fd, state_fd=st_fd)
+            skipped_items = [
+                {"file": it["file"], "status": it.get("status", "skipped"), "reason": it.get("reason", it.get("status", "skipped"))}
+                for it in inbox_res.get("items", [])
+                if "draft" not in it
+            ]
+            skipped_cnt = int(inbox_res.get("skipped", len(skipped_items)))
+            intake_status = "PARTIAL_SKIPPED" if skipped_cnt else ("EXTRACTED" if inbox_res["processed"] else "EMPTY")
+
+            _verify_pinned_root_identity(pdir, pdir_fd, root_id)
+            prep_res = cmd_prepare(argparse.Namespace(
+                patient_dir=str(pdir), dicom_dir="", state_dir="", records_out="",
+                allow_folder_dicom=need_folder_mode, strict_git=False, repo="", profile=eff_prof,
+                expected_root_id=root_id, prof_fd=prof_fd, state_fd=st_fd, raw_fd=raw_fd,
+            ))
+
+            _verify_pinned_root_identity(pdir, pdir_fd, root_id)
+            probe_res = cmd_probe(argparse.Namespace(
+                patient_dir=str(pdir), server_name=args.server_name,
+                expected_commit=prep_res["records"]["commit"], profile=eff_prof,
+                expected_root_id=root_id, expected_state_id=state_id,
+            ))
+            _verify_pinned_root_identity(pdir, pdir_fd, root_id)
+        finally:
+            os.close(raw_fd)
+            os.close(st_fd)
+            os.close(prof_fd)
+
+    out = {
         "status": "READY",
         "patient_dir": str(pdir),
         "drop_in_guide": str(pdir / "DROP_FILES_HERE.md"),
+        "intake_status": intake_status,
         "inbox_extracted": inbox_res["processed"],
+        "inbox_skipped": skipped_cnt,
+        "inbox_skipped_files": skipped_items,
         "imaging": prep_res["imaging"],
         "records_commit": prep_res["records"]["commit"],
         "agent": args.agent,
         "mcp_config": mcp_written,
+        "skills_installed": skills_written,
         "probe": probe_res,
-        "initialized_files_count": len(init_res["created_files"]),
+        "initialized_files_count": len(created_files),
     }
+    if skipped_cnt:
+        out["intake_warning"] = (
+            f"{skipped_cnt} inbox file(s) skipped or empty (install poppler-utils for embedded-text PDFs; "
+            "scanned/image-only PDFs and lab photos require OCR via rapidocr-onnxruntime or tesseract-ocr)"
+        )
+    return out
 
 
 def cmd_demo(args):
@@ -324,12 +880,13 @@ def cmd_demo(args):
 def main(argv=None):
     os.umask(0o077)
     p = argparse.ArgumentParser(prog="medcare", description="MedCare: reusable clinical record & quantitative DICOM MCP toolkit")
+    p.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s_demo = sub.add_parser("demo", help="Run a 5-second zero-PHI synthetic 3D DICOM & clinical showcase across all 36 core MCP tools")
     s_demo.add_argument("target_dir", nargs="?", default="", help="Optional directory to persist synthetic demo workspace")
 
-    s_up = sub.add_parser("up", help="One-command Golden Path: init workspace, extract inbox, index raw DICOMs, wire Agent MCP & probe")
+    s_up = sub.add_parser("up", help="One-command Golden Path: init workspace, install 5 Agent Skills, extract inbox, index raw DICOMs, wire MCP & probe")
     s_up.add_argument("patient_dir")
     s_up.add_argument("--agent", choices=["orca", "devin", "claude", "cursor", "codex", "none"], default="devin")
     s_up.add_argument("--agent-dir", default="", help="Optional Agent workspace directory to write MCP config into")
