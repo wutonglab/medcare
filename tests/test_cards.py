@@ -235,8 +235,11 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         humble_lines = [
             "带齐外院影像光盘与化验单，请接诊医生看片判断清晰度与序列是否达标",
             "带齐既有核磁原片与光盘，请接诊医生看片评估是否需要复扫。",
+            "带齐外院已做的核磁原片，请接诊医生当面看片判断。",
             "请问医生目前是否只需做一项检查？",
             "请问接诊医生，是否可以不拍核磁？",
+            "请医生判断是否需要把核磁安排在今天？",
+            "请问医生是否可以把腹部CT放在今天做？",
             "请医生判断旧片是否够用、是否需要重拍核磁？",
             "Ask the physician whether we only need one baseline exam today?",
             "Please ask the attending doctor whether we can skip repeating the MRI?",
@@ -244,7 +247,19 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         for hl in humble_lines:
             cards.validate_card_clinical_humility(hl)
 
+        good_q_spec = _sample_deck_spec()
+        good_q_spec["cards"][1]["subtitle"] = "请医生判断是否需要把核磁安排在今天？"
+        gp = self.base / "good-q-today.json"
+        gp.write_text(json.dumps(good_q_spec, ensure_ascii=False), encoding="utf-8")
+        rc_gq, out_gq, err_gq = self._run_cli(["build-cards", str(gp), "--out", str(self.base / "gq-out"), "--json"])
+        self.assertEqual(rc_gq, 0, err_gq)
+        self.assertTrue(json.loads(out_gq)["clinical_humility_verified"])
+
         forbidden_lines = [
+            "带上旧片后做腹部CT，再请医生看结果。",
+            "带上旧片去拍个胸片，再请医生看片。",
+            "腹部CT做完连同旧片一起交给医生。",
+            "请医生看片前做腹部CT。",
             "腹部CT放在今天做，复诊时再请医生看结果。",
             "这次复诊的核磁就省了，旧片带给医生。",
             "做完腹部CT后请医生看结果。",
@@ -286,6 +301,7 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "带上旧片后做腹部CT，再请医生看结果。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "腹部CT放在今天做，复诊时再请医生看结果。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "这次复诊的核磁就省了，旧片带给医生。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "旧片已经够用，本次复诊不考虑复扫。"),
@@ -374,8 +390,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(res_m["png_files"], [])
             self.assertIn("ILLUSTRATION_FALLBACK_SVG", {w["code"] for w in res_m["warnings"]})
 
-            def _assert_manifest_consistent(root_d: Path) -> dict:
-                mf = json.loads((root_d / "manifest.json").read_text(encoding="utf-8"))
+            def _assert_manifest_consistent(root_d: Path, mf_override: dict | None = None) -> dict:
+                mf = mf_override or json.loads((root_d / "manifest.json").read_text(encoding="utf-8"))
                 g_bytes = Path(mf["gallery_html"]).read_bytes()
                 self.assertEqual(mf["gallery_sha256"], hashlib.sha256(g_bytes).hexdigest())
                 for c_item in mf["cards"]:
@@ -399,12 +415,20 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             in_dir_spec = png_out / "deck-source.json"
             in_dir_note = png_out / "unrelated-note.txt"
             in_dir_arch = png_out / "card-88-archive.html"
+            unreg_tmp_mf = png_out / ".manifest.tmp.42.cafebabe1234"
+            unreg_rel_dir = png_out / "releases" / "rel-1700000000000-42-cafebabe"
+            unreg_rel_dir.mkdir(parents=True, mode=0o700)
+            unreg_rel_file = unreg_rel_dir / "user-keep.txt"
             (png_out / "icon.png").write_bytes(_minimal_png_bytes(64, 64))
             in_dir_spec.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
             note_bytes = "用户自有备注文件，重建不得删除\n".encode("utf-8")
             arch_bytes = "<html><body>未登记历史归档卡，重建绝不可误删</body></html>\n".encode("utf-8")
+            tmp_mf_bytes = b"user file named like tmp manifest\n"
+            rel_keep_bytes = b"unregistered user file inside release-shaped folder\n"
             in_dir_note.write_bytes(note_bytes)
             in_dir_arch.write_bytes(arch_bytes)
+            unreg_tmp_mf.write_bytes(tmp_mf_bytes)
+            unreg_rel_file.write_bytes(rel_keep_bytes)
 
             rc_p, stdout_p, stderr_p = self._run_cli([
                 "build-cards", str(in_dir_spec), "--out", str(png_out),
@@ -418,6 +442,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual((png_out / res_p["cards"][0]["png_file"]).stat().st_mode & 0o777, 0o600)
             self.assertEqual(in_dir_note.read_bytes(), note_bytes)
             self.assertEqual(in_dir_arch.read_bytes(), arch_bytes)
+            self.assertEqual(unreg_tmp_mf.read_bytes(), tmp_mf_bytes)
+            self.assertEqual(unreg_rel_file.read_bytes(), rel_keep_bytes)
             mf_v1 = _assert_manifest_consistent(png_out)
 
             calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
@@ -435,6 +461,7 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             spec_doc["cards"][0]["title"] = "第二版更新标题"
             in_dir_spec.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
             real_switch = cards._atomic_switch_manifest
+            real_fsync = os.fsync
             fds_before = planner.count_open_fds()
             os.environ["MOCK_RENDER_MODE"] = "crash"
 
@@ -447,7 +474,33 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(planner.count_open_fds(), fds_before)
             self.assertEqual(_assert_manifest_consistent(png_out)["release_id"], mf_v1["release_id"])
 
+            switched_flag = {"done": False, "failed_once": False}
+
+            def _track_switch(ofd: int, tmp_n: str) -> None:
+                real_switch(ofd, tmp_n)
+                switched_flag["done"] = True
+
+            def _fail_post_switch_fsync(fd_num: int) -> None:
+                if switched_flag["done"] and not switched_flag["failed_once"]:
+                    switched_flag["failed_once"] = True
+                    raise OSError("simulated directory fsync error after os.replace")
+                real_fsync(fd_num)
+
+            with (
+                mock.patch.object(cards, "_atomic_switch_manifest", side_effect=_track_switch),
+                mock.patch("os.fsync", side_effect=_fail_post_switch_fsync),
+            ):
+                rc_fs, _, _ = self._run_cli([
+                    "build-cards", str(in_dir_spec), "--out", str(png_out), "--json",
+                ])
+            self.assertEqual(rc_fs, 1)
+            self.assertTrue(switched_flag["failed_once"])
+            mf_after_fsync_err = _assert_manifest_consistent(png_out)
+            self.assertNotEqual(mf_after_fsync_err["release_id"], mf_v1["release_id"])
+            _assert_manifest_consistent(png_out, mf_v1)
+
             if hasattr(os, "fork"):
+                mf_base = _assert_manifest_consistent(png_out)
                 pid_pre = os.fork()
                 if pid_pre == 0:
                     with mock.patch.object(cards, "_atomic_switch_manifest", side_effect=lambda *_: os._exit(98)):
@@ -455,8 +508,10 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                     os._exit(0)
                 _, st_pre = os.waitpid(pid_pre, 0)
                 self.assertEqual(os.waitstatus_to_exitcode(st_pre), 98)
-                self.assertEqual(_assert_manifest_consistent(png_out)["release_id"], mf_v1["release_id"])
+                self.assertEqual(_assert_manifest_consistent(png_out)["release_id"], mf_base["release_id"])
 
+                spec_doc["cards"][0]["title"] = "第三版更新标题"
+                in_dir_spec.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
                 pid_post = os.fork()
                 if pid_post == 0:
                     def _switch_then_die(ofd: int, tmp_n: str) -> None:
@@ -469,8 +524,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 _, st_post = os.waitpid(pid_post, 0)
                 self.assertEqual(os.waitstatus_to_exitcode(st_post), 99)
                 mf_after_post = _assert_manifest_consistent(png_out)
-                self.assertNotEqual(mf_after_post["release_id"], mf_v1["release_id"])
-                self.assertEqual(mf_after_post["cards"][0]["title"], "第二版更新标题")
+                self.assertEqual(mf_after_post["cards"][0]["title"], "第三版更新标题")
+                _assert_manifest_consistent(png_out, mf_base)
 
                 spec_a, spec_b = self.base / "conc-a.json", self.base / "conc-b.json"
                 doc_a, doc_b = _sample_deck_spec(), _sample_deck_spec()
@@ -492,8 +547,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                     self.assertEqual(os.waitstatus_to_exitcode(wst), 0)
                 mf_conc = _assert_manifest_consistent(png_out)
                 self.assertIn(mf_conc["cards"][0]["title"], ("并发构建版本甲", "并发构建版本乙"))
-                self.assertEqual(len(list((png_out / "releases").iterdir())), 1)
 
+            mf_prev = _assert_manifest_consistent(png_out)
             for bad_mode in ("null_err_count", "bool_err_count", "no_lint", "tiny_1x1", "truncated", "crash"):
                 os.environ["MOCK_RENDER_MODE"] = bad_mode
                 rc_f, stdout_f, stderr_f = self._run_cli([
@@ -507,10 +562,12 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 self.assertEqual(res_f["png_files"], [])
                 self.assertEqual(in_dir_note.read_bytes(), note_bytes)
                 self.assertEqual(in_dir_arch.read_bytes(), arch_bytes)
+                self.assertEqual(unreg_tmp_mf.read_bytes(), tmp_mf_bytes)
+                self.assertEqual(unreg_rel_file.read_bytes(), rel_keep_bytes)
                 self.assertTrue(in_dir_spec.is_file())
-                self.assertEqual(len(list((png_out / "releases").iterdir())), 1)
                 self.assertEqual([p.name for p in png_out.glob("card-*.png")], [])
-                _assert_manifest_consistent(png_out)
+                _assert_manifest_consistent(png_out, mf_prev)
+                mf_prev = _assert_manifest_consistent(png_out)
             self.assertEqual(planner.count_open_fds(), fds_before)
         finally:
             os.environ.pop("MOCK_RENDER_MODE", None)
