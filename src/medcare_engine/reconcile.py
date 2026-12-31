@@ -104,7 +104,11 @@ def build_ground_truth_ledger(
         cat_f = Path(state_dir) / "catalog.json"
         try:
             cat = json.loads(_read_bytes_cli(cat_f).decode("utf-8"))
-            for s in (cat.get("catalog") or cat.get("series") or []):
+            raw_cat = cat.get("catalog") or cat.get("series") or []
+            cat_items = list(raw_cat.values()) if isinstance(raw_cat, dict) else list(raw_cat)
+            for s in cat_items:
+                if not isinstance(s, dict):
+                    continue
                 fc = int(s.get("frames", 0))
                 sid = str(s.get("series", ""))
                 if sid:
@@ -117,39 +121,106 @@ def build_ground_truth_ledger(
     return dict(metrics=metrics, file_lines=file_lines, dicom_series=dicom_series)
 
 
-_TAG_ATTR_RE = re.compile(r"<[a-zA-Z0-9]+\b[^>]*\bdata-mc-(?:claim|src|slice)\s*=\s*['\"][^>]*>", re.IGNORECASE)
+_TAG_ATTR_RE = re.compile(r"<[a-zA-Z0-9]+\b[^>]*\bdata-mc-(?:claim|src|slice|lab-val)\s*=\s*['\"][^>]*>", re.IGNORECASE)
 _KV_RE = re.compile(r"\b(data-mc-[a-z0-9_-]+)\s*=\s*['\"]([^'\"]*)['\"]", re.IGNORECASE)
 _STRICT_TBL_RE = re.compile(r"<table\b[^>]*\bdata-mc-lab-table\s*=\s*['\"]strict['\"][^>]*>([\s\S]*?)</table>", re.IGNORECASE)
 _TR_RE = re.compile(r"<tr\b[^>]*>([\s\S]*?)</tr>", re.IGNORECASE)
 _TD_RE = re.compile(r"<td\b([^>]*)>([\s\S]*?)</td>", re.IGNORECASE)
+_ASCII_NUM_RE = re.compile(r"[-+]?[0-9]+(?:\.[0-9]+)?")
+
+
+def _extract_anchor_elements_with_text(html_txt: str) -> list[tuple[dict[str, str], str]]:
+    from html.parser import HTMLParser
+
+    class _AnchorParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.stack: list[dict] = []
+            self.items: list[tuple[dict[str, str], str]] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
+            tracked = any(k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val"))
+            node = {"tag": tag.lower(), "attrs": amap, "tracked": tracked, "buf": [], "order": len(self.items)}
+            if tracked:
+                self.items.append((amap, ""))
+            self.stack.append(node)
+
+        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
+            if any(k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val")):
+                self.items.append((amap, ""))
+
+        def handle_data(self, data: str) -> None:
+            for node in self.stack:
+                if node["tracked"]:
+                    node["buf"].append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            t_low = tag.lower()
+            for idx in range(len(self.stack) - 1, -1, -1):
+                if self.stack[idx]["tag"] == t_low:
+                    popped = self.stack.pop(idx)
+                    if popped["tracked"]:
+                        self.items[popped["order"]] = (popped["attrs"], "".join(popped["buf"]).strip())
+                    break
+
+    parser = _AnchorParser()
+    parser.feed(_strip_manifest_block(html_txt))
+    for rem_node in reversed(parser.stack):
+        if rem_node["tracked"]:
+            parser.items[rem_node["order"]] = (rem_node["attrs"], "".join(rem_node["buf"]).strip())
+    return parser.items
+
+
+def _parse_visible_claim_number(vis_txt: str) -> tuple[float | None, str | None]:
+    clean = re.sub(r"\s+", " ", (vis_txt or "")).strip()
+    if not clean:
+        return None, "empty visible text"
+    pv = clinical.parse_lab_value(clean).get("value")
+    nums = _ASCII_NUM_RE.findall(clean)
+    if pv is not None:
+        if len(nums) > 1:
+            vals = [float(n) for n in nums]
+            if max(abs(v - float(pv)) for v in vals) > 1e-6:
+                return None, f"ambiguous multiple numbers in visible cell '{clean[:40]}'"
+        return float(pv), None
+    if len(nums) == 1:
+        return float(nums[0]), None
+    if not nums:
+        return None, f"no visible numeric value in '{clean[:40]}'"
+    return None, f"multiple conflicting numbers in visible text '{clean[:40]}'"
 
 
 def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list[dict], list[str]]:
-    """Verify every `data-mc-claim`, `data-mc-src`, `data-mc-slice` anchor AND enforce zero untagged
-    numeric data cells inside any `<table data-mc-lab-table='strict'>`."""
+    """Verify every `data-mc-claim`, `data-mc-src`, `data-mc-slice` anchor, visible cell number parity,
+    AND zero untagged numeric data cells inside any `<table data-mc-lab-table='strict'>`."""
     verified, violations = [], []
     metrics = ledger["metrics"]
     file_lines = ledger["file_lines"]
     dicom_series = ledger["dicom_series"]
+    unit_skip = {
+        "—", "-", "未测", "未复测", "u/l", "μmol/l", "umol/l", "mmol/l", "g/l", "mg/l", "mg/dl",
+        "ng/ml", "pg/ml", "iu/ml", "u/ml", "%", "s", "mmhg", "10^9/l", "10⁹/l", "10^12/l", "10¹²/l",
+        "ml/min/1.73m²", "ml/min", "g/l / u/l", "g/l / 10⁹/l", "— / mg/l", "u/ml / %",
+    }
 
     for tbody in _STRICT_TBL_RE.findall(html_txt):
         for tr_inner in _TR_RE.findall(tbody):
             tds = _TD_RE.findall(tr_inner)
-            if len(tds) < 3:
+            if len(tds) < 2:
                 continue
-            # Data value cells sit between label/unit column(s) and trailing note/write column
-            for td_attrs, td_inner in tds[1:-1]:
+            for td_attrs, td_inner in tds[1:]:
                 full_td = f"<td{td_attrs}>{td_inner}</td>"
                 if "col-write" in td_attrs or "write-cell" in td_attrs:
                     continue
                 plain = re.sub(r"<[^>]+>", "", td_inner).strip()
-                if not plain or plain in ("—", "-", "未测", "未复测", "U/L", "μmol/L", "mmol/L", "g/L", "g/L / U/L", "g/L / 10⁹/L", "— / mg/L", "U/mL / %"):
+                if not plain or plain.lower() in unit_skip:
                     continue
                 if re.search(r"\d", plain) and "data-mc-claim=" not in full_td and "data-mc-src=" not in full_td:
                     violations.append(f"unverified numeric cell in strict lab table (missing data-mc-claim): '{plain[:40]}'")
 
-    for tag in _TAG_ATTR_RE.findall(html_txt):
-        attrs = {k.lower(): v.strip() for k, v in _KV_RE.findall(tag)}
+    for attrs, vis_txt in _extract_anchor_elements_with_text(html_txt):
         src = attrs.get("data-mc-src", "")
         if src:
             fp, _, loc = src.partition("#")
@@ -162,43 +233,73 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                     violations.append(f"out-of-range source line '{src}' (valid 1..{max_ln})")
 
         slc = attrs.get("data-mc-slice", "")
-        if slc and dicom_series:
-            # Format: <study_date>:<series_num>:<frame> or <series_id>:<frame>
-            parts = slc.split(":")
-            if len(parts) == 3:
-                skey, fnum = f"{parts[0]}:{parts[1]}", int(parts[2])
-            elif len(parts) == 2:
-                skey, fnum = parts[0], int(parts[1])
+        if slc:
+            if not dicom_series:
+                violations.append(f"unverifiable DICOM slice anchor '{slc}' (imaging catalog missing or empty)")
             else:
-                skey, fnum = "", 0
-            if skey not in dicom_series:
-                violations.append(f"unknown DICOM series reference '{slc}'")
-            elif not (1 <= fnum <= dicom_series[skey]):
-                violations.append(f"out-of-bounds DICOM slice '{slc}' (series has 1..{dicom_series[skey]} frames)")
+                parts = slc.split(":")
+                try:
+                    if len(parts) == 3:
+                        skey, fnum = f"{parts[0]}:{parts[1]}", int(parts[2])
+                    elif len(parts) == 2:
+                        skey, fnum = parts[0], int(parts[1])
+                    else:
+                        skey, fnum = "", 0
+                except ValueError:
+                    skey, fnum = "", 0
+                if skey not in dicom_series:
+                    violations.append(f"unknown DICOM series reference '{slc}'")
+                elif not (1 <= fnum <= dicom_series[skey]):
+                    violations.append(f"out-of-bounds DICOM slice '{slc}' (series has 1..{dicom_series[skey]} frames)")
 
         ckey = attrs.get("data-mc-claim", "")
+        has_lab_val = "data-mc-lab-val" in attrs
+        if has_lab_val and not ckey:
+            violations.append(f"data-mc-lab-val='{attrs['data-mc-lab-val']}' missing paired data-mc-claim key")
+            continue
         if ckey:
             if ckey not in metrics:
                 violations.append(f"unbacked claim key '{ckey}' not found in ground-truth ledger")
                 continue
-            raw_v = attrs.get("data-mc-val", "")
+            if has_lab_val and "data-mc-val" in attrs:
+                try:
+                    if abs(float(attrs["data-mc-lab-val"]) - float(attrs["data-mc-val"])) > 1e-6:
+                        violations.append(
+                            f"claim '{ckey}' conflicting data-mc-lab-val ({attrs['data-mc-lab-val']}) vs data-mc-val ({attrs['data-mc-val']})"
+                        )
+                        continue
+                except ValueError:
+                    violations.append(f"claim '{ckey}' has non-numeric data-mc-lab-val/data-mc-val")
+                    continue
+            raw_v = attrs["data-mc-lab-val"] if has_lab_val else attrs.get("data-mc-val", "")
             try:
                 claimed_v = float(raw_v)
             except ValueError:
-                violations.append(f"claim '{ckey}' has non-numeric data-mc-val='{raw_v}'")
+                violations.append(f"claim '{ckey}' has non-numeric declared value '{raw_v}'")
                 continue
             tol = float(attrs.get("data-mc-tol", "0.15"))
+            vis_v, vis_err = _parse_visible_claim_number(vis_txt)
+            vis_ok = True
+            if vis_v is None:
+                violations.append(f"claim '{ckey}' visible value check failed ({vis_err}) vs declared {claimed_v}")
+                vis_ok = False
+            elif abs(vis_v - claimed_v) > max(tol, 1e-6):
+                violations.append(
+                    f"claim '{ckey}' visible number tampered: visible '{vis_txt[:32]}' ({vis_v}) != declared {claimed_v}"
+                )
+                vis_ok = False
             truth = metrics[ckey]
             candidates = [truth["value"]]
             if "harmonized" in truth:
                 candidates.append(truth["harmonized"])
             diff = min(abs(claimed_v - tv) for tv in candidates)
-            if diff > tol:
+            vis_diff = min(abs(vis_v - tv) for tv in candidates) if vis_v is not None else 0.0
+            if diff > tol or vis_diff > tol:
                 violations.append(
-                    f"claim mismatch on '{ckey}': HTML shows {claimed_v} vs ledger {truth['value']} ({truth['source']}, diff={diff:.3f} > tol={tol})"
+                    f"claim mismatch on '{ckey}': HTML shows {vis_v if vis_v is not None else raw_v} (attr {claimed_v}) vs ledger {truth['value']} ({truth['source']}, diff={max(diff, vis_diff):.3f} > tol={tol})"
                 )
-            else:
-                verified.append(dict(claim=ckey, value=claimed_v, truth=truth["value"], source=src or truth["source"]))
+            elif vis_ok:
+                verified.append(dict(claim=ckey, value=claimed_v, visible=vis_v, truth=truth["value"], source=src or truth["source"]))
 
     return verified, violations
 
@@ -392,24 +493,47 @@ def check1_conservation(files: dict, state_dir: str | Path | None = None) -> dic
 
 # ==================== CHECK 2: 账构相符 ====================
 def check2_architecture() -> dict:
+    import ast
+
     violations = []
     gpu_pkg_word = "totalseg" + "mentator"
     torch_imp_word = "import " + "torch"
+    forbidden_gpu_roots = {"to" + "rch", gpu_pkg_word, "cupy", "triton", "pycuda"}
     pem_hdr = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
     rsa_hdr = "-----BEGIN " + "PRIVATE KEY-----"
 
-    # 1. Pure VM-Core zero-GPU coupling
+    # 1. Pure VM-Core zero-GPU coupling (literal + AST import graph check)
     core_dir = ENGINE_ROOT / "src/medcare_engine"
-    core_files = sorted(core_dir.glob("*.py"))
+    core_files = sorted(p for p in core_dir.glob("*.py") if not p.is_symlink())
+    for sym_p in sorted(core_dir.glob("*.py")):
+        if sym_p.is_symlink():
+            violations.append(f"symlink forbidden in VM Core directory: {sym_p.name}")
     for pf in core_files:
-        low = pf.read_text(encoding="utf-8").lower()
+        src_txt = pf.read_text(encoding="utf-8")
+        low = src_txt.lower()
         if gpu_pkg_word in low or torch_imp_word in low:
             violations.append(f"GPU dependency leaked into VM Core file: {pf.name}")
+            continue
+        try:
+            tree = ast.parse(src_txt, filename=pf.name)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.split(".")[0].lower() in forbidden_gpu_roots:
+                            violations.append(f"AST GPU import '{alias.name}' leaked into VM Core file: {pf.name}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module.split(".")[0].lower() in forbidden_gpu_roots:
+                        violations.append(f"AST GPU from-import '{node.module}' leaked into VM Core file: {pf.name}")
+        except SyntaxError as exc:
+            violations.append(f"syntax error in VM Core file {pf.name}: {exc}")
 
-    # 2. Zero-PHI & zero private LAN IP / private key / DICOM binary in engine repository
+    # 2. Zero-PHI & zero private LAN IP / private key / DICOM binary / symlink in engine repository
     scanned_files = 0
     for p in sorted(ENGINE_ROOT.rglob("*")):
         if any(part in p.parts for part in (".git", ".venv", "venv", "__pycache__")):
+            continue
+        if p.is_symlink():
+            violations.append(f"symlink forbidden in engine repo: {p.relative_to(ENGINE_ROOT)}")
             continue
         if p.is_file():
             if not os.access(p, os.R_OK):
@@ -935,6 +1059,177 @@ def audit_html_layout(
         browser_cjk_enabled=browser_cjk,
         max_printable_px=max_printable_px,
         reports=reports,
+        violations=violations,
+    )
+
+
+def audit_html_layout_map(
+    html_texts: dict[str, str],
+    *,
+    zero_layer: bool = False,
+) -> dict:
+    import xml.etree.ElementTree as ET
+    from html.parser import HTMLParser
+
+    violations: list[str] = []
+    reports: list[dict] = []
+    svg_re = re.compile(r"<svg[\s\S]*?</svg>", re.IGNORECASE)
+    bad_svg_h_re = re.compile(r"<svg[^>]*\bheight\s*=\s*['\"]auto['\"]", re.IGNORECASE)
+    onclick_re = re.compile(r"\bonclick\s*=", re.IGNORECASE)
+    details_re = re.compile(r"<\s*(?:details|summary)\b", re.IGNORECASE)
+    exec_script_re = re.compile(r"<script(?![^>]*type\s*=\s*['\"]application/json['\"])[^>]*>", re.IGNORECASE)
+    multilayer_cls_re = re.compile(r"class\s*=\s*['\"][^'\"]*\b(?:lightbox|modal|tab-pane|topbar)\b", re.IGNORECASE)
+
+    for fname, txt in sorted(html_texts.items()):
+        file_issues: list[str] = []
+        parser = HTMLParser()
+        parser.feed(txt)
+
+        if ('class="sheet"' in txt or 'class="paper"' in txt) and "print-color-adjust" not in txt:
+            file_issues.append("missing print-color-adjust: exact for print fidelity")
+        if bad_svg_h_re.search(txt):
+            file_issues.append("invalid SVG attribute height='auto' (use CSS style='width:100%;height:auto;display:block;')")
+
+        if zero_layer or ('class="paper"' in txt):
+            if onclick_re.search(txt):
+                file_issues.append("zero-layer violation: found onclick= handler (all content must be flat & visible without clicks)")
+            if details_re.search(txt):
+                file_issues.append("zero-layer violation: found <details>/<summary> collapsible tag")
+            if exec_script_re.search(txt):
+                file_issues.append("zero-layer violation: found executable <script> block (only inert application/json manifest allowed)")
+            if multilayer_cls_re.search(txt):
+                file_issues.append("zero-layer violation: found multi-layer UI component (.lightbox / .modal / .tab-pane / .topbar)")
+
+        svgs = svg_re.findall(txt)
+        for si, sblock in enumerate(svgs):
+            try:
+                root = ET.fromstring(sblock)
+            except Exception as exc:
+                file_issues.append(f"svg[{si}] XML parse error: {exc}")
+                continue
+            t_nodes = []
+            for el in root.iter():
+                tag = el.tag.split("}")[-1]
+                if tag == "text":
+                    try:
+                        tx = float(el.attrib.get("x", "0"))
+                        ty = float(el.attrib.get("y", "0"))
+                        fs = float(re.sub(r"[^0-9.]", "", el.attrib.get("font-size", "10")) or 10.0)
+                        anc = el.attrib.get("text-anchor", "start")
+                        label = "".join(el.itertext()).strip()
+                        if label:
+                            t_nodes.append((tx, ty, fs, anc, label))
+                    except ValueError:
+                        pass
+            for i in range(len(t_nodes)):
+                for j in range(i + 1, len(t_nodes)):
+                    x1, y1, fs1, a1, l1 = t_nodes[i]
+                    x2, y2, fs2, a2, l2 = t_nodes[j]
+                    if a1 == a2 and abs(x1 - x2) < 6.0 and 0 < abs(y1 - y2) < max(fs1, fs2) * 1.32:
+                        file_issues.append(f"svg[{si}] vertical text collision: '{l1}' (y={y1}) vs '{l2}' (y={y2})")
+
+        for fi in file_issues:
+            violations.append(f"{fname}: {fi}")
+        reports.append(dict(file=fname, svgs_checked=len(svgs), static_issues=file_issues))
+
+    return dict(
+        verdict="PASS" if not violations else "FAIL",
+        files_checked=len(html_texts),
+        reports=reports,
+        violations=violations,
+    )
+
+
+def check6_report_manifests_map(
+    html_texts: dict[str, str],
+    *,
+    expected_commit: str,
+    expected_token: str = "",
+    expected_engine_head: str = "",
+    files: dict | None = None,
+    age: float | None = None,
+    sex: str = "",
+    state_dir: str | Path | None = None,
+    expected_profile: str | None = None,
+    expected_profile_root: str | None = None,
+    expected_workspace_id: str | None = None,
+    require_records_sha: bool = False,
+) -> dict:
+    from . import profiles as prof_mod
+    norm_exp_prof = prof_mod.validate_slug(expected_profile) if expected_profile else None
+    violations: list[str] = []
+    if not html_texts:
+        return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=["no .html deliverables provided"])
+
+    ledger = build_ground_truth_ledger(files, expected_commit, age=age, sex=sex, state_dir=state_dir) if files is not None else None
+    exp_rec_sha = compute_records_sha256(files) if files is not None else None
+    verified = []
+    total_claims_verified = 0
+
+    for fname, txt in sorted(html_texts.items()):
+        m = _MANIFEST_TAG_RE.search(txt)
+        if not m:
+            violations.append(f"{fname}: missing embedded medcare-reconcile-manifest JSON block")
+            continue
+        try:
+            mf = json.loads(m.group(1))
+        except Exception as exc:
+            violations.append(f"{fname}: malformed manifest JSON ({exc})")
+            continue
+        if mf.get("schema") != MANIFEST_SCHEMA:
+            violations.append(f"{fname}: unsupported schema {mf.get('schema')}")
+        expect_sig = compute_manifest_hash(mf)
+        if mf.get("manifest_sha256") != expect_sig:
+            violations.append(f"{fname}: manifest_sha256 cryptographic signature mismatch!")
+        if mf.get("body_sha256"):
+            actual_body_sha = _sha256_bytes(_strip_manifest_block(txt).encode("utf-8"))
+            if actual_body_sha != mf["body_sha256"]:
+                violations.append(f"{fname}: HTML body tampered after stamping (body_sha256 mismatch)!")
+        else:
+            violations.append(f"{fname}: missing body_sha256 in manifest")
+        rc = mf.get("records_commit", "")
+        if not rc or rc in ("none", "working-tree"):
+            violations.append(f"{fname}: forbidden uncommitted '{rc or 'empty'}' anchor")
+        elif expected_commit and rc != expected_commit:
+            violations.append(f"{fname}: stale records_commit ({rc[:12]} != {expected_commit[:12]})")
+        if mf.get("profile") != norm_exp_prof:
+            violations.append(f"{fname}: report profile mismatch (manifest={mf.get('profile')!r}, expected={norm_exp_prof!r})")
+        if expected_profile_root is not None and (norm_exp_prof is not None or mf.get("profile_root") is not None):
+            if mf.get("profile_root") != expected_profile_root:
+                violations.append(f"{fname}: report profile_root mismatch ({mf.get('profile_root')!r} != {expected_profile_root!r})")
+        if expected_workspace_id is not None and (norm_exp_prof is not None or mf.get("workspace_id") is not None):
+            if mf.get("workspace_id") != expected_workspace_id:
+                violations.append(f"{fname}: report workspace provenance mismatch")
+        if exp_rec_sha is not None and (require_records_sha or norm_exp_prof is not None or mf.get("records_sha256") is not None):
+            if mf.get("records_sha256") != exp_rec_sha:
+                violations.append(f"{fname}: patient records_sha256 content digest mismatch")
+        if expected_token and mf.get("imaging_token") not in (expected_token, "not_applicable"):
+            violations.append(f"{fname}: stale imaging_token ({str(mf.get('imaging_token'))[:12]} != {expected_token[:12]})")
+        if expected_engine_head and mf.get("engine_head") != expected_engine_head:
+            violations.append(f"{fname}: stale engine_head ({str(mf.get('engine_head'))[:8]} != {expected_engine_head[:8]})")
+
+        claims_cnt = mf.get("claims_verified_count", 0)
+        if ledger is not None:
+            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger)
+            for ce in claim_errs:
+                violations.append(f"{fname}: {ce}")
+            claims_cnt = len(ver_claims)
+            total_claims_verified += claims_cnt
+
+        verified.append(dict(
+            file=fname,
+            report_id=mf.get("report_id"),
+            records_commit=rc[:12],
+            claims_verified=claims_cnt,
+            manifest_sha256=str(mf.get("manifest_sha256", ""))[:16],
+        ))
+
+    return dict(
+        principle="check6_report_manifests (账表相符)",
+        verdict="PASS" if not violations else "FAIL",
+        reports_checked=len(html_texts),
+        total_claims_verified=total_claims_verified,
+        verified_reports=verified,
         violations=violations,
     )
 

@@ -353,6 +353,79 @@ def _validate_existing_medcare_servers(
             )
 
 
+def validate_complete_local_mcp_servers(
+    servers: dict,
+    *,
+    target_server_name: str,
+    expected_spec: dict,
+    expected_patient_dir: str | Path | None,
+) -> int:
+    if not isinstance(servers, dict):
+        raise ValueError("MCP servers table must be a mapping")
+    _validate_existing_medcare_servers(
+        servers,
+        target_server_name=target_server_name,
+        expected_spec=expected_spec,
+        expected_patient_dir=expected_patient_dir,
+    )
+    exp_env = expected_spec.get("env") if isinstance(expected_spec.get("env"), dict) else {}
+    exp_pdir = str(Path(str(exp_env.get("MEDCARE_PATIENT_DIR") or expected_patient_dir)).resolve(strict=False))
+    exp_home = str(Path(str(exp_env["MEDCARE_HOME"])).resolve(strict=False)) if exp_env.get("MEDCARE_HOME") else None
+    exp_recs = str(Path(str(exp_env["MEDCARE_RECORDS"])).resolve(strict=False)) if exp_env.get("MEDCARE_RECORDS") else None
+    exp_prof = (
+        (str(exp_env["MEDCARE_PROFILE"]).strip() or None)
+        if ("MEDCARE_PROFILE" in exp_env and exp_env["MEDCARE_PROFILE"] is not None)
+        else None
+    )
+
+    matched = 0
+    active = 0
+    for sname, sdef in servers.items():
+        if not isinstance(sdef, dict) or not _is_medcare_mcp_entry(sname, sdef, target_server_name=target_server_name):
+            continue
+        matched += 1
+        if sdef.get("enabled") is False:
+            continue
+        cmd = sdef.get("command")
+        raw_args = sdef.get("args")
+        if not isinstance(cmd, str) or not cmd.strip() or not isinstance(raw_args, list):
+            raise ValueError(f"MCP server {sname!r} lacks valid executable command/args")
+        arg_strs = [str(a) for a in raw_args]
+        if "medcare_engine.server" not in arg_strs:
+            raise ValueError(
+                f"MCP server {sname!r} does not invoke local 'medcare_engine.server' (remote/custom transport requires separate VM audit)"
+            )
+        s_env = sdef.get("env")
+        if not isinstance(s_env, dict):
+            raise ValueError(f"MCP server {sname!r} missing required isolated env mapping")
+        for req_k in ("PYTHONPATH", "MEDCARE_PATIENT_DIR", "MEDCARE_HOME", "MEDCARE_RECORDS"):
+            if not str(s_env.get(req_k) or "").strip():
+                raise ValueError(f"MCP server {sname!r} missing required local isolation env key {req_k!r}")
+        cur_pdir = str(Path(str(s_env["MEDCARE_PATIENT_DIR"])).resolve(strict=False))
+        cur_home = str(Path(str(s_env["MEDCARE_HOME"])).resolve(strict=False))
+        cur_recs = str(Path(str(s_env["MEDCARE_RECORDS"])).resolve(strict=False))
+        cur_prof = (
+            (str(s_env["MEDCARE_PROFILE"]).strip() or None)
+            if ("MEDCARE_PROFILE" in s_env and s_env["MEDCARE_PROFILE"] is not None)
+            else None
+        )
+        if cur_pdir != exp_pdir:
+            raise ValueError(f"MCP server {sname!r} MEDCARE_PATIENT_DIR mismatch ({cur_pdir} != {exp_pdir})")
+        if exp_home is not None and cur_home != exp_home:
+            raise ValueError(f"MCP server {sname!r} MEDCARE_HOME mismatch ({cur_home} != {exp_home})")
+        if exp_recs is not None and cur_recs != exp_recs:
+            raise ValueError(f"MCP server {sname!r} MEDCARE_RECORDS mismatch ({cur_recs} != {exp_recs})")
+        if cur_prof != exp_prof:
+            raise ValueError(f"MCP server {sname!r} MEDCARE_PROFILE mismatch ({cur_prof!r} != {exp_prof!r})")
+        active += 1
+
+    if matched == 0:
+        raise ValueError("no MedCare MCP server entry present in configuration")
+    if active == 0:
+        raise ValueError("all MedCare MCP server entries are disabled (enabled=false)")
+    return active
+
+
 def merge_json_mcp_config(
     existing_bytes: bytes | None,
     new_cfg: dict,

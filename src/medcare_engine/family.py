@@ -394,7 +394,7 @@ def build_zero_layer_papers(
 """
 
     cdate_txt = html_lib.escape(clinic_date or "下次门诊")
-    f01_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>门诊看诊实战指南与手写记录单</title><style>{paper_css}</style></head>
+    f01_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="medcare-track" content="family_guide"><title>门诊看诊实战指南与手写记录单</title><style>{paper_css}</style></head>
 <body><article class="paper" style="font-size:15px;">
   <header class="paper-head">
     <div><h1>门诊看诊实战指南与手写记录单</h1><div style="font-size:13.5px;color:#64748b;margin-top:4px;">零层平铺大字直读版 · 所有医疗决定以主管医师当面医嘱为准</div></div>
@@ -427,7 +427,11 @@ def build_zero_layer_papers(
     cat_rows = []
     if state_dir and (Path(state_dir) / "catalog.json").is_file():
         cat = json.loads((Path(state_dir) / "catalog.json").read_text(encoding="utf-8"))
-        for s in cat.get("series", [])[:8]:
+        raw_cat = cat.get("catalog") or cat.get("series") or []
+        cat_list = list(raw_cat.values()) if isinstance(raw_cat, dict) else list(raw_cat)
+        for s in cat_list[:8]:
+            if not isinstance(s, dict):
+                continue
             cat_rows.append(
                 f"<tr><td>{html_lib.escape(str(s.get('study_date','')))}</td><td>{html_lib.escape(str(s.get('modality','')))}</td>"
                 f"<td>Se{html_lib.escape(str(s.get('series_number','')))} · {html_lib.escape(str(s.get('description','')))}</td>"
@@ -439,12 +443,28 @@ def build_zero_layer_papers(
         + "</tbody></table>"
     )
 
-    f02_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>多学科病例摘要与定量复核简报</title><style>{paper_css}</style></head>
+    img_src_attr = ' data-mc-src="imaging/reports.md#L1"' if "imaging/reports.md" in files and files["imaging/reports.md"].strip() else ""
+    tl_src_attr = ' data-mc-src="records/timeline.md#L1"' if "records/timeline.md" in files and files["records/timeline.md"].strip() else ""
+    ev4_block = (
+        '<div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:16px 0;">'
+        f'<div style="border:1px solid #cbd5e1;border-left:4px solid #0f3a61;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="hospital_verbatim"{img_src_attr}>'
+        f'<strong>【一、院方书面原文】</strong> 检验与影像文字严格引自受控病历快照（<code>commit={html_lib.escape(commit[:12])}</code>），未获病理金标准前不作定性分期。</div>'
+        f'<div style="border:1px solid #cbd5e1;border-left:4px solid #0284c7;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="family_observation"{tl_src_attr}>'
+        '<strong>【二、患者与家属观察】</strong> 居家体征、饮食及引流观察单独归类，与医院正式检验报告严格隔离。</div>'
+        '<div style="border:1px solid #cbd5e1;border-left:4px solid #0f766e;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="quantitative_model">'
+        '<strong>【三、非诊断性物理定量与评分】</strong> 16-bit 原始序列空间测量与本地确定性生理公式计算结果仅供解剖与围术期量化参考。</div>'
+        '<div style="border:1px solid #cbd5e1;border-left:4px solid #b45309;padding:10px 12px;border-radius:5px;font-size:12.5px;" data-mc-evidence-role="physician_review_questions">'
+        '<strong>【四、待主诊医师复核问题】</strong> 慢病药停换时机、可切除性评估、引流拔管及营养处方均列为待外科/麻醉/放射/病理科医师当面确认事项。</div>'
+        '</div>'
+    )
+
+    f02_html = f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="medcare-track" content="clinician_mdt"><title>多学科病例摘要与定量复核简报</title><style>{paper_css}</style></head>
 <body><article class="paper" style="font-size:14px;">
   <header class="paper-head">
-    <div><h1>多学科术前病例摘要与定量复核简报（零层平铺临床长卷）</h1><div style="font-size:13px;color:#64748b;margin-top:4px;">严格区分：院方报告原文 / 原片物理测量 / 确定性生理评分 / 待主诊医师终审项</div></div>
+    <div><h1>多学科术前病例摘要与定量复核简报（零层平铺临床长卷）</h1><div style="font-size:13px;color:#64748b;margin-top:4px;">严格区分：院方报告原文 / 家属观察记录 / 非诊断性物理测量与确定性评分 / 待主诊医师终审项</div></div>
     <div style="text-align:right;font-size:12.5px;white-space:nowrap;">总检验行数：{lov['total_rows']} 行<br>姓名/病案号：____________</div>
   </header>
+  {ev4_block}
   <div class="sec-head" style="margin-top:6px;"><h2>1. 确定性生理与围术期风险量化速览</h2><span class="sec-sub">全部指标由本地确定性公式实算并与源表双向核验</span></div>
   <table><thead><tr><th>评估维度</th><th>实算数值（带台账核验锚点）</th><th>围术期临床关注要点</th></tr></thead><tbody>
     <tr><td><strong>肾小球滤过率 (CKD-EPI 2021)</strong></td><td>{egfr_span}</td><td>评估对比剂排泄与围术期抗感染/化疗肾功余量</td></tr>

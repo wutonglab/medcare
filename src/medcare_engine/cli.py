@@ -890,6 +890,7 @@ def main(argv=None):
     s_plan.add_argument("workspace", nargs="?", default="", help="Optional patient workspace directory to inspect")
     s_plan.add_argument("--repo-audit", action="store_true", help="Include engine repository cleanroom & architecture readiness")
     s_plan.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    s_plan.add_argument("--agent-dir", default="", help="Optional external Agent/Orca config directory to inspect for MCP/Skill isolation")
     s_plan.add_argument("--reports-dir", default="", help="Optional override directory containing generated HTML reports")
     s_plan.add_argument("--age", type=float, default=None, help="Optional patient age in years for score ledger reconciliation")
     s_plan.add_argument("--sex", default="", help="Optional patient biological sex (M/F) for score ledger reconciliation")
@@ -902,6 +903,7 @@ def main(argv=None):
     s_check.add_argument("--repo-audit", action="store_true", help="Run full Zero-PHI, zero-GPU, MCP registry & doc-drift engine audit")
     s_check.add_argument("--strict-clinical", action="store_true", help="Require non-empty real clinical evidence, >0 applicable check1 panels & verified dual-track reports")
     s_check.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    s_check.add_argument("--agent-dir", default="", help="Optional external Agent/Orca config directory to audit for MCP/Skill isolation")
     s_check.add_argument("--reports-dir", default="", help="Optional override directory containing generated HTML reports")
     s_check.add_argument("--age", type=float, default=None, help="Optional patient age in years for score ledger reconciliation")
     s_check.add_argument("--sex", default="", help="Optional patient biological sex (M/F) for score ledger reconciliation")
@@ -1222,16 +1224,26 @@ def main(argv=None):
         res = cmd_demo(args)
     elif args.cmd == "plan":
         from . import planner
-        plan_obj = planner.generate_plan(
-            args.workspace or None,
-            repo_audit=args.repo_audit,
-            profile=getattr(args, "profile", None),
-            reports_dir=args.reports_dir or None,
-            age=args.age,
-            sex=args.sex,
-        )
-        if args.output:
-            planner.write_json_output_nofollow(args.output, plan_obj)
+        try:
+            if args.output:
+                planner.validate_output_path_nofollow(args.output)
+            plan_obj = planner.generate_plan(
+                args.workspace or None,
+                repo_audit=args.repo_audit,
+                profile=getattr(args, "profile", None),
+                reports_dir=args.reports_dir or None,
+                agent_dir=args.agent_dir or None,
+                age=args.age,
+                sex=args.sex,
+            )
+            if args.output:
+                planner.write_json_output_nofollow(args.output, plan_obj)
+        except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"schema": planner.PLANNER_SCHEMA, "status": "ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"medcare plan: error: {exc}", file=sys.stderr)
+            sys.exit(1)
         if args.json:
             res = plan_obj
         else:
@@ -1239,18 +1251,28 @@ def main(argv=None):
             res = None
     elif args.cmd == "check":
         from . import checker, planner
-        chk_obj = checker.run_check(
-            args.workspace or None,
-            plan_path=args.plan or None,
-            repo_audit=args.repo_audit,
-            strict_clinical=args.strict_clinical,
-            profile=getattr(args, "profile", None),
-            reports_dir=args.reports_dir or None,
-            age=args.age,
-            sex=args.sex,
-        )
-        if args.report_out:
-            planner.write_json_output_nofollow(args.report_out, chk_obj)
+        try:
+            if args.report_out:
+                planner.validate_output_path_nofollow(args.report_out)
+            chk_obj = checker.run_check(
+                args.workspace or None,
+                plan_path=args.plan or None,
+                repo_audit=args.repo_audit,
+                strict_clinical=args.strict_clinical,
+                profile=getattr(args, "profile", None),
+                reports_dir=args.reports_dir or None,
+                agent_dir=args.agent_dir or None,
+                age=args.age,
+                sex=args.sex,
+            )
+            if args.report_out:
+                planner.write_json_output_nofollow(args.report_out, chk_obj)
+        except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"schema": checker.CHECKER_SCHEMA, "overall_verdict": "FAIL", "status": "ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"medcare check: error: {exc}", file=sys.stderr)
+            sys.exit(1)
         if args.json:
             print(json.dumps(chk_obj, ensure_ascii=False, indent=2))
         else:
