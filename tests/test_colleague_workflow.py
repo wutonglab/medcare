@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import patch
 from PIL import Image
 from pydicom import Dataset, FileMetaDataset
+from pydicom.fileset import FileSet
 from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 import medcare_engine
 from medcare_engine import cli, site_config
@@ -367,6 +368,61 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertIn("patient workspace root identity changed", str(cm_prb.exception))
             self.assertEqual(_tree_digests(case_orig), other_before)
 
+            # 1a-ii) Mid-snapshot write-phase AND mid-DICOM-index write-phase root replacement MUST fail closed without touching case_other!
+            os.rename(case_orig, case_other)
+            os.rename(rbase / "case-orig-displaced-2", case_orig)
+            raw_ct = case_orig / "raw/CT01"
+            raw_ct.mkdir(parents=True, exist_ok=True)
+            st_u, se_u, rf_u = generate_uid(), generate_uid(), generate_uid()
+            for idx_s in range(2):
+                ds = Dataset()
+                ds.file_meta = FileMetaDataset()
+                ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = CTImageStorage
+                ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+                ds.PatientID, ds.PatientName = "ORIG_PT", "Orig^Case"
+                ds.StudyInstanceUID, ds.SeriesInstanceUID, ds.FrameOfReferenceUID = st_u, se_u, rf_u
+                ds.StudyDate, ds.StudyTime, ds.StudyID = "20261201", "090000", "1"
+                ds.Modality, ds.SeriesNumber, ds.InstanceNumber = "CT", 1, idx_s + 1
+                ds.Rows = ds.Columns = 8
+                ds.PixelSpacing = [1.0, 1.0]
+                ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+                ds.BitsAllocated = ds.BitsStored = 16
+                ds.HighBit, ds.PixelRepresentation = 15, 0
+                ds.RescaleSlope, ds.RescaleIntercept, ds.RescaleType = 1.0, -1000.0, "HU"
+                ds.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+                ds.ImagePositionPatient = [0, 0, float(idx_s * 2)]
+                ds.PixelData = bytes([100, 4] * 64)
+                ds.save_as(raw_ct / f"im_{idx_s + 1:02d}.dcm", enforce_file_format=True)
+
+            orig_docs_fd = cli.sync._docs_from_dir_fd
+
+            def _swap_mid_snapshot_write(pfd):
+                blobs = orig_docs_fd(pfd)
+                os.rename(case_orig, rbase / "case-orig-displaced-snap")
+                os.rename(case_other, case_orig)
+                return blobs
+
+            with patch.object(cli.sync, "_docs_from_dir_fd", side_effect=_swap_mid_snapshot_write):
+                with self.assertRaises(ValueError):
+                    cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_orig), agent="none", agent_dir="", server_name="medcare"))
+            self.assertEqual(_tree_digests(case_orig), other_before)
+
+            os.rename(case_orig, case_other)
+            os.rename(rbase / "case-orig-displaced-snap", case_orig)
+            orig_collect_disc = cli.viewer.pipeline._collect_disc_blobs_at_fd
+
+            def _swap_mid_dicom_index(dfd):
+                res_d = orig_collect_disc(dfd)
+                os.rename(case_orig, rbase / "case-orig-displaced-idx")
+                os.rename(case_other, case_orig)
+                return res_d
+
+            with patch.object(cli.viewer.pipeline, "_collect_disc_blobs_at_fd", side_effect=_swap_mid_dicom_index):
+                with self.assertRaises(ValueError):
+                    cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_orig), agent="none", agent_dir="", server_name="medcare"))
+            self.assertEqual(_tree_digests(case_orig), other_before)
+
         with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "cmd_probe", return_value={"core_tools": 36, "tools": 36}):
             base = Path(tmp)
             victim = base / "victim"
@@ -429,6 +485,30 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertEqual((ide_claude / ".claude/skills/user-custom/SKILL.md").read_text(encoding="utf-8"), "custom")
             self.assertEqual(set(json.loads((ide_claude / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]), {"medcare_a"})
 
+            # Same-repo multi-profile cross-patient refusal (same server name, different server name, and legacy missing-profile entry)
+            mp_repo = base / "mp-repo"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(mp_repo), orca_bot_dir="", server_name="medcare"))
+            cli.profiles.init_profile(mp_repo, "case-alpha", name="Alpha", sex="M", birth_year=1960, root=".", set_default=True)
+            cli.profiles.init_profile(mp_repo, "case-beta", name="Beta", sex="F", birth_year=1964)
+            mp_ide = base / "mp-ide"
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mp_repo), agent="claude", agent_dir=str(mp_ide), server_name="medcare", profile="case-alpha"))
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mp_repo), agent="claude", agent_dir=str(mp_ide), server_name="medcare", profile="case-alpha"))
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mp_repo), agent="claude", agent_dir=str(mp_ide), server_name="medcare", profile="case-beta"))
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mp_repo), agent="claude", agent_dir=str(mp_ide), server_name="medcare_beta", profile="case-beta"))
+            mp_orca = base / "mp-orca"
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mp_repo), agent="orca", agent_dir=str(mp_orca), server_name="medcare", profile="case-alpha"))
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mp_repo), agent="orca", agent_dir=str(mp_orca), server_name="medcare", profile="case-beta"))
+            leg_ide = base / "leg-ide"
+            leg_ide.mkdir(mode=0o700)
+            (leg_ide / ".mcp.json").write_text(json.dumps({
+                "mcpServers": {"medcare": {"command": "python3", "args": ["-m", "medcare_engine.server"], "env": {"MEDCARE_PATIENT_DIR": str(mp_repo.resolve())}}}
+            }), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cli.cmd_up(cli.argparse.Namespace(patient_dir=str(mp_repo), agent="claude", agent_dir=str(leg_ide), server_name="medcare", profile="case-beta"))
+
             # Concurrent Orca provisioning race: flock(LOCK_EX) guarantees 1 winner, 1 ValueError, and zero SOUL/MCP split-brain!
             race_orca = base / "race-orca"
             race_orca.mkdir(mode=0o700)
@@ -455,7 +535,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
             race_servers = json.loads((race_orca / ".devin/mcp_config.local.json").read_text(encoding="utf-8"))["mcpServers"]
             self.assertEqual([v["env"]["MEDCARE_PATIENT_DIR"] for v in race_servers.values()], [winner_dir])
 
-            # 3) Codex .codex/config.toml refresh preserves operator enabled=false, disabled_tools, custom env & comments
+            # 3) Codex .codex/config.toml refresh preserves operator enabled=false, disabled_tools, per-tool [mcp_servers.medcare.tools.*], custom env & comments
             codex_ws = base / "codex-case"
             cli.cmd_init(cli.argparse.Namespace(patient_dir=str(codex_ws), orca_bot_dir="", server_name="medcare"))
             (codex_ws / ".codex").mkdir(parents=True, mode=0o700)
@@ -464,13 +544,15 @@ class ColleagueWorkflowTests(unittest.TestCase):
                 '[features]\nunified_exec = true\n\n[mcp_servers.other]\ncommand = "true"\nargs = []\n\n'
                 '[mcp_servers.medcare]\n# operator safety lock\nenabled = false\ndisabled_tools = ["export_dicom_seg"]\n'
                 'startup_timeout_sec = 45\ncommand = "/stale/python"\nargs = ["-m", "stale"]\n\n'
-                f'[mcp_servers.medcare.env]\n# custom operator env\nCUSTOM_OP = "keep"\nMEDCARE_PATIENT_DIR = {json.dumps(str(codex_ws.resolve()))}\n',
+                f'[mcp_servers.medcare.env]\n# custom operator env\nCUSTOM_OP = "keep"\nMEDCARE_PATIENT_DIR = {json.dumps(str(codex_ws.resolve()))}\n\n'
+                '[mcp_servers.medcare.tools.patient_files]\n# per-tool approval override\napproval_mode = "approve"\n',
                 encoding="utf-8",
             )
             cli.cmd_up(cli.argparse.Namespace(patient_dir=str(codex_ws), agent="codex", agent_dir="", server_name="medcare"))
+            cli.cmd_up(cli.argparse.Namespace(patient_dir=str(codex_ws), agent="codex", agent_dir="", server_name="medcare"))
             raw_toml = (codex_ws / ".codex/config.toml").read_text(encoding="utf-8")
             parsed_toml = tomllib.loads(raw_toml)
-            for cmt in ("# user codex config", "# operator safety lock", "# custom operator env"):
+            for cmt in ("# user codex config", "# operator safety lock", "# custom operator env", "# per-tool approval override"):
                 self.assertIn(cmt, raw_toml)
             self.assertEqual(parsed_toml["model"], "gpt-5-codex")
             self.assertTrue(parsed_toml["features"]["unified_exec"])
@@ -482,6 +564,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertNotEqual(mc_srv["command"], "/stale/python")
             self.assertEqual(mc_srv["env"]["CUSTOM_OP"], "keep")
             self.assertEqual(mc_srv["env"]["MEDCARE_PATIENT_DIR"], str(codex_ws.resolve()))
+            self.assertEqual(mc_srv["tools"]["patient_files"]["approval_mode"], "approve")
             if shutil.which("codex"):
                 ch = base / "codex-home"
                 ch.mkdir(mode=0o700)
@@ -529,3 +612,31 @@ class ColleagueWorkflowTests(unittest.TestCase):
             self.assertEqual(up_sk["inbox_skipped"], 2)
             self.assertEqual([x["file"] for x in up_sk["inbox_skipped_files"]], ["report.pdf", "slip.png"])
             self.assertIn("intake_warning", up_sk)
+
+            # 5) Verify raw_fd in-memory DICOMDIR disc indexing through cmd_up
+            dd_ws = base / "dicomdir-case"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(dd_ws), orca_bot_dir="", server_name="medcare"))
+            fs = FileSet()
+            dd_st, dd_se = generate_uid(), generate_uid()
+            for idx_f in range(2):
+                d = Dataset()
+                d.file_meta = FileMetaDataset()
+                d.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                d.SOPClassUID = CTImageStorage
+                d.SOPInstanceUID = generate_uid()
+                d.PatientID, d.PatientName = "DD_PT", "Disc^Patient"
+                d.StudyInstanceUID, d.SeriesInstanceUID = dd_st, dd_se
+                d.StudyDate, d.StudyTime, d.StudyID = "20261201", "100000", "1"
+                d.Modality, d.SeriesNumber, d.InstanceNumber = "CT", 1, idx_f + 1
+                d.Rows = d.Columns = 4
+                d.SamplesPerPixel, d.PhotometricInterpretation = 1, "MONOCHROME2"
+                d.BitsAllocated = d.BitsStored = 16
+                d.HighBit, d.PixelRepresentation = 15, 0
+                d.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+                d.ImagePositionPatient = [0, 0, float(idx_f)]
+                d.PixelData = bytes(32)
+                fs.add(d)
+            fs.write(dd_ws / "raw/CD01")
+            up_dd = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(dd_ws), agent="none", agent_dir="", server_name="medcare"))
+            self.assertTrue(up_dd["imaging"]["indexed"])
+            self.assertEqual(up_dd["imaging"]["frames"], 2)

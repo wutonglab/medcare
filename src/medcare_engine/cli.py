@@ -399,6 +399,11 @@ def _provision_orca_scaffold_at_fd(
 
         existing_mcp = _read_rel_at_fd(bdir_fd, bdir, ".devin/mcp_config.local.json")
         cfg = site_config.local_client(target, python_executable=sys.executable, server_name=server_name, profile=profile)
+        eff_prof_check = cfg["mcpServers"][server_name].get("env", {}).get("MEDCARE_PROFILE")
+        if existing_soul is not None and eff_prof_check is not None and (existing_mcp is None or not existing_mcp.strip()):
+            raise ValueError(
+                f"Orca agent directory {bdir} has SOUL.md without MCP profile binding; refusing ambiguous bind for profile {eff_prof_check!r}"
+            )
         merged_mcp_bytes = site_config.merge_json_mcp_config(
             existing_mcp, cfg, server_name=server_name, expected_patient_dir=target
         )
@@ -443,6 +448,7 @@ def cmd_prepare(args):
     exp_root_id = getattr(args, "expected_root_id", None)
     prof_fd = getattr(args, "prof_fd", None)
     state_fd = getattr(args, "state_fd", None)
+    raw_fd = getattr(args, "raw_fd", None)
     repo_dir = sync.patient_root(args.patient_dir, expected_root_id=exp_root_id)
     prof = profiles.effective_selector(getattr(args, "profile", None))
     if args.strict_git:
@@ -493,17 +499,34 @@ def cmd_prepare(args):
             if dc_in.is_symlink():
                 raise ValueError(f"symlink forbidden: {dc_in}")
             raw_dir = dc_in.resolve(strict=True)
+            eff_raw_fd = None
         else:
             exp_prof_id = (os.fstat(prof_fd).st_dev, os.fstat(prof_fd).st_ino) if prof_fd is not None else None
             raw_dir = profiles.assert_no_symlinks_in_relpath(pdir, "raw", expected_root_id=exp_prof_id)
+            eff_raw_fd = raw_fd
         imaging_res = {"indexed": False, "reason": "no_subdirectories_in_raw"}
-        if raw_dir.is_dir() and any(x.is_dir() and not x.name.startswith(".") for x in raw_dir.iterdir()):
+        if eff_raw_fd is not None:
+            st_rl = os.lstat(raw_dir)
+            st_rf = os.fstat(eff_raw_fd)
+            if not stat.S_ISDIR(st_rl.st_mode) or (st_rl.st_dev, st_rl.st_ino) != (st_rf.st_dev, st_rf.st_ino):
+                raise ValueError(f"raw directory identity changed before DICOM audit: {raw_dir}")
+            with os.scandir(os.dup(eff_raw_fd)) as it:
+                has_raw_subdirs = any(not e.name.startswith(".") and not e.is_symlink() and e.is_dir(follow_symlinks=False) for e in it)
+        else:
+            has_raw_subdirs = raw_dir.is_dir() and any(x.is_dir() and not x.name.startswith(".") for x in raw_dir.iterdir())
+        if has_raw_subdirs:
             if exp_root_id is not None:
                 profiles.verify_dir_identity(repo_dir, exp_root_id)
-            aud = viewer.audit(raw_dir, allow_unindexed=args.allow_folder_dicom)
+            aud = viewer.audit(
+                raw_dir, allow_unindexed=args.allow_folder_dicom,
+                raw_fd=eff_raw_fd, state_fd=state_fd if not args.state_dir else None,
+            )
             if aud["summary"]["errors"]:
                 raise ValueError(f"DICOM audit failed: {aud['summary']['errors']} (pass --allow-folder-dicom if exported folders have no DICOMDIR)")
-            built = viewer.build(aud["token"], profile=eff_prof)
+            built = viewer.build(
+                aud["token"], profile=eff_prof,
+                raw_fd=eff_raw_fd, state_fd=state_fd if not args.state_dir else None,
+            )
             imaging_res = {"indexed": True, **built, "discs": aud["summary"]["discs"]}
     finally:
         if old_exp_st is None:
@@ -711,6 +734,7 @@ def cmd_up(args):
 
         prof_fd = _walk_parent_at_fd(pdir_fd, pdir, prof_rel_parts, create_dirs=False)
         st_fd = _walk_parent_at_fd(pdir_fd, pdir, st_rel_parts, create_dirs=True, dir_mode=0o700)
+        raw_fd = _walk_parent_at_fd(prof_fd, prof_dir, ["raw"], create_dirs=True, dir_mode=0o700)
         try:
             st_stat = os.fstat(st_fd)
             state_id = (st_stat.st_dev, st_stat.st_ino)
@@ -777,7 +801,7 @@ def cmd_up(args):
             prep_res = cmd_prepare(argparse.Namespace(
                 patient_dir=str(pdir), dicom_dir="", state_dir="", records_out="",
                 allow_folder_dicom=need_folder_mode, strict_git=False, repo="", profile=eff_prof,
-                expected_root_id=root_id, prof_fd=prof_fd, state_fd=st_fd,
+                expected_root_id=root_id, prof_fd=prof_fd, state_fd=st_fd, raw_fd=raw_fd,
             ))
 
             _verify_pinned_root_identity(pdir, pdir_fd, root_id)
@@ -788,6 +812,7 @@ def cmd_up(args):
             ))
             _verify_pinned_root_identity(pdir, pdir_fd, root_id)
         finally:
+            os.close(raw_fd)
             os.close(st_fd)
             os.close(prof_fd)
 

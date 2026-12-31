@@ -1,5 +1,5 @@
 """Local DICOM indexing, page previews and source-linked full matrix display."""
-import hashlib, io, json, os, re, sqlite3, tempfile
+import errno, hashlib, io, json, os, re, secrets, sqlite3, stat, tempfile
 from functools import lru_cache
 from pathlib import Path
 import numpy as np
@@ -40,6 +40,102 @@ def home():
     return h
 
 
+def _write_state_file_at_fd(state_fd: int, name: str, data: bytes, *, mode: int = 0o600) -> None:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        est = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+        if not stat.S_ISREG(est.st_mode):
+            raise ValueError(f"symlink or non-regular state target forbidden: {name}")
+    except FileNotFoundError:
+        pass
+    tmp_name = f".{name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, mode, dir_fd=state_fd)
+    try:
+        os.fchmod(tfd, mode)
+        mv = memoryview(data)
+        while mv:
+            mv = mv[os.write(tfd, mv):]
+        os.fsync(tfd)
+        os.close(tfd)
+        tfd = -1
+        os.replace(tmp_name, name, src_dir_fd=state_fd, dst_dir_fd=state_fd)
+        os.fsync(state_fd)
+    except BaseException:
+        if tfd >= 0:
+            os.close(tfd)
+        try:
+            os.unlink(tmp_name, dir_fd=state_fd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _read_state_file_at_fd(state_fd: int, name: str) -> bytes:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    ffd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=state_fd)
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular state file forbidden: {name}")
+        chunks, rem = [], st.st_size
+        while rem > 0:
+            b = os.read(ffd, min(65536, rem))
+            if not b:
+                break
+            chunks.append(b)
+            rem -= len(b)
+        return b"".join(chunks)
+    finally:
+        os.close(ffd)
+
+
+def _checked_at_raw_fd(raw_fd: int, row: dict) -> bytes:
+    rel = Path(row["path"])
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError("invalid path")
+    parts = [pt for pt in rel.parts if pt not in ("", ".")]
+    if not parts:
+        raise ValueError("invalid path")
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.dup(raw_fd)
+    try:
+        for seg in parts[:-1]:
+            try:
+                nfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dfd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory in DICOM path: {row['path']}") from exc
+                raise
+            os.close(dfd)
+            dfd = nfd
+        try:
+            ffd = os.open(parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"symlink forbidden in DICOM path: {row['path']}") from exc
+            raise
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"non-regular DICOM file: {row['path']}")
+            chunks, rem = [], st.st_size
+            while rem > 0:
+                b = os.read(ffd, min(65536, rem))
+                if not b:
+                    break
+                chunks.append(b)
+                rem -= len(b)
+            data = b"".join(chunks)
+        finally:
+            os.close(ffd)
+    finally:
+        os.close(dfd)
+    if digest(data) != row["sha256"]:
+        raise ValueError("source changed, re-audit")
+    return data
+
+
 def checked(root, row):
     src = (root / row["path"]).resolve(strict=True)
     if not src.is_relative_to(root):
@@ -50,14 +146,31 @@ def checked(root, row):
     return data
 
 
-def audit(root, allow_unindexed=False):
+def audit(root, allow_unindexed=False, *, raw_fd: int | None = None, state_fd: int | None = None):
+    if raw_fd is not None:
+        st_l = os.lstat(root)
+        st_f = os.fstat(raw_fd)
+        if not stat.S_ISDIR(st_l.st_mode) or (st_l.st_dev, st_l.st_ino) != (st_f.st_dev, st_f.st_ino):
+            raise ValueError(f"raw DICOM directory identity changed before audit: {root}")
     root = Path(root).resolve(strict=True)
-    if root.is_relative_to(ENGINE_ROOT) or home().is_relative_to(root):
+    h_dir = home()
+    if state_fd is not None:
+        st_hl = os.lstat(h_dir)
+        st_hf = os.fstat(state_fd)
+        if not stat.S_ISDIR(st_hl.st_mode) or (st_hl.st_dev, st_hl.st_ino) != (st_hf.st_dev, st_hf.st_ino):
+            raise ValueError(f"state directory identity changed before audit: {h_dir}")
+    if root.is_relative_to(ENGINE_ROOT) or h_dir.is_relative_to(root):
         raise ValueError("separate read-only source outside engine checkout and state dir")
-    report = pipeline.scan(root, allow_unindexed=allow_unindexed)
+    report = pipeline.scan(root, allow_unindexed=allow_unindexed, raw_fd=raw_fd)
     data = json.dumps(dict(root=str(root), report=report), sort_keys=True).encode()
     token = digest(data)
-    (home() / (token + ".audit")).write_bytes(data)
+    if state_fd is not None:
+        st_hl2 = os.lstat(h_dir)
+        if (st_hl2.st_dev, st_hl2.st_ino) != (os.fstat(state_fd).st_dev, os.fstat(state_fd).st_ino):
+            raise ValueError(f"state directory identity changed before writing audit: {h_dir}")
+        _write_state_file_at_fd(state_fd, token + ".audit", data, mode=0o600)
+    else:
+        (h_dir / (token + ".audit")).write_bytes(data)
     return dict(summary=report["summary"], token=token)
 
 
@@ -100,14 +213,27 @@ def safe_scale(d):
     return "; ".join(parts)
 
 
-def build(token, profile: str | None = None):
+def build(token, profile: str | None = None, *, raw_fd: int | None = None, state_fd: int | None = None):
     if len(token) != 64 or not all(c in "0123456789abcdef" for c in token):
         raise ValueError("invalid approval")
-    data = (home() / (token + ".audit")).read_bytes()
+    h_dir = home()
+    if state_fd is not None:
+        st_hl = os.lstat(h_dir)
+        st_hf = os.fstat(state_fd)
+        if not stat.S_ISDIR(st_hl.st_mode) or (st_hl.st_dev, st_hl.st_ino) != (st_hf.st_dev, st_hf.st_ino):
+            raise ValueError(f"state directory identity changed before build: {h_dir}")
+        data = _read_state_file_at_fd(state_fd, token + ".audit")
+    else:
+        data = (h_dir / (token + ".audit")).read_bytes()
     if digest(data) != token:
         raise ValueError("audit changed")
     batch = json.loads(data)
     root = Path(batch["root"])
+    if raw_fd is not None:
+        st_rl = os.lstat(root)
+        st_rf = os.fstat(raw_fd)
+        if not stat.S_ISDIR(st_rl.st_mode) or (st_rl.st_dev, st_rl.st_ino) != (st_rf.st_dev, st_rf.st_ino):
+            raise ValueError(f"raw DICOM directory identity changed before catalog build: {root}")
     r = batch["report"]
     if r["summary"]["errors"] or len(r["identities"]) != 1:
         raise ValueError("unresolved audit")
@@ -115,7 +241,8 @@ def build(token, profile: str | None = None):
     sr_docs = []
     for row in r["rows"]:
         if row["kind"] == "instance" and row.get("modality") == "SR":
-            d = pydicom.dcmread(io.BytesIO(checked(root, row)), stop_before_pixels=True)
+            raw_dcm = _checked_at_raw_fd(raw_fd, row) if raw_fd is not None else checked(root, row)
+            d = pydicom.dcmread(io.BytesIO(raw_dcm), stop_before_pixels=True)
             sr_docs.append(dict(study=digest(row["study"].encode())[:24],
                 study_date=str(d.get("StudyDate", "")), series_number=str(d.get("SeriesNumber", "")),
                 description=row["description"], sop_name=d.SOPClassUID.name,
@@ -123,7 +250,8 @@ def build(token, profile: str | None = None):
             continue
         if row["kind"] != "instance" or not row["frames"]:
             continue
-        d = pydicom.dcmread(io.BytesIO(checked(root, row)), stop_before_pixels=True)
+        raw_dcm = _checked_at_raw_fd(raw_fd, row) if raw_fd is not None else checked(root, row)
+        d = pydicom.dcmread(io.BytesIO(raw_dcm), stop_before_pixels=True)
         orient = vec(d, "ImageOrientationPatient")
         pos = vec(d, "ImagePositionPatient")
         b_str = bval(d)
@@ -161,14 +289,20 @@ def build(token, profile: str | None = None):
         group["pixel_spacing_mm"] = rows[0]["spacing"] if rows and all(x["spacing"] == rows[0]["spacing"] for x in rows) else []
         group["matrix"] = rows[0]["size"] if rows and all(x["size"] == rows[0]["size"] for x in rows) else []
     sr_docs.sort(key=lambda x: (x["study_date"], x["study"], x["series_number"], x["sha256"]))
-    target = home() / "catalog.json"
     cat_payload = dict(root=str(root), token=token, catalog=catalog, sr=sr_docs)
     if profile is not None:
         from . import profiles as prof_mod
         cat_payload["profile"] = prof_mod.validate_slug(profile)
-    with tempfile.NamedTemporaryFile(dir=home(), mode="w", delete=False) as f:
-        json.dump(cat_payload, f, allow_nan=False)
-    os.replace(f.name, target)
+    if state_fd is not None:
+        st_hl2 = os.lstat(h_dir)
+        if (st_hl2.st_dev, st_hl2.st_ino) != (os.fstat(state_fd).st_dev, os.fstat(state_fd).st_ino):
+            raise ValueError(f"state directory identity changed before writing catalog: {h_dir}")
+        _write_state_file_at_fd(state_fd, "catalog.json", json.dumps(cat_payload, allow_nan=False).encode("utf-8"), mode=0o600)
+    else:
+        target = h_dir / "catalog.json"
+        with tempfile.NamedTemporaryFile(dir=h_dir, mode="w", delete=False) as f:
+            json.dump(cat_payload, f, allow_nan=False)
+        os.replace(f.name, target)
     return dict(series=len(catalog), frames=sum(g["frames"] for g in catalog.values()), sr=len(sr_docs), token=token)
 
 

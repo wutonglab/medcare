@@ -475,9 +475,14 @@ def publish_snapshot(
         payload["profile_root"] = rel_root
         payload["workspace_id"] = prof_mod.workspace_id_for(repo_root)
     payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    if state_fd is not None and dest.parent == Path(os.readlink(f"/proc/self/fd/{state_fd}") if Path(f"/proc/self/fd/{state_fd}").exists() else dest.parent):
+    if state_fd is not None:
         import secrets, stat
-        st_parent = os.lstat(dest.parent)
+        try:
+            st_parent = os.lstat(dest.parent)
+        except OSError as exc:
+            raise ValueError(f"state directory unavailable before writing snapshot: {dest.parent}") from exc
+        if not stat.S_ISDIR(st_parent.st_mode):
+            raise ValueError(f"symlink or non-directory state parent forbidden: {dest.parent}")
         st_sfd = os.fstat(state_fd)
         if (st_parent.st_dev, st_parent.st_ino) != (st_sfd.st_dev, st_sfd.st_ino):
             raise ValueError(f"state directory identity changed before writing snapshot: {dest.parent}")

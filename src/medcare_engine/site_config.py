@@ -299,33 +299,57 @@ def _validate_existing_medcare_servers(
     servers: dict,
     *,
     target_server_name: str,
+    expected_spec: dict,
     expected_patient_dir: str | Path | None,
 ) -> None:
-    if not expected_patient_dir:
+    exp_env = expected_spec.get("env") if isinstance(expected_spec.get("env"), dict) else {}
+    raw_exp_pdir = exp_env.get("MEDCARE_PATIENT_DIR") or expected_patient_dir
+    if not raw_exp_pdir:
         return
-    exp_p = Path(expected_patient_dir).resolve(strict=False)
-    exp_s = str(exp_p)
+    exp_pdir = str(Path(str(raw_exp_pdir)).resolve(strict=False))
+    exp_prof = (
+        (str(exp_env["MEDCARE_PROFILE"]).strip() or None)
+        if ("MEDCARE_PROFILE" in exp_env and exp_env["MEDCARE_PROFILE"] is not None)
+        else None
+    )
+    exp_home = str(Path(str(exp_env["MEDCARE_HOME"])).resolve(strict=False)) if exp_env.get("MEDCARE_HOME") else None
+    exp_recs = str(Path(str(exp_env["MEDCARE_RECORDS"])).resolve(strict=False)) if exp_env.get("MEDCARE_RECORDS") else None
+
     for sname, sdef in servers.items():
         if not isinstance(sdef, dict) or not _is_medcare_mcp_entry(sname, sdef, target_server_name=target_server_name):
             continue
-        s_env = sdef.get("env") if isinstance(sdef.get("env"), dict) else {}
-        bound = s_env.get("MEDCARE_PATIENT_DIR")
-        if bound:
-            if str(Path(str(bound)).resolve(strict=False)) != exp_s:
-                raise ValueError(
-                    f"MCP server {sname!r} is already bound to another case ({bound} != {exp_s}); refusing to expose multiple cases"
-                )
+        has_binding_or_transport = bool(sdef.get("command") or sdef.get("args") or sdef.get("env"))
+        if not has_binding_or_transport:
             continue
-        h_dir = s_env.get("MEDCARE_HOME") or s_env.get("MEDCARE_RECORDS")
-        if h_dir:
-            hp = Path(str(h_dir)).resolve(strict=False)
-            if hp != exp_p and not hp.is_relative_to(exp_p):
-                raise ValueError(
-                    f"MCP server {sname!r} state ({h_dir}) belongs to another case outside {exp_s}; refusing to rebind"
-                )
-        elif sname != target_server_name:
+        s_env = sdef.get("env") if isinstance(sdef.get("env"), dict) else {}
+        cur_pdir = str(Path(str(s_env["MEDCARE_PATIENT_DIR"])).resolve(strict=False)) if s_env.get("MEDCARE_PATIENT_DIR") else None
+        cur_prof = (
+            (str(s_env["MEDCARE_PROFILE"]).strip() or None)
+            if ("MEDCARE_PROFILE" in s_env and s_env["MEDCARE_PROFILE"] is not None)
+            else None
+        )
+        cur_home = str(Path(str(s_env["MEDCARE_HOME"])).resolve(strict=False)) if s_env.get("MEDCARE_HOME") else None
+        cur_recs = str(Path(str(s_env["MEDCARE_RECORDS"])).resolve(strict=False)) if s_env.get("MEDCARE_RECORDS") else None
+
+        if cur_pdir is None and cur_home is None and cur_recs is None:
             raise ValueError(
-                f"MCP server {sname!r} is an existing unscoped/remote MedCare entry; refusing to bind a second case {exp_s}"
+                f"MCP server {sname!r} has an unscoped/remote binding; refusing to bind {exp_pdir}"
+            )
+        if cur_pdir is not None and cur_pdir != exp_pdir:
+            raise ValueError(
+                f"MCP server {sname!r} is already bound to another case ({cur_pdir} != {exp_pdir}); refusing to expose multiple cases"
+            )
+        if cur_prof != exp_prof:
+            raise ValueError(
+                f"MCP server {sname!r} profile binding ({cur_prof!r}) conflicts with target profile ({exp_prof!r}); refusing cross-patient rebind"
+            )
+        if cur_home is not None and exp_home is not None and cur_home != exp_home:
+            raise ValueError(
+                f"MCP server {sname!r} state directory ({cur_home}) conflicts with target state ({exp_home}); refusing cross-patient rebind"
+            )
+        if cur_recs is not None and exp_recs is not None and cur_recs != exp_recs:
+            raise ValueError(
+                f"MCP server {sname!r} records path ({cur_recs}) conflicts with target records ({exp_recs}); refusing cross-patient rebind"
             )
 
 
@@ -348,8 +372,10 @@ def merge_json_mcp_config(
     servers = doc.get("mcpServers", {})
     if not isinstance(servers, dict):
         raise ValueError("existing mcpServers field must be a JSON object")
-    _validate_existing_medcare_servers(servers, target_server_name=server_name, expected_patient_dir=expected_patient_dir)
     new_spec = new_cfg["mcpServers"][server_name]
+    _validate_existing_medcare_servers(
+        servers, target_server_name=server_name, expected_spec=new_spec, expected_patient_dir=expected_patient_dir
+    )
     old_spec = servers.get(server_name)
     if isinstance(old_spec, dict):
         merged_entry = dict(old_spec)
@@ -566,7 +592,9 @@ def merge_codex_config_toml(
     if mcp_tbl is not None and not isinstance(mcp_tbl, dict):
         raise ValueError("existing .codex/config.toml mcp_servers must be a table")
     if isinstance(mcp_tbl, dict):
-        _validate_existing_medcare_servers(mcp_tbl, target_server_name=server_name, expected_patient_dir=expected_patient_dir)
+        _validate_existing_medcare_servers(
+            mcp_tbl, target_server_name=server_name, expected_spec=spec, expected_patient_dir=expected_patient_dir
+        )
 
     old_srv = copy.deepcopy((mcp_tbl or {}).get(server_name)) if isinstance((mcp_tbl or {}).get(server_name), dict) else {}
     old_env = old_srv.get("env") if isinstance(old_srv.get("env"), dict) else {}
@@ -589,8 +617,13 @@ def merge_codex_config_toml(
     sections = _scan_toml_sections(existing_txt)
     srv_path = ["mcp_servers", server_name]
     env_path = ["mcp_servers", server_name, "env"]
+    descendant_subkeys = {
+        sec["header_path"][2]
+        for sec in sections
+        if len(sec["header_path"]) >= 3 and sec["header_path"][:2] == srv_path and sec["header_path"][2] != "env"
+    }
 
-    # Strip any dotted/inline definitions of mcp_servers.<server_name> outside dedicated [mcp_servers.<server_name>] sections
+    # Strip only inline server table or MedCare-owned dotted definitions outside dedicated [mcp_servers.<server_name>] sections
     for sec in sections:
         hp = sec["header_path"]
         if hp in ([], ["mcp_servers"]):
@@ -598,7 +631,9 @@ def merge_codex_config_toml(
             for it in sec["items"]:
                 if it["kind"] == "kv":
                     full_kp = [*hp, *it["key_path"]]
-                    if full_kp[:2] == srv_path:
+                    if full_kp[:2] == srv_path and (
+                        len(full_kp) == 2 or full_kp[2] in ("command", "args", "startup_timeout_sec", "tool_timeout_sec", "env")
+                    ):
                         continue
                 filtered.append(it)
             sec["items"] = filtered
@@ -624,7 +659,7 @@ def merge_codex_config_toml(
                 seen_main.add(kp[0])
                 new_items.append({"kind": "raw", "lines": [_fmt_kv(kp[0], expected_srv[kp[0]], it["inline_comment"])]})
             else:
-                if len(kp) == 1:
+                if kp:
                     seen_main.add(kp[0])
                 new_items.append(it)
         srv_sec["items"] = new_items
@@ -633,7 +668,12 @@ def merge_codex_config_toml(
             if req_k not in seen_main:
                 missing_main.append(_fmt_kv(req_k, expected_srv[req_k]))
         for extra_k, extra_v in expected_srv.items():
-            if extra_k != "env" and extra_k not in seen_main and extra_k not in ("command", "args", "startup_timeout_sec", "tool_timeout_sec"):
+            if (
+                extra_k not in ("command", "args", "startup_timeout_sec", "tool_timeout_sec", "env")
+                and extra_k not in seen_main
+                and extra_k not in descendant_subkeys
+                and not isinstance(extra_v, dict)
+            ):
                 missing_main.append(_fmt_kv(extra_k, extra_v))
         _insert_items_before_trailing_blanks(srv_sec["items"], missing_main)
     else:
@@ -641,16 +681,31 @@ def merge_codex_config_toml(
         for k in ("startup_timeout_sec", "tool_timeout_sec"):
             srv_lines.append(_fmt_kv(k, expected_srv[k]))
         for extra_k, extra_v in expected_srv.items():
-            if extra_k not in ("command", "args", "startup_timeout_sec", "tool_timeout_sec", "env"):
+            if (
+                extra_k not in ("command", "args", "startup_timeout_sec", "tool_timeout_sec", "env")
+                and extra_k not in descendant_subkeys
+                and not isinstance(extra_v, dict)
+            ):
                 srv_lines.append(_fmt_kv(extra_k, extra_v))
-        if sections and (sections[-1]["header_line"] or sections[-1]["items"]):
-            sections[-1]["items"].append({"kind": "raw", "lines": [nl]})
+        first_desc_idx = next(
+            (i for i, s in enumerate(sections) if len(s["header_path"]) >= 3 and s["header_path"][:2] == srv_path),
+            None,
+        )
         srv_sec = {
             "header_path": srv_path,
             "header_line": f"[mcp_servers.{_toml_key(server_name)}]{nl}",
             "items": [{"kind": "raw", "lines": [ln]} for ln in srv_lines],
         }
-        sections.append(srv_sec)
+        if first_desc_idx is not None:
+            prev_sec = sections[first_desc_idx - 1]
+            if prev_sec["header_line"] or prev_sec["items"]:
+                prev_sec["items"].append({"kind": "raw", "lines": [nl]})
+            srv_sec["items"].append({"kind": "raw", "lines": [nl]})
+            sections.insert(first_desc_idx, srv_sec)
+        else:
+            if sections and (sections[-1]["header_line"] or sections[-1]["items"]):
+                sections[-1]["items"].append({"kind": "raw", "lines": [nl]})
+            sections.append(srv_sec)
 
     if desired_env:
         if env_sec is not None:

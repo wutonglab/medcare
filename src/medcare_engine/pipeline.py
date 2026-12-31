@@ -1,5 +1,5 @@
 """Local-only DICOM audit and explicit, verified ingestion (supports DICOMDIR discs and raw study folders)."""
-import argparse, base64, hashlib, json, os, urllib.request
+import argparse, base64, errno, hashlib, io, json, os, stat, urllib.request
 from pathlib import Path
 from collections import Counter
 
@@ -54,77 +54,225 @@ def _bval(ds):
         return ""
 
 
-def scan(root, allow_unindexed=False):
+def _parse_dicomdir_in_memory(directory) -> tuple[set[str], dict[str, tuple[str, ...]]]:
+    refs: set[str] = set()
+    for record in directory.DirectoryRecordSequence:
+        if "ReferencedFileID" in record:
+            parts = record.ReferencedFileID
+            if isinstance(parts, str):
+                parts = [parts]
+            if not parts or any(v in ("", ".", "..") or "/" in v or "\\" in v for v in parts):
+                raise ValueError("unsafe reference")
+            name = "/".join(parts)
+            if name in refs:
+                raise ValueError("duplicate directory entry")
+            refs.add(name)
+    if not refs:
+        raise ValueError("missing or unsafe references")
+    by_off = {int(getattr(r, "seq_item_tell", 0)): r for r in directory.DirectoryRecordSequence}
+    expected: dict[str, tuple[str, ...]] = {}
+    seen_offs: set[int] = set()
+
+    def _walk_rec(off: int, ctx: dict[str, str]) -> None:
+        while off:
+            if off in seen_offs or off not in by_off:
+                raise ValueError("corrupt directory offset")
+            seen_offs.add(off)
+            rec = by_off[off]
+            sub = dict(ctx)
+            if "PatientID" in rec:
+                sub["pid"] = str(rec.PatientID)
+            if "StudyInstanceUID" in rec:
+                sub["study"] = str(rec.StudyInstanceUID)
+            if "SeriesInstanceUID" in rec:
+                sub["series"] = str(rec.SeriesInstanceUID)
+            if int(getattr(rec, "RecordInUseFlag", 1)) != 0 and "ReferencedFileID" in rec:
+                parts = rec.ReferencedFileID
+                rel = "/".join([parts] if isinstance(parts, str) else list(parts))
+                expected[rel] = (
+                    str(rec.ReferencedSOPInstanceUIDInFile),
+                    str(rec.ReferencedSOPClassUIDInFile),
+                    str(rec.ReferencedTransferSyntaxUIDInFile),
+                    sub.get("study", ""),
+                    sub.get("series", ""),
+                    sub.get("pid", ""),
+                )
+            child_off = int(getattr(rec, "OffsetOfReferencedLowerLevelDirectoryEntity", 0) or 0)
+            if child_off:
+                _walk_rec(child_off, sub)
+            off = int(getattr(rec, "OffsetOfTheNextDirectoryRecord", 0) or 0)
+
+    first_off = int(getattr(directory, "OffsetOfTheFirstDirectoryRecordOfTheRootDirectoryEntity", 0) or 0)
+    if first_off:
+        _walk_rec(first_off, {})
+    return refs, expected
+
+
+def _collect_disc_blobs_at_fd(disc_fd: int) -> tuple[dict[str, bytes], bool]:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    blobs: dict[str, bytes] = {}
+    saw_symlink = False
+
+    def _walk(cur_dfd: int, rel_prefix: str) -> None:
+        nonlocal saw_symlink
+        with os.scandir(os.dup(cur_dfd)) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for ent in entries:
+            if ent.name.startswith("."):
+                continue
+            rel = f"{rel_prefix}/{ent.name}" if rel_prefix else ent.name
+            if ent.is_symlink():
+                saw_symlink = True
+                continue
+            if ent.is_dir(follow_symlinks=False):
+                sfd = os.open(ent.name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_dfd)
+                try:
+                    _walk(sfd, rel)
+                finally:
+                    os.close(sfd)
+            elif ent.is_file(follow_symlinks=False):
+                ffd = os.open(ent.name, os.O_RDONLY | o_nofollow, dir_fd=cur_dfd)
+                try:
+                    st = os.fstat(ffd)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    chunks, rem = [], st.st_size
+                    while rem > 0:
+                        b = os.read(ffd, min(65536, rem))
+                        if not b:
+                            break
+                        chunks.append(b)
+                        rem -= len(b)
+                    blobs[rel] = b"".join(chunks)
+                finally:
+                    os.close(ffd)
+
+    _walk(disc_fd, "")
+    return blobs, saw_symlink
+
+
+def scan(root, allow_unindexed=False, *, raw_fd: int | None = None):
     import numpy as np
     import pydicom
     from pydicom.fileset import FileSet
     from pydicom.pixels import iter_pixels
+    if raw_fd is not None:
+        st_l = os.lstat(root)
+        st_f = os.fstat(raw_fd)
+        if not stat.S_ISDIR(st_l.st_mode) or (st_l.st_dev, st_l.st_ino) != (st_f.st_dev, st_f.st_ino):
+            raise ValueError(f"raw DICOM directory identity changed during scan: {root}")
     root = Path(root).resolve(strict=True)
     if LOCAL.resolve().is_relative_to(root):
         raise ValueError("Separate the input and output directories")
     rows, issues, seen, people, positions = [], [], {}, set(), {}
     series_owner = {}
-    discs = [d for d in sorted(root.iterdir()) if not d.name.startswith(".")]
-    for disc in discs:
-        if disc.is_symlink() or not disc.is_dir():
-            issues.append("unexpected_root_entry")
-            continue
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    if raw_fd is not None:
+        with os.scandir(os.dup(raw_fd)) as it:
+            raw_entries = [e for e in sorted(it, key=lambda e: e.name) if not e.name.startswith(".")]
+        disc_names = [e.name for e in raw_entries]
+    else:
+        raw_entries = None
+        disc_names = [d.name for d in sorted(root.iterdir()) if not d.name.startswith(".")]
+
+    for idx_d, dname in enumerate(disc_names):
+        disc = root / dname
         expected = {}
-        refs, found, files = set(), set(), {}
-        def fail(e):
-            raise e
-        for folder, dirs, names in os.walk(disc, onerror=fail):
-            dirs[:] = [dn for dn in dirs if not dn.startswith(".")]
-            for n in sorted(dirs + names):
-                if n.startswith("."):
+        refs, found = set(), set()
+        file_blobs: dict[str, bytes] | None = None
+        files: dict[str, Path] = {}
+        saw_symlink = False
+
+        if raw_entries is not None:
+            ent = raw_entries[idx_d]
+            if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                issues.append("unexpected_root_entry")
+                continue
+            try:
+                dfd = os.open(dname, os.O_RDONLY | o_dir | o_nofollow, dir_fd=raw_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    issues.append("unexpected_root_entry")
                     continue
-                p = Path(folder) / n
-                if p.is_symlink():
-                    issues.append("symlink")
-                elif p.is_file():
-                    files[p.relative_to(disc).as_posix()] = p
-        has_dicomdir = "DICOMDIR" in files
+                raise
+            try:
+                file_blobs, saw_symlink = _collect_disc_blobs_at_fd(dfd)
+            finally:
+                os.close(dfd)
+            if saw_symlink:
+                issues.append("symlink")
+            has_dicomdir = "DICOMDIR" in file_blobs
+        else:
+            if disc.is_symlink() or not disc.is_dir():
+                issues.append("unexpected_root_entry")
+                continue
+            def fail(e):
+                raise e
+            for folder, dirs, names in os.walk(disc, onerror=fail):
+                dirs[:] = [dn for dn in dirs if not dn.startswith(".")]
+                for n in sorted(dirs + names):
+                    if n.startswith("."):
+                        continue
+                    p = Path(folder) / n
+                    if p.is_symlink():
+                        saw_symlink = True
+                        issues.append("symlink")
+                    elif p.is_file():
+                        files[p.relative_to(disc).as_posix()] = p
+            has_dicomdir = "DICOMDIR" in files
+
+        all_names = sorted(file_blobs.keys()) if file_blobs is not None else sorted(files.keys())
         if has_dicomdir or not allow_unindexed:
             try:
                 if not has_dicomdir:
                     raise ValueError("missing DICOMDIR")
-                directory = pydicom.dcmread(disc / "DICOMDIR")
-                for record in directory.DirectoryRecordSequence:
-                    if "ReferencedFileID" in record:
-                        parts = record.ReferencedFileID
-                        if isinstance(parts, str):
-                            parts = [parts]
-                        if not parts or any(v in ("", ".", "..") or "/" in v or "\\" in v for v in parts):
-                            raise ValueError("unsafe reference")
-                        name = "/".join(parts)
-                        if name in refs:
-                            raise ValueError("duplicate directory entry")
-                        refs.add(name)
-                if not refs or not refs.issubset(files) or any(p.is_symlink() for p in disc.rglob("*")):
-                    raise ValueError("missing or unsafe references")
-                for entry in FileSet(directory):
-                    rel = Path(entry.path).resolve(strict=True).relative_to(disc).as_posix()
-                    expected[rel] = (
-                        str(entry.SOPInstanceUID), str(entry.SOPClassUID),
-                        str(entry.TransferSyntaxUID), str(entry.StudyInstanceUID),
-                        str(entry.SeriesInstanceUID), str(entry.PatientID))
+                if file_blobs is not None:
+                    directory = pydicom.dcmread(io.BytesIO(file_blobs["DICOMDIR"]))
+                    refs, expected = _parse_dicomdir_in_memory(directory)
+                    if not refs.issubset(file_blobs) or saw_symlink:
+                        raise ValueError("missing or unsafe references")
+                else:
+                    directory = pydicom.dcmread(disc / "DICOMDIR")
+                    for record in directory.DirectoryRecordSequence:
+                        if "ReferencedFileID" in record:
+                            parts = record.ReferencedFileID
+                            if isinstance(parts, str):
+                                parts = [parts]
+                            if not parts or any(v in ("", ".", "..") or "/" in v or "\\" in v for v in parts):
+                                raise ValueError("unsafe reference")
+                            name = "/".join(parts)
+                            if name in refs:
+                                raise ValueError("duplicate directory entry")
+                            refs.add(name)
+                    if not refs or not refs.issubset(files) or any(p.is_symlink() for p in disc.rglob("*")):
+                        raise ValueError("missing or unsafe references")
+                    for entry in FileSet(directory):
+                        rel = Path(entry.path).resolve(strict=True).relative_to(disc).as_posix()
+                        expected[rel] = (
+                            str(entry.SOPInstanceUID), str(entry.SOPClassUID),
+                            str(entry.TransferSyntaxUID), str(entry.StudyInstanceUID),
+                            str(entry.SeriesInstanceUID), str(entry.PatientID))
                 if set(expected) != refs:
                     raise ValueError("index count")
             except Exception as e:
                 issues.append("directory_" + type(e).__name__)
-        for name, path in sorted(files.items()):
-            raw = path.read_bytes()
-            row = dict(path=str(path.relative_to(root)), size=len(raw), sha256=digest(raw), kind="other")
+        for name in all_names:
+            raw = file_blobs[name] if file_blobs is not None else files[name].read_bytes()
+            rel_from_root = f"{dname}/{name}"
+            row = dict(path=rel_from_root, size=len(raw), sha256=digest(raw), kind="other")
             rows.append(row)
             if name == "DICOMDIR":
                 row["kind"] = "index"
                 continue
             is_candidate = (name in refs or name.upper().startswith("DICOM/") or
-                            raw[128:132] == b"DICM" or path.suffix.lower() in (".dcm", ".ima"))
+                            raw[128:132] == b"DICM" or Path(name).suffix.lower() in (".dcm", ".ima"))
             if not is_candidate:
                 continue
             try:
-                ds = pydicom.dcmread(path)
+                ds = pydicom.dcmread(io.BytesIO(raw))
                 uid = str(ds.SOPInstanceUID)
                 meta_uid = str(ds.file_meta.get("MediaStorageSOPInstanceUID", uid))
                 meta_cls = str(ds.file_meta.get("MediaStorageSOPClassUID", ds.SOPClassUID))
@@ -171,7 +319,7 @@ def scan(root, allow_unindexed=False):
             for key, values in [("missing", refs - found), ("unindexed", found - refs)]:
                 if values:
                     issues.append(key)
-                    rows.append(dict(kind=key, disc=disc.name, paths=sorted(values)))
+                    rows.append(dict(kind=key, disc=dname, paths=sorted(values)))
     if len(people) != 1 or not seen:
         issues.append("identity_or_empty")
     gaps = []
@@ -181,7 +329,7 @@ def scan(root, allow_unindexed=False):
             if max(steps) > 1.5 * np.median(steps):
                 gaps.append(key[0])
     valid = [r for r in rows if r["kind"] == "instance"]
-    summary = dict(discs=len(discs), files=sum("size" in r for r in rows),
+    summary = dict(discs=len(disc_names), files=sum("size" in r for r in rows),
         bytes=sum(r.get("size", 0) for r in rows), counts=dict(Counter(r["kind"] for r in rows)),
         studies=len({r["study"] for r in valid}), series=len({r["series"] for r in valid}),
         frames=sum(r["frames"] for r in valid), spacing_flags=len(gaps),
@@ -193,9 +341,9 @@ def scan(root, allow_unindexed=False):
         group["instances"] += 1
         group["frames"] += r["frames"]
     per_disc = []
-    for disc in discs:
-        subset = [r for r in rows if r.get("path", "").startswith(disc.name + "/")]
-        per_disc.append(dict(disc=disc.name, files=len(subset), bytes=sum(r["size"] for r in subset),
+    for dname in disc_names:
+        subset = [r for r in rows if r.get("path", "").startswith(dname + "/")]
+        per_disc.append(dict(disc=dname, files=len(subset), bytes=sum(r["size"] for r in subset),
                              counts=dict(Counter(r["kind"] for r in subset))))
     summary["per_disc"] = per_disc
     return dict(summary=summary, series_inventory=inventory, rows=rows, spacing_review=gaps, identities=sorted(people))
