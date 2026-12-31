@@ -244,9 +244,10 @@ _SHORTCUT_LEDGER_NAME = ".medcare_shortcuts.json"
 _SENT_SPLIT_RE = re.compile(r"([。！？!?；;\n]+)")
 _SUBCLAUSE_SPLIT_RE = re.compile(
     r"[，,]+"
+    r"|(?:\s+[—·]\s+)"
     r"|(?:\s*(?:并且|而且|以及|同时|然后|接着|随后|顺便|另外|此外|外加|并请|并向|并问|并咨询|并询问|再请|再问|再向|后请|后再)\s*)"
-    r"|(?<=[\u4e00-\u9fffA-Za-z0-9])后(?=(?:把|将|做|拍|照|扫|查|抽|采|验|开|行|去|再|先|安排|进行|预约|补|加))"
-    r"|(?<=[\u4e00-\u9fffA-Za-z0-9])并(?=(?:请问|请教|请|问|询问|咨询|确认|把|将|先|再|去|来|做|拍|照|扫|查|抽|开|行|安排|预约|补|加))"
+    r"|(?<=[\u4e00-\u9fffA-Za-z0-9])后(?=(?:把|将|到|去|前往|完成|免除|做|拍|照|扫|查|抽|采|验|开|行|再|先|安排|进行|预约|补|加))"
+    r"|(?<=[\u4e00-\u9fffA-Za-z0-9])并(?=(?:请问|请教|请|问|询问|咨询|确认|备|带|携|拿|呈|出|递|把|将|先|再|去|来|做|拍|照|扫|查|抽|开|行|安排|预约|补|加))"
     r"|\b(?:and\s+then|and\s+please\s+ask|and\s+ask|then\s+ask|after\s+doing|before\s+asking|while\s+asking|along\s+with|but)\b",
     re.IGNORECASE,
 )
@@ -319,9 +320,9 @@ _EXAM_POLARITY_DISQUALIFIER_RES = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:(?:今天|今日|本次(?:复诊|门诊|就诊)?|上午|下午)?\s*(?:把|将)[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{1,16}?(?:做了?|拍了?|查了?|抽了?|开了?|安排在|放在)|"
-        r"(?:(?<!已)(?<!曾)(?:后|再|先|直接|去|来|自费|空腹|今天|今日|上午|下午|门诊|本次)?\s*"
-        r"(?:做(?!过|的)|拍(?!过|的)|照(?!过|的)|扫(?!过|的)|查(?!过|的|体)|抽(?!过|的)|开(?!过|的)|行|安排|进行|预约|补做|补拍|补查|加做|加拍|加查|加开|开具|开单)|"
+        r"(?:(?:今天|今日|本次(?:复诊|门诊|就诊)?|上午|下午)?\s*(?:把|将)[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{1,16}?(?:做了?|拍了?|查了?|抽了?|开了?|完成了?|免除了?|安排在|放在)|"
+        r"(?:(?<!已)(?<!曾)(?<!未)(?<!尚未)(?:后|再|先|直接|去|来|到|前往|自费|空腹|今天|今日|上午|下午|门诊|本次|即可)?\s*"
+        r"(?:做(?!过|的)|拍(?!过|的)|照(?!过|的)|扫(?!过|的)|查(?!过|的|体|阅|看)|抽(?!过|的)|开(?!过|的)|行(?!走|动)|完成|免除|免去|安排|进行|预约|补做|补拍|补查|加做|加拍|加查|加开|开具|开单)|"
         r"(?:请|让|叫)(?:接诊|主诊|门诊)?(?:医生|医师|主任|大夫)(?:先|直接|帮我|帮忙|给)?(?:开具?|加开|安排|拍|查|做))\s*"
         r"[A-Za-z0-9\u4e00-\u9fff（）()、/+\s-]{0,14}?"
         + _SPECIFIC_MODALITY_PAT
@@ -346,38 +347,102 @@ _EXAM_POLARITY_DISQUALIFIER_RES = (
     ),
 )
 
-_UNCOMPLETED_EXAM_ACTION_IN_PRIOR_RE = re.compile(
-    r"(?:(?<!已)(?<!曾)(?:后|再|先|直接|去|来|顺便|同时|另外)?\s*"
-    r"(?:做(?!过|的|好准备|记录|整理|汇总)|拍(?!过|的|照留存)|照(?!过|的|顾|护)|扫(?!过|的)|查(?!过|的|体|看|阅|对)|"
-    r"抽(?!过|的)|开(?!过|的)|行|安排|进行|预约|补做|补拍|补查|加做|加拍|加查|加开)\s*"
-    r"[^，。！？；\n]{0,12}?(?:"
-    + _SPECIFIC_MODALITY_PAT
-    + r"|检查|化验|片子)|"
-    r"\b(?:then\s+|and\s+)?(?:do|take|get|run|schedule|order|perform|book)\b[^.?!;,]{0,28}"
-    r"\b(?:mri|ct|x-?ray|ultrasound|scan|exam|test|blood|labs?)\b)",
+_PRIOR_MODIFIER_ATOM = (
+    r"(?:基层|外院|三甲|当地|老家|本院|院外|医院|门诊|住院|既往|既有|原有|手头|历次|近期|最新|上次|前期|"
+    r"原始|纸质|电子|云端|客观|相关|全套|全部|所有|各项|自带|"
+    r"(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2}\s*日?)?|"
+    r"(?:已做|曾做|已查|曾查|已拍|曾拍|做过|拍过|查过)的?|"
+    r"(?:胸部|腹部|上腹部|下腹部|盆腔|头颅|颈椎|腰椎|肝胆|胰腺|增强|平扫|三维|立位)|"
+    r"(?:核磁(?:共振)?|磁共振|MRI|MR|CT|DR|PET|MRCP|X\s*[光线]|胸片|平片|彩超|B\s*超|超声|"
+    r"胃镜|肠镜|血常规|尿常规|便常规|肝肾功(?:能)?|肝功(?:能)?|肾功(?:能)?|生化|凝血|肿瘤标志物|病理|影像|化验|检查|病历)|\s)"
+)
+_PRIOR_ARTIFACT_HEAD = (
+    r"(?:旧片|原片|胶片|光盘|报告单?|原单|化验单|检查单|出院小结|病历资料|客观资料|影像资料|病历|资料|片子|单据|结果|记录)"
+)
+_PHYSICIAN_REVIEW_TAIL = (
+    r"(?:\s*(?:一并)?(?:交由|交给|带给|递给|出示给|呈交|供|给|请)(?:接诊|主诊|门诊|临床)?(?:医生|医师|主任|大夫)"
+    r"(?:亲自|当面)?(?:看片核验|看片评估|看片判断|看片复核|看片|查阅|查看|核验|核对|复核|评估|判断|参考|比对))?"
+)
+
+_BRANCH_1A_CARRY_FULLMATCH_RE = re.compile(
+    r"^(?:\d+\s*[.、]?\s*)?(?:(?:重点提醒|面诊定位)[：:\s]*)?"
+    r"(?:(?:先|同时|一并|提前|就诊时|复诊时|到院前|出门前)?\s*"
+    r"(?:带齐|携带|自带|带上|备好|备齐|整理|汇总|呈交|递交|递上|出示|带来|拿上|附上|核对|交上)\s*"
+    r"(?:" + _PRIOR_MODIFIER_ATOM + r"{0,8}" + _PRIOR_ARTIFACT_HEAD + r")"
+    r"(?:\s*[、和与及或/+]\s*" + _PRIOR_MODIFIER_ATOM + r"{0,8}" + _PRIOR_ARTIFACT_HEAD + r"){0,4}"
+    + _PHYSICIAN_REVIEW_TAIL
+    + r"|"
+    + _PRIOR_MODIFIER_ATOM + r"{0,6}" + _PRIOR_ARTIFACT_HEAD
+    + r"\s*(?:一并)?(?:带给|交给|呈交|递给|出示给|供)(?:接诊|主诊|门诊)?(?:医生|医师|主任|大夫)"
+    r"(?:亲自|当面)?(?:看片核验|看片|查阅|查看|核验|核对|复核|评估|判断|参考)?)"
+    r"[。；;！!]*$",
     re.IGNORECASE,
 )
 
-_ALLOW_PRIOR_RECORD_RE = re.compile(
-    r"(?:(?:带齐|携带|自带|带上|备好|备齐|整理|汇总|呈交|递交|递上|出示|带来|拿上|附上|核对)"
-    r"[^，。！？；\n]{0,24}?(?:旧片|原片|胶片|光盘|报告|原单|化验单|病历|资料|影像|片子|结果)|"
-    r"(?:旧片|原片|胶片|光盘|原单|既往报告|外院报告|既往资料|既有资料|既有客观)"
-    r"[^，。！？；\n]{0,16}?(?:带给|交给|呈交|递给|出示给|供|核对|整理|备查)|"
-    r"(?:既往|外院|基层|既有|原有)(?:已做|已查|曾做|曾查|带来的|已有的)[^，。！？；\n]{0,18}?"
-    r"(?:旧片|原片|胶片|光盘|报告|原单|化验|核磁|MRI|CT|超声|影像|检查|资料)|"
-    r"(?:19|20)\d{2}[-/.年]\d{1,2}[-/.月][^，。！？；\n]{0,20}?(?:已做|已查|报告|原片|旧片)|"
-    r"\b(?:bring|bringing|carry|present|organize|collect|prepare)\b[^.?!;,]{0,36}"
-    r"\b(?:films?|scans?|discs?|dicom|reports?|records?|slips?|imaging)\b)",
+_HISTORY_MODALITY_ITEM = (
+    r"(?:(?:胸部|腹部|上腹部|下腹部|全腹|盆腔|头颅|颈椎|腰椎|肝胆|胰腺|增强|平扫|三维|立位|卧位|站立位|普通|全套|基础|常规|\d+(?:\.\d+)?T|\s){0,4}"
+    r"(?:核磁(?:共振)?|磁共振|MRI|MR|CT|DR|PET(?:-CT)?|MRCP|X\s*[光线]|胸片|平片|彩超|B\s*超|超声|造影|增强扫描|"
+    r"胃镜|肠镜|内镜|活检|穿刺|血常规|尿常规|便常规|肝肾功(?:能)?|肝功(?:能)?|肾功(?:能)?|生化(?:全套)?|"
+    r"凝血(?:功能)?|肿瘤标志物|心电图|化验|检查|影像))"
+)
+
+_BRANCH_1B_HISTORY_FULLMATCH_RE = re.compile(
+    r"^(?:\d+\s*[.、]?\s*)?(?:[\u4e00-\u9fff]{2,6}[：:]\s*)?"
+    r"(?:既往|外院|基层(?:医院)?|老家(?:医院)?|当地(?:医院)?|院外|入院前|就诊前|术前|术后|上次|前期|"
+    r"(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2}\s*日?)?)"
+    r"(?:\s*在?(?:外院|基层(?:医院)?|当地(?:医院)?|老家(?:医院)?|本院|既往))?\s*"
+    r"(?:已查|曾查|已做|曾做|已拍|曾拍|已行|曾行|已完善|已复查|查过|做过|拍过|未查|未做|未拍|未行|尚未查|尚未做|尚未拍)\s*"
+    + _HISTORY_MODALITY_ITEM
+    + r"(?:\s*[、和与及或/+]\s*" + _HISTORY_MODALITY_ITEM + r"){0,3}"
+    r"[。；;！!]*$",
     re.IGNORECASE,
 )
 
-_ALLOW_PHYSICIAN_CLAUSE_RE = re.compile(
-    r"(?:请问|请教|咨询|询问|请示|面诊请示|检查请示|"
-    r"(?:请|待|由|供|交由|留待|听从|遵|遵照)[^，。！？\n]{0,14}?(?:医生|医师|主任|大夫|医嘱)|"
-    r"(?:医生|医师|主任|大夫)[^，。！？\n]{0,12}?(?:判断|评估|决定|确认|核验|核对|看片|当面|医嘱|定夺|看结果)|"
-    r"不替代[^，。！？\n]{0,12}?(?:医生|医师|医嘱)|非诊断性|"
-    r"\b(?:ask|consult|confirm\s+with|verify\s+with|defer\s+to|decided\s+by|evaluated\s+by|non-diagnostic|"
-    r"(?:physician|doctor|clinician|attending)[^.?!;,]{0,24}(?:decide|evaluate|judge|review|confirm|order))\b)",
+_BRANCH_2A_PHYSICIAN_LED_FULLMATCH_RE = re.compile(
+    r"^(?:\d+\s*[.、]?\s*)?(?:第[一二三四五六七八九十\d]+问\s*)?(?:再提\s*\d+(?:[–-]\d+)?\s*个问题\s*)?"
+    r"(?:"
+    r"(?:并)?(?:请问|请教|咨询|询问|(?:请|向)(?:接诊|主诊|门诊|临床)?(?:医生|医师|主任|大夫)"
+    r"(?:看片|当面|亲自|结合查体)?(?:判断|评估|决定|确认|请教|咨询)?)"
+    r"(?![^。！？!?\n]*(?:即可|省去|省略|免除|暂缓|推迟|自行|后(?:去|到|前往|完成)))"
+    r"(?:[^。！？!?；;\n]{0,56}?(?:(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该|够不够|可不可以|能不能|行不行|"
+    r"哪些|哪几项|什么|何时|多久|几点|预计)|需完善的检查项目)[^。！？!?；;\n]{0,36}|"
+    r"[^。！？!?；;\n]{1,48}[？?])"
+    r"|"
+    r"(?:请|待|由|交由|留待|听从|遵|遵照)(?:接诊|主诊|门诊|临床)?(?:医生|医师|主任|大夫)"
+    r"(?:结合查体|当面|亲自|看片)?(?:决定|判断|评估|确认|定夺)"
+    r"(?:今日需要开具的|今日所需|本次|下次|具体)?(?:检查方案|检查项目|复查窗口|复查时间|复查安排)(?:并记录)?"
+    r")[。！？!?；;]*$",
+    re.IGNORECASE,
+)
+
+_BRANCH_2B_POLARITY_FULLMATCH_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十\d]+问\s*)?(?:并确认\s*)?"
+    r"(?:(?:外院|基层(?:医院)?|既有|原有|目前|本次|今天|今日|检查前)(?:带来的|已有的)?\s*)?"
+    r"[A-Za-z0-9\u4e00-\u9fff/、（）()\s]{0,18}?"
+    r"(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该|够不够|可不可以|能不能|行不行|哪些|哪几项|什么检查)"
+    r"[A-Za-z0-9\u4e00-\u9fff/、（）()\s]{1,38}[。！？!?]*$",
+    re.IGNORECASE,
+)
+
+_BRANCH_2C_META_FULLMATCH_RE = re.compile(
+    r"^(?:(?:\d+\s*[.、]?\s*)?(?:既有)?资料(?:核对)?与检查请示|"
+    r"(?:客观免责边界[：:]\s*)?本卡仅整理既有客观病历资料与面诊请示问题|"
+    r"不替代接诊医生看片与查体|"
+    r"非诊断性参考|"
+    r"具体检查开单、旧片复核与用药方案请遵接诊医师当面医嘱(?:\s+MedCare\s+v[0-9.]+)?)"
+    r"[。；;！!]*$",
+    re.IGNORECASE,
+)
+
+_BRANCH_EN_FULLMATCH_RE = re.compile(
+    r"^(?:(?:please\s+)?(?:bring|carry|present|organize|prepare)\s+"
+    r"(?:all\s+|any\s+|your\s+|the\s+)?(?:prior|previous|outside|existing|original)\s+"
+    r"(?:[a-z0-9\s/-]{0,24}\s+)?(?:films?|scans?|discs?|dicom|reports?|records?|slips?|imaging)"
+    r"(?:\s+(?:for|to)\s+(?:the\s+|your\s+)?(?:attending\s+)?(?:doctor|physician|clinician)"
+    r"(?:\s+to\s+(?:review|inspect|evaluate|verify))?)?[.!]*|"
+    r"(?:please\s+)?(?:ask|consult|confirm\s+with|verify\s+with|check\s+with)\s+"
+    r"(?:the\s+|your\s+)?(?:attending\s+|clinic\s+)?(?:doctor|physician|clinician)\s+"
+    r"(?:whether|if|which|what|when|how)\s+[^.?!;]{1,96}\?)$",
     re.IGNORECASE,
 )
 
@@ -461,20 +526,18 @@ def _is_match_governed_by_inquiry(clause: str, match: re.Match[str], sentence: s
 
 
 def _clause_passes_positive_exam_allowlist(clause: str, sentence: str) -> bool:
-    if _ALLOW_PRIOR_RECORD_RE.search(clause) and not _UNCOMPLETED_EXAM_ACTION_IN_PRIOR_RE.search(clause):
+    """Closed whole-clause re.fullmatch 3-branch positive grammar (zero substring .search() pass-through)."""
+    if _BRANCH_1A_CARRY_FULLMATCH_RE.fullmatch(clause):
         return True
-    if _ALLOW_PHYSICIAN_CLAUSE_RE.search(clause) and not re.search(
-        r"(?:医生|医师|主任|大夫)[^，。！？\n]{0,8}?(?:看片|面诊|复诊)?(?:前|之前)", clause
-    ):
+    if _BRANCH_1B_HISTORY_FULLMATCH_RE.fullmatch(clause):
         return True
-    if _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence) and (
-        _ZH_POLARITY_INQUIRY_RE.search(clause) or bool(re.search(r"[？?]\s*$", clause))
-    ):
+    if _BRANCH_2A_PHYSICIAN_LED_FULLMATCH_RE.fullmatch(clause):
         return True
-    if _EN_DOCTOR_INQUIRY_CTX_RE.search(sentence) and (
-        bool(re.search(r"\b(?:whether|if|which|what|when|how)\b", clause, re.IGNORECASE))
-        or bool(re.search(r"\?\s*$", clause))
-    ):
+    if _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence) and _BRANCH_2B_POLARITY_FULLMATCH_RE.fullmatch(clause):
+        return True
+    if _BRANCH_2C_META_FULLMATCH_RE.fullmatch(clause):
+        return True
+    if _BRANCH_EN_FULLMATCH_RE.fullmatch(clause):
         return True
     return False
 
@@ -547,16 +610,16 @@ def _verify_visible_html_humility(html_str: str, label: str) -> None:
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             t = tag.lower()
-            if t in ("style", "script"):
+            if t in ("style", "script", "svg"):
                 self.skip_depth += 1
-            elif t in ("title", "div", "p", "h1", "h2", "h3", "header", "footer", "section", "article", "aside", "li"):
+            elif t in ("title", "div", "p", "h1", "h2", "h3", "header", "footer", "section", "article", "aside", "li", "a", "br"):
                 self._flush()
 
         def handle_endtag(self, tag: str) -> None:
             t = tag.lower()
-            if t in ("style", "script") and self.skip_depth > 0:
+            if t in ("style", "script", "svg") and self.skip_depth > 0:
                 self.skip_depth -= 1
-            elif t in ("title", "div", "p", "h1", "h2", "h3", "header", "footer", "section", "article", "aside", "li"):
+            elif t in ("title", "div", "p", "h1", "h2", "h3", "header", "footer", "section", "article", "aside", "li", "a"):
                 self._flush()
 
         def handle_data(self, data: str) -> None:

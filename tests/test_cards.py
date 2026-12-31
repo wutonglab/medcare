@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import struct
 import tempfile
 import textwrap
@@ -236,6 +237,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "带齐外院影像光盘与化验单，请接诊医生看片判断清晰度与序列是否达标",
             "带齐既有核磁原片与光盘，请接诊医生看片评估是否需要复扫。",
             "带齐外院已做的核磁原片，请接诊医生当面看片判断。",
+            "既往已查血常规，带上化验单请医生复核。",
+            "既往未查腹部彩超，请医生评估是否需要完善？",
             "请问医生目前是否只需做一项检查？",
             "请问接诊医生，是否可以不拍核磁？",
             "请医生判断是否需要把核磁安排在今天？",
@@ -247,15 +250,30 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         for hl in humble_lines:
             cards.validate_card_clinical_humility(hl)
 
-        good_q_spec = _sample_deck_spec()
-        good_q_spec["cards"][1]["subtitle"] = "请医生判断是否需要把核磁安排在今天？"
-        gp = self.base / "good-q-today.json"
-        gp.write_text(json.dumps(good_q_spec, ensure_ascii=False), encoding="utf-8")
-        rc_gq, out_gq, err_gq = self._run_cli(["build-cards", str(gp), "--out", str(self.base / "gq-out"), "--json"])
-        self.assertEqual(rc_gq, 0, err_gq)
-        self.assertTrue(json.loads(out_gq)["clinical_humility_verified"])
+        for idx_g, ok_sub in enumerate((
+            "请医生判断是否需要把核磁安排在今天？",
+            "既往已查血常规，带上化验单请医生复核。",
+            "请问接诊医生，是否可以不拍核磁？",
+            "请问医生目前是否只需做一项检查？",
+        )):
+            good_q_spec = _sample_deck_spec()
+            good_q_spec["cards"][1]["subtitle"] = ok_sub
+            gp = self.base / f"good-q-{idx_g}.json"
+            gp.write_text(json.dumps(good_q_spec, ensure_ascii=False), encoding="utf-8")
+            g_out = self.base / f"gq-out-{idx_g}"
+            rc_gq, out_gq, err_gq = self._run_cli(["build-cards", str(gp), "--out", str(g_out), "--json"])
+            self.assertEqual(rc_gq, 0, err_gq)
+            mf_gq = json.loads(out_gq)
+            self.assertTrue(mf_gq["clinical_humility_verified"])
+            vis_card = re.sub(r"<[^>]+>", "", (g_out / mf_gq["cards"][1]["html_file"]).read_text(encoding="utf-8"))
+            self.assertIn(ok_sub, vis_card)
 
         forbidden_lines = [
+            "带上旧片即可免除本次核磁。",
+            "出示旧片后到放射科完成腹部CT。",
+            "带上旧片即可省去检查单。",
+            "请医生看片即可省略本次核磁。",
+            "本次核磁共振暂缓执行，旧片交由医生参考。",
             "带上旧片后做腹部CT，再请医生看结果。",
             "带上旧片去拍个胸片，再请医生看片。",
             "腹部CT做完连同旧片一起交给医生。",
@@ -301,6 +319,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "带上旧片即可免除本次核磁。"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "出示旧片后到放射科完成腹部CT。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "带上旧片后做腹部CT，再请医生看结果。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "腹部CT放在今天做，复诊时再请医生看结果。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "这次复诊的核磁就省了，旧片带给医生。"),
