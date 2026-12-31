@@ -116,7 +116,7 @@ def _check_ancestor_access(fd: int, label: str, *, is_opath: bool = False) -> No
         sys.exit(2)
     _reject_posix_acl(fd, label, is_opath=is_opath)
 
-def _check_dir_safety(st: os.stat_result, label: str, fd: int | None = None) -> None:
+def _check_dir_safety(st: os.stat_result, label: str, fd: int | None = None, *, is_opath: bool = False) -> None:
     if not stat.S_ISDIR(st.st_mode):
         sys.stderr.write(f"refusing non-directory publish path: {label}\n")
         sys.exit(2)
@@ -125,13 +125,18 @@ def _check_dir_safety(st: os.stat_result, label: str, fd: int | None = None) -> 
         sys.stderr.write(f"refusing publish directory {label} with mode {oct(mode_bits)} (expected 0750 or 2750)\n")
         sys.exit(2)
     if fd is not None:
-        _reject_posix_acl(fd, label)
+        _reject_posix_acl(fd, label, is_opath=is_opath)
 
 def _check_target_regular_or_missing(parent_fd: int, target_name: str) -> None:
     try:
         tst = os.lstat(target_name, dir_fd=parent_fd)
     except FileNotFoundError:
         return
+    except PermissionError:
+        if not is_priv:
+            return
+        sys.stderr.write(f"permission denied inspecting target file: {target_name}\n")
+        sys.exit(2)
     if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode):
         sys.stderr.write(f"refusing symlink or non-regular target file: {target_name}\n")
         sys.exit(2)
@@ -190,18 +195,17 @@ def _open_pinned_dest(raw: str) -> tuple[int, str]:
                             if o_path:
                                 probe_fd = os.open(seg, o_path | o_dir | o_nofollow, dir_fd=cur_fd)
                                 pst_leaf = os.fstat(probe_fd)
+                                _check_dir_safety(pst_leaf, raw, fd=probe_fd, is_opath=True)
                             else:
                                 pst_leaf = os.lstat(seg, dir_fd=cur_fd)
+                                _check_dir_safety(pst_leaf, raw)
                         except OSError as pexc:
                             if pexc.errno in (errno.ELOOP, errno.ENOTDIR):
                                 sys.stderr.write(f"refusing symlink or non-directory publish destination: {raw}\n")
                                 sys.exit(2)
-                            pst_leaf = None
                         finally:
                             if probe_fd >= 0:
                                 os.close(probe_fd)
-                        if pst_leaf is not None:
-                            _check_dir_safety(pst_leaf, raw)
                     sys.exit(10)
                 sys.stderr.write(f"permission denied opening publish destination: {raw}\n")
                 sys.exit(2)
@@ -287,7 +291,23 @@ def _inspect_subdir(parent_fd: int, name: str) -> tuple[int | None, bool]:
         fd = os.open(name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=parent_fd)
     except PermissionError:
         if not is_priv:
-            return None, False
+            if not o_path:
+                return None, False
+            try:
+                pfd = os.open(name, o_path | o_dir | o_nofollow, dir_fd=parent_fd)
+            except OSError as pexc:
+                if pexc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    sys.stderr.write(f"refusing symlink or non-directory publish subdir: {name}\n")
+                    sys.exit(2)
+                sys.stderr.write(f"failed pinning publish subdir {name}: {pexc}\n")
+                sys.exit(2)
+            try:
+                pfst = os.fstat(pfd)
+                _check_dir_safety(pfst, name, fd=pfd, is_opath=True)
+            except BaseException:
+                os.close(pfd)
+                raise
+            return pfd, False
         sys.stderr.write(f"permission denied opening publish subdir: {name}\n")
         sys.exit(2)
     except OSError as exc:
