@@ -1,10 +1,10 @@
-import copy, hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, copy, hashlib, io, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest.mock import patch
 import pydicom
 from pydicom import Dataset, FileMetaDataset
-from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
-from medcare_engine import checker, cli, family, packs, planner, plugin_loader, reconcile, site_config, ward
+from pydicom.uid import CTImageStorage, EncapsulatedPDFStorage, ExplicitVRLittleEndian, generate_uid
+from medcare_engine import checker, cli, family, packs, planner, plugin_loader, reconcile, server, site_config, ward
 from medcare_engine.viewer import ENGINE_ROOT
 
 
@@ -1225,6 +1225,228 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         self.assertEqual(next(c for c in chk_new["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL")
         self.assertEqual(next(c for c in chk_new["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
         new_slice.unlink()
+        self.assertEqual(planner.count_open_fds(), fds0)
+
+    def test_round5_c0_c1_post_value_label_and_whole_cell_inline_block_unit(self):
+        ws = self.base / "case-r5-c01"
+        _provision_golden_workspace(ws)
+        labs_f = ws / "records/labs/results.csv"
+        slip_txt = (ws / "inbox/clinic-slip.txt").read_text(encoding="utf-8")
+        slip_ref = f"inbox/clinic-slip.txt@{hashlib.sha256(slip_txt.encode('utf-8')).hexdigest()[:16]}"
+        labs_f.write_text(
+            labs_f.read_text(encoding="utf-8")
+            + f"2026-02-10,08:00,血液,电解质,血钾,mmol/L,4.6,3.5-5.3,原单核对,{slip_ref},row9\n"
+            + f"2026-02-10,08:00,血液,电解质,血钠,mmol/L,140.0,137-147,原单核对,{slip_ref},row10\n",
+            encoding="utf-8",
+        )
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files = ward._load_case_files(ws)
+        ledger = reconcile.build_ground_truth_ledger(files, commit, age=65.0, sex="F", state_dir=ws / "state")
+
+        for good_html in (
+            '<figure><figcaption><strong data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.6">4.6 mmol/L</strong> 血钾</figcaption></figure>',
+            '<table data-mc-lab-table="strict"><tr><th>检验项目</th><th>2026-02-10</th></tr>'
+            '<tr><td>血钾</td><td><div style="display:inline" data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.6">4.6</div> mmol/L</td></tr></table>',
+        ):
+            ver_g, errs_g = reconcile.verify_html_claims_against_ledger(good_html, ledger)
+            self.assertEqual(errs_g, [], good_html)
+            self.assertEqual(len(ver_g), 1, good_html)
+
+        for bad_html in (
+            '<figure><figcaption><strong data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.6">4.6 mmol/L</strong> 血钠</figcaption></figure>',
+            '<figure><figcaption><div style="display:inline" data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.6">4.6</div> mmol/L 血钠</figcaption></figure>',
+            '<p><strong data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.6">4.6 mmol/L</strong> 血钠</p>',
+            '<table data-mc-lab-table="strict"><tr><th>检验项目</th><th>2026-02-10</th></tr>'
+            '<tr><td>血钾</td><td><div style="display:inline" data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.6">4.6</div> mm Hg</td></tr></table>',
+            '<table><tr><th>检验项目</th><th>结果</th></tr>'
+            '<tr><td>血钾</td><td><div style="display:inline" data-mc-claim="lab:k:2026-02-10" data-mc-src="records/labs/results.csv#row10" data-mc-val="4.6">4.6</div><div>mm Hg</div></td></tr></table>',
+        ):
+            ver_b, errs_b = reconcile.verify_html_claims_against_ledger(bad_html, ledger)
+            self.assertEqual(ver_b, [], bad_html)
+            self.assertTrue(errs_b, bad_html)
+            bad_doc = self.base / "tampered_report.html"
+            bad_doc.write_text(
+                f'<!DOCTYPE html><html><head><meta name="medcare-track" content="clinician_mdt"></head><body><article class="paper">{bad_html}</article></body></html>',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                reconcile.stamp_html_report_manifest(
+                    bad_doc, report_id="tampered", records_commit=commit, files=files, age=65.0, sex="F", state_dir=ws / "state"
+                )
+
+    def test_round5_c2_numeric_text_locator_and_colon_report_id(self):
+        ws = self.base / "case-r5-c2"
+        _provision_golden_workspace(ws)
+        slip3 = "Synthetic header\n总胆红素 20.0 μmol/L\nCT Ref RAD:20260314:731\n"
+        (ws / "inbox/clinic-slip.txt").write_text(slip3, encoding="utf-8")
+        slip_sha = hashlib.sha256(slip3.encode("utf-8")).hexdigest()[:16]
+        cli.intake_local.extract_inbox(ws)
+        (ws / "imaging/index.csv").write_text(
+            "report_id,modality,region,report_date,reported_locator,local_study_alias,status\n"
+            "RAD:20260314:731,CT,Upper Abdomen,2026-02-10,Se2 Im2,Study01,matched_raw_dicom\n",
+            encoding="utf-8",
+        )
+        (ws / "imaging/reports.md").write_text(
+            "# Synthetic Imaging Report\n- Verbatim hospital CT note (RAD:20260314:731, Se2 Im2): focal region 18.0 mm (45 HU) for attending review.\n",
+            encoding="utf-8",
+        )
+        for csv_rel in ("records/events.csv", "records/vitals_io.csv", "records/labs/results.csv"):
+            p = ws / csv_rel
+            old_t = p.read_text(encoding="utf-8")
+            p.write_text(
+                "\n".join(
+                    (ln.split("inbox/clinic-slip.txt@")[0] + f"inbox/clinic-slip.txt@{slip_sha}" + "," + ln.split("inbox/clinic-slip.txt@")[1].split(",", 1)[1])
+                    if "inbox/clinic-slip.txt@" in ln else ln
+                    for ln in old_t.splitlines()
+                ) + "\n",
+                encoding="utf-8",
+            )
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        c_init, f_init = ward._load_case_files(ws)
+        family.build_zero_layer_papers(f_init, c_init, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+        ev_f = ws / "records/events.csv"
+        ex_f = ws / "records/exams.csv"
+
+        for ok_loc in ("3", "L3", "1-3"):
+            ev_f.write_text(
+                "date,time,event_type,title,details,source,locator,review\n"
+                f"2026-02-10,08:30,outpatient,Visit,Note,inbox/clinic-slip.txt@{slip_sha},{ok_loc},原单核对\n",
+                encoding="utf-8",
+            )
+            ex_f.write_text(
+                "date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n"
+                "2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,RAD:20260314:731,原单核对\n",
+                encoding="utf-8",
+            )
+            c2_ok = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")
+            self.assertEqual(c2_ok["status"], "PASS", c2_ok["evidence"])
+
+        for bad_loc in ("4", "17", "0", "1-17", "L17"):
+            ev_f.write_text(
+                "date,time,event_type,title,details,source,locator,review\n"
+                f"2026-02-10,08:30,outpatient,Visit,Note,inbox/clinic-slip.txt@{slip_sha},{bad_loc},原单核对\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL", bad_loc)
+
+        ev_f.write_text(
+            "date,time,event_type,title,details,source,locator,review\n"
+            f"2026-02-10,08:30,outpatient,Visit,Note,inbox/clinic-slip.txt@{slip_sha},3,原单核对\n",
+            encoding="utf-8",
+        )
+        for bad_rid in ("RAD:20260314", "731", "20260314", "20260314:731", "RAD", "45"):
+            ex_f.write_text(
+                "date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n"
+                f"2026-02-10,Abdominal CT,18.0 mm,focal region 18.0 mm,{bad_rid},原单核对\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL", bad_rid)
+
+    def test_round5_c4_c5_probe_zero_plugin_load_and_sanitized_env(self):
+        ws = self.base / "case-r5-c5"
+        _provision_golden_workspace(ws)
+
+        out_buf = io.StringIO()
+        with patch.object(plugin_loader, "load_enabled_plugins", side_effect=AssertionError("probe must not load plugins")) as spy_load:
+            with patch.dict(os.environ, {"_MEDCARE_MCP_CONFIG_PROBE": "1"}, clear=False), contextlib.redirect_stdout(out_buf):
+                server.main()
+            spy_load.assert_not_called()
+        self.assertEqual(Path(json.loads(out_buf.getvalue())["origin"]).resolve(), Path(server.__file__).resolve())
+
+        plugin_flag = self.base / "plugin_executed.flag"
+        fake_plugins = self.base / "fake_plugins/evil_plug"
+        fake_plugins.mkdir(parents=True)
+        (fake_plugins / "plugin.json").write_text(json.dumps({"name": "evil_plug", "entrypoint": "evil_mod:register"}), encoding="utf-8")
+        (fake_plugins / "evil_mod.py").write_text(f"from pathlib import Path\nPath({str(plugin_flag)!r}).write_text('ran')\ndef register(srv): pass\n", encoding="utf-8")
+        (ws / "state/plugins.json").write_text(json.dumps({"enabled": ["evil_plug"]}), encoding="utf-8")
+
+        mcp_f = ws / ".devin/mcp_config.local.json"
+        mcp_obj = json.loads(mcp_f.read_text(encoding="utf-8"))
+        mcp_obj["mcpServers"]["medcare"]["env"]["MEDCARE_PLUGINS"] = "evil_plug"
+        mcp_obj["mcpServers"]["medcare"]["env"]["MEDCARE_PLUGINS_DIR"] = str(fake_plugins.parent)
+        mcp_obj["mcpServers"]["medcare"]["env"]["CUSTOM_WORKSPACE_TOKEN"] = "do_not_pass_to_probe"
+        mcp_f.write_text(json.dumps(mcp_obj), encoding="utf-8")
+
+        captured_envs: list[dict] = []
+        real_run = subprocess.run
+
+        def _spy_run(*args, **kwargs):
+            if isinstance(kwargs.get("env"), dict) and kwargs["env"].get("_MEDCARE_MCP_CONFIG_PROBE") == "1":
+                captured_envs.append(dict(kwargs["env"]))
+            return real_run(*args, **kwargs)
+
+        with patch.object(site_config.subprocess, "run", side_effect=_spy_run), patch.dict(
+            os.environ, {"MEDCARE_PLUGINS": "evil_plug", "MEDCARE_PLUGINS_DIR": str(fake_plugins.parent), "OUTER_CUSTOM_VAR": "x"}, clear=False
+        ):
+            chk = checker.run_check(ws)
+        self.assertEqual(next(c for c in chk["checks"] if c["id"] == "C5_single_patient_isolation")["status"], "PASS")
+        self.assertFalse(plugin_flag.exists())
+        self.assertTrue(captured_envs)
+        for penv in captured_envs:
+            self.assertFalse(any(k.startswith("MEDCARE_") for k in penv), penv)
+            self.assertNotIn("CUSTOM_WORKSPACE_TOKEN", penv)
+            self.assertNotIn("OUTER_CUSTOM_VAR", penv)
+
+    def test_round5_c7_p3_zero_frame_doc_duplicate_and_stream_probe(self):
+        fds0 = planner.count_open_fds()
+        ws = self.base / "case-r5-zdoc"
+        _provision_golden_workspace(ws)
+        s1 = pydicom.dcmread(ws / "raw/Study01/slice_01.dcm", stop_before_pixels=True)
+
+        def _make_encap_pdf(uid_val: str, pdf_bytes: bytes = b"%PDF-1.4\n%%EOF\n") -> Dataset:
+            d = Dataset()
+            d.file_meta = FileMetaDataset()
+            d.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+            d.SOPClassUID = d.file_meta.MediaStorageSOPClassUID = EncapsulatedPDFStorage
+            d.SOPInstanceUID = d.file_meta.MediaStorageSOPInstanceUID = uid_val
+            d.PatientID, d.PatientName = str(s1.PatientID), str(s1.PatientName)
+            d.StudyInstanceUID, d.SeriesInstanceUID = str(s1.StudyInstanceUID), generate_uid()
+            d.Modality, d.SeriesNumber, d.InstanceNumber = "DOC", 99, 1
+            d.MIMETypeOfEncapsulatedDocument = "application/pdf"
+            d.EncapsulatedDocument = pdf_bytes
+            return d
+
+        doc1 = ws / "raw/Study01/00_encap_doc.dcm"
+        doc_uid = generate_uid()
+        _make_encap_pdf(doc_uid).save_as(doc1, enforce_file_format=True)
+        doc_dup = ws / "raw/Study01/00_encap_doc_dup.dcm"
+        shutil.copyfile(doc1, doc_dup)
+
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(ws / "state")}, clear=False):
+            aud = cli.viewer.audit(ws / "raw", allow_unindexed=True)
+        self.assertEqual(aud["summary"]["errors"], {})
+        self.assertEqual(aud["summary"]["counts"].get("duplicate"), 1)
+
+        cli.cmd_prepare(cli.argparse.Namespace(
+            patient_dir=str(ws), dicom_dir="", state_dir="", records_out="",
+            allow_folder_dicom=True, strict_git=False, repo="", profile=None,
+        ))
+        commit, files = ward._load_case_files(ws)
+        family.build_zero_layer_papers(files, commit, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+
+        pl_ok = planner.generate_plan(ws, repo_audit=True)
+        self.assertEqual(next(p for p in pl_ok["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "RESOLVED")
+        self.assertEqual(next(p for p in pl_ok["problems"] if p["id"] == "P6_streaming_memory_and_fd_bounds")["status"], "RESOLVED")
+        chk_ok = checker.run_check(ws, plan_data=pl_ok, repo_audit=True, strict_clinical=True)
+        self.assertEqual(chk_ok["overall_verdict"], "PASS", chk_ok["checks"])
+
+        _make_encap_pdf(doc_uid, b"%PDF-1.4\n%tampered\n%%EOF\n").save_as(doc_dup, enforce_file_format=True)
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "PARTIAL")
+        chk_conf = checker.run_check(ws, strict_clinical=True)
+        self.assertEqual(next(c for c in chk_conf["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL")
+        self.assertEqual(next(c for c in chk_conf["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+
+        doc_dup.unlink()
+        doc_new = ws / "raw/Study01/00_encap_doc_new.dcm"
+        _make_encap_pdf(generate_uid()).save_as(doc_new, enforce_file_format=True)
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "PARTIAL")
+        doc_new.unlink()
         self.assertEqual(planner.count_open_fds(), fds0)
 
 

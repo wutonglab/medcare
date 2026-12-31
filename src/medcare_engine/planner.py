@@ -1530,14 +1530,13 @@ def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path 
     from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
     fds_pre = count_open_fds()
-    dcm_relpaths: list[str] = []
+    dcm_cand_relpaths: list[str] = []
     if prof_fd is not None and prof_dir is not None:
         raw_reg, _, _ = scan_tree_at_fd(prof_fd, "raw")
         for rpath in raw_reg:
-            if rpath.lower().endswith((".dcm", ".ima")):
-                dcm_relpaths.append(rpath)
-                if len(dcm_relpaths) >= 4:
-                    break
+            low_r = rpath.lower()
+            if low_r.endswith((".dcm", ".ima")) or ("/dicom/" in low_r and not low_r.endswith("/dicomdir")):
+                dcm_cand_relpaths.append(rpath)
 
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:
@@ -1545,12 +1544,22 @@ def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path 
     try:
         tracemalloc.reset_peak()
         frames_streamed = 0
-        if dcm_relpaths and prof_fd is not None and prof_dir is not None:
-            for rpath in dcm_relpaths:
-                with _open_rel_file_stream_nofollow(prof_fd, prof_dir, rpath) as fobj:
+        pixel_files_probed = 0
+        if dcm_cand_relpaths and prof_fd is not None and prof_dir is not None:
+            for rpath in dcm_cand_relpaths:
+                with contextlib.suppress(Exception), _open_rel_file_stream_nofollow(prof_fd, prof_dir, rpath) as fobj:
                     hdr = pydicom.dcmread(fobj, stop_before_pixels=True)
-                    _ = str(hdr.get("Modality", ""))
+                    next_grp = fobj.read(2)
+                    has_px = (
+                        next_grp in (b"\xe0\x7f", b"\x7f\xe0")
+                        and int(hdr.get("Rows", 0) or 0) > 0
+                        and int(hdr.get("Columns", 0) or 0) > 0
+                        and int(hdr.get("NumberOfFrames", 1) or 0) >= 1
+                        and str(hdr.get("Modality", "")).upper() != "SR"
+                    )
                     del hdr
+                    if not has_px:
+                        continue
                     fobj.seek(0)
                     file_frames = 0
                     for frame_arr in iter_pixels(fobj):
@@ -1559,7 +1568,11 @@ def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path 
                         del frame_arr
                         if file_frames >= 4:
                             break
-        else:
+                    if file_frames > 0:
+                        pixel_files_probed += 1
+                        if pixel_files_probed >= 4:
+                            break
+        if frames_streamed == 0:
             st_u, se_u = generate_uid(), generate_uid()
             for _ in range(4):
                 ds = Dataset()
@@ -1977,6 +1990,7 @@ def _verify_raw_dicom_member_stream(
                 h.update(chunk)
             fobj.seek(0)
             ds = pydicom.dcmread(fobj, stop_before_pixels=True)
+            has_px_tag = fobj.read(2) in (b"\xe0\x7f", b"\x7f\xe0")
             meta = getattr(ds, "file_meta", None)
             uid_s = str(ds.get("SOPInstanceUID", ""))
             cls_s = str(ds.get("SOPClassUID", ""))
@@ -2004,6 +2018,7 @@ def _verify_raw_dicom_member_stream(
                 "modality": str(ds.get("Modality", "")),
                 "sop_name": ds.SOPClassUID.name if "SOPClassUID" in ds else "",
                 "has_image_shape": ("Rows" in ds or "Columns" in ds),
+                "has_pixel_data": has_px_tag,
                 "patient_identity": (
                     str(ds.get("PatientID", "")),
                     str(ds.get("PatientName", "")),
@@ -2203,17 +2218,6 @@ def inspect_imaging_reconciliation(
                     indexed_identities.add(sr_hdr["patient_identity"])
 
         if cat_series_n > 0 or cat_sr_list:
-            audit_zero_frame_shas: dict[str, str] = {}
-            tok_s = str(cat_obj.get("token") or "") if cat_obj is not None else ""
-            if st_fd is not None and st_dir is not None and _SHA256_FULL_RE.fullmatch(tok_s):
-                with contextlib.suppress(Exception):
-                    aud_b = read_rel_bytes_at_fd(st_fd, st_dir, f"{tok_s}.audit", max_bytes=32_000_000)
-                    if aud_b is not None and hashlib.sha256(aud_b).hexdigest() == tok_s:
-                        aud_rows = (json.loads(aud_b.decode("utf-8")).get("report") or {}).get("rows") or []
-                        for ar in aud_rows:
-                            if isinstance(ar, dict) and viewer.classify_audit_row_for_catalog(ar) == "skip_zero_frame_instance":
-                                audit_zero_frame_shas[str(ar.get("path") or "")] = str(ar.get("sha256") or "").lower()
-
             dicomdir_expected_by_disc: dict[str, dict[str, tuple[str, str, str, str, str, str]]] = {}
             for dname in sorted(raw_study_folders):
                 if f"{dname}/DICOMDIR" not in live_raw_set:
@@ -2237,6 +2241,58 @@ def inspect_imaging_reconciliation(
                 except Exception as exc:
                     stale_catalog_issues.append(f"raw/{dname}/DICOMDIR: parse/validation failed ({exc})")
                     dicomdir_expected_by_disc[dname] = {}
+
+            tok_s = str(cat_obj.get("token") or "") if cat_obj is not None else ""
+            if st_fd is not None and st_dir is not None and _SHA256_FULL_RE.fullmatch(tok_s):
+                aud_rows: list = []
+                with contextlib.suppress(Exception):
+                    aud_b = read_rel_bytes_at_fd(st_fd, st_dir, f"{tok_s}.audit", max_bytes=32_000_000)
+                    if aud_b is not None and hashlib.sha256(aud_b).hexdigest() == tok_s:
+                        aud_rows = (json.loads(aud_b.decode("utf-8")).get("report") or {}).get("rows") or []
+                for ar in aud_rows:
+                    if not isinstance(ar, dict) or viewer.classify_audit_row_for_catalog(ar) != "skip_zero_frame_instance":
+                        continue
+                    zf_path = str(ar.get("path") or "").strip()
+                    if not zf_path or ".." in Path(zf_path).parts:
+                        stale_catalog_issues.append(f"audited zero-frame DICOM entry has invalid path {zf_path!r}")
+                        continue
+                    indexed_raw_rels.add(zf_path)
+                    if zf_path not in live_raw_set:
+                        stale_catalog_issues.append(f"audited zero-frame DICOM member 'raw/{zf_path}' is missing on disk")
+                        continue
+                    zf_sha, zf_hdr, zf_err = _verify_raw_dicom_member_stream(prof_fd, prof_dir, f"raw/{zf_path}")
+                    exp_zf_sha = str(ar.get("sha256") or "").strip().lower()
+                    if (
+                        zf_err is not None
+                        or zf_sha is None
+                        or zf_hdr is None
+                        or zf_sha != exp_zf_sha
+                        or zf_hdr["has_pixel_data"]
+                        or zf_hdr["modality"] == "SR"
+                        or "Image Storage" in zf_hdr["sop_name"]
+                        or zf_hdr["has_image_shape"]
+                    ):
+                        stale_catalog_issues.append(f"audited zero-frame DICOM member 'raw/{zf_path}' changed or invalid since audit")
+                        continue
+                    cls_zf = viewer.classify_unindexed_raw_dicom_header(
+                        zf_hdr, zf_sha, indexed_uid_to_sha=indexed_uid_to_sha, indexed_identities=indexed_identities
+                    )
+                    if cls_zf not in ("unindexed_instance", "duplicate"):
+                        stale_catalog_issues.append(f"audited zero-frame DICOM member 'raw/{zf_path}' failed validation ({cls_zf})")
+                        continue
+                    zf_parts = Path(zf_path).parts
+                    if len(zf_parts) >= 2 and zf_parts[0] in dicomdir_expected_by_disc:
+                        zf_rel_dd = Path(*zf_parts[1:]).as_posix()
+                        zf_dd_id = (
+                            zf_hdr["uid"], zf_hdr["sop_class_uid"], zf_hdr["transfer_syntax_uid"],
+                            zf_hdr["study_uid"], zf_hdr["series_uid"], zf_hdr["patient_identity"][0],
+                        )
+                        if dicomdir_expected_by_disc[zf_parts[0]].get(zf_rel_dd) != zf_dd_id:
+                            stale_catalog_issues.append(f"raw/{zf_path}: DICOM header conflicts with raw/{zf_parts[0]}/DICOMDIR")
+                            continue
+                    indexed_uid_to_sha[zf_hdr["uid"]] = zf_sha
+                    if zf_hdr.get("patient_identity") and zf_hdr["patient_identity"][0]:
+                        indexed_identities.add(zf_hdr["patient_identity"])
 
             for un_r in sorted(live_raw_set - indexed_raw_rels):
                 rparts = Path(un_r).parts
@@ -2292,14 +2348,6 @@ def inspect_imaging_reconciliation(
                     indexed_identities=indexed_identities,
                 )
                 if cls_un == "duplicate":
-                    continue
-                if (
-                    cls_un == "unindexed_instance"
-                    and audit_zero_frame_shas.get(un_r) == un_sha
-                    and un_hdr["modality"] != "SR"
-                    and "Image Storage" not in un_hdr["sop_name"]
-                    and not un_hdr["has_image_shape"]
-                ):
                     continue
                 stale_catalog_issues.append(
                     f"raw/{un_r}: unindexed raw DICOM file ({cls_un}) absent from state/catalog.json"

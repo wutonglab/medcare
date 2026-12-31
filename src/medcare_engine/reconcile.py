@@ -577,11 +577,49 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                 "anchored_spans": spans,
             })
 
+        _TABLE_STRUCT_TAGS = frozenset({"table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption"})
+
+        def _in_cell_or_caption(self) -> bool:
+            return any(
+                n["tag"] in ("td", "th", "figcaption")
+                or "fig-cap" in n["attrs"].get("class", "")
+                or n["attrs"].get("data-mc-role", "").lower() == "caption"
+                for n in self.stack
+            )
+
+        def _emit_block_sep(self) -> None:
+            for node in self.stack:
+                if node["tracked"] and node["buf"] and not node["buf"][-1][-1:].isspace():
+                    node["buf"].append(" ")
+                if "cell" in node and node["cell"]["buf"] and not node["cell"]["buf"][-1][-1:].isspace():
+                    node["cell"]["buf"].append(" ")
+            if (
+                self._cur_prose_frags
+                and self._cur_prose_frags[-1]["text"]
+                and not self._cur_prose_frags[-1]["text"][-1:].isspace()
+            ):
+                last_f = self._cur_prose_frags[-1]
+                self._cur_prose_frags.append({
+                    "text": " ",
+                    "claim_order": None,
+                    "in_slice": False,
+                    "in_caption": last_f["in_caption"],
+                    "in_table_cell": last_f["in_table_cell"],
+                    "in_strict_table": last_f["in_strict_table"],
+                })
+
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             t = tag.lower()
-            if t in _HTML_BLOCK_TAGS:
-                self._flush_prose_run()
             amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
+            inline_styled = bool(
+                t not in self._TABLE_STRUCT_TAGS
+                and re.search(r"(?:^|;)\s*display\s*:\s*inline", amap.get("style", ""), re.IGNORECASE)
+            )
+            if t in _HTML_BLOCK_TAGS and not inline_styled:
+                if t in self._TABLE_STRUCT_TAGS or not self._in_cell_or_caption():
+                    self._flush_prose_run()
+                else:
+                    self._emit_block_sep()
             tracked = any(
                 k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val", "data-mc-ref")
             )
@@ -590,11 +628,14 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
             if "data-mc-claim" in amap and not amap.get("data-mc-src"):
                 for anc in reversed(self.stack):
                     anc_s = anc["attrs"].get("data-mc-src", "")
-                    if anc_s and anc["tag"] in ("td", "th", "tr", "p", "li", "span", "strong", "b", "em", "i"):
+                    if anc_s and anc["tag"] in ("td", "th", "tr", "p", "li", "span", "strong", "b", "em", "i", "div"):
                         inh_src = anc_s
                         break
             eff_amap = dict(amap, _inherited_src=inh_src) if inh_src else amap
-            node = {"tag": t, "attrs": eff_amap, "tracked": tracked, "buf": [], "order": order_idx}
+            node = {
+                "tag": t, "attrs": eff_amap, "tracked": tracked, "buf": [],
+                "order": order_idx, "inline_styled": inline_styled,
+            }
             if tracked:
                 self.items.append((eff_amap, ""))
             if t == "table":
@@ -612,6 +653,7 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                         cell_obj = {
                             "tag": t, "attrs": amap, "buf": [],
                             "child_claims": [], "child_refs": [], "anchor_orders": [],
+                            "claim_orders": [order_idx] if amap.get("data-mc-claim") else [],
                         }
                         if tracked:
                             cell_obj["anchor_orders"].append(order_idx)
@@ -622,8 +664,10 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                 for anc in reversed(self.stack):
                     if "cell" in anc:
                         anc["cell"]["anchor_orders"].append(order_idx)
+                        if amap.get("data-mc-claim"):
+                            anc["cell"]["claim_orders"].append(order_idx)
                         break
-            if amap.get("data-mc-claim"):
+            if amap.get("data-mc-claim") and t not in ("th", "td"):
                 for anc in reversed(self.stack):
                     if "cell" in anc:
                         anc["cell"]["child_claims"].append(amap["data-mc-claim"])
@@ -638,7 +682,10 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
         def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             t = tag.lower()
             if t in _HTML_BLOCK_TAGS:
-                self._flush_prose_run()
+                if t in self._TABLE_STRUCT_TAGS or not self._in_cell_or_caption():
+                    self._flush_prose_run()
+                else:
+                    self._emit_block_sep()
             amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
             if any(k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val", "data-mc-ref")):
                 order_idx = len(self.items)
@@ -646,6 +693,8 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
                 for anc in reversed(self.stack):
                     if "cell" in anc:
                         anc["cell"]["anchor_orders"].append(order_idx)
+                        if amap.get("data-mc-claim"):
+                            anc["cell"]["claim_orders"].append(order_idx)
                         break
 
         def handle_data(self, data: str) -> None:
@@ -688,16 +737,22 @@ def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], s
 
         def handle_endtag(self, tag: str) -> None:
             t_low = tag.lower()
-            if t_low in _HTML_BLOCK_TAGS:
-                self._flush_prose_run()
+            popped = None
             for idx in range(len(self.stack) - 1, -1, -1):
                 if self.stack[idx]["tag"] == t_low:
                     popped = self.stack.pop(idx)
-                    if popped["tracked"]:
-                        self.items[popped["order"]] = (popped["attrs"], "".join(popped["buf"]).strip())
-                    if "tbl" in popped:
-                        self.tables.append(popped["tbl"])
                     break
+            was_inline = bool(popped and popped.get("inline_styled"))
+            if t_low in _HTML_BLOCK_TAGS and not was_inline:
+                if t_low in self._TABLE_STRUCT_TAGS or not self._in_cell_or_caption():
+                    self._flush_prose_run()
+                else:
+                    self._emit_block_sep()
+            if popped is not None:
+                if popped["tracked"]:
+                    self.items[popped["order"]] = (popped["attrs"], "".join(popped["buf"]).strip())
+                if "tbl" in popped:
+                    self.tables.append(popped["tbl"])
 
     parser = _DomAuditParser()
     parser.feed(_strip_manifest_block(html_txt))
@@ -825,42 +880,106 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
     is_strict_paper = role_meta is not None or ('class="paper"' in html_txt)
 
     trailing_unit_by_order: dict[int, str] = {}
+    trailing_flag_by_order: dict[int, str] = {}
     prose_ctx_by_order: dict[int, dict] = {}
     for pr in prose_runs:
         seg_txt = pr["text"]
         anc_list = [sp for sp in (pr.get("anchored_spans") or []) if sp[2] is not None]
+        prev_consumed_end = 0
         for idx_sp, (sp_start, sp_end, c_ord, _) in enumerate(anc_list):
             assert c_ord is not None
-            ext_u = _extract_trailing_unit_expr(seg_txt[sp_end:])
+            raw_after_all = seg_txt[sp_end:]
+            ext_u = _extract_trailing_unit_expr(raw_after_all)
             if ext_u:
                 trailing_unit_by_order[c_ord] = ext_u
-            if not pr["in_table_cell"] or pr["in_caption"]:
-                prev_end = anc_list[idx_sp - 1][1] if idx_sp > 0 else 0
-                next_start = anc_list[idx_sp + 1][0] if idx_sp + 1 < len(anc_list) else len(seg_txt)
-                local_before = seg_txt[prev_end:sp_start]
-                full_before = seg_txt[:sp_start]
-                after_slice = seg_txt[sp_end:next_start]
-                local_matches = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(local_before)))
-                full_matches = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(full_before)))
-                nearest_m = local_matches[-1] if local_matches else (full_matches[-1] if full_matches else None)
-                nearest_key = _ALL_CLAIM_LABEL_MAP.get(nearest_m.group("label").lower(), "") if nearest_m else ""
-                nearest_raw = nearest_m.group("label") if nearest_m else ""
-                trailing_par_canon = ""
-                after_u_rest = after_slice
-                m_au = _TRAILING_UNIT_EXPR_RE.match(after_u_rest)
-                if m_au:
-                    after_u_rest = after_u_rest[m_au.end():]
-                m_tpar = re.match(r"^\s*[（(]\s*([^()（）]{1,24})\s*[)）]", after_u_rest)
-                if m_tpar:
-                    trailing_par_canon = clinical.canonical_test(_norm_sup(m_tpar.group(1).strip()))
-                prose_ctx_by_order[c_ord] = {
-                    "has_preceding_text": bool(full_before.strip()),
-                    "before_text": full_before,
-                    "nearest_key": nearest_key,
-                    "nearest_raw": nearest_raw,
-                    "trailing_par_canon": trailing_par_canon,
-                    "in_caption": pr["in_caption"],
-                }
+            pos_after = sp_end
+            ext_f = ""
+            m_f0 = re.match(r"^\s*([↑↓]+)", seg_txt[pos_after:])
+            if m_f0:
+                ext_f = m_f0.group(1)
+            m_au = _TRAILING_UNIT_EXPR_RE.match(seg_txt[pos_after:])
+            if m_au:
+                pos_after += m_au.end()
+            else:
+                if m_f0:
+                    pos_after += m_f0.end()
+                m_su = re.match(r"^\s*(?:分|pts?|points?|行)\b", seg_txt[pos_after:], re.IGNORECASE)
+                if m_su:
+                    pos_after += m_su.end()
+            m_f1 = re.match(r"^\s*([↑↓]+)", seg_txt[pos_after:])
+            if m_f1:
+                if not ext_f:
+                    ext_f = m_f1.group(1)
+                pos_after += m_f1.end()
+            if ext_f:
+                trailing_flag_by_order[c_ord] = ext_f
+            m_ir = re.match(r"^\s*" + _INLINE_REF_RE.pattern, seg_txt[pos_after:], re.IGNORECASE)
+            if m_ir:
+                pos_after += m_ir.end()
+
+            prev_bound = max(prev_consumed_end, anc_list[idx_sp - 1][1] if idx_sp > 0 else 0)
+            next_start = anc_list[idx_sp + 1][0] if idx_sp + 1 < len(anc_list) else len(seg_txt)
+            local_before = seg_txt[prev_bound:sp_start]
+            full_before = seg_txt[:sp_start]
+            after_start = min(pos_after, next_start)
+            after_u_rest = seg_txt[after_start:next_start]
+
+            local_matches = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(local_before)))
+            full_matches = list(_ALL_CLAIM_LABEL_RE.finditer(_norm_sup(full_before)))
+            local_pre_m = local_matches[-1] if local_matches else None
+            inner_vis = anchor_items[c_ord][1] if c_ord < len(anchor_items) else ""
+            has_local_pre = (local_pre_m is not None) or bool(_ALL_CLAIM_LABEL_RE.search(_norm_sup(inner_vis)))
+
+            m_tpar = re.match(r"^\s*[（(\[【]\s*([^()（）\[\]【】]{1,24})\s*[)）\]】]", after_u_rest)
+            trailing_par_canon = clinical.canonical_test(_norm_sup(m_tpar.group(1).strip())) if m_tpar else ""
+
+            after_norm = _norm_sup(after_u_rest)
+            after_matches = list(_ALL_CLAIM_LABEL_RE.finditer(after_norm))
+            post_m = None
+            if after_matches:
+                m0 = after_matches[0]
+                gap0 = after_norm[:m0.start()]
+                rest0 = after_norm[m0.end():]
+                has_next = idx_sp + 1 < len(anc_list)
+                clause_brk_before = bool(re.search(r"[,，;；。!！?？\n]", gap0))
+                in_parens0 = bool(re.match(r"^\s*[（(\[【]", gap0))
+                belongs_solely_to_next = (
+                    has_next
+                    and not in_parens0
+                    and len(after_matches) == 1
+                    and not re.search(r"[,，;；。!！?？\n]", rest0)
+                    and (has_local_pre or clause_brk_before)
+                )
+                if not belongs_solely_to_next and (not clause_brk_before or not full_matches):
+                    post_m = m0
+                    prev_consumed_end = after_start + m0.end()
+                else:
+                    prev_consumed_end = after_start
+            else:
+                prev_consumed_end = after_start
+
+            is_cell_only = pr["in_table_cell"] and not pr["in_caption"]
+            nearest_m = (
+                local_pre_m
+                if is_cell_only
+                else (local_pre_m if local_pre_m is not None else (full_matches[-1] if (full_matches and post_m is None) else None))
+            )
+            nearest_key = _ALL_CLAIM_LABEL_MAP.get(nearest_m.group("label").lower(), "") if nearest_m else ""
+            nearest_raw = nearest_m.group("label") if nearest_m else ""
+            post_key = _ALL_CLAIM_LABEL_MAP.get(post_m.group("label").lower(), "") if post_m else ""
+            post_raw = post_m.group("label") if post_m else ""
+
+            prose_ctx_by_order[c_ord] = {
+                "before_text": local_before if is_cell_only else full_before,
+                "after_text": after_u_rest,
+                "nearest_key": nearest_key,
+                "nearest_raw": nearest_raw,
+                "post_key": post_key,
+                "post_raw": post_raw,
+                "trailing_par_canon": trailing_par_canon,
+                "in_caption": pr["in_caption"],
+                "in_table_cell": pr["in_table_cell"],
+            }
 
     col_dt_by_order: dict[int, tuple[str, str]] = {}
     cell_src_by_order: dict[int, str] = {}
@@ -920,6 +1039,8 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
 
             for cidx, cell in enumerate(cells):
                 cattrs = cell["attrs"]
+                plain = re.sub(r"\s+", " ", "".join(cell["buf"])).strip()
+                c_claim_cnt = len(cell.get("claim_orders") or [])
                 for a_ord in cell.get("anchor_orders") or []:
                     if cidx in date_cols:
                         col_dt_by_order[a_ord] = date_cols[cidx]
@@ -933,13 +1054,15 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                             "has_ref_col": ref_col is not None,
                             "ref_cell_txt": ref_cell_txt,
                             "is_strict_tbl": is_strict_tbl,
+                            "in_date_col": cidx in date_cols,
+                            "cell_plain": plain,
+                            "cell_claim_count": c_claim_cnt,
                         }
                 if cidx == eff_lbl_col:
                     continue
                 c_cls = cattrs.get("class", "")
                 if cidx in write_cols or "col-write" in c_cls or "write-cell" in c_cls:
                     continue
-                plain = re.sub(r"\s+", " ", "".join(cell["buf"])).strip()
                 if cidx == unit_col:
                     continue
                 if cidx == ref_col:
@@ -1156,12 +1279,42 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
 
         vis_dec, vis_cmp, vis_flag, vis_unit, vis_ref, vis_lead, vis_err = _parse_visible_claim_details_ext(vis_txt)
         ext_vis_unit = trailing_unit_by_order.get(item_order, "")
+        ext_vis_flag = trailing_flag_by_order.get(item_order, "")
+        if ext_vis_flag and not vis_flag:
+            vis_flag = ext_vis_flag
         eff_vis_unit = vis_unit or ext_vis_unit
         if vis_unit and ext_vis_unit and ext_vis_unit != vis_unit:
             violations.append(
                 f"claim '{ckey}' conflicting inner visible unit {vis_unit!r} vs trailing unit {ext_vis_unit!r}"
             )
             claim_ok = False
+        tctx = table_ctx_by_order.get(item_order)
+        if (
+            tctx is not None
+            and tctx.get("cell_claim_count") == 1
+            and tctx.get("cell_plain")
+            and (tctx["is_strict_tbl"] or tctx["in_date_col"] or not re.search(r"[,，;；。!！?？]", tctx["cell_plain"]))
+        ):
+            c_dec, c_cmp, c_flag, c_unit, c_ref, c_lead, c_err = _parse_visible_claim_details_ext(tctx["cell_plain"])
+            if c_dec is None:
+                violations.append(f"claim '{ckey}' whole-cell visible check failed ({c_err}) in '{tctx['cell_plain'][:40]}'")
+                claim_ok = False
+            else:
+                if c_unit:
+                    if eff_vis_unit and eff_vis_unit != c_unit:
+                        violations.append(
+                            f"claim '{ckey}' conflicting anchor unit {eff_vis_unit!r} vs whole-cell unit {c_unit!r}"
+                        )
+                        claim_ok = False
+                    eff_vis_unit = eff_vis_unit or c_unit
+                if c_flag and not vis_flag:
+                    vis_flag = c_flag
+                if c_cmp and not vis_cmp:
+                    vis_cmp = c_cmp
+                if c_ref and not vis_ref:
+                    vis_ref = c_ref
+                if c_lead and not vis_lead:
+                    vis_lead = c_lead
         if vis_dec is None:
             violations.append(f"claim '{ckey}' visible value check failed ({vis_err}) vs declared {claimed_dec}")
             claim_ok = False
@@ -1187,7 +1340,6 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                 )
                 claim_ok = False
 
-        tctx = table_ctx_by_order.get(item_order)
         if tctx is not None:
             row_lbl = tctx["label_txt"]
             work_lbl, base_canon, paren_canons, row_p_unit = _parse_table_row_label_and_unit(
@@ -1247,7 +1399,9 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
         pctx = prose_ctx_by_order.get(item_order)
         if pctx is not None:
             n_key = pctx["nearest_key"]
+            post_key = pctx["post_key"]
             tpar_c = pctx["trailing_par_canon"]
+            require_prose_lbl = not pctx["in_table_cell"] or pctx["in_caption"]
             if is_lab_claim:
                 exp_canon = truth.get("canonical", "")
                 raw_test = (truth.get("test") or "").strip().lower()
@@ -1261,22 +1415,36 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                         f"prose/caption analyte mismatch: visible label '{pctx['nearest_raw']}' ({n_key}) != claim '{ckey}' ({truth['source']})"
                     )
                     claim_ok = False
-                elif (
-                    not n_key
-                    and not vis_lead_matched
-                    and not (tpar_c and tpar_c == exp_canon)
-                    and pctx["has_preceding_text"]
-                    and not (raw_test and raw_test in pctx["before_text"].lower())
-                ):
+                if post_key and not _label_matches_claim(post_key, ckey, truth):
                     violations.append(
-                        f"prose/caption claim '{ckey}' lacks matching visible analyte label before value '{vis_txt[:24]}' ({truth['source']})"
+                        f"prose/caption post-value analyte mismatch: visible label '{pctx['post_raw']}' ({post_key}) != claim '{ckey}' ({truth['source']})"
                     )
                     claim_ok = False
-            elif n_key and (ckey.startswith("score:") or ckey == "derived:tbil_pct_of_peak") and not _label_matches_claim(n_key, ckey, truth):
-                violations.append(
-                    f"prose/caption metric label '{pctx['nearest_raw']}' ({n_key}) contradicts claim '{ckey}'"
-                )
-                claim_ok = False
+                if require_prose_lbl:
+                    pre_ok = bool(n_key and _label_matches_claim(n_key, ckey, truth))
+                    post_ok = bool(post_key and _label_matches_claim(post_key, ckey, truth))
+                    tpar_ok = bool(tpar_c and tpar_c == exp_canon)
+                    after_no_brk = pctx["after_text"].split("，")[0].split(",")[0].split("；")[0].split(";")[0].split("。")[0]
+                    raw_ok = bool(
+                        raw_test
+                        and (raw_test in pctx["before_text"].lower() or raw_test in after_no_brk.lower())
+                    )
+                    if not (pre_ok or vis_lead_matched or post_ok or tpar_ok or raw_ok):
+                        violations.append(
+                            f"prose/caption claim '{ckey}' lacks matching visible analyte label around value '{vis_txt[:24]}' ({truth['source']})"
+                        )
+                        claim_ok = False
+            elif ckey.startswith("score:") or ckey == "derived:tbil_pct_of_peak":
+                if n_key and not _label_matches_claim(n_key, ckey, truth):
+                    violations.append(
+                        f"prose/caption metric label '{pctx['nearest_raw']}' ({n_key}) contradicts claim '{ckey}'"
+                    )
+                    claim_ok = False
+                if post_key and not _label_matches_claim(post_key, ckey, truth):
+                    violations.append(
+                        f"prose/caption post-value metric label '{pctx['post_raw']}' ({post_key}) contradicts claim '{ckey}'"
+                    )
+                    claim_ok = False
 
         truth_decs = [Decimal(str(ct["decimal"])) for ct in cand_truths]
         diff = min(abs(claimed_dec - td) for td in truth_decs)

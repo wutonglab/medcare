@@ -401,22 +401,35 @@ def _contains_exact_report_id_token(text: str, rid: str) -> bool:
         return False
     if not any(ch.isdigit() for ch in rid):
         return False
+    if (
+        (rid.isdigit() and len(rid) < 4)
+        or re.fullmatch(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?|\d+\.\d+", rid)
+    ):
+        return False
     id_chars = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
-    join_chars = set("-_./")
+    join_chars = set("-_./:#+~@")
     for m in re.finditer(re.escape(rid), text):
         s_i, e_i = m.start(), m.end()
-        if s_i > 0 and (
-            text[s_i - 1] in id_chars
-            or (s_i >= 2 and text[s_i - 1] in join_chars and text[s_i - 2] in id_chars)
-            or ("\u4e00" <= rid[0] <= "\u9fff" and "\u4e00" <= text[s_i - 1] <= "\u9fff")
-        ):
-            continue
-        if e_i < len(text) and (
-            text[e_i] in id_chars
-            or (e_i + 1 < len(text) and text[e_i] in join_chars and text[e_i + 1] in id_chars)
-            or ("\u4e00" <= rid[-1] <= "\u9fff" and "\u4e00" <= text[e_i] <= "\u9fff")
-        ):
-            continue
+        if s_i > 0:
+            if text[s_i - 1] in id_chars:
+                continue
+            j = s_i - 1
+            while j >= 0 and text[j] in join_chars:
+                j -= 1
+            if j < s_i - 1 and j >= 0 and text[j] in id_chars:
+                continue
+            if "\u4e00" <= rid[0] <= "\u9fff" and "\u4e00" <= text[s_i - 1] <= "\u9fff":
+                continue
+        if e_i < len(text):
+            if text[e_i] in id_chars:
+                continue
+            k = e_i
+            while k < len(text) and text[k] in join_chars:
+                k += 1
+            if k > e_i and k < len(text) and text[k] in id_chars:
+                continue
+            if "\u4e00" <= rid[-1] <= "\u9fff" and "\u4e00" <= text[e_i] <= "\u9fff":
+                continue
         return True
     return False
 
@@ -424,7 +437,7 @@ def _contains_exact_report_id_token(text: str, rid: str) -> bool:
 def _parse_explicit_line_range(loc_tok: str) -> tuple[int, int] | None:
     t = (loc_tok or "").strip()
     m_en = re.fullmatch(
-        r"#?(?:l|line|lines)\s*(\d+)(?:\s*[-–~]\s*(?:l|line|lines)?\s*(\d+))?",
+        r"#?(?:(?:l|line|lines)\s*)?(\d+)(?:\s*[-–~]\s*(?:(?:l|line|lines)\s*)?(\d+))?",
         t,
         re.IGNORECASE,
     )
@@ -536,13 +549,25 @@ def _verify_csv_source_reference(
                 else:
                     return f"{rel}#row{row_idx}: malformed inbox source locator fragment '{src_val}'"
             if loc_col_clean:
+                m_rc = re.fullmatch(r"#?row\s*(\d+)", loc_col_clean, re.IGNORECASE)
                 exp_lr = _parse_explicit_line_range(loc_col_clean)
-                if exp_lr is not None and not (1 <= exp_lr[0] <= exp_lr[1] <= max_inb_ln):
+                if m_rc and inb_key.lower().endswith(".csv"):
+                    rn = int(m_rc.group(1))
+                    max_rn = inb_csv_row_max.get(inb_key, 1)
+                    if not (2 <= rn <= max_rn):
+                        return f"{rel}#row{row_idx}: inbox CSV locator '{loc_col_clean}' out of range (valid row2..row{max_rn})"
+                elif m_rc and int(m_rc.group(1)) < 1:
+                    return f"{rel}#row{row_idx}: invalid inbox row locator '{loc_col_clean}'"
+                elif exp_lr is not None and not (1 <= exp_lr[0] <= exp_lr[1] <= max_inb_ln):
                     return f"{rel}#row{row_idx}: inbox text locator '{loc_col_clean}' out of range (1..{max_inb_ln})"
         elif sep_f:
             nums = [int(n) for n in re.findall(r"\d+", frag)]
             if not nums or min(nums) < 1:
                 return f"{rel}#row{row_idx}: invalid source locator fragment '{src_val}'"
+        elif loc_col_clean:
+            exp_lr = _parse_explicit_line_range(loc_col_clean)
+            if exp_lr is not None and (exp_lr[0] < 1 or exp_lr[1] < exp_lr[0]):
+                return f"{rel}#row{row_idx}: invalid inbox locator '{loc_col_clean}'"
         return None
 
     if cand_rel in file_line_counts:
@@ -569,13 +594,25 @@ def _verify_csv_source_reference(
                 return f"{rel}#row{row_idx}: malformed source locator '{src_val}'"
         elif cand_rel.endswith(".csv") and csv_row_max.get(cand_rel, 1) < 2:
             return f"{rel}#row{row_idx}: cited CSV source '{cand_rel}' contains zero data rows"
-        if loc_col_clean and not cand_rel.endswith(".csv"):
+        if loc_col_clean:
+            m_rc = re.fullmatch(r"#?row\s*(\d+)", loc_col_clean, re.IGNORECASE)
             exp_lr = _parse_explicit_line_range(loc_col_clean)
-            if exp_lr is not None and not (1 <= exp_lr[0] <= exp_lr[1] <= max_ln):
+            if cand_rel.endswith(".csv") and m_rc:
+                rn = int(m_rc.group(1))
+                max_rn = csv_row_max.get(cand_rel, 1)
+                if not (2 <= rn <= max_rn):
+                    return f"{rel}#row{row_idx}: CSV locator '{loc_col_clean}' out of range (valid row2..row{max_rn})"
+            elif exp_lr is not None and not (1 <= exp_lr[0] <= exp_lr[1] <= max_ln):
                 return f"{rel}#row{row_idx}: source line locator '{loc_col_clean}' out of range (1..{max_ln})"
         return None
 
     if not has_source_col and "report_id" in row and not sep_f and not dig:
+        if any(src_val != vid and src_val in vid for vid in verified_img_ids):
+            if not (
+                _contains_exact_report_id_token(img_rep_txt, src_val)
+                or any(_contains_exact_report_id_token(dt, src_val) for dt in draft_texts)
+            ):
+                return f"{rel}#row{row_idx}: partial/truncated report_id {src_val!r} does not match full verified identifier"
         if (
             src_val in verified_img_ids
             or _contains_exact_report_id_token(img_rep_txt, src_val)

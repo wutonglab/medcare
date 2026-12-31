@@ -569,10 +569,11 @@ def _validate_effective_python_entrypoint_and_search_root(
         )
 
     probe_env = {
-        k: v for k, v in os.environ.items()
-        if not k.startswith(("PYTHON", "MEDCARE_", "LD_", "DYLD_"))
+        k: os.environ[k]
+        for k in ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "LANG", "LC_ALL", "LC_CTYPE")
+        if k in os.environ
     }
-    probe_env.update({str(k): str(v) for k, v in s_env.items() if v is not None})
+    probe_env["PYTHONPATH"] = raw_pypath
     probe_env["PYTHONDONTWRITEBYTECODE"] = "1"
     probe_env["_MEDCARE_MCP_CONFIG_PROBE"] = "1"
     run_cwd = eff_cwd or (exp_pdir if Path(exp_pdir).is_dir() else str(ENGINE_ROOT))
