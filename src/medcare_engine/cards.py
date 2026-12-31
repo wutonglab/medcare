@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import fcntl
 import hashlib
 import html
 import io
@@ -18,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import zlib
 from html.parser import HTMLParser
@@ -235,38 +237,48 @@ _LAB_OR_UNIT_RES = (
 _INLINE_HL_RE = re.compile(r"==([^=\r\n]{1,48})==")
 _CJK_TAIL_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{3,4}[。！？!?；;，,、）》”’)\]]*)$")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
-_CARD_ARTIFACT_RE = re.compile(r"^card-\d{2}-[a-z0-9-]+\.(?:html|png)$")
-_TEMP_SUBDIR_RE = re.compile(r"^\.(?:stage|backup)\.[0-9]+\.[0-9a-f]+$")
-_TXN_JOURNAL_NAME = ".medcare_cards_txn.json"
+_RELEASE_ID_RE = re.compile(r"^rel-[0-9]+-[0-9]+-[0-9a-f]{8}$")
+_MANIFEST_TMP_RE = re.compile(r"^\.manifest\.tmp\.[0-9]+\.[0-9a-f]+$")
+_CARDS_LOCK_NAME = ".medcare_cards.lock"
+_SHORTCUT_LEDGER_NAME = ".medcare_shortcuts.json"
 _SENT_SPLIT_RE = re.compile(r"([。！？!?；;\n]+)")
 _SUBCLAUSE_SPLIT_RE = re.compile(
     r"[，,]+"
-    r"|(?:\s*(?:并且|而且|以及|同时|然后|接着|随后|并请|并向|并问|并咨询|并询问|再请|再问|再向)\s*)"
+    r"|(?:\s*(?:并且|而且|以及|同时|然后|接着|随后|顺便|另外|此外|外加|并请|并向|并问|并咨询|并询问|再请|再问|再向|后请|后再)\s*)"
     r"|(?<=[\u4e00-\u9fffA-Za-z0-9])并(?=(?:请问|请教|请|问|询问|咨询|确认|先|再|做|拍|查|开))"
-    r"|\b(?:and\s+then|and\s+please\s+ask|and\s+ask|then\s+ask|while\s+asking|but)\b",
+    r"|\b(?:and\s+then|and\s+please\s+ask|and\s+ask|then\s+ask|while\s+asking|along\s+with|but)\b",
     re.IGNORECASE,
 )
 
-_CARD_ALWAYS_FORBIDDEN_RES = (
-    re.compile(
-        r"(?:(?:只|仅)\s*(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:先\s*)?(?:开|拍|查|做)|"
-        r"(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:只|仅|就)\s*(?:先\s*)?(?:开|拍|查|做))",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:必查|必开|必拍|必检|"
-        r"(?:必须|务必|一定要|务请|要求(?:接诊|主诊|门诊)?(?:医生|医师|主任)?)\s*(?:先\s*|当面\s*)?"
-        r"(?:开单|开具|开这|加开|重拍|拍片|拍核磁|拍CT|拍X\s*[光线]|做核磁|做CT|做检查))",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:ask\s+(?:the\s+|your\s+)?(?:doctor|physician|clinician)\s+to\s+only\s+order|"
-        r"(?:mandatory|must-?order|must-?check)\s+(?:exam|test|scan|lab)s?)\b",
-        re.IGNORECASE,
-    ),
+_EXAM_ENTITY_RE = re.compile(
+    r"(?:核磁(?:共振)?|磁共振|X\s*[光线]|胸片|平片|拍片|摄片|彩超|B\s*超|超声|造影|增强(?:扫描)?|"
+    r"胃镜|肠镜|内镜|活检|穿刺|抽血|采血|验血|血常规|尿常规|便常规|肝肾功(?:能)?|肝功(?:能)?|肾功(?:能)?|"
+    r"生化(?:全套)?|凝血|肿瘤标志物|心电图|复扫|重扫|重拍|再拍|加拍|补拍|"
+    r"复查(?:项目|影像|片子|核磁|CT|超声|化验|窗口)?|开单|加查|加做|加开|检查|化验|"
+    r"旧片|原片|外院片(?:子)?|既往片(?:子)?|胶片|光盘|原单|影像|"
+    r"(?<![A-Za-z])(?:mri|mr\s+scan|ct|x-?ray|dr|ultrasound|sonogram|pet(?:-ct)?|mrcp|endoscopy|biopsy|"
+    r"blood\s+(?:test|draw|panel|work)|cbc|liver\s+panel|lab\s+(?:test|order|slip)s?|"
+    r"scan|scans|imaging|re-?scan(?:ning)?|retake|prior\s+films?|old\s+films?|exams?|tests?)(?![A-Za-z]))",
+    re.IGNORECASE,
 )
 
-_CARD_CLAUSE_HUMILITY_RES = (
+_EXAM_UNCONDITIONAL_DISQUALIFIER_RE = re.compile(
+    r"(?:省了|省掉|省去|省下|免了|免掉|免做|免拍|算了|跳过|缓做|取消(?:检查|复查|核磁|CT|拍片)?|"
+    r"放在(?:今天|今日|本次|上午|下午|门诊)|安排在(?:今天|今日|本次|上午|下午|门诊)|"
+    r"(?:做完|拍完|查完|抽完|扫完)[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{0,14}?"
+    r"(?:核磁|磁共振|(?<![A-Za-z])(?:MRI|CT|DR|PET)(?![A-Za-z])|X\s*[光线]|胸片|平片|彩超|B\s*超|超声|胃镜|肠镜|血常规|化验|检查)|"
+    r"(?:必查|必开|必拍|必检|"
+    r"(?:必须|务必|一定要|务请|要求(?:接诊|主诊|门诊)?(?:医生|医师|主任)?)\s*(?:先\s*|当面\s*)?"
+    r"(?:开单|开具|开这|加开|重拍|拍片|拍核磁|拍CT|拍X\s*[光线]|做核磁|做CT|做检查))|"
+    r"(?:(?:只|仅)\s*(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:先\s*)?(?:开|拍|查|做)|"
+    r"(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:只|仅|就)\s*(?:先\s*)?(?:开|拍|查|做))|"
+    r"(?<![A-Za-z])(?:skip\s+(?:it|this|the\s+(?:mri|ct|scan|x-?ray|exam|test))|save\s+the\s+scan|"
+    r"ask\s+(?:the\s+|your\s+)?(?:doctor|physician|clinician)\s+to\s+only\s+order|"
+    r"(?:mandatory|must-?order|must-?check)\s+(?:exam|test|scan|lab)s?)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+
+_EXAM_POLARITY_DISQUALIFIER_RES = (
     re.compile(
         r"(?:不用|不必|无需|无须|不需要|没必要|免于|免得|不考虑|暂不考虑|不打算|不安排|不予|别|不要)\s*"
         r"(?:(?:再|重新|重复)\s*(?:拍|照|扫|查|做|检查|检测|检验|抽血|化验|开单|开具|复查|复扫)|"
@@ -278,7 +290,7 @@ _CARD_CLAUSE_HUMILITY_RES = (
         r"(?:再\s*|重新\s*|重复\s*)?(?:拍|照|做|查|扫|开(?:具)?|复查|复扫)?|"
         r"(?:别|不要|不)\s*(?:再\s*|重新\s*|重复\s*)?(?:拍|照|做|查|扫|开(?:具)?|复查|复扫))\s*"
         r"[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{0,12}?"
-        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|增强|造影|内镜|胃镜|肠镜|PET|活检|穿刺|片子|影像|复扫)",
+        r"(?:核磁|磁共振|(?<![A-Za-z])(?:MRI|MR|CT|DR|PET)(?![A-Za-z])|X\s*[光线]|平片|胸片|B\s*超|彩超|超声|增强|造影|内镜|胃镜|肠镜|活检|穿刺|片子|影像|复扫)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -296,11 +308,12 @@ _CARD_CLAUSE_HUMILITY_RES = (
         re.IGNORECASE,
     ),
     re.compile(
+        r"(?:(?:今天|今日|本次(?:复诊|门诊|就诊)?|上午|下午)?\s*把[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{1,16}?(?:做了?|拍了?|查了?|抽了?|开了?)|"
         r"(?:(?:本次(?:复诊|门诊|就诊)?|今日|今天|上午|下午|到院后)?\s*"
         r"(?:先去?|再去?|直接|安排|计划|准备|建议|应当|应该|去做|去拍|去查|先做|先拍|先查|再做|再拍|再查|加做|加拍|加查|加开|完善|开具|开单)|"
         r"(?:请|让|叫)(?:接诊|主诊|门诊)?(?:医生|医师|主任|大夫)(?:先|直接|帮我|帮忙|给)?(?:开具?|加开|安排|拍|查|做))\s*"
         r"[A-Za-z0-9\u4e00-\u9fff（）()、/+\s-]{0,16}?"
-        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|造影|增强|MRCP|PET|内镜|胃镜|肠镜|活检|穿刺|血常规|肝肾功|肝功|肾功|生化|肿瘤标志物|凝血|复扫|拍片|检查单)",
+        r"(?:核磁|磁共振|(?<![A-Za-z])(?:MRI|MR|CT|DR|MRCP|PET)(?![A-Za-z])|X\s*[光线]|平片|胸片|B\s*超|彩超|超声|造影|增强|内镜|胃镜|肠镜|活检|穿刺|血常规|肝肾功|肝功|肾功|生化|肿瘤标志物|凝血|复扫|拍片|检查单))",
         re.IGNORECASE,
     ),
     re.compile(
@@ -318,6 +331,29 @@ _CARD_CLAUSE_HUMILITY_RES = (
         r"(?:mri|ct|x-?ray|ultrasound|cbc|liver\s+panel|blood\s+panel))\b",
         re.IGNORECASE,
     ),
+)
+
+_ALLOW_PRIOR_RECORD_RE = re.compile(
+    r"(?:(?:带齐|携带|自带|带上|备好|备齐|整理|汇总|呈交|递交|递上|出示|带来|拿上|附上|核对)"
+    r"[^，。！？；\n]{0,24}?(?:旧片|原片|胶片|光盘|报告|原单|化验单|病历|资料|影像|片子|结果)|"
+    r"(?:旧片|原片|胶片|光盘|原单|既往报告|外院报告|既往资料|既有资料|既有客观)"
+    r"[^，。！？；\n]{0,16}?(?:带给|交给|呈交|递给|出示给|供|核对|整理|备查)|"
+    r"(?:既往|外院|基层|既有|原有)(?:已做|已查|曾做|曾查|带来的|已有的)[^，。！？；\n]{0,18}?"
+    r"(?:旧片|原片|胶片|光盘|报告|原单|化验|核磁|MRI|CT|超声|影像|检查|资料)|"
+    r"(?:19|20)\d{2}[-/.年]\d{1,2}[-/.月][^，。！？；\n]{0,20}?(?:已做|已查|报告|原片|旧片)|"
+    r"\b(?:bring|bringing|carry|present|organize|collect|prepare)\b[^.?!;,]{0,36}"
+    r"\b(?:films?|scans?|discs?|dicom|reports?|records?|slips?|imaging)\b)",
+    re.IGNORECASE,
+)
+
+_ALLOW_PHYSICIAN_CLAUSE_RE = re.compile(
+    r"(?:请问|请教|咨询|询问|请示|面诊请示|检查请示|"
+    r"(?:请|待|由|供|交由|留待|听从|遵|遵照)[^，。！？\n]{0,14}?(?:医生|医师|主任|大夫|医嘱)|"
+    r"(?:医生|医师|主任|大夫)[^，。！？\n]{0,12}?(?:判断|评估|决定|确认|核验|核对|看片|当面|医嘱|定夺|看结果)|"
+    r"不替代[^，。！？\n]{0,12}?(?:医生|医师|医嘱)|非诊断性|"
+    r"\b(?:ask|consult|confirm\s+with|verify\s+with|defer\s+to|decided\s+by|evaluated\s+by|non-diagnostic|"
+    r"(?:physician|doctor|clinician|attending)[^.?!;,]{0,24}(?:decide|evaluate|judge|review|confirm|order))\b)",
+    re.IGNORECASE,
 )
 
 _ZH_POLARITY_INQUIRY_RE = re.compile(
@@ -399,32 +435,53 @@ def _is_match_governed_by_inquiry(clause: str, match: re.Match[str], sentence: s
     return False
 
 
+def _clause_passes_positive_exam_allowlist(clause: str, sentence: str) -> bool:
+    if _ALLOW_PRIOR_RECORD_RE.search(clause):
+        return True
+    if _ALLOW_PHYSICIAN_CLAUSE_RE.search(clause):
+        return True
+    if _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence) and (
+        _ZH_POLARITY_INQUIRY_RE.search(clause) or bool(re.search(r"[？?]\s*$", clause))
+    ):
+        return True
+    if _EN_DOCTOR_INQUIRY_CTX_RE.search(sentence) and (
+        bool(re.search(r"\b(?:whether|if|which|what|when|how)\b", clause, re.IGNORECASE))
+        or bool(re.search(r"\?\s*$", clause))
+    ):
+        return True
+    return False
+
+
 def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> None:
-    """Reject subjective exam-ordering or repeat-scan-veto directives while allowing physician inquiries."""
+    """Enforce Deny-by-Default + positive 2-branch allowlist on all exam/imaging/rescan clauses."""
     if not text or not text.strip():
         return
     plain = _INLINE_HL_RE.sub(r"\1", text)
     nfkc = unicodedata.normalize("NFKC", plain)
 
     for sent in _iter_sentences(nfkc):
-        for rx_hard in _CARD_ALWAYS_FORBIDDEN_RES:
-            m_h = rx_hard.search(sent)
-            if m_h:
-                raise ClinicalCardOverreachError(
-                    f"clinical humility violation in {field_label}: prescriptive exam directive {m_h.group(0)!r} "
-                    "is forbidden (bring objective prior records and let the attending physician decide)"
-                )
+        m_uncond = _EXAM_UNCONDITIONAL_DISQUALIFIER_RE.search(sent)
+        if m_uncond:
+            raise ClinicalCardOverreachError(
+                f"clinical humility violation in {field_label}: prescriptive/skip exam directive "
+                f"{m_uncond.group(0)!r} is forbidden"
+            )
         for sub in _SUBCLAUSE_SPLIT_RE.split(sent):
             cl = sub.strip()
             if not cl:
                 continue
-            for rx_cl in _CARD_CLAUSE_HUMILITY_RES:
-                for m_c in rx_cl.finditer(cl):
-                    if not _is_match_governed_by_inquiry(cl, m_c, sent):
+            for rx_pol in _EXAM_POLARITY_DISQUALIFIER_RES:
+                for m_p in rx_pol.finditer(cl):
+                    if not _is_match_governed_by_inquiry(cl, m_p, sent):
                         raise ClinicalCardOverreachError(
-                            f"clinical humility violation in {field_label}: subjective exam/imaging directive {m_c.group(0)!r} "
-                            "outside a physician-delegated inquiry is forbidden"
+                            f"clinical humility violation in {field_label}: subjective exam/imaging directive "
+                            f"{m_p.group(0)!r} outside a physician-delegated inquiry is forbidden"
                         )
+            if _EXAM_ENTITY_RE.search(cl) and not _clause_passes_positive_exam_allowlist(cl, sent):
+                raise ClinicalCardOverreachError(
+                    f"clinical humility violation in {field_label}: exam/imaging clause {cl!r} fails positive "
+                    "allowlist (must either state objective prior records/bring-films or ask/defer to physician)"
+                )
 
     overreach = checker.find_clinical_overreach(nfkc, field_label)
     if overreach:
@@ -1165,7 +1222,7 @@ def render_gallery_html(
             )
             dl_primary = (
                 f'<a class="btn-primary" href="data:image/png;base64,{png_b64}" '
-                f'download="{png_name}">保存高清长图 ({png_name})</a>'
+                f'download="{png_name}">保存本张高清长图 (#{idx:02d})</a>'
             )
         else:
             li_html = "".join(
@@ -1176,7 +1233,7 @@ def render_gallery_html(
             preview = f'<div class="html-preview"><ul class="preview-list">{li_html}</ul></div>'
             dl_primary = (
                 f'<a class="btn-primary" href="data:text/html;base64,{html_b64}" '
-                f'download="{html_name}">下载单卡 HTML ({html_name})</a>'
+                f'download="{html_name}">下载本张单卡 HTML (#{idx:02d})</a>'
             )
         sections.append(
             f'<section class="gallery-card">'
@@ -1374,11 +1431,7 @@ def _resolve_image_studio_cmd(cli_arg: str | None) -> tuple[list[str] | None, bo
 
 @contextlib.contextmanager
 def _private_staging_dir():
-    base_tmp = None
-    shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
-        base_tmp = str(shm)
-    raw_dir = tempfile.mkdtemp(prefix="medcare-cards-stage-", dir=base_tmp)
+    raw_dir = tempfile.mkdtemp(prefix="mc-cards-stage-")
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     sfd = os.open(raw_dir, os.O_RDONLY | o_dir | o_nofollow)
@@ -1403,136 +1456,88 @@ def _is_bare_filename(name: Any) -> bool:
     )
 
 
-def _is_engine_managed_name(name: str, prior_managed: set[str] | None = None) -> bool:
-    if name in ("manifest.json", "index.html"):
-        return True
-    if prior_managed and name in prior_managed:
-        return True
-    return bool(_CARD_ARTIFACT_RE.match(name))
-
-
-def _read_prior_managed_names_at_fd(out_fd: int, out_canon: Path) -> set[str]:
-    from . import cli as _cli
-
-    raw = _cli._read_rel_at_fd(out_fd, out_canon, "manifest.json", max_bytes=4_000_000)
-    if not raw:
-        return set()
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except Exception:
-        return set()
-    if not isinstance(doc, dict) or doc.get("schema") != CARDS_SCHEMA:
-        return set()
-    managed: set[str] = {"manifest.json", "index.html"}
-    for mf in doc.get("managed_files") or []:
-        if _is_bare_filename(mf):
-            managed.add(mf)
-    for c in doc.get("cards") or []:
-        if isinstance(c, dict):
-            for k in ("html_file", "png_file"):
-                if _is_bare_filename(c.get(k)):
-                    managed.add(c[k])
-    return managed
-
-
-def _cleanup_temp_subdir_at_fd(parent_fd: int, sub_fd: int | None, sub_name: str) -> None:
-    o_dir = getattr(os, "O_DIRECTORY", 0)
+@contextlib.contextmanager
+def _cards_publish_lock_at_fd(out_fd: int, out_canon: Path):
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    owned_fd = sub_fd
-    if owned_fd is None:
+    try:
+        lfd = os.open(_CARDS_LOCK_NAME, os.O_RDWR | os.O_CREAT | o_nofollow, 0o600, dir_fd=out_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink forbidden at cards lock file: {out_canon / _CARDS_LOCK_NAME}") from exc
+        raise
+    try:
+        st = os.fstat(lfd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular cards lock file forbidden: {out_canon / _CARDS_LOCK_NAME}")
+        if os.geteuid() != 0 and st.st_uid != os.geteuid():
+            raise PermissionError(f"foreign ownership on cards lock file: {out_canon / _CARDS_LOCK_NAME}")
+        os.fchmod(lfd, 0o600)
+        fcntl.flock(lfd, fcntl.LOCK_EX)
         try:
-            owned_fd = os.open(sub_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=parent_fd)
-        except OSError:
-            owned_fd = None
-    if owned_fd is not None:
-        try:
-            dup_fd = os.dup(owned_fd)
-            try:
-                os.lseek(dup_fd, 0, os.SEEK_SET)
-                with os.scandir(dup_fd) as it:
-                    rem = [e.name for e in it]
-                for rname in rem:
-                    with contextlib.suppress(FileNotFoundError, OSError):
-                        os.unlink(rname, dir_fd=owned_fd)
-            finally:
-                os.close(dup_fd)
+            yield
         finally:
-            os.close(owned_fd)
-    with contextlib.suppress(FileNotFoundError, OSError):
-        os.rmdir(sub_name, dir_fd=parent_fd)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+    finally:
+        os.close(lfd)
 
 
-def _recover_interrupted_txn_at_fd(out_fd: int, out_canon: Path) -> None:
+def _load_verified_prior_state_at_fd(out_fd: int, out_canon: Path) -> tuple[str | None, set[str]]:
     from . import cli as _cli
 
+    prior_rel_id: str | None = None
+    owned_shortcuts: set[str] = set()
+
+    raw_mf = _cli._read_rel_at_fd(out_fd, out_canon, "manifest.json", max_bytes=4_000_000)
+    if raw_mf is not None:
+        try:
+            doc = json.loads(raw_mf.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"refusing to overwrite non-JSON existing manifest.json in {out_canon}") from exc
+        if not isinstance(doc, dict) or doc.get("schema") != CARDS_SCHEMA:
+            raise ValueError(f"refusing to overwrite non-MedCare manifest.json in {out_canon}")
+        rid = str(doc.get("release_id") or "")
+        if _RELEASE_ID_RE.match(rid):
+            prior_rel_id = rid
+        for sc in doc.get("managed_shortcuts") or []:
+            if _is_bare_filename(sc) and sc != "manifest.json":
+                owned_shortcuts.add(sc)
+
+    raw_sc = _cli._read_rel_at_fd(out_fd, out_canon, _SHORTCUT_LEDGER_NAME, max_bytes=1_000_000)
+    if raw_sc is not None:
+        with contextlib.suppress(Exception):
+            sdoc = json.loads(raw_sc.decode("utf-8"))
+            if isinstance(sdoc, dict) and isinstance(sdoc.get("shortcuts"), list):
+                for sc in sdoc["shortcuts"]:
+                    if _is_bare_filename(sc) and sc != "manifest.json":
+                        owned_shortcuts.add(sc)
+
+    return prior_rel_id, owned_shortcuts
+
+
+def _remove_release_dir_at_fd(releases_fd: int, rel_name: str) -> None:
+    if not _RELEASE_ID_RE.match(rel_name):
+        return
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    raw_txn = _cli._read_rel_at_fd(out_fd, out_canon, _TXN_JOURNAL_NAME, max_bytes=1_000_000)
-    if raw_txn is not None:
-        try:
-            txn = json.loads(raw_txn.decode("utf-8"))
-        except Exception:
-            txn = {}
-        if isinstance(txn, dict):
-            b_name = str(txn.get("backup_dir") or "")
-            old_m = {x for x in (txn.get("old_managed") or []) if _is_bare_filename(x)}
-            new_m = {x for x in (txn.get("new_managed") or []) if _is_bare_filename(x)}
-            if _TEMP_SUBDIR_RE.match(b_name):
-                try:
-                    bfd = os.open(b_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=out_fd)
-                except OSError:
-                    bfd = None
-                if bfd is not None:
-                    try:
-                        for fn in sorted(old_m):
-                            with contextlib.suppress(FileNotFoundError):
-                                os.replace(fn, fn, src_dir_fd=bfd, dst_dir_fd=out_fd)
-                    finally:
-                        os.close(bfd)
-            for extra_fn in sorted(new_m - old_m):
-                if _is_engine_managed_name(extra_fn, new_m):
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(extra_fn, dir_fd=out_fd)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(_TXN_JOURNAL_NAME, dir_fd=out_fd)
-
-    scan_fd = os.dup(out_fd)
     try:
-        os.lseek(scan_fd, 0, os.SEEK_SET)
-        with os.scandir(scan_fd) as it:
-            names = [ent.name for ent in it if not ent.is_symlink()]
+        rfd = os.open(rel_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=releases_fd)
+    except OSError:
+        return
+    try:
+        dup_fd = os.dup(rfd)
+        try:
+            os.lseek(dup_fd, 0, os.SEEK_SET)
+            with os.scandir(dup_fd) as it:
+                fnames = [e.name for e in it if not e.is_dir(follow_symlinks=False)]
+            for fn in fnames:
+                with contextlib.suppress(FileNotFoundError, OSError):
+                    os.unlink(fn, dir_fd=rfd)
+        finally:
+            os.close(dup_fd)
     finally:
-        os.close(scan_fd)
-
-    has_manifest = "manifest.json" in names
-    temp_dirs = sorted(n for n in names if _TEMP_SUBDIR_RE.match(n))
-    for td in temp_dirs:
-        if not has_manifest and td.startswith(".backup."):
-            try:
-                bfd = os.open(td, os.O_RDONLY | o_dir | o_nofollow, dir_fd=out_fd)
-            except OSError:
-                bfd = None
-            if bfd is not None:
-                try:
-                    bscan = os.dup(bfd)
-                    try:
-                        os.lseek(bscan, 0, os.SEEK_SET)
-                        with os.scandir(bscan) as bit:
-                            bfiles = [e.name for e in bit if e.is_file(follow_symlinks=False)]
-                    finally:
-                        os.close(bscan)
-                    if "manifest.json" in bfiles:
-                        for bfn in sorted(bfiles):
-                            if _is_engine_managed_name(bfn):
-                                with contextlib.suppress(FileNotFoundError):
-                                    os.replace(bfn, bfn, src_dir_fd=bfd, dst_dir_fd=out_fd)
-                        has_manifest = True
-                finally:
-                    os.close(bfd)
-        _cleanup_temp_subdir_at_fd(out_fd, None, td)
-    if raw_txn is not None or temp_dirs:
-        with contextlib.suppress(OSError):
-            os.fsync(out_fd)
+        os.close(rfd)
+    with contextlib.suppress(FileNotFoundError, OSError):
+        os.rmdir(rel_name, dir_fd=releases_fd)
 
 
 @contextlib.contextmanager
@@ -1555,23 +1560,25 @@ def _private_out_dir_nofollow(raw_path: str | Path):
         if (st_after.st_mode & 0o777) != 0o700:
             raise PermissionError(f"unable to enforce 0700 private permissions on card output directory: {canon}")
 
-        scan_fd = os.dup(fd)
-        try:
-            os.lseek(scan_fd, 0, os.SEEK_SET)
-            with os.scandir(scan_fd) as it:
-                for ent in it:
-                    if ent.is_symlink():
-                        raise ValueError(f"symlink forbidden inside card output directory: {canon / ent.name}")
-                    est = ent.stat(follow_symlinks=False)
-                    if not (stat.S_ISREG(est.st_mode) or stat.S_ISDIR(est.st_mode)):
-                        raise ValueError(f"special non-regular entry forbidden inside card output directory: {canon / ent.name}")
-                    if my_uid != 0 and est.st_uid != my_uid:
-                        raise PermissionError(f"foreign ownership forbidden inside card output directory: {canon / ent.name}")
-        finally:
-            os.close(scan_fd)
+        with _cards_publish_lock_at_fd(fd, canon):
+            scan_fd = os.dup(fd)
+            try:
+                os.lseek(scan_fd, 0, os.SEEK_SET)
+                with os.scandir(scan_fd) as it:
+                    for ent in it:
+                        if ent.is_symlink():
+                            raise ValueError(f"symlink forbidden inside card output directory: {canon / ent.name}")
+                        est = ent.stat(follow_symlinks=False)
+                        if not (stat.S_ISREG(est.st_mode) or stat.S_ISDIR(est.st_mode)):
+                            raise ValueError(
+                                f"special non-regular entry forbidden inside card output directory: {canon / ent.name}"
+                            )
+                        if my_uid != 0 and est.st_uid != my_uid:
+                            raise PermissionError(f"foreign ownership forbidden inside card output directory: {canon / ent.name}")
+            finally:
+                os.close(scan_fd)
 
-        _recover_interrupted_txn_at_fd(fd, canon)
-        yield canon, fd
+            yield canon, fd
     finally:
         os.close(fd)
 
@@ -1607,11 +1614,15 @@ def _render_card_png_in_stage(
     _cli._atomic_write_at_fd(stage_fd, stage_dir, html_rel, html_bytes, mode=0o600, dir_mode=0o700)
     html_path = stage_dir / html_rel
     png_path = stage_dir / png_rel
+    child_env = dict(os.environ)
+    if os.environ.get("MEDCARE_ALLOW_REMOTE_RENDERER") != "1":
+        child_env["IMAGE_STUDIO_SERVER"] = ""
 
     lint_proc = subprocess.run(
         [*studio_cmd, "lint", "--html", str(html_path), "--width", str(width), "--height", str(probe_height), "--json"],
         capture_output=True,
         text=True,
+        env=child_env,
         timeout=120,
     )
     lint_obj: dict[str, Any] | None = None
@@ -1657,6 +1668,7 @@ def _render_card_png_in_stage(
         ],
         capture_output=True,
         text=True,
+        env=child_env,
         timeout=120,
     )
     if ren_proc.returncode != 0:
@@ -1708,112 +1720,141 @@ def _validate_no_output_overlap(
     return prompt_dst
 
 
-def _commit_staged_file(src_fd: int, dst_fd: int, filename: str) -> None:
-    os.replace(filename, filename, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+def _atomic_switch_manifest(out_fd: int, tmp_manifest_name: str) -> None:
+    os.replace(tmp_manifest_name, "manifest.json", src_dir_fd=out_fd, dst_dir_fd=out_fd)
 
 
-def _publish_card_bundle_transactional(
+def _publish_immutable_release_locked(
     out_fd: int,
     out_canon: Path,
+    release_id: str,
     bundle_files: dict[str, bytes],
+    manifest_bytes: bytes,
 ) -> None:
     from . import cli as _cli
 
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    tok = f"{os.getpid()}.{secrets.token_hex(6)}"
-    stage_name = f".stage.{tok}"
-    backup_name = f".backup.{tok}"
-    stage_fd: int | None = None
-    backup_fd: int | None = None
 
-    prior_managed = _read_prior_managed_names_at_fd(out_fd, out_canon)
+    prior_rel_id, owned_shortcuts = _load_verified_prior_state_at_fd(out_fd, out_canon)
+
     scan_fd = os.dup(out_fd)
     try:
         os.lseek(scan_fd, 0, os.SEEK_SET)
         with os.scandir(scan_fd) as it:
-            existing_reg: set[str] = set()
+            top_entries = {}
             for ent in it:
-                if ent.name in bundle_files and ent.is_dir(follow_symlinks=False):
-                    raise ValueError(f"directory collides with managed card output file: {out_canon / ent.name}")
-                if ent.is_file(follow_symlinks=False) and not ent.name.startswith("."):
-                    existing_reg.add(ent.name)
+                if _MANIFEST_TMP_RE.match(ent.name) and ent.is_file(follow_symlinks=False):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(ent.name, dir_fd=out_fd)
+                    continue
+                top_entries[ent.name] = ent
     finally:
         os.close(scan_fd)
 
-    old_managed = sorted(fn for fn in existing_reg if _is_engine_managed_name(fn, prior_managed))
+    if "manifest.json" in top_entries and top_entries["manifest.json"].is_dir(follow_symlinks=False):
+        raise ValueError(f"directory collides with manifest.json: {out_canon / 'manifest.json'}")
+    if "releases" in top_entries and not top_entries["releases"].is_dir(follow_symlinks=False):
+        raise ValueError(f"non-directory entry collides with releases/: {out_canon / 'releases'}")
 
-    os.mkdir(stage_name, 0o700, dir_fd=out_fd)
+    for fname in sorted(bundle_files):
+        if fname in top_entries:
+            if top_entries[fname].is_dir(follow_symlinks=False):
+                raise ValueError(f"directory collides with card output filename: {out_canon / fname}")
+            if fname not in owned_shortcuts:
+                raise ValueError(
+                    f"refusing to overwrite unregistered existing file in output directory: {out_canon / fname}"
+                )
+
+    with contextlib.suppress(FileExistsError):
+        os.mkdir("releases", 0o700, dir_fd=out_fd)
+    releases_fd = os.open("releases", os.O_RDONLY | o_dir | o_nofollow, dir_fd=out_fd)
     try:
-        stage_fd = os.open(stage_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=out_fd)
-        os.fchmod(stage_fd, 0o700)
-        stage_label = out_canon / stage_name
-        for fname, payload in sorted(bundle_files.items()):
-            _cli._atomic_write_at_fd(stage_fd, stage_label, fname, payload, mode=0o600, dir_mode=0o700)
-            st_f = os.stat(fname, dir_fd=stage_fd, follow_symlinks=False)
-            if not stat.S_ISREG(st_f.st_mode) or (st_f.st_mode & 0o777) != 0o600 or st_f.st_size != len(payload):
-                raise RuntimeError(f"staged file verification failed for {fname}")
-        os.fsync(stage_fd)
+        os.fchmod(releases_fd, 0o700)
+        os.mkdir(release_id, 0o700, dir_fd=releases_fd)
+        rel_fd = os.open(release_id, os.O_RDONLY | o_dir | o_nofollow, dir_fd=releases_fd)
+        try:
+            os.fchmod(rel_fd, 0o700)
+            rel_label = out_canon / "releases" / release_id
+            for fname, payload in sorted(bundle_files.items()):
+                _cli._atomic_write_at_fd(rel_fd, rel_label, fname, payload, mode=0o600, dir_mode=0o700)
+                st_f = os.stat(fname, dir_fd=rel_fd, follow_symlinks=False)
+                if not stat.S_ISREG(st_f.st_mode) or (st_f.st_mode & 0o777) != 0o600 or st_f.st_size != len(payload):
+                    raise RuntimeError(f"immutable release verification failed for {fname}")
+            os.fsync(rel_fd)
+        except BaseException:
+            os.close(rel_fd)
+            rel_fd = -1
+            _remove_release_dir_at_fd(releases_fd, release_id)
+            raise
+        finally:
+            if rel_fd >= 0:
+                os.close(rel_fd)
+        os.fsync(releases_fd)
 
-        os.mkdir(backup_name, 0o700, dir_fd=out_fd)
-        backup_fd = os.open(backup_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=out_fd)
-        os.fchmod(backup_fd, 0o700)
-        backup_label = out_canon / backup_name
-        for oname in old_managed:
-            obytes = _cli._read_rel_at_fd(out_fd, out_canon, oname, max_bytes=32_000_000)
-            if obytes is not None:
-                _cli._atomic_write_at_fd(backup_fd, backup_label, oname, obytes, mode=0o600, dir_mode=0o700)
-        os.fsync(backup_fd)
+        tmp_mf = f".manifest.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+        tfd = os.open(tmp_mf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=out_fd)
+        try:
+            os.fchmod(tfd, 0o600)
+            mv = memoryview(manifest_bytes)
+            while mv:
+                mv = mv[os.write(tfd, mv) :]
+            os.fsync(tfd)
+            os.close(tfd)
+            tfd = -1
+            _atomic_switch_manifest(out_fd, tmp_mf)
+            os.fsync(out_fd)
+        except BaseException:
+            if tfd >= 0:
+                os.close(tfd)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_mf, dir_fd=out_fd)
+            _remove_release_dir_at_fd(releases_fd, release_id)
+            raise
 
-        txn_doc = {
-            "backup_dir": backup_name,
-            "stage_dir": stage_name,
-            "old_managed": old_managed,
-            "new_managed": sorted(bundle_files.keys()),
-        }
+        union_shortcuts = sorted(owned_shortcuts | set(bundle_files.keys()))
         _cli._atomic_write_at_fd(
             out_fd,
             out_canon,
-            _TXN_JOURNAL_NAME,
-            (json.dumps(txn_doc, ensure_ascii=False) + "\n").encode("utf-8"),
+            _SHORTCUT_LEDGER_NAME,
+            (json.dumps({"shortcuts": union_shortcuts}, ensure_ascii=False) + "\n").encode("utf-8"),
             mode=0o600,
             dir_mode=0o700,
         )
-        os.fsync(out_fd)
 
-        ordered_new = [k for k in sorted(bundle_files) if k != "manifest.json"]
-        if "manifest.json" in bundle_files:
-            ordered_new.append("manifest.json")
+        for fname, payload in sorted(bundle_files.items()):
+            _cli._atomic_write_at_fd(out_fd, out_canon, fname, payload, mode=0o600, dir_mode=0o700)
+        for stale_sc in sorted(owned_shortcuts - set(bundle_files.keys())):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(stale_sc, dir_fd=out_fd)
+        _cli._atomic_write_at_fd(
+            out_fd,
+            out_canon,
+            _SHORTCUT_LEDGER_NAME,
+            (json.dumps({"shortcuts": sorted(bundle_files.keys())}, ensure_ascii=False) + "\n").encode("utf-8"),
+            mode=0o600,
+            dir_mode=0o700,
+        )
 
-        committed_new: list[str] = []
+        if prior_rel_id and prior_rel_id != release_id:
+            _remove_release_dir_at_fd(releases_fd, prior_rel_id)
+        rscan_fd = os.dup(releases_fd)
         try:
-            for nname in ordered_new:
-                _commit_staged_file(stage_fd, out_fd, nname)
-                committed_new.append(nname)
-            for stale_name in sorted(set(old_managed) - set(bundle_files.keys())):
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(stale_name, dir_fd=out_fd)
-            os.fsync(out_fd)
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(_TXN_JOURNAL_NAME, dir_fd=out_fd)
-        except BaseException:
-            for oname in old_managed:
-                with contextlib.suppress(FileNotFoundError):
-                    os.replace(oname, oname, src_dir_fd=backup_fd, dst_dir_fd=out_fd)
-            for nname in committed_new:
-                if nname not in old_managed:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.unlink(nname, dir_fd=out_fd)
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(_TXN_JOURNAL_NAME, dir_fd=out_fd)
-            with contextlib.suppress(OSError):
-                os.fsync(out_fd)
-            raise
+            os.lseek(rscan_fd, 0, os.SEEK_SET)
+            with os.scandir(rscan_fd) as rit:
+                orphan_rels = [
+                    e.name
+                    for e in rit
+                    if _RELEASE_ID_RE.match(e.name) and e.name != release_id
+                ]
+            for orel in orphan_rels:
+                _remove_release_dir_at_fd(releases_fd, orel)
+        finally:
+            os.close(rscan_fd)
+        os.fsync(releases_fd)
+        os.fsync(out_fd)
     finally:
-        _cleanup_temp_subdir_at_fd(out_fd, stage_fd, stage_name)
-        _cleanup_temp_subdir_at_fd(out_fd, backup_fd, backup_name)
-        with contextlib.suppress(OSError):
-            os.fsync(out_fd)
+        os.close(releases_fd)
 
 
 def build_cards(
@@ -1827,16 +1868,6 @@ def build_cards(
     max_essential_exams: int = DEFAULT_MAX_ESSENTIAL_EXAMS,
 ) -> dict[str, Any]:
     from . import cli as _cli
-
-    with contextlib.suppress(OSError, ValueError, PermissionError):
-        out_probe = Path(out_dir).expanduser()
-        if out_probe.exists() and not out_probe.is_symlink() and out_probe.is_dir():
-            if any(
-                e.name == _TXN_JOURNAL_NAME or _TEMP_SUBDIR_RE.match(e.name)
-                for e in os.scandir(out_probe)
-            ):
-                with _private_out_dir_nofollow(out_dir):
-                    pass
 
     raw_spec, spec_err = planner.read_abs_file_nofollow(spec_path, max_bytes=4_000_000)
     if spec_err is not None or raw_spec is None:
@@ -2104,6 +2135,9 @@ def build_cards(
                 raise ValueError(
                     f"--export-prompts ({prompt_dst}) must not overlap card output directory ({out_canon})"
                 )
+        release_id = f"rel-{int(time.time() * 1000)}-{os.getpid()}-{secrets.token_hex(4)}"
+        rel_dir_path = out_canon / "releases" / release_id
+        rel_prefix = f"releases/{release_id}"
         bundle_files: dict[str, bytes] = {"index.html": gallery_bytes}
         manifest_cards: list[dict[str, Any]] = []
         png_files: list[str] = []
@@ -2117,15 +2151,15 @@ def build_cards(
                 "item_count": len(c["items"]),
                 "scene_preset": c["scene_preset"],
                 "illustration_mode": c["illustration_mode"],
-                "html_file": c["html_file"],
+                "html_file": f"{rel_prefix}/{c['html_file']}",
                 "html_sha256": c["html_sha256"],
             }
             if render_status == "rendered_png" and c.get("png_bytes") and c.get("png_sha256"):
                 bundle_files[c["png_file"]] = c["png_bytes"]
-                mc["png_file"] = c["png_file"]
+                mc["png_file"] = f"{rel_prefix}/{c['png_file']}"
                 mc["png_sha256"] = c["png_sha256"]
                 mc["tight_height_px"] = c["tight_height_px"]
-                png_files.append(str(out_canon / c["png_file"]))
+                png_files.append(str(rel_dir_path / c["png_file"]))
             manifest_cards.append(mc)
 
         spec_canon = spec_p.resolve(strict=False)
@@ -2137,14 +2171,17 @@ def build_cards(
             "engine_version": __version__,
             "status": "DEGRADED" if degraded_fallback else "OK",
             "degraded": degraded_fallback,
+            "release_id": release_id,
+            "release_dir": str(rel_dir_path),
             "out_dir": str(out_canon),
-            "gallery_html": str(out_canon / "index.html"),
+            "gallery_html": str(rel_dir_path / "index.html"),
+            "gallery_rel": f"{rel_prefix}/index.html",
             "gallery_sha256": hashlib.sha256(gallery_bytes).hexdigest(),
             "render_status": render_status,
             "render_note": render_note,
             "cards_count": len(manifest_cards),
-            "managed_files": sorted([*bundle_files.keys(), "manifest.json"]),
-            "html_files": [str(out_canon / c["html_file"]) for c in compiled_cards],
+            "managed_shortcuts": sorted(bundle_files.keys()),
+            "html_files": [str(rel_dir_path / c["html_file"]) for c in compiled_cards],
             "png_files": png_files,
             "prompts_exported": str(prompt_dst) if prompt_dst is not None else None,
             "clinical_humility_verified": True,
@@ -2157,7 +2194,7 @@ def build_cards(
             "warnings": warnings,
             "cards": manifest_cards,
         }
-        bundle_files["manifest.json"] = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
         old_prompt_bytes: bytes | None = None
         prompt_existed = False
@@ -2176,7 +2213,7 @@ def build_cards(
                 },
             )
         try:
-            _publish_card_bundle_transactional(out_fd, out_canon, bundle_files)
+            _publish_immutable_release_locked(out_fd, out_canon, release_id, bundle_files, manifest_bytes)
         except BaseException:
             if prompt_dst is not None:
                 with contextlib.suppress(OSError, ValueError):

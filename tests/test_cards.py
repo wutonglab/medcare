@@ -133,10 +133,15 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         self.assertTrue(manifest["clinical_humility_verified"])
         self.assertEqual(out_dir.stat().st_mode & 0o777, 0o700)
         for p in out_dir.iterdir():
-            self.assertEqual(p.stat().st_mode & 0o777, 0o600, p.name)
+            exp_mode = 0o700 if p.is_dir() else 0o600
+            self.assertEqual(p.stat().st_mode & 0o777, exp_mode, p.name)
+        rel_dir = Path(manifest["release_dir"])
+        self.assertEqual(rel_dir.stat().st_mode & 0o777, 0o700)
+        for rp in rel_dir.iterdir():
+            self.assertEqual(rp.stat().st_mode & 0o777, 0o600, rp.name)
         self.assertEqual(prompts_path.stat().st_mode & 0o777, 0o600)
 
-        c1_html = (out_dir / "card-01-clinic-route.html").read_text(encoding="utf-8")
+        c1_html = (out_dir / manifest["cards"][0]["html_file"]).read_text(encoding="utf-8")
         self.assertIn("width: 1080px;", c1_html)
         self.assertIn("font-size: 62px;", c1_html)
         self.assertIn("font-size: 42px;", c1_html)
@@ -164,7 +169,7 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(set(entry.keys()), {"slot_id", "kind", "scene_preset", "aspect_ratio", "prompt"})
             self.assertIn(cards.REQUIRED_NO_TEXT_SUFFIX, entry["prompt"])
 
-        lay = reconcile.audit_html_layout(out_dir, zero_layer=True)
+        lay = reconcile.audit_html_layout(rel_dir, zero_layer=True)
         self.assertEqual(lay["verdict"], "PASS", lay["violations"])
 
     def test_zero_phi_prompt_allowlist_export_rejection_and_local_guards(self):
@@ -229,6 +234,7 @@ class TestMobileCardsWorkflow(unittest.TestCase):
     def test_clinical_humility_covers_all_visible_fields_and_allows_physician_questions(self):
         humble_lines = [
             "带齐外院影像光盘与化验单，请接诊医生看片判断清晰度与序列是否达标",
+            "带齐既有核磁原片与光盘，请接诊医生看片评估是否需要复扫。",
             "请问医生目前是否只需做一项检查？",
             "请问接诊医生，是否可以不拍核磁？",
             "请医生判断旧片是否够用、是否需要重拍核磁？",
@@ -239,6 +245,12 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             cards.validate_card_clinical_humility(hl)
 
         forbidden_lines = [
+            "腹部CT放在今天做，复诊时再请医生看结果。",
+            "这次复诊的核磁就省了，旧片带给医生。",
+            "做完腹部CT后请医生看结果。",
+            "带旧片给医生看顺便拍个胸片。",
+            "今天先把血常规和肝功查了，出来结果再找主任。",
+            "核磁共振不用做了，带旧片去就行。",
             "旧片已经够用，本次复诊不考虑复扫。",
             "外院旧片足够清晰，不用再拍。",
             "老家拍过不用再拍",
@@ -274,6 +286,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "腹部CT放在今天做，复诊时再请医生看结果。"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "这次复诊的核磁就省了，旧片带给医生。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "旧片已经够用，本次复诊不考虑复扫。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "先做腹部CT并请问医生是否需要空腹？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "老家拍过不用再拍"),
@@ -360,14 +374,37 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(res_m["png_files"], [])
             self.assertIn("ILLUSTRATION_FALLBACK_SVG", {w["code"] for w in res_m["warnings"]})
 
+            def _assert_manifest_consistent(root_d: Path) -> dict:
+                mf = json.loads((root_d / "manifest.json").read_text(encoding="utf-8"))
+                g_bytes = Path(mf["gallery_html"]).read_bytes()
+                self.assertEqual(mf["gallery_sha256"], hashlib.sha256(g_bytes).hexdigest())
+                for c_item in mf["cards"]:
+                    cb = (root_d / c_item["html_file"]).read_bytes()
+                    self.assertEqual(c_item["html_sha256"], hashlib.sha256(cb).hexdigest())
+                    if c_item.get("png_file"):
+                        pb = (root_d / c_item["png_file"]).read_bytes()
+                        self.assertEqual(c_item["png_sha256"], hashlib.sha256(pb).hexdigest())
+                return mf
+
+            clash_dir = self.base / "clash-out"
+            clash_dir.mkdir(mode=0o700)
+            unreg_card = clash_dir / "card-01-clinic-route.html"
+            unreg_card.write_text("unregistered user html", encoding="utf-8")
+            rc_cl, _, _ = self._run_cli(["build-cards", str(spec_path), "--out", str(clash_dir), "--json"])
+            self.assertEqual(rc_cl, 1)
+            self.assertEqual(unreg_card.read_text(encoding="utf-8"), "unregistered user html")
+
             png_out = self.base / "png-out"
             png_out.mkdir(mode=0o700)
             in_dir_spec = png_out / "deck-source.json"
             in_dir_note = png_out / "unrelated-note.txt"
+            in_dir_arch = png_out / "card-88-archive.html"
             (png_out / "icon.png").write_bytes(_minimal_png_bytes(64, 64))
             in_dir_spec.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
             note_bytes = "用户自有备注文件，重建不得删除\n".encode("utf-8")
+            arch_bytes = "<html><body>未登记历史归档卡，重建绝不可误删</body></html>\n".encode("utf-8")
             in_dir_note.write_bytes(note_bytes)
+            in_dir_arch.write_bytes(arch_bytes)
 
             rc_p, stdout_p, stderr_p = self._run_cli([
                 "build-cards", str(in_dir_spec), "--out", str(png_out),
@@ -378,60 +415,84 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(res_p["status"], "OK")
             self.assertEqual(res_p["render_status"], "rendered_png")
             self.assertEqual(res_p["cards"][0]["tight_height_px"], 1128)
-            self.assertEqual((png_out / "card-01-clinic-route.png").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((png_out / res_p["cards"][0]["png_file"]).stat().st_mode & 0o777, 0o600)
             self.assertEqual(in_dir_note.read_bytes(), note_bytes)
-            self.assertTrue(in_dir_spec.is_file())
+            self.assertEqual(in_dir_arch.read_bytes(), arch_bytes)
+            mf_v1 = _assert_manifest_consistent(png_out)
 
             calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(calls[-1]["stage_mode"], 0o700)
             self.assertNotEqual(Path(calls[-1]["argv"][calls[-1]["argv"].index("--out") + 1]).parent, png_out)
 
-            snap_v1 = {p.name: p.read_bytes() for p in sorted(png_out.iterdir())}
             for bad_export in (png_out / "manifest.json", png_out / "index.html", png_out):
                 rc_ov, out_ov, _ = self._run_cli([
                     "build-cards", str(in_dir_spec), "--out", str(png_out),
                     "--export-prompts", str(bad_export), "--json",
                 ])
                 self.assertEqual(rc_ov, 1, out_ov)
-            self.assertEqual({p.name: p.read_bytes() for p in sorted(png_out.iterdir())}, snap_v1)
+            self.assertEqual(_assert_manifest_consistent(png_out)["release_id"], mf_v1["release_id"])
 
             spec_doc["cards"][0]["title"] = "第二版更新标题"
             in_dir_spec.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
-            snap_v1["deck-source.json"] = in_dir_spec.read_bytes()
-            real_commit = cards._commit_staged_file
-
-            def _fail_on_manifest(src_fd: int, dst_fd: int, filename: str) -> None:
-                if filename == "manifest.json":
-                    raise OSError("simulated disk write failure on manifest.json")
-                real_commit(src_fd, dst_fd, filename)
-
+            real_switch = cards._atomic_switch_manifest
             fds_before = planner.count_open_fds()
             os.environ["MOCK_RENDER_MODE"] = "crash"
-            with mock.patch.object(cards, "_commit_staged_file", side_effect=_fail_on_manifest):
+
+            with mock.patch.object(cards, "_atomic_switch_manifest", side_effect=OSError("simulated switch failure")):
                 rc_rb, _, _ = self._run_cli([
                     "build-cards", str(in_dir_spec), "--out", str(png_out),
                     "--render-png", "--image-studio", str(mock_cli), "--json",
                 ])
             self.assertEqual(rc_rb, 1)
             self.assertEqual(planner.count_open_fds(), fds_before)
-            self.assertEqual({p.name: p.read_bytes() for p in sorted(png_out.iterdir())}, snap_v1)
+            self.assertEqual(_assert_manifest_consistent(png_out)["release_id"], mf_v1["release_id"])
 
             if hasattr(os, "fork"):
-                pid = os.fork()
-                if pid == 0:
-                    def _hard_exit_before_manifest(src_fd: int, dst_fd: int, filename: str) -> None:
-                        if filename == "manifest.json":
-                            os._exit(99)
-                        real_commit(src_fd, dst_fd, filename)
-
-                    with mock.patch.object(cards, "_commit_staged_file", side_effect=_hard_exit_before_manifest):
+                pid_pre = os.fork()
+                if pid_pre == 0:
+                    with mock.patch.object(cards, "_atomic_switch_manifest", side_effect=lambda *_: os._exit(98)):
                         cards.build_cards(in_dir_spec, png_out, render_png=False)
                     os._exit(0)
-                _, wstatus = os.waitpid(pid, 0)
-                self.assertEqual(os.waitstatus_to_exitcode(wstatus), 99)
-                self.assertTrue((png_out / "manifest.json").is_file())
-                self.assertEqual(in_dir_note.read_bytes(), note_bytes)
-                self.assertTrue(any(p.name.startswith(".backup.") for p in png_out.iterdir()))
+                _, st_pre = os.waitpid(pid_pre, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(st_pre), 98)
+                self.assertEqual(_assert_manifest_consistent(png_out)["release_id"], mf_v1["release_id"])
+
+                pid_post = os.fork()
+                if pid_post == 0:
+                    def _switch_then_die(ofd: int, tmp_n: str) -> None:
+                        real_switch(ofd, tmp_n)
+                        os._exit(99)
+
+                    with mock.patch.object(cards, "_atomic_switch_manifest", side_effect=_switch_then_die):
+                        cards.build_cards(in_dir_spec, png_out, render_png=False)
+                    os._exit(0)
+                _, st_post = os.waitpid(pid_post, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(st_post), 99)
+                mf_after_post = _assert_manifest_consistent(png_out)
+                self.assertNotEqual(mf_after_post["release_id"], mf_v1["release_id"])
+                self.assertEqual(mf_after_post["cards"][0]["title"], "第二版更新标题")
+
+                spec_a, spec_b = self.base / "conc-a.json", self.base / "conc-b.json"
+                doc_a, doc_b = _sample_deck_spec(), _sample_deck_spec()
+                doc_a["cards"] = doc_a["cards"][:1]
+                doc_b["cards"] = doc_b["cards"][:2]
+                doc_a["cards"][0]["title"] = "并发构建版本甲"
+                doc_b["cards"][0]["title"] = "并发构建版本乙"
+                spec_a.write_text(json.dumps(doc_a, ensure_ascii=False), encoding="utf-8")
+                spec_b.write_text(json.dumps(doc_b, ensure_ascii=False), encoding="utf-8")
+                pids = []
+                for sp_c in (spec_a, spec_b):
+                    cp = os.fork()
+                    if cp == 0:
+                        cards.build_cards(sp_c, png_out, render_png=False)
+                        os._exit(0)
+                    pids.append(cp)
+                for cp in pids:
+                    _, wst = os.waitpid(cp, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(wst), 0)
+                mf_conc = _assert_manifest_consistent(png_out)
+                self.assertIn(mf_conc["cards"][0]["title"], ("并发构建版本甲", "并发构建版本乙"))
+                self.assertEqual(len(list((png_out / "releases").iterdir())), 1)
 
             for bad_mode in ("null_err_count", "bool_err_count", "no_lint", "tiny_1x1", "truncated", "crash"):
                 os.environ["MOCK_RENDER_MODE"] = bad_mode
@@ -445,13 +506,11 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 self.assertEqual(res_f["render_status"], "fallback_svg_html")
                 self.assertEqual(res_f["png_files"], [])
                 self.assertEqual(in_dir_note.read_bytes(), note_bytes)
+                self.assertEqual(in_dir_arch.read_bytes(), arch_bytes)
                 self.assertTrue(in_dir_spec.is_file())
-                self.assertFalse(any(p.name.startswith(".") for p in png_out.iterdir()))
+                self.assertEqual(len(list((png_out / "releases").iterdir())), 1)
                 self.assertEqual([p.name for p in png_out.glob("card-*.png")], [])
-                disk_mf = json.loads((png_out / "manifest.json").read_text(encoding="utf-8"))
-                html_b = (png_out / "card-01-clinic-route.html").read_bytes()
-                self.assertEqual(disk_mf["cards"][0]["html_sha256"], hashlib.sha256(html_b).hexdigest())
-                self.assertEqual(disk_mf["gallery_sha256"], hashlib.sha256((png_out / "index.html").read_bytes()).hexdigest())
+                _assert_manifest_consistent(png_out)
             self.assertEqual(planner.count_open_fds(), fds_before)
         finally:
             os.environ.pop("MOCK_RENDER_MODE", None)
