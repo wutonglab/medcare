@@ -1,7 +1,7 @@
 """Deterministic pure VM-Core clinical & engineering problem planner (`medcare.planner.v1`)."""
 import contextlib, csv, datetime, errno, hashlib, importlib.util, io, json, os, re, shutil, stat, subprocess, sys, tomllib, tracemalloc
 from pathlib import Path
-from . import __version__, clinical, intake_local, packs, probe, profiles, reconcile, site_config, sync
+from . import __version__, clinical, intake_local, packs, plugin_loader, probe, profiles, reconcile, site_config, sync
 from .viewer import ENGINE_ROOT
 
 PLANNER_SCHEMA = "medcare.planner.v1"
@@ -25,7 +25,38 @@ BUILTIN_SKILLS = (
 _TS_TITLE = "TotalSeg" + "mentator"
 _SOUL_PATIENT_RE = re.compile(r"当前患者数据目录\*\*：`([^`\r\n]+)`")
 _TEMPLATE_MARKERS = ("example-slip-01", "example-note", "示例部位", "待匹配光盘或只读到报告", "待录入")
-_UNVERIFIED_REVIEW_TOKENS = frozenset({"", "待核", "待复核", "pending", "unverified", "auto", "machine", "draft", "todo"})
+VERIFIED_DOCUMENT_REVIEW_STATUSES = frozenset({
+    "verified_by_human",
+    "human_verified",
+    "clinician_verified",
+    "verified",
+    "hospital_verbatim",
+    "原单核对",
+    "原报告核对",
+    "原图切片核对",
+    "病历核对",
+    "出院小结核对",
+    "病理原单核对",
+    "人工核对",
+    "人工已核",
+    "已核对",
+    "已核",
+})
+VERIFIED_CSV_REVIEW_STATUSES = VERIFIED_DOCUMENT_REVIEW_STATUSES | frozenset({"家属实测"})
+VERIFIED_IMAGING_INDEX_STATUSES = frozenset({
+    "matched_raw_dicom",
+    "matched_dicom",
+    "matched",
+    "verified",
+    "report_only_verified",
+    "已匹配",
+    "已匹配原片",
+    "已核对",
+    "原单核对",
+    "已核",
+})
+_SHA256_FULL_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA_PREFIX_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _FAMILY_5Q_GROUPS = (
     ("condition", ("当前", "状况", "病情", "化验对比", "胆红素", "condition", "status")),
     ("nutrition_gap", ("NRS-2002", "营养", "白蛋白", "nutrition", "albumin")),
@@ -472,26 +503,81 @@ def _load_patient_text_files_at_fd(prof_fd: int, prof_dir: Path) -> dict[str, st
     return files
 
 
-def _collect_human_verified_sources(files: dict[str, str]) -> set[str]:
-    verified: set[str] = set()
+def is_verified_document_review_status(raw_rev: str) -> bool:
+    s = (raw_rev or "").strip()
+    if not s or any(m in s for m in _TEMPLATE_MARKERS):
+        return False
+    return s.lower() in VERIFIED_DOCUMENT_REVIEW_STATUSES or s in VERIFIED_DOCUMENT_REVIEW_STATUSES
+
+
+def is_verified_csv_review_status(raw_rev: str, *, allow_family_log: bool = False) -> bool:
+    s = (raw_rev or "").strip()
+    if not s or any(m in s for m in _TEMPLATE_MARKERS):
+        return False
+    allowed = VERIFIED_CSV_REVIEW_STATUSES if allow_family_log else VERIFIED_DOCUMENT_REVIEW_STATUSES
+    return s.lower() in allowed or s in allowed
+
+
+def _parse_inbox_source_and_digest(raw_src: str, row: dict) -> tuple[str, str]:
+    s = (raw_src or "").strip()
+    if not s or any(m in s for m in _TEMPLATE_MARKERS):
+        return "", ""
+    digest = str(row.get("source_sha256") or "").strip().lower()
+    if "@" in s:
+        base_s, _, cand_d = s.rpartition("@")
+        if _SHA_PREFIX_RE.fullmatch(cand_d.strip().lower()):
+            s = base_s.strip()
+            digest = digest or cand_d.strip().lower()
+    elif "#sha256=" in s.lower():
+        idx_h = s.lower().rfind("#sha256=")
+        cand_d = s[idx_h + 8:].strip().lower()
+        if _SHA_PREFIX_RE.fullmatch(cand_d):
+            s = s[:idx_h].strip()
+            digest = digest or cand_d
+    if not digest:
+        loc_s = str(row.get("locator") or row.get("handoff_line") or "").strip()
+        m_loc = re.search(r"(?:@|sha256[=:])([0-9a-fA-F]{16,64})\b", loc_s)
+        if m_loc:
+            digest = m_loc.group(1).lower()
+    norm_rel = s.replace("\\", "/").lstrip("./")
+    if norm_rel.startswith("inbox/"):
+        norm_rel = norm_rel[len("inbox/"):]
+    if not norm_rel or ".." in Path(norm_rel).parts:
+        return "", ""
+    if digest and not _SHA_PREFIX_RE.fullmatch(digest):
+        return norm_rel, "INVALID_DIGEST"
+    return norm_rel, digest
+
+
+def _collect_human_verified_sources(files: dict[str, str]) -> dict:
+    verified_digests: dict[str, set[str]] = {}
+    unverified_refs: set[str] = set()
+    digestless_refs: set[str] = set()
     for rel, txt in files.items():
-        if not rel.endswith(".csv") or not txt.strip():
+        if not rel.endswith(".csv") or rel == "imaging/index.csv" or not txt.strip():
             continue
         try:
             reader = csv.DictReader(io.StringIO(txt))
             for row in reader:
+                raw_src = str(row.get("source") or row.get("report_id") or "").strip()
+                src_rel, dig = _parse_inbox_source_and_digest(raw_src, row)
+                if not src_rel:
+                    continue
                 rev = str(row.get("review") or "").strip()
-                if rev.lower() in _UNVERIFIED_REVIEW_TOKENS or any(m in rev for m in _TEMPLATE_MARKERS):
+                if not is_verified_document_review_status(rev):
+                    unverified_refs.add(src_rel)
                     continue
-                src = str(row.get("source") or row.get("report_id") or "").strip()
-                if not src or any(m in src for m in _TEMPLATE_MARKERS):
+                if not dig or dig == "INVALID_DIGEST":
+                    digestless_refs.add(src_rel)
                     continue
-                verified.add(src)
-                verified.add(Path(src).name)
-                verified.add(Path(src).stem)
+                verified_digests.setdefault(src_rel, set()).add(dig)
         except Exception:
             continue
-    return verified
+    return {
+        "verified_digests": verified_digests,
+        "unverified_refs": unverified_refs,
+        "digestless_refs": digestless_refs,
+    }
 
 
 def inspect_inbox_and_drafts(
@@ -506,10 +592,28 @@ def inspect_inbox_and_drafts(
         r[len("inbox/"):] for r in inbox_files_raw
         if r.startswith("inbox/") and not Path(r).name.startswith(".")
     ]
-    verified_sources = _collect_human_verified_sources(files or {})
+    inbox_set = set(inbox_files)
+    src_audit = _collect_human_verified_sources(files or {})
+    csv_verified_digests = src_audit["verified_digests"]
+    csv_unverified_refs = src_audit["unverified_refs"]
+    csv_digestless_refs = src_audit["digestless_refs"]
+
+    has_pdf = bool(shutil.which("pdftotext"))
+    has_rapid = importlib.util.find_spec("rapidocr_onnxruntime") is not None
+    has_tess = bool(shutil.which("tesseract"))
+
+    inbox_sha_by_rel: dict[str, str] = {}
+    inbox_bytes_by_rel: dict[str, bytes] = {}
+    for rel in inbox_files:
+        raw_in = read_rel_bytes_at_fd(prof_fd, prof_dir, f"inbox/{rel}", max_bytes=32_000_000) or b""
+        inbox_bytes_by_rel[rel] = raw_in
+        inbox_sha_by_rel[rel] = hashlib.sha256(raw_in).hexdigest()
+
     draft_entries: list[dict] = []
     corrupt_drafts: list[str] = []
     false_extracted_drafts: list[str] = []
+    stale_sha_mismatches: list[str] = []
+    unverifiable_pdf_drafts: list[str] = []
     draft_by_rel: dict[str, dict] = {}
     draft_syms: list[str] = []
     draft_irreg: list[str] = []
@@ -531,28 +635,105 @@ def inspect_inbox_and_drafts(
                 corrupt_drafts.append(f"{d_rel}: draft payload must be JSON object")
                 continue
             ext_txt = obj.get("extracted_text")
-            src_rel = str(obj.get("source_relpath") or "").strip()
+            src_rel = str(obj.get("source_relpath") or "").strip().replace("\\", "/").lstrip("./")
+            if src_rel.startswith("inbox/"):
+                src_rel = src_rel[len("inbox/"):]
             status_val = str(obj.get("status") or "EXTRACTED").upper()
             if not isinstance(ext_txt, str) or not ext_txt.strip():
                 if status_val not in ("SKIPPED", "NEEDS_REVIEW", "NEEDS_HUMAN_REVIEW") and not status_val.startswith("SKIPPED_"):
                     false_extracted_drafts.append(f"{d_rel}: blank/empty extracted_text persisted as {status_val}")
                 continue
-            if not src_rel:
-                corrupt_drafts.append(f"{d_rel}: missing source_relpath")
+            if not src_rel or ".." in Path(src_rel).parts:
+                corrupt_drafts.append(f"{d_rel}: missing or unsafe source_relpath")
                 continue
+
+            draft_sha = str(obj.get("sha256") or "").strip().lower()
+            has_valid_sha = bool(_SHA256_FULL_RE.fullmatch(draft_sha))
+            if not has_valid_sha:
+                corrupt_drafts.append(f"{d_rel}: missing or invalid 64-hex source sha256 digest")
+
+            live_sha = inbox_sha_by_rel.get(src_rel, "")
+            sha_matches_live = bool(has_valid_sha and src_rel in inbox_set and draft_sha == live_sha)
+            if src_rel not in inbox_set:
+                stale_sha_mismatches.append(f"{d_rel}: orphan draft references missing inbox/{src_rel}")
+            elif has_valid_sha and draft_sha != live_sha:
+                stale_sha_mismatches.append(f"inbox/{src_rel}: sha256 changed since draft {d_rel}")
+
+            method_str = str(obj.get("method") or "")
+            pdf_false = False
+            pdf_unverifiable_backend = False
+            if src_rel in inbox_set and Path(src_rel).suffix.lower() == ".pdf":
+                raw_pdf = inbox_bytes_by_rel[src_rel]
+                m_low = method_str.lower()
+                is_ocr_m = any(k in m_low for k in ("ocr", "tesseract", "vlm"))
+                has_font = b"/Font" in raw_pdf
+                has_xobj = (b"/Image" in raw_pdf) or (b"/XObject" in raw_pdf)
+                if not raw_pdf or not raw_pdf.lstrip().startswith(b"%PDF-"):
+                    false_extracted_drafts.append(f"{d_rel}: invalid or 0-byte PDF marked extracted")
+                    pdf_false = True
+                elif not has_font and not has_xobj:
+                    false_extracted_drafts.append(f"{d_rel}: blank PDF (zero /Font and zero /Image objects) marked extracted")
+                    pdf_false = True
+                elif not is_ocr_m and not has_font:
+                    false_extracted_drafts.append(f"{d_rel}: image-only/fontless PDF marked extracted via non-OCR method {method_str!r}")
+                    pdf_false = True
+                elif not is_ocr_m and has_pdf:
+                    out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw_pdf, check=False, capture_output=True, timeout=30)
+                    if out.returncode != 0 or not out.stdout.decode("utf-8", errors="replace").strip():
+                        false_extracted_drafts.append(
+                            f"{d_rel}: blank/scanned PDF yielded no embedded text under pdftotext yet draft claims EXTRACTED"
+                        )
+                        pdf_false = True
+                elif not is_ocr_m and not has_pdf:
+                    pdf_unverifiable_backend = True
+                    unverifiable_pdf_drafts.append(
+                        f"{d_rel}: non-OCR PDF inbox/{src_rel} cannot be independently re-verified without pdftotext backend"
+                    )
+
             vis_ver = obj.get("visual_verification") if isinstance(obj.get("visual_verification"), dict) else {}
             flagged_n = int(vis_ver.get("flagged_for_attention") or 0)
             rev_status = str(obj.get("review_status") or "").strip().lower()
             flags_resolved = obj.get("flags_resolved") is True
-            in_verified_records = any(
-                tok in verified_sources
-                for tok in (src_rel, f"inbox/{src_rel}", Path(src_rel).name, Path(src_rel).stem)
+            ver_sha_field = str(obj.get("verified_sha256") or "").strip().lower()
+
+            csv_digs = csv_verified_digests.get(src_rel, set())
+            if csv_digs and live_sha and any(not live_sha.startswith(d) for d in csv_digs):
+                stale_sha_mismatches.append(f"inbox/{src_rel}: CSV source digest mismatch against current inbox file")
+
+            has_csv_blocker = (src_rel in csv_unverified_refs)
+            explicit_draft_human_ok = (
+                rev_status in ("verified_by_human", "human_verified", "clinician_verified")
+                and (flagged_n == 0 or flags_resolved)
+                and (not ver_sha_field or ver_sha_field == live_sha)
             )
-            if (rev_status == "verified_by_human" and (flagged_n == 0 or flags_resolved)) or (
-                in_verified_records and flagged_n == 0 and rev_status not in ("needs_review", "needs_human_review", "pending", "flagged")
-            ):
+            explicit_csv_human_ok = (
+                bool(csv_digs)
+                and bool(live_sha)
+                and all(live_sha.startswith(d) for d in csv_digs)
+                and src_rel not in csv_digestless_refs
+                and flagged_n == 0
+                and rev_status in ("", "verified_by_human", "human_verified", "clinician_verified")
+            )
+
+            can_be_verified = (
+                has_valid_sha
+                and sha_matches_live
+                and not pdf_false
+                and not pdf_unverifiable_backend
+                and not has_csv_blocker
+            )
+            if can_be_verified and (explicit_draft_human_ok or explicit_csv_human_ok):
                 disposition = "verified_by_human"
-            elif flagged_n > 0 or rev_status in ("needs_review", "needs_human_review", "pending", "flagged"):
+            elif (
+                not has_valid_sha
+                or not sha_matches_live
+                or pdf_false
+                or pdf_unverifiable_backend
+                or has_csv_blocker
+                or src_rel in csv_digestless_refs
+                or flagged_n > 0
+                or (rev_status and rev_status not in ("verified_by_human", "human_verified", "clinician_verified"))
+            ):
                 disposition = "needs_human_review"
             else:
                 disposition = "extracted"
@@ -560,52 +741,27 @@ def inspect_inbox_and_drafts(
             draft_info = {
                 "draft_rel": d_rel,
                 "source_relpath": src_rel,
-                "sha256": str(obj.get("sha256") or ""),
-                "method": str(obj.get("method") or ""),
+                "sha256": draft_sha,
+                "method": method_str,
                 "extracted_chars": len(ext_txt.strip()),
                 "candidate_lab_rows_count": int(obj.get("candidate_lab_rows_count") or 0),
                 "flagged_for_attention": flagged_n,
+                "pdf_independently_reverified": not pdf_unverifiable_backend and not pdf_false,
                 "disposition": disposition,
             }
             draft_entries.append(draft_info)
-            draft_by_rel[src_rel] = draft_info
-
-    has_pdf = bool(shutil.which("pdftotext"))
-    has_rapid = importlib.util.find_spec("rapidocr_onnxruntime") is not None
-    has_tess = bool(shutil.which("tesseract"))
+            if src_rel not in draft_by_rel or sha_matches_live:
+                draft_by_rel[src_rel] = draft_info
 
     skipped_items: list[dict] = []
-    stale_sha_mismatches: list[str] = []
     nested_ignored: list[str] = []
     has_top_draft = any("/" not in k for k in draft_by_rel)
 
     for rel in inbox_files:
-        raw_in = read_rel_bytes_at_fd(prof_fd, prof_dir, f"inbox/{rel}", max_bytes=32_000_000) or b""
-        sha_full = hashlib.sha256(raw_in).hexdigest()
-        ext = Path(rel).suffix.lower()
-        d_match = draft_by_rel.get(rel)
-        if d_match is not None:
-            if d_match["sha256"] and d_match["sha256"] != sha_full:
-                stale_sha_mismatches.append(f"inbox/{rel}: sha256 changed since draft {d_match['draft_rel']}")
-            if ext == ".pdf":
-                m_low = d_match["method"].lower()
-                is_ocr_m = any(k in m_low for k in ("ocr", "tesseract", "vlm"))
-                has_font = b"/Font" in raw_in
-                has_xobj = (b"/Image" in raw_in) or (b"/XObject" in raw_in)
-                if not raw_in or not raw_in.lstrip().startswith(b"%PDF-"):
-                    false_extracted_drafts.append(f"{d_match['draft_rel']}: invalid or 0-byte PDF marked extracted")
-                elif not has_font and not has_xobj:
-                    false_extracted_drafts.append(f"{d_match['draft_rel']}: blank PDF (zero /Font and zero /Image objects) marked extracted")
-                elif not is_ocr_m and not has_font:
-                    false_extracted_drafts.append(f"{d_match['draft_rel']}: image-only/fontless PDF marked extracted via non-OCR method {d_match['method']!r}")
-                elif not is_ocr_m and has_pdf:
-                    out = subprocess.run(["pdftotext", "-layout", "-", "-"], input=raw_in, check=False, capture_output=True, timeout=30)
-                    if out.returncode != 0 or not out.stdout.decode("utf-8", errors="replace").strip():
-                        false_extracted_drafts.append(
-                            f"{d_match['draft_rel']}: blank/scanned PDF yielded no embedded text under pdftotext yet draft claims EXTRACTED"
-                        )
+        if rel in draft_by_rel:
             continue
-
+        raw_in = inbox_bytes_by_rel[rel]
+        ext = Path(rel).suffix.lower()
         reason = "unextracted_pending_intake"
         extractable_now = False
         if ext in intake_local.TEXT_EXTS:
@@ -664,6 +820,7 @@ def inspect_inbox_and_drafts(
         "corrupt_drafts": corrupt_drafts,
         "false_extracted_drafts": false_extracted_drafts,
         "stale_sha_mismatches": stale_sha_mismatches,
+        "unverifiable_pdf_drafts": unverifiable_pdf_drafts,
         "unextracted": skipped_items,
         "nested_ignored": nested_ignored,
         "backends": {"pdftotext": has_pdf, "rapidocr": has_rapid, "tesseract": has_tess},
@@ -677,11 +834,12 @@ def _audit_mcp_dir_at_fd(
     expected_spec: dict | None,
     ws_dir: Path,
     checked_configs: list[str],
+    verified_mcp_configs: list[str],
     issues: list[str],
     *,
     is_external_agent_dir: bool = False,
 ) -> None:
-    json_rels = [".mcp.json", ".cursor/mcp.json", ".devin/mcp_config.local.json"]
+    json_rels = [".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json", ".devin/mcp_config.local.json"]
     if not is_external_agent_dir:
         json_rels.append("orca-bot/.devin/mcp_config.local.json")
 
@@ -699,15 +857,21 @@ def _audit_mcp_dir_at_fd(
         saw_mcp_in_base = True
         try:
             doc = json.loads(raw_b.decode("utf-8"))
-            if not isinstance(doc, dict) or not isinstance(doc.get("mcpServers"), dict):
+            if not isinstance(doc, dict):
+                raise ValueError("MCP config must be a JSON object")
+            srv_map = doc.get("mcpServers") if "mcpServers" in doc else doc.get("servers")
+            if not isinstance(srv_map, dict):
                 raise ValueError("mcpServers must be a JSON object")
-            if expected_spec is not None:
-                site_config.validate_complete_local_mcp_servers(
-                    doc["mcpServers"],
-                    target_server_name="medcare",
-                    expected_spec=expected_spec,
-                    expected_patient_dir=ws_dir,
-                )
+            if expected_spec is None:
+                raise ValueError("expected single-patient MCP spec unavailable")
+            act_n = site_config.validate_complete_local_mcp_servers(
+                srv_map,
+                target_server_name="medcare",
+                expected_spec=expected_spec,
+                expected_patient_dir=ws_dir,
+            )
+            if act_n > 0:
+                verified_mcp_configs.append(disp_label)
         except Exception as exc:
             issues.append(f"{disp_label} isolation check failed: {exc}")
 
@@ -725,13 +889,16 @@ def _audit_mcp_dir_at_fd(
             mcp_tbl = parsed.get("mcp_servers")
             if not isinstance(mcp_tbl, dict):
                 raise ValueError("mcp_servers must be a TOML table")
-            if expected_spec is not None:
-                site_config.validate_complete_local_mcp_servers(
-                    mcp_tbl,
-                    target_server_name="medcare",
-                    expected_spec=expected_spec,
-                    expected_patient_dir=ws_dir,
-                )
+            if expected_spec is None:
+                raise ValueError("expected single-patient MCP spec unavailable")
+            act_n = site_config.validate_complete_local_mcp_servers(
+                mcp_tbl,
+                target_server_name="medcare",
+                expected_spec=expected_spec,
+                expected_patient_dir=ws_dir,
+            )
+            if act_n > 0:
+                verified_mcp_configs.append(disp_toml)
         except Exception as exc:
             issues.append(f"{disp_toml} isolation check failed: {exc}")
 
@@ -756,12 +923,8 @@ def _audit_mcp_dir_at_fd(
         elif f"`{norm_ws}`" not in soul_txt:
             issues.append(f"{disp_soul} lacks binding to {norm_ws}")
         paired_mcp = ".devin/mcp_config.local.json" if is_external_agent_dir else "orca-bot/.devin/mcp_config.local.json"
-        try:
-            paired_b = read_rel_bytes_at_fd(base_fd, base_dir, paired_mcp)
-        except Exception:
-            paired_b = None
-        if paired_b is None:
-            issues.append(f"{disp_soul} exists without paired local MCP config ({label_prefix}{paired_mcp})")
+        if f"{label_prefix}{paired_mcp}" not in verified_mcp_configs:
+            issues.append(f"{disp_soul} exists without verified paired local MCP config ({label_prefix}{paired_mcp})")
 
     if is_external_agent_dir and not saw_mcp_in_base:
         issues.append(f"--agent-dir {base_dir} contains no MedCare MCP configuration (.mcp.json / .cursor/mcp.json / .devin/mcp_config.local.json / .codex/config.toml)")
@@ -776,6 +939,7 @@ def inspect_mcp_and_isolation(
 ) -> dict:
     issues: list[str] = []
     checked_configs: list[str] = []
+    verified_mcp_configs: list[str] = []
     _, tree_syms, tree_irreg = scan_tree_at_fd(ws_fd, "")
     for sym in tree_syms:
         issues.append(f"symlink inside workspace forbidden: {sym}")
@@ -796,7 +960,9 @@ def inspect_mcp_and_isolation(
         issues.append(f"unable to build expected single-patient MCP spec: {exc}")
         expected_spec = None
 
-    _audit_mcp_dir_at_fd(ws_dir, ws_fd, "", expected_spec, ws_dir, checked_configs, issues, is_external_agent_dir=False)
+    _audit_mcp_dir_at_fd(
+        ws_dir, ws_fd, "", expected_spec, ws_dir, checked_configs, verified_mcp_configs, issues, is_external_agent_dir=False
+    )
 
     raw_ag = str(agent_dir or "").strip()
     if raw_ag:
@@ -810,41 +976,217 @@ def inspect_mcp_and_isolation(
                     issues.append(f"symlink inside --agent-dir forbidden: {s}")
                 for ir in ag_irreg:
                     issues.append(f"non-regular file inside --agent-dir forbidden: {ir}")
-                _audit_mcp_dir_at_fd(ag_safe, ag_fd, "agent_dir:", expected_spec, ws_dir, checked_configs, issues, is_external_agent_dir=True)
+                _audit_mcp_dir_at_fd(
+                    ag_safe, ag_fd, "agent_dir:", expected_spec, ws_dir, checked_configs, verified_mcp_configs, issues, is_external_agent_dir=True
+                )
 
-    mcp_only_configs = [c for c in checked_configs if not c.endswith("SOUL.md")]
     return {
         "issues": issues,
         "checked_configs": checked_configs,
-        "active_mcp_configs": mcp_only_configs,
+        "active_mcp_configs": verified_mcp_configs,
         "profiles_count": prof_count,
         "tree_symlinks": tree_syms,
     }
 
 
 def _classify_report_track_role(fname: str, txt: str) -> str:
-    m1 = _META_TRACK_RE.findall(txt)
-    m2 = _META_TRACK_REV_RE.findall(txt)
-    meta_vals = {v.strip().lower() for v in (m1 + m2) if v.strip()}
-    if len(meta_vals) > 1:
+    role, err = reconcile._extract_explicit_report_role(txt)
+    if err is not None:
         return "ambiguous_combined"
-    if meta_vals == {"clinician_mdt"}:
-        return "clinician_mdt"
-    if meta_vals == {"family_guide"}:
-        return "family_guide"
+    if role in ("clinician_mdt", "family_guide"):
+        return role
+    return "missing_explicit_role"
 
-    title_m = re.search(r"<title\b[^>]*>([\s\S]*?)</title>", txt, re.IGNORECASE)
-    h1_m = re.search(r"<h1\b[^>]*>([\s\S]*?)</h1>", txt, re.IGNORECASE)
-    head_sig = ((title_m.group(1) if title_m else "") + " " + (h1_m.group(1) if h1_m else "") + " " + fname).lower()
-    is_mdt = any(k in head_sig for k in ("mdt", "clinician", "多学科", "临床长卷"))
-    is_fam = any(k in head_sig for k in ("family", "outpatient-guide", "家属", "门诊看诊实战指南", "白话解读"))
-    if is_mdt and is_fam:
-        return "ambiguous_combined"
-    if is_mdt:
-        return "clinician_mdt"
-    if is_fam:
-        return "family_guide"
-    return "other"
+
+_HOSPITAL_SOURCE_PREFIXES = (
+    "imaging/reports.md",
+    "records/labs/",
+    "records/exams.csv",
+    "records/pathology.csv",
+    "records/microbiology.csv",
+    "records/molecular.csv",
+    "records/medications.csv",
+    "records/events.csv",
+)
+_OBSERVATION_SOURCE_PREFIXES = (
+    "records/timeline.md",
+    "records/vitals_io.csv",
+    "records/followup/",
+    "records/updates/",
+)
+_SECTION_HEAD_STRIP_RE = re.compile(
+    r"^\s*(?:【[^】]{1,28}】|\[[^\]]{1,28}\]|(?:[1-4一二三四][\s.、:：]+)[^:：。]{1,24}[:：]?)\s*"
+)
+
+
+def audit_mdt_4way_sections(
+    fname: str,
+    html_txt: str,
+    files: dict[str, str],
+) -> tuple[list[str], list[str], list[dict]]:
+    from html.parser import HTMLParser
+
+    req_4way = ("hospital_verbatim", "family_observation", "quantitative_model", "physician_review_questions")
+
+    class _RoleSectionParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.stack: list[dict] = []
+            self.sections: list[dict] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
+            role = amap.get("data-mc-evidence-role", "").lower()
+            sec = None
+            if role:
+                sec = {
+                    "role": role,
+                    "srcs": [amap["data-mc-src"]] if amap.get("data-mc-src") else [],
+                    "claims": [amap["data-mc-claim"]] if amap.get("data-mc-claim") else [],
+                    "slices": [amap["data-mc-slice"]] if amap.get("data-mc-slice") else [],
+                    "quotes": [],
+                    "buf": [],
+                }
+                self.sections.append(sec)
+            else:
+                for anc in reversed(self.stack):
+                    if anc["sec"] is not None:
+                        s_cur = anc["sec"]
+                        if amap.get("data-mc-src"):
+                            s_cur["srcs"].append(amap["data-mc-src"])
+                        if amap.get("data-mc-claim"):
+                            s_cur["claims"].append(amap["data-mc-claim"])
+                        if amap.get("data-mc-slice"):
+                            s_cur["slices"].append(amap["data-mc-slice"])
+                        break
+            is_q = t == "q" or amap.get("data-mc-verbatim", "").lower() in ("1", "true", "yes")
+            q_buf = [] if is_q else None
+            self.stack.append({"tag": t, "sec": sec, "q_buf": q_buf})
+
+        def handle_data(self, data: str) -> None:
+            if any(n["tag"] in ("script", "style") for n in self.stack):
+                return
+            for n in self.stack:
+                if n["sec"] is not None:
+                    n["sec"]["buf"].append(data)
+                if n["q_buf"] is not None:
+                    n["q_buf"].append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            t_low = tag.lower()
+            for idx in range(len(self.stack) - 1, -1, -1):
+                if self.stack[idx]["tag"] == t_low:
+                    popped = self.stack.pop(idx)
+                    if popped["q_buf"] is not None:
+                        q_txt = re.sub(r"\s+", " ", "".join(popped["q_buf"])).strip()
+                        if q_txt:
+                            for anc in reversed(self.stack):
+                                if anc["sec"] is not None:
+                                    anc["sec"]["quotes"].append(q_txt)
+                                    break
+                    break
+
+    p = _RoleSectionParser()
+    p.feed(reconcile._strip_manifest_block(html_txt))
+    sections_out: list[dict] = []
+    by_role: dict[str, list[dict]] = {}
+    issues: list[str] = []
+
+    for sec in p.sections:
+        full_txt = re.sub(r"\s+", " ", "".join(sec["buf"])).strip()
+        body_txt = _SECTION_HEAD_STRIP_RE.sub("", full_txt).strip()
+        sec["full_text"] = full_txt
+        sec["body_text"] = body_txt
+        sections_out.append(sec)
+        if sec["role"] not in req_4way:
+            issues.append(f"{fname}: unknown data-mc-evidence-role={sec['role']!r}")
+        else:
+            by_role.setdefault(sec["role"], []).append(sec)
+
+    missing_roles: list[str] = []
+    has_non_template_hosp = any(
+        any(fp == hp or fp.startswith(hp) for hp in _HOSPITAL_SOURCE_PREFIXES)
+        and txt.strip()
+        and not any(m in txt for m in _TEMPLATE_MARKERS)
+        for fp, txt in files.items()
+    )
+    has_obs_files = any(
+        any(fp == op or fp.startswith(op) for op in _OBSERVATION_SOURCE_PREFIXES) and txt.strip()
+        for fp, txt in files.items()
+    )
+
+    for rname in req_4way:
+        r_secs = by_role.get(rname) or []
+        if not r_secs:
+            missing_roles.append(f"{fname}:{rname}")
+            continue
+        if len(r_secs) > 1:
+            issues.append(f"{fname}: duplicate data-mc-evidence-role={rname!r} sections ({len(r_secs)})")
+        s0 = r_secs[0]
+        btxt = s0["body_text"]
+        if len(btxt) < 6:
+            issues.append(f"{fname}: 4-way section '{rname}' is empty or contains only a heading label")
+            continue
+
+        srcs = [x.strip() for x in s0["srcs"] if x and x.strip()]
+        if rname == "hospital_verbatim":
+            if has_non_template_hosp and not srcs:
+                issues.append(f"{fname}: 'hospital_verbatim' section missing data-mc-src reference to hospital records")
+            for sr in srcs:
+                fp, _, loc = sr.partition("#")
+                if not any(fp == hp or fp.startswith(hp) for hp in _HOSPITAL_SOURCE_PREFIXES):
+                    issues.append(f"{fname}: 'hospital_verbatim' cites non-hospital source '{sr}' (role/source mismatch)")
+                    continue
+                if fp in files:
+                    src_lines = files[fp].splitlines()
+                    nums = [int(n) for n in re.findall(r"\d+", loc)] if loc else []
+                    if nums and 1 <= min(nums) and max(nums) <= len(src_lines):
+                        target_slice = "\n".join(src_lines[min(nums) - 1:max(nums)])
+                    else:
+                        target_slice = files[fp]
+                    norm_target = re.sub(r"\s+", " ", target_slice).strip()
+                    quotes = list(s0["quotes"])
+                    if not quotes:
+                        quotes = [m_q.strip() for m_q in re.findall(r"[“\"]([^”\"\n]{4,})[”\"]", btxt) if m_q.strip()]
+                    if has_non_template_hosp and not quotes:
+                        issues.append(f"{fname}: 'hospital_verbatim' lacks verbatim hospital quote (<q data-mc-verbatim=\"true\">)")
+                    for qt in quotes:
+                        if qt not in norm_target:
+                            issues.append(
+                                f"{fname}: 'hospital_verbatim' quote '{qt[:40]}' does not match cited source '{sr}' verbatim"
+                            )
+
+        elif rname == "family_observation":
+            if has_obs_files and not srcs:
+                issues.append(f"{fname}: 'family_observation' section missing data-mc-src reference to patient/family records")
+            for sr in srcs:
+                fp = sr.partition("#")[0]
+                if not any(fp == op or fp.startswith(op) for op in _OBSERVATION_SOURCE_PREFIXES):
+                    issues.append(f"{fname}: 'family_observation' cites hospital-only source '{sr}' (role/source mismatch)")
+
+        elif rname == "quantitative_model":
+            for sr in srcs:
+                fp = sr.partition("#")[0]
+                if fp.startswith("records/followup/"):
+                    issues.append(f"{fname}: 'quantitative_model' cites family followup note '{sr}' (role/source mismatch)")
+            if not any(kw in s0["full_text"].lower() for kw in ("非诊断", "non-diagnostic", "量化参考", "辅助")):
+                issues.append(f"{fname}: 'quantitative_model' missing explicit non-diagnostic framing")
+            if files and not s0["claims"] and not s0["slices"]:
+                issues.append(f"{fname}: 'quantitative_model' lacks verified quantitative data-mc-claim or data-mc-slice anchor")
+
+        elif rname == "physician_review_questions":
+            for sr in srcs:
+                fp = sr.partition("#")[0]
+                if fp in ("imaging/reports.md", "records/pathology.csv"):
+                    issues.append(f"{fname}: 'physician_review_questions' cites hospital conclusion source '{sr}' (role/source mismatch)")
+            has_q_mark = ("？" in btxt) or ("?" in btxt) or bool(
+                re.search(r"(?:是否|能否|可否|如何|何时|哪天|请问|\b(?:should|whether|when|how)\b)", btxt, re.IGNORECASE)
+            )
+            if not has_q_mark:
+                issues.append(f"{fname}: 'physician_review_questions' section contains no clinician review question")
+
+    return missing_roles, issues, sections_out
 
 
 def inspect_reports_dual_track(
@@ -853,6 +1195,8 @@ def inspect_reports_dual_track(
     commit: str,
     state_dir: Path | None,
     *,
+    st_fd: int | None = None,
+    catalog_bytes: bytes | None = None,
     snapshot_files: dict[str, str] | None = None,
     age: float | None = None,
     sex: str = "",
@@ -871,7 +1215,10 @@ def inspect_reports_dual_track(
         "has_distinct_dual_track": False,
         "family_5q_missing": [g[0] for g in _FAMILY_5Q_GROUPS],
         "mdt_missing_4way_roles": ["hospital_verbatim", "family_observation", "quantitative_model", "physician_review_questions"],
+        "four_way_violations": [],
+        "mdt_4way_sections": {},
         "strict_lab_tables": 0,
+        "per_report_evidence": {},
         "unanchored_lab_issues": [],
         "claim_violations": [],
         "layout_violations": [],
@@ -918,47 +1265,60 @@ def inspect_reports_dual_track(
     claim_violations: list[str] = []
     unanchored_issues: list[str] = []
     mdt_missing_4way: list[str] = []
-    ledger = reconcile.build_ground_truth_ledger(files, commit, age=age, sex=sex, state_dir=state_dir) if files else None
+    four_way_violations: list[str] = []
+    mdt_4way_sections: dict[str, list[dict]] = {}
+    per_report_evidence: dict[str, dict] = {}
+    ledger = (
+        reconcile.build_ground_truth_ledger(
+            files, commit, age=age, sex=sex, state_dir=state_dir, state_fd=st_fd, catalog_bytes=catalog_bytes
+        )
+        if files else None
+    )
 
     unit_tokens = {
         "—", "-", "未测", "未复测", "u/l", "μmol/l", "umol/l", "mmol/l", "g/l", "mg/l", "mg/dl",
         "ng/ml", "pg/ml", "iu/ml", "u/ml", "%", "s", "mmhg", "10^9/l", "10⁹/l", "10^12/l", "10¹²/l",
-        "ml/min/1.73m²", "ml/min", "g/l / u/l", "g/l / 10⁹/l", "— / mg/l", "u/ml / %",
+        "ml/min/1.73m²", "ml/min", "g/l / u/l", "g/l / 10⁹/l", "— / mg/l", "u/ml / %", "比值",
     }
-    req_4way = ("hospital_verbatim", "family_observation", "quantitative_model", "physician_review_questions")
 
     for name, txt in sorted(html_texts.items()):
         role = _classify_report_track_role(name, txt)
         if role == "ambiguous_combined":
             ambiguous_files.append(name)
-            claim_violations.append(f"{name}: single HTML file cannot simultaneously claim both clinician_mdt and family_guide roles")
+            claim_violations.append(f"{name}: single HTML file cannot simultaneously claim multiple or invalid medcare-track roles")
+        elif role == "missing_explicit_role":
+            claim_violations.append(
+                f"{name}: deliverable report missing explicit <meta name=\"medcare-track\" content=\"clinician_mdt|family_guide\"> role metadata (filename guessing forbidden)"
+            )
         elif role == "clinician_mdt":
             mdt_files.append(name)
-            roles_found = {r.lower() for r in _EVIDENCE_ROLE_RE.findall(txt)}
-            for req_r in req_4way:
-                if req_r not in roles_found:
-                    mdt_missing_4way.append(f"{name}:{req_r}")
+            miss_4w, iss_4w, secs_4w = audit_mdt_4way_sections(name, txt, files)
+            mdt_missing_4way.extend(miss_4w)
+            four_way_violations.extend(iss_4w)
+            mdt_4way_sections[name] = secs_4w
         elif role == "family_guide":
             family_files.append(name)
 
+        file_strict_tbls = 0
         tbls = re.findall(r"(<table\b[^>]*>)([\s\S]*?)(</table>)", txt, re.IGNORECASE)
         for open_tag, tbody, _ in tbls:
             is_strict = bool(re.search(r'\bdata-mc-lab-table\s*=\s*["\']strict["\']', open_tag, re.IGNORECASE))
             if is_strict:
                 strict_tbl_cnt += 1
+                file_strict_tbls += 1
                 for tr_inner in reconcile._TR_RE.findall(tbody):
                     tds = reconcile._TD_RE.findall(tr_inner)
                     if len(tds) < 2:
                         continue
                     for td_attrs, td_inner in tds[1:]:
-                        if "col-write" in td_attrs or "write-cell" in td_attrs:
+                        if "col-write" in td_attrs or "write-cell" in td_attrs or "data-mc-ref=" in td_attrs:
                             continue
                         plain = re.sub(r"<[^>]+>", "", td_inner).strip()
                         if not plain or plain.lower() in unit_tokens:
                             continue
                         full_td = f"<td{td_attrs}>{td_inner}</td>"
-                        if re.search(r"\d", plain) and "data-mc-claim=" not in full_td and "data-mc-src=" not in full_td:
-                            unanchored_issues.append(f"{name}: unanchored numeric cell in strict lab table '{plain[:40]}'")
+                        if re.search(r"\d", plain) and "data-mc-claim=" not in full_td:
+                            unanchored_issues.append(f"{name}: unanchored numeric cell in strict lab table (requires data-mc-claim): '{plain[:40]}'")
             else:
                 hdr_txt = " ".join(re.findall(r"<th\b[^>]*>([\s\S]*?)</th>", tbody, re.IGNORECASE))
                 hdr_plain = re.sub(r"<[^>]+>", "", hdr_txt)
@@ -976,15 +1336,33 @@ def inspect_reports_dual_track(
                             if not plain or plain.lower() in unit_tokens:
                                 continue
                             full_td = f"<td{td_attrs}>{td_inner}</td>"
-                            if re.search(r"\d", plain) and "data-mc-claim=" not in full_td and "data-mc-src=" not in full_td:
-                                unanchored_issues.append(f"{name}: unanchored numeric cell for lab '{c0_label}' outside strict table: '{plain[:40]}'")
+                            if re.search(r"\d", plain) and "data-mc-claim=" not in full_td:
+                                unanchored_issues.append(f"{name}: unanchored numeric cell for lab '{c0_label}' outside strict table (requires data-mc-claim): '{plain[:40]}'")
 
+        ver_claims_file: list[dict] = []
         if ledger is not None:
-            _, errs = reconcile.verify_html_claims_against_ledger(txt, ledger)
+            ver_claims_file, errs = reconcile.verify_html_claims_against_ledger(txt, ledger)
             for e in errs:
                 claim_violations.append(f"{name}: {e}")
         elif re.search(r"\bdata-mc-(?:claim|src|slice)\s*=", txt, re.IGNORECASE):
             claim_violations.append(f"{name}: contains data-mc-* anchors but patient ground-truth ledger is empty/missing")
+
+        src_claims_n = sum(1 for c in ver_claims_file if c.get("kind") == "source")
+        has_src_attr = bool(re.search(r'\bdata-mc-src\s*=\s*["\'][^"\']+["\']', txt, re.IGNORECASE))
+        per_report_evidence[name] = {
+            "role": role,
+            "strict_lab_tables": file_strict_tbls,
+            "verified_claims": len(ver_claims_file),
+            "verified_source_claims": src_claims_n,
+            "has_source_locator": has_src_attr,
+        }
+        if role in ("clinician_mdt", "family_guide"):
+            if file_strict_tbls < 1:
+                unanchored_issues.append(f"{name}: deliverable ({role}) missing required <table data-mc-lab-table=\"strict\">")
+            if src_claims_n < 1 or not has_src_attr:
+                claim_violations.append(
+                    f"{name}: deliverable ({role}) lacks non-empty verified source evidence (verified_source_claims={src_claims_n}, has_src={has_src_attr})"
+                )
 
     paper_subset = {k: v for k, v in html_texts.items() if 'class="paper"' in v or 'class="sheet"' in v}
     layout_violations = reconcile.audit_html_layout_map(paper_subset, zero_layer=False)["violations"] if paper_subset else []
@@ -1015,13 +1393,27 @@ def inspect_reports_dual_track(
                 age=age,
                 sex=sex,
                 state_dir=str(state_dir) if state_dir else None,
+                state_fd=st_fd,
+                catalog_bytes=catalog_bytes,
+                ledger=ledger,
                 expected_profile=eff_prof,
                 expected_profile_root=rel_root,
                 expected_workspace_id=ws_id,
+                require_records_sha=True,
+                require_case_binding=True,
             )
             manifest_violations.extend(c6["violations"])
 
-    has_distinct_dual = bool(mdt_files and family_files and set(mdt_files).isdisjoint(set(family_files)))
+    has_distinct_dual = bool(
+        len(mdt_files) >= 1
+        and len(family_files) >= 1
+        and set(mdt_files).isdisjoint(set(family_files))
+        and all(
+            per_report_evidence.get(f, {}).get("verified_source_claims", 0) >= 1
+            and per_report_evidence.get(f, {}).get("strict_lab_tables", 0) >= 1
+            for f in (mdt_files + family_files)
+        )
+    )
     return {
         "reports_dir": str(r_safe),
         "html_files": html_names,
@@ -1033,13 +1425,52 @@ def inspect_reports_dual_track(
         "has_distinct_dual_track": has_distinct_dual,
         "family_5q_missing": best_fam_missing,
         "mdt_missing_4way_roles": mdt_missing_4way,
+        "four_way_violations": four_way_violations,
+        "mdt_4way_sections": mdt_4way_sections,
         "strict_lab_tables": strict_tbl_cnt,
+        "per_report_evidence": per_report_evidence,
         "unanchored_lab_issues": unanchored_issues,
         "claim_violations": claim_violations,
         "layout_violations": layout_violations,
         "manifest_violations": manifest_violations,
         "html_texts_cache": html_texts,
     }
+
+
+@contextlib.contextmanager
+def _open_rel_file_stream_nofollow(root_fd: int, root_label: Path, rel_path: str):
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"unsafe relative path: {rel_path!r}")
+    parts = [pt for pt in rel.parts if pt not in ("", ".")]
+    if not parts:
+        raise ValueError(f"empty relative path: {rel_path!r}")
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.dup(root_fd)
+    fobj = None
+    try:
+        for seg in parts[:-1]:
+            nfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        ffd = os.open(parts[-1], os.O_RDONLY | o_nofollow, dir_fd=dfd)
+        try:
+            st = os.fstat(ffd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(ffd)
+                raise ValueError(f"non-regular file forbidden: {root_label / rel}")
+            fobj = os.fdopen(ffd, "rb", buffering=65536)
+        except Exception:
+            if fobj is None:
+                with contextlib.suppress(OSError):
+                    os.close(ffd)
+            raise
+        yield fobj
+    finally:
+        if fobj is not None:
+            fobj.close()
+        os.close(dfd)
 
 
 def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path | None = None) -> dict:
@@ -1049,34 +1480,14 @@ def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path 
     from pydicom.uid import CTImageStorage, ExplicitVRLittleEndian, generate_uid
 
     fds_pre = count_open_fds()
-    sample_blobs: list[bytes] = []
+    dcm_relpaths: list[str] = []
     if prof_fd is not None and prof_dir is not None:
         raw_reg, _, _ = scan_tree_at_fd(prof_fd, "raw")
         for rpath in raw_reg:
             if rpath.lower().endswith((".dcm", ".ima")):
-                b = read_rel_bytes_at_fd(prof_fd, prof_dir, rpath, max_bytes=16_000_000)
-                if b:
-                    sample_blobs.append(b)
-                if len(sample_blobs) >= 4:
+                dcm_relpaths.append(rpath)
+                if len(dcm_relpaths) >= 4:
                     break
-    if not sample_blobs:
-        st_u, se_u = generate_uid(), generate_uid()
-        for idx in range(4):
-            ds = Dataset()
-            ds.file_meta = FileMetaDataset()
-            ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
-            ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = CTImageStorage
-            ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
-            ds.PatientID, ds.PatientName = "PROBE", "Stream^Probe"
-            ds.StudyInstanceUID, ds.SeriesInstanceUID = st_u, se_u
-            ds.Modality, ds.Rows, ds.Columns = "CT", 32, 32
-            ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
-            ds.BitsAllocated = ds.BitsStored = 16
-            ds.HighBit, ds.PixelRepresentation = 15, 0
-            ds.PixelData = b"\x10\x00" * (32 * 32)
-            buf = io.BytesIO()
-            ds.save_as(buf, enforce_file_format=True)
-            sample_blobs.append(buf.getvalue())
 
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:
@@ -1084,15 +1495,47 @@ def run_bounded_streaming_microprobe(prof_fd: int | None = None, prof_dir: Path 
     try:
         tracemalloc.reset_peak()
         frames_streamed = 0
-        for blob in sample_blobs:
-            hdr = pydicom.dcmread(io.BytesIO(blob), stop_before_pixels=True)
-            _ = str(hdr.get("Modality", ""))
-            del hdr
-            full_ds = pydicom.dcmread(io.BytesIO(blob))
-            for frame_arr in iter_pixels(full_ds):
-                frames_streamed += 1
-                del frame_arr
-            del full_ds
+        if dcm_relpaths and prof_fd is not None and prof_dir is not None:
+            for rpath in dcm_relpaths:
+                with _open_rel_file_stream_nofollow(prof_fd, prof_dir, rpath) as fobj:
+                    hdr = pydicom.dcmread(fobj, stop_before_pixels=True)
+                    _ = str(hdr.get("Modality", ""))
+                    del hdr
+                    fobj.seek(0)
+                    file_frames = 0
+                    for frame_arr in iter_pixels(fobj):
+                        frames_streamed += 1
+                        file_frames += 1
+                        del frame_arr
+                        if file_frames >= 4:
+                            break
+        else:
+            st_u, se_u = generate_uid(), generate_uid()
+            for _ in range(4):
+                ds = Dataset()
+                ds.file_meta = FileMetaDataset()
+                ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                ds.SOPClassUID = ds.file_meta.MediaStorageSOPClassUID = CTImageStorage
+                ds.SOPInstanceUID = ds.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+                ds.PatientID, ds.PatientName = "PROBE", "Stream^Probe"
+                ds.StudyInstanceUID, ds.SeriesInstanceUID = st_u, se_u
+                ds.Modality, ds.Rows, ds.Columns = "CT", 32, 32
+                ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+                ds.BitsAllocated = ds.BitsStored = 16
+                ds.HighBit, ds.PixelRepresentation = 15, 0
+                ds.PixelData = b"\x10\x00" * (32 * 32)
+                buf = io.BytesIO()
+                ds.save_as(buf, enforce_file_format=True)
+                del ds
+                buf.seek(0)
+                hdr = pydicom.dcmread(buf, stop_before_pixels=True)
+                _ = str(hdr.get("Modality", ""))
+                del hdr
+                buf.seek(0)
+                for frame_arr in iter_pixels(buf):
+                    frames_streamed += 1
+                    del frame_arr
+                buf.close()
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         if not was_tracing:
@@ -1156,6 +1599,33 @@ def inspect_streaming_and_shm(prof_fd: int | None = None, prof_dir: Path | None 
         "leaked_shm_scratch": sorted(leaked_scratch),
         "microprobe": mprobe,
     }
+
+
+def _probe_adapter_python_modules(adapter_py: str, mod_names: list[str]) -> dict[str, bool]:
+    uniq = sorted({m.strip() for m in mod_names if m and m.strip()})
+    if not uniq:
+        return {}
+    probe_code = (
+        "import importlib.util, json, sys\n"
+        "mods = json.loads(sys.argv[1])\n"
+        "print(json.dumps({m: importlib.util.find_spec(m) is not None for m in mods}))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [adapter_py, "-B", "-c", probe_code, json.dumps(uniq)],
+            env=packs._clean_subprocess_env(allow_nc=False, verified_mroot=None),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout.strip())
+            if isinstance(parsed, dict):
+                return {m: bool(parsed.get(m)) for m in uniq}
+    except Exception:
+        pass
+    return {m: False for m in uniq}
 
 
 def inspect_license_and_packs(
@@ -1226,17 +1696,45 @@ def inspect_license_and_packs(
             except Exception as exc:
                 issues.append(f"{label} license/schema validation failed: {exc}")
 
-        gpu_plugin_enabled = False
-        gpu_ssh_target = ""
+        plg_obj: dict | None = None
         if st_fd is not None and st_dir is not None:
             try:
                 plg_b = read_rel_bytes_at_fd(st_fd, st_dir, "plugins.json")
                 if plg_b is not None:
-                    plg_obj = json.loads(plg_b.decode("utf-8"))
-                    gpu_plugin_enabled = "gpu" in (plg_obj.get("enabled") or [])
-                    gpu_ssh_target = str(((plg_obj.get("configs") or {}).get("gpu") or {}).get("ssh") or "").strip()
+                    parsed_plg = json.loads(plg_b.decode("utf-8"))
+                    if isinstance(parsed_plg, dict):
+                        plg_obj = parsed_plg
+                    else:
+                        issues.append("state/plugins.json must be a JSON object")
             except Exception as exc:
                 issues.append(f"state/plugins.json parse error: {exc}")
+
+        gpu_target = plugin_loader.resolve_effective_gpu_target(plg_obj)
+        has_gpu_dir = gpu_target["plugin_dir_present"]
+        gpu_ssh_target = gpu_target["ssh_target"]
+        is_remote_gpu = gpu_target["is_remote_ssh"]
+
+        adapter_py: str | None = None
+        adapter_py_err: str | None = None
+        try:
+            adapter_py = packs._resolve_adapter_python()
+        except Exception as exc:
+            adapter_py_err = str(exc)
+            issues.append(f"MEDCARE_PACK_PYTHON validation failed: {exc}")
+
+        needed_local_mods: set[str] = set()
+        for pid in enabled_packs:
+            if pid == "core-cpu" or pid not in by_id:
+                continue
+            for m in by_id[pid].get("models", []):
+                if m.get("optional"):
+                    continue
+                disp = m.get("dispatch") or {}
+                dmode = disp.get("mode")
+                if dmode in ("subprocess_cpu", "subprocess_gpu") or (dmode == "gpu_worker" and not is_remote_gpu):
+                    needed_local_mods.update(disp.get("runtime_modules") or [])
+
+        probed_mods = _probe_adapter_python_modules(adapter_py, sorted(needed_local_mods)) if (adapter_py and needed_local_mods) else {}
 
         local_hw_tier = None
         for pid in enabled_packs:
@@ -1255,26 +1753,38 @@ def inspect_license_and_packs(
             req_models = [m for m in pk.get("models", []) if not m.get("optional")]
             modes = {m.get("dispatch", {}).get("mode") for m in req_models}
             if modes == {"gpu_worker"}:
-                if not gpu_plugin_enabled:
-                    unavailable_packs.append(f"{pid} (status=unavailable, exit_code=3: gpu plugin not enabled in state/plugins.json)")
-                elif not gpu_ssh_target:
-                    unavailable_packs.append(f"{pid} (status=unavailable, exit_code=3: gpu worker SSH target not configured)")
-                else:
+                if not has_gpu_dir:
+                    unavailable_packs.append(f"{pid} (status=unavailable, exit_code=3: plugins/gpu directory missing)")
+                elif is_remote_gpu:
                     unverified_remote_targets.append(
                         f"{pid} (status=unverified_remote_target: remote GPU worker {gpu_ssh_target!r} not probed during offline read-only audit)"
                     )
+                else:
+                    if local_hw_tier is None:
+                        local_hw_tier = packs.detect_hardware_tier().get("detected_tier", "cpu")
+                    miss_gw = [rm for m in req_models for rm in ((m.get("dispatch") or {}).get("runtime_modules") or []) if not probed_mods.get(rm, False)]
+                    if local_hw_tier == "cpu" or miss_gw or not gpu_target["plugin_enabled"]:
+                        unavailable_packs.append(
+                            f"{pid} (status=unavailable, exit_code=3: remote MEDCARE_GPU_SSH/ssh not configured and local GPU worker unavailable)"
+                        )
             else:
                 missing_local: list[str] = []
+                if adapter_py_err:
+                    missing_local.append("valid_MEDCARE_PACK_PYTHON")
                 for m in req_models:
                     disp = m.get("dispatch") or {}
                     dmode = disp.get("mode")
                     if dmode == "gpu_worker":
-                        if not gpu_plugin_enabled or not gpu_ssh_target:
-                            missing_local.append("gpu_worker_ssh")
-                        else:
+                        if is_remote_gpu:
                             unverified_remote_targets.append(
                                 f"{pid}:{m['model_id']} (status=unverified_remote_target: remote GPU worker {gpu_ssh_target!r})"
                             )
+                        else:
+                            if local_hw_tier is None:
+                                local_hw_tier = packs.detect_hardware_tier().get("detected_tier", "cpu")
+                            miss_m = [rm for rm in (disp.get("runtime_modules") or []) if not probed_mods.get(rm, False)]
+                            if not has_gpu_dir or local_hw_tier == "cpu" or miss_m or not gpu_target["plugin_enabled"]:
+                                missing_local.append("gpu_worker_ssh_or_local_cuda")
                         continue
                     if dmode == "subprocess_gpu":
                         if local_hw_tier is None:
@@ -1282,10 +1792,16 @@ def inspect_license_and_packs(
                         if local_hw_tier == "cpu":
                             missing_local.append("local_gpu_device")
                     cli_bin = disp.get("cli_binary")
-                    if cli_bin and not shutil.which(cli_bin):
-                        missing_local.append(f"cli:{cli_bin}")
+                    if cli_bin:
+                        adapter_bin_dir = str(Path(adapter_py).parent) if adapter_py else ""
+                        has_cli = bool(
+                            (adapter_bin_dir and (Path(adapter_bin_dir) / cli_bin).is_file() and os.access(Path(adapter_bin_dir) / cli_bin, os.X_OK))
+                            or shutil.which(cli_bin)
+                        )
+                        if not has_cli:
+                            missing_local.append(f"cli:{cli_bin}")
                     for rmod in (disp.get("runtime_modules") or []):
-                        if importlib.util.find_spec(rmod) is None:
+                        if not probed_mods.get(rmod, False):
                             missing_local.append(rmod)
                 if missing_local or not mroot:
                     unavailable_packs.append(
@@ -1388,6 +1904,237 @@ def inspect_cleanroom_readiness(
     }
 
 
+_PHYS_METRIC_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:mm|cm|mL|ml|cm3|HU|ADC)\b")
+_SE_IM_LOC_RE = re.compile(r"\bSe\s*(\d+)(?:\s*Im\s*(\d+))?\b", re.IGNORECASE)
+
+
+def inspect_imaging_reconciliation(
+    prof_fd: int | None,
+    prof_dir: Path | None,
+    st_fd: int | None,
+    st_dir: Path | None,
+    files: dict[str, str],
+    rep_info: dict | None,
+    *,
+    catalog_bytes: bytes | None = None,
+    template_only: bool = False,
+) -> dict:
+    raw_reg, raw_syms, raw_irreg = scan_tree_at_fd(prof_fd, "raw") if prof_fd is not None else ([], [], [])
+    dcm_files = [r for r in raw_reg if not Path(r).name.startswith(".")]
+    raw_study_folders = {
+        Path(r[len("raw/"):]).parts[0]
+        for r in raw_reg
+        if r.startswith("raw/") and len(Path(r[len("raw/"):]).parts) >= 2
+    }
+
+    cat_map: dict[str, dict] = {}
+    catalog_err: str | None = None
+    cat_b = catalog_bytes
+    if cat_b is None and st_fd is not None and st_dir is not None:
+        try:
+            cat_b = read_rel_bytes_at_fd(st_fd, st_dir, "catalog.json")
+        except Exception as exc:
+            catalog_err = f"state/catalog.json read error: {exc}"
+    if cat_b is not None:
+        try:
+            cat_obj = json.loads(cat_b.decode("utf-8"))
+            raw_cat = cat_obj.get("catalog") if isinstance(cat_obj, dict) else None
+            if isinstance(raw_cat, dict):
+                cat_map = {str(k): v for k, v in raw_cat.items() if isinstance(v, dict)}
+            else:
+                catalog_err = "state/catalog.json missing valid 'catalog' mapping"
+        except Exception as exc:
+            catalog_err = f"state/catalog.json parse error: {exc}"
+
+    cat_series_n = len(cat_map)
+    spacing_series: list[str] = []
+    by_alias: dict[str, list[dict]] = {}
+    by_se_num: dict[str, list[dict]] = {}
+
+    for sid, g in sorted(cat_map.items()):
+        if g.get("spacing_review"):
+            spacing_series.append(sid)
+        se_s = str(g.get("series_number", "")).strip()
+        if se_s:
+            by_se_num.setdefault(se_s, []).append(g)
+        by_alias.setdefault(sid, []).append(g)
+        st_hash = str(g.get("study", "")).strip()
+        if st_hash:
+            by_alias.setdefault(st_hash, []).append(g)
+        folders_for_g: set[str] = set()
+        for r_item in g.get("rows") or []:
+            if isinstance(r_item, dict) and r_item.get("path"):
+                rparts = Path(str(r_item["path"])).parts
+                if rparts:
+                    folders_for_g.add(rparts[0])
+        for fld in sorted(folders_for_g):
+            if not raw_study_folders or fld in raw_study_folders:
+                by_alias.setdefault(fld, []).append(g)
+                if se_s:
+                    by_alias.setdefault(f"{fld}:Se{se_s}", []).append(g)
+
+    has_cached_masks = False
+    if st_fd is not None:
+        m_reg, _, _ = scan_tree_at_fd(st_fd, "masks")
+        ts_reg, _, _ = scan_tree_at_fd(st_fd, "totalseg")
+        has_cached_masks = any(f.endswith((".nii.gz", ".nii", ".json")) for f in (m_reg + ts_reg))
+
+    idx_csv = files.get("imaging/index.csv", "")
+    matched_index_rows = 0
+    unmatched_index_rows = 0
+    alias_issues: list[str] = []
+    relevant_spacing_series: set[str] = set(spacing_series)
+
+    if idx_csv.strip():
+        for r_idx, ir in enumerate(csv.DictReader(io.StringIO(idx_csv)), 2):
+            st_col = str(ir.get("status") or "").strip()
+            reg_col = str(ir.get("region") or "").strip()
+            mod_col = str(ir.get("modality") or "").strip().upper()
+            loc_col = str(ir.get("reported_locator") or "").strip()
+            alias_col = str(ir.get("local_study_alias") or "").strip()
+            if any(m in (st_col + " " + reg_col) for m in _TEMPLATE_MARKERS):
+                unmatched_index_rows += 1
+                continue
+            st_ok = st_col.lower() in VERIFIED_IMAGING_INDEX_STATUSES or st_col in VERIFIED_IMAGING_INDEX_STATUSES
+            if not st_ok:
+                unmatched_index_rows += 1
+                alias_issues.append(f"imaging/index.csv#row{r_idx}: unverified status {st_col!r}")
+                continue
+            if cat_series_n == 0 and st_col.lower() in ("report_only_verified",):
+                matched_index_rows += 1
+                continue
+            if not alias_col or alias_col not in by_alias:
+                unmatched_index_rows += 1
+                alias_issues.append(
+                    f"imaging/index.csv#row{r_idx}: local_study_alias {alias_col!r} does not map to any indexed series in state/catalog.json"
+                )
+                continue
+            cands = by_alias[alias_col]
+            if mod_col:
+                cands = [g for g in cands if str(g.get("modality", "")).upper() == mod_col]
+                if not cands:
+                    unmatched_index_rows += 1
+                    alias_issues.append(
+                        f"imaging/index.csv#row{r_idx}: alias {alias_col!r} has no indexed {mod_col} series in state/catalog.json"
+                    )
+                    continue
+            m_loc = _SE_IM_LOC_RE.search(loc_col)
+            if m_loc:
+                want_se = m_loc.group(1)
+                want_im = int(m_loc.group(2)) if m_loc.group(2) else None
+                se_cands = [g for g in cands if str(g.get("series_number", "")) == want_se]
+                if not se_cands:
+                    unmatched_index_rows += 1
+                    alias_issues.append(
+                        f"imaging/index.csv#row{r_idx}: locator '{loc_col}' series Se{want_se} not found under alias {alias_col!r}"
+                    )
+                    continue
+                if want_im is not None and not any(1 <= want_im <= int(g.get("frames", 0)) for g in se_cands):
+                    unmatched_index_rows += 1
+                    alias_issues.append(
+                        f"imaging/index.csv#row{r_idx}: locator '{loc_col}' frame Im{want_im} out of bounds for alias {alias_col!r}"
+                    )
+                    continue
+                cands = se_cands
+            for g in cands:
+                if g.get("spacing_review"):
+                    relevant_spacing_series.add(str(g.get("series", "")))
+            matched_index_rows += 1
+
+    rep_md = files.get("imaging/reports.md", "")
+    has_real_img_report = bool(rep_md.strip()) and not any(m in rep_md for m in ("待录入", "YYYY-MM-DD"))
+
+    # Independent quantitative reconciliation must come from masks/totalseg or independent review records/HTML bound to an actual indexed series
+    has_independent_record_quant = False
+    for r_fp, r_txt in files.items():
+        if r_fp == "imaging/reports.md" or not r_txt.strip() or any(m in r_txt for m in _TEMPLATE_MARKERS):
+            continue
+        if not (r_fp == "records/timeline.md" or r_fp == "records/exams.csv" or r_fp.startswith("records/updates/")):
+            continue
+        for ln in r_txt.splitlines():
+            if not _PHYS_METRIC_RE.search(ln):
+                continue
+            for m_se in _SE_IM_LOC_RE.finditer(ln):
+                se_cands = by_se_num.get(m_se.group(1), [])
+                im_val = int(m_se.group(2)) if m_se.group(2) else 1
+                if any(1 <= im_val <= int(g.get("frames", 0)) for g in se_cands):
+                    has_independent_record_quant = True
+                    break
+            if not has_independent_record_quant and any(sid in ln for sid in cat_map):
+                has_independent_record_quant = True
+            if has_independent_record_quant:
+                break
+        if has_independent_record_quant:
+            break
+
+    has_independent_html_quant = False
+    if rep_info and not rep_info.get("claim_violations"):
+        for mdt_secs in (rep_info.get("mdt_4way_sections") or {}).values():
+            for sec in mdt_secs:
+                if sec["role"] == "quantitative_model" and sec["slices"] and _PHYS_METRIC_RE.search(sec["body_text"]):
+                    has_independent_html_quant = True
+
+    has_quant_evidence = bool(has_cached_masks or has_independent_record_quant or has_independent_html_quant)
+    spacing_flags = len(spacing_series)
+
+    ev = [
+        f"raw_files={len(dcm_files)}, indexed_series={cat_series_n}, spacing_review_flags={spacing_flags}, "
+        f"matched_index_rows={matched_index_rows}, imaging_reports_populated={has_real_img_report}, "
+        f"independent_quant_evidence={has_quant_evidence}"
+    ]
+    if catalog_err:
+        ev.append(catalog_err)
+    if raw_syms or raw_irreg:
+        ev.append(f"symlinks/irregulars in raw/: {raw_syms + raw_irreg}")
+    if spacing_flags > 0:
+        ev.append(
+            f"spacing_review=True on {spacing_flags} series ({sorted(relevant_spacing_series)}): irregular z-step forbids unreviewed 3D volumetric sign-off"
+        )
+    for ai in alias_issues[:6]:
+        ev.append(ai)
+    if unmatched_index_rows > 0 and cat_series_n > 0 and not alias_issues:
+        ev.append(f"imaging/index.csv has {unmatched_index_rows} unmatched/template study row(s)")
+
+    has_relevant_imaging = bool(dcm_files or cat_series_n > 0 or has_real_img_report or matched_index_rows > 0 or alias_issues)
+    if raw_syms or raw_irreg or catalog_err or (dcm_files and cat_series_n == 0):
+        status = "OPEN"
+    elif cat_series_n > 0 and (
+        spacing_flags > 0
+        or matched_index_rows == 0
+        or unmatched_index_rows > 0
+        or bool(alias_issues)
+        or not has_real_img_report
+        or not has_quant_evidence
+    ):
+        status = "PARTIAL"
+    elif cat_series_n == 0 and (has_real_img_report or alias_issues) and unmatched_index_rows > 0:
+        status = "PARTIAL"
+    elif cat_series_n == 0 and template_only:
+        status = "OPEN"
+    elif cat_series_n == 0 and not template_only:
+        status = "NOT_APPLICABLE"
+        ev.append("text-only clinical case (no raw DICOM studies present)")
+    else:
+        status = "RESOLVED"
+
+    return {
+        "status": status,
+        "has_relevant_imaging": has_relevant_imaging,
+        "raw_files_count": len(dcm_files),
+        "raw_symlinks": raw_syms + raw_irreg,
+        "catalog_error": catalog_err,
+        "indexed_series_count": cat_series_n,
+        "spacing_review_flags": spacing_flags,
+        "spacing_review_series": sorted(relevant_spacing_series),
+        "matched_index_rows": matched_index_rows,
+        "unmatched_index_rows": unmatched_index_rows,
+        "alias_issues": alias_issues,
+        "imaging_reports_populated": has_real_img_report,
+        "quant_reconciliation_evidence": has_quant_evidence,
+        "evidence": ev,
+    }
+
+
 def _make_problem(
     pid: str,
     title: str,
@@ -1477,8 +2224,11 @@ def generate_plan(
 
         files: dict[str, str] = {}
         snap_files: dict[str, str] | None = None
+        cat_bytes_pinned: bytes | None = None
         commit = "none"
         template_only = True
+        plan_not_run_checks: list[dict] = []
+        iso_res: dict | None = None
         if prof_fd is not None and prof_dir is not None:
             try:
                 files = _load_patient_text_files_at_fd(prof_fd, prof_dir)
@@ -1495,8 +2245,11 @@ def generate_plan(
                             snap_files = snap_obj["files"]
                 except Exception as exc:
                     path_issues.append(f"state/records.json read failed: {exc}")
+                with contextlib.suppress(Exception):
+                    cat_bytes_pinned = read_rel_bytes_at_fd(st_fd, st_dir, "catalog.json")
 
         if not raw_ws:
+            plan_not_run_checks.append({"id": "P1_dirty_intake_and_scanned_pdf", "reason": "no patient workspace specified (--repo-audit mode)"})
             p1 = _make_problem(
                 "P1_dirty_intake_and_scanned_pdf",
                 "Dirty Hospital Intake, Scanned PDFs & Lab Slip OCR Review",
@@ -1528,7 +2281,13 @@ def generate_plan(
                 f"extracted_unverified={sc['extracted']}, needs_human_review={sc['needs_human_review']}, skipped={sc['skipped']}",
                 f"backends: pdftotext={inb['backends']['pdftotext']}, rapidocr={inb['backends']['rapidocr']}, tesseract={inb['backends']['tesseract']}",
             ]
-            for bad in inb["false_extracted_drafts"] + inb["corrupt_drafts"] + inb["stale_sha_mismatches"] + inb["inbox_symlinks"]:
+            for bad in (
+                inb["false_extracted_drafts"]
+                + inb["corrupt_drafts"]
+                + inb["stale_sha_mismatches"]
+                + inb["unverifiable_pdf_drafts"]
+                + inb["inbox_symlinks"]
+            ):
                 p1_ev.append(bad)
             for u in inb["unextracted"][:8]:
                 p1_ev.append(f"skipped inbox/{u['file']}: {u['reason']}")
@@ -1537,16 +2296,22 @@ def generate_plan(
             for eu in inb["extracted_unverified_files"][:6]:
                 p1_ev.append(f"extracted_awaiting_human_review: inbox/{eu}")
 
+            if inb["unverifiable_pdf_drafts"]:
+                plan_not_run_checks.append({
+                    "id": "P1_pdf_backend_reverification",
+                    "reason": "pdftotext backend unavailable; non-OCR PDF drafts kept unverified",
+                })
+
             if inb["false_extracted_drafts"] or inb["corrupt_drafts"] or inb["stale_sha_mismatches"] or inb["inbox_symlinks"] or inb["unextracted"]:
                 p1_st = "OPEN"
                 p1_act = [
                     "Run `./bin/medcare up <case_dir>` or `./bin/medcare extract-inbox <case_dir>` and inspect `inbox_skipped_files`.",
                     "For scanned/image-only PDFs or lab photos, install `rapidocr-onnxruntime==1.4.4` or `tesseract-ocr` and verify row strips before merging.",
                 ]
-            elif inb["needs_human_review_files"] or inb["extracted_unverified_files"]:
+            elif inb["needs_human_review_files"] or inb["extracted_unverified_files"] or inb["unverifiable_pdf_drafts"]:
                 p1_st = "PARTIAL"
                 p1_act = [
-                    "Human-verify extracted drafts against original hospital slips and merge into `records/` (citing the inbox source with reviewed status) or mark `review_status: \"verified_by_human\"`."
+                    "Human-verify extracted drafts against original hospital slips and merge into `records/` (citing `inbox/<relpath>@<sha256>` with reviewed status) or mark `review_status: \"verified_by_human\"`."
                 ]
             elif template_only:
                 p1_st = "OPEN"
@@ -1570,10 +2335,12 @@ def generate_plan(
                     "state_counts": sc,
                     "unextracted_files": [u["file"] for u in inb["unextracted"]],
                     "false_extracted_count": len(inb["false_extracted_drafts"]),
+                    "unverifiable_pdf_count": len(inb["unverifiable_pdf_drafts"]),
                 },
             )
 
         if not raw_ws:
+            plan_not_run_checks.append({"id": "P2_cross_hospital_conservation_and_units", "reason": "no patient workspace specified (--repo-audit mode)"})
             p2 = _make_problem(
                 "P2_cross_hospital_conservation_and_units",
                 "Cross-Hospital Lab Unit Harmonization, Chronology & Check1 Conservation",
@@ -1588,7 +2355,7 @@ def generate_plan(
         else:
             rows = clinical.load_all_labs(files) if files else []
             integ = clinical.check_lab_plausibility_and_duplicates(rows) if rows else {"duplicate_timepoint_entries": [], "plausibility_outliers": []}
-            c1 = reconcile.check1_conservation(files, state_dir=st_dir) if files else {
+            c1 = reconcile.check1_conservation(files, state_dir=st_dir, state_fd=st_fd) if files else {
                 "verdict": "PASS", "biochemical_identities_verified": 0, "drain_channels_verified": 0, "liver_segment_partitions_verified": 0, "violations": []
             }
             applicable_n = int(c1["biochemical_identities_verified"]) + int(c1["drain_channels_verified"]) + int(c1["liver_segment_partitions_verified"])
@@ -1660,10 +2427,12 @@ def generate_plan(
 
         eff_rdir = Path(reports_dir) if reports_dir else ((ws_path / "reports") if ws_path is not None else None)
         rep_info = inspect_reports_dual_track(
-            eff_rdir, files, commit, st_dir, snapshot_files=snap_files, age=age, sex=sex, eff_prof=eff_prof, rel_root=rel_root, ws_id=ws_id
+            eff_rdir, files, commit, st_dir, st_fd=st_fd, catalog_bytes=cat_bytes_pinned,
+            snapshot_files=snap_files, age=age, sex=sex, eff_prof=eff_prof, rel_root=rel_root, ws_id=ws_id,
         ) if raw_ws and ws_path is not None and ws_fd is not None else None
 
         if not raw_ws:
+            plan_not_run_checks.append({"id": "P3_quantitative_imaging_reconciliation", "reason": "no patient workspace specified (--repo-audit mode)"})
             p3 = _make_problem(
                 "P3_quantitative_imaging_reconciliation",
                 "16-Bit DICOM Indexing & Radiologist-vs-Quantitative Reconciliation",
@@ -1676,97 +2445,50 @@ def generate_plan(
                 ["Index DICOM studies with `./bin/medcare up <case_dir>` and reconcile against `imaging/reports.md`."],
             )
         else:
-            raw_reg, raw_syms, _ = scan_tree_at_fd(prof_fd, "raw") if prof_fd is not None else ([], [], [])
-            dcm_files = [r for r in raw_reg if not Path(r).name.startswith(".")]
-            cat_series_n = 0
-            spacing_flags = 0
-            has_cached_masks = False
-            if st_fd is not None and st_dir is not None:
-                cat_b = read_rel_bytes_at_fd(st_fd, st_dir, "catalog.json")
-                if cat_b is not None:
-                    cat_obj = json.loads(cat_b.decode("utf-8"))
-                    cat_map = cat_obj.get("catalog") or {}
-                    cat_series_n = len(cat_map)
-                    spacing_flags = sum(1 for g in cat_map.values() if isinstance(g, dict) and g.get("spacing_review"))
-                m_reg, _, _ = scan_tree_at_fd(st_fd, "masks")
-                ts_reg, _, _ = scan_tree_at_fd(st_fd, "totalseg")
-                has_cached_masks = bool(m_reg or ts_reg)
-
-            idx_csv = files.get("imaging/index.csv", "")
-            matched_index_rows = 0
-            unmatched_index_rows = 0
-            if idx_csv.strip():
-                for ir in csv.DictReader(io.StringIO(idx_csv)):
-                    st_col = str(ir.get("status") or "").strip()
-                    reg_col = str(ir.get("region") or "").strip()
-                    alias_col = str(ir.get("local_study_alias") or "").strip()
-                    if any(m in (st_col + " " + reg_col) for m in _TEMPLATE_MARKERS):
-                        unmatched_index_rows += 1
-                    elif alias_col and not any(k in st_col.lower() for k in ("unmatched", "pending", "待匹配", "只读到报告")):
-                        matched_index_rows += 1
-                    else:
-                        unmatched_index_rows += 1
-
-            rep_md = files.get("imaging/reports.md", "")
-            has_real_img_report = bool(rep_md.strip()) and not any(m in rep_md for m in ("待录入", "YYYY-MM-DD"))
-            html_blob = "\n".join((rep_info or {}).get("html_texts_cache", {}).values())
-            has_quant_evidence = bool(
-                has_cached_masks
-                or _QUANT_RECONCILE_RE.search(rep_md)
-                or _QUANT_RECONCILE_RE.search(files.get("records/timeline.md", ""))
-                or ("data-mc-slice=" in html_blob and not (rep_info or {}).get("claim_violations"))
+            img_rec = inspect_imaging_reconciliation(
+                prof_fd, prof_dir, st_fd, st_dir, files, rep_info,
+                catalog_bytes=cat_bytes_pinned, template_only=template_only,
             )
-
-            p3_ev = [
-                f"raw_files={len(dcm_files)}, indexed_series={cat_series_n}, spacing_review_flags={spacing_flags}, "
-                f"matched_index_rows={matched_index_rows}, imaging_reports_populated={has_real_img_report}, quant_reconciliation_evidence={has_quant_evidence}"
-            ]
-            if raw_syms:
-                p3_ev.append(f"symlinks in raw/: {raw_syms}")
-            if spacing_flags > 0:
-                p3_ev.append(f"spacing_review=True on {spacing_flags} series: irregular z-step forbids unreviewed 3D volumetric interpolation")
-            if unmatched_index_rows > 0 and cat_series_n > 0:
-                p3_ev.append(f"imaging/index.csv has {unmatched_index_rows} unmatched/template study row(s)")
-
-            if raw_syms or (dcm_files and cat_series_n == 0):
-                p3_st = "OPEN"
-                p3_act = ["Run `./bin/medcare prepare <case_dir> --allow-folder-dicom` (or `medcare up`) to audit and index `raw/` DICOM studies."]
-            elif cat_series_n > 0 and (spacing_flags > 0 or matched_index_rows == 0 or unmatched_index_rows > 0 or not has_real_img_report or not has_quant_evidence):
-                p3_st = "PARTIAL"
+            p3_st = img_rec["status"]
+            if p3_st == "NOT_APPLICABLE":
+                plan_not_run_checks.append({"id": "P3_dicom_imaging", "reason": "text-only clinical case (no raw DICOM studies present)"})
+            if p3_st == "OPEN":
+                p3_act = (
+                    ["Run `./bin/medcare prepare <case_dir> --allow-folder-dicom` (or `medcare up`) to audit and index `raw/` DICOM studies."]
+                    if img_rec["raw_files_count"] > 0
+                    else ["Place DICOM studies under `<case_dir>/raw/<Study>/` and hospital imaging text in `imaging/reports.md`."]
+                )
+            elif p3_st == "PARTIAL":
                 p3_act = [
-                    "Inspect any `spacing_review` series slice-by-slice, match `local_study_alias` in `imaging/index.csv`, and record quantitative `mm/HU/mL` or `Se/Im` coordinates in `imaging/reports.md`."
+                    "Inspect any `spacing_review` series slice-by-slice, verify `local_study_alias` in `imaging/index.csv` maps to actual indexed series, and record independent series-bound quantitative `mm/HU/mL` metrics."
                 ]
-            elif cat_series_n == 0 and template_only:
-                p3_st = "OPEN"
-                p3_act = ["Place DICOM studies under `<case_dir>/raw/<Study>/` and hospital imaging text in `imaging/reports.md`."]
-            elif cat_series_n == 0 and not template_only:
-                p3_st = "NOT_APPLICABLE"
-                p3_ev.append("text-only clinical case (no raw DICOM studies present)")
+            elif p3_st == "NOT_APPLICABLE":
                 p3_act = ["If DICOM CDs/cloud films become available, drop into `raw/<Study>/` and re-run `medcare up`."]
             else:
-                p3_st = "RESOLVED"
                 p3_act = ["Verify `data-mc-slice` coordinates via `verify-all` whenever imaging reports update."]
             p3 = _make_problem(
                 "P3_quantitative_imaging_reconciliation",
                 "16-Bit DICOM Indexing & Radiologist-vs-Quantitative Reconciliation",
                 "clinical",
                 p3_st,
-                p3_ev,
+                img_rec["evidence"],
                 ["SimpleITK 3D registration/quant_3d + TotalSeg/MONAI/nnU-Net packs", "Manual slice eyeballing without spatial z-step verification (rejected)"],
                 "Combining SimpleITK deterministic 3D geometry with matched `imaging/index.csv` and verbatim hospital radiology text prevents single-source blind spots.",
                 "New files enter `raw/`, `spacing_review` triggers, or `imaging/reports.md` is updated.",
                 p3_act,
                 metrics={
-                    "raw_files_count": len(dcm_files),
-                    "indexed_series_count": cat_series_n,
-                    "spacing_review_flags": spacing_flags,
-                    "matched_index_rows": matched_index_rows,
-                    "imaging_reports_populated": has_real_img_report,
-                    "quant_reconciliation_evidence": has_quant_evidence,
+                    "raw_files_count": img_rec["raw_files_count"],
+                    "indexed_series_count": img_rec["indexed_series_count"],
+                    "spacing_review_flags": img_rec["spacing_review_flags"],
+                    "matched_index_rows": img_rec["matched_index_rows"],
+                    "alias_issues_count": len(img_rec["alias_issues"]),
+                    "imaging_reports_populated": img_rec["imaging_reports_populated"],
+                    "quant_reconciliation_evidence": img_rec["quant_reconciliation_evidence"],
                 },
             )
 
         if not raw_ws:
+            plan_not_run_checks.append({"id": "P4_dual_track_family_and_mdt_reports", "reason": "no patient workspace specified (--repo-audit mode)"})
             p4 = _make_problem(
                 "P4_dual_track_family_and_mdt_reports",
                 "Dual-Track Clinician MDT Brief & Family 5-Core-Questions Zero-Layer Reports",
@@ -1799,6 +2521,7 @@ def generate_plan(
             all_rep_errs = (
                 rep_info["unanchored_lab_issues"]
                 + rep_info["claim_violations"]
+                + rep_info["four_way_violations"]
                 + rep_info["layout_violations"]
                 + rep_info["manifest_violations"]
             )
@@ -1843,6 +2566,7 @@ def generate_plan(
             )
 
         if not raw_ws:
+            plan_not_run_checks.append({"id": "P5_single_patient_isolation_and_mcp", "reason": "no patient workspace specified (--repo-audit mode)"})
             p5 = _make_problem(
                 "P5_single_patient_isolation_and_mcp",
                 "Single-Patient Symlink-Free Workspace & Complete Local 4-Tuple MCP Isolation",
@@ -1867,7 +2591,8 @@ def generate_plan(
                 ["Move workspace outside engine repo, remove all symlinks, `chmod 0700 <case_dir>`, and re-run `medcare up`."],
             )
         else:
-            iso = inspect_mcp_and_isolation(ws_path, ws_fd, eff_prof, agent_dir=agent_dir)
+            iso_res = inspect_mcp_and_isolation(ws_path, ws_fd, eff_prof, agent_dir=agent_dir)
+            iso = iso_res
             p5_ev = [
                 f"checked_configs={iso['checked_configs']}, active_mcp_configs={iso['active_mcp_configs']}, "
                 f"profiles_count={iso['profiles_count']}, issues={len(iso['issues'])}"
@@ -1879,6 +2604,7 @@ def generate_plan(
             elif not iso["active_mcp_configs"]:
                 p5_st = "PARTIAL"
                 p5_ev.append("no active MCP client configuration found in workspace (pass `--agent-dir` if external or run `medcare up --agent <cli>`)")
+                plan_not_run_checks.append({"id": "P5_mcp_client_binding", "reason": "no MCP configuration present in workspace and --agent-dir not provided"})
                 p5_act = ["Wire single-patient MCP config via `medcare up <case_dir> --agent <cli>` or pass `--agent-dir <dir>` to audit external config."]
             else:
                 p5_st = "RESOLVED"
@@ -1906,6 +2632,14 @@ def generate_plan(
             os.close(prof_fd)
         if ws_fd is not None:
             os.close(ws_fd)
+
+    if not repo_audit:
+        plan_not_run_checks.append({"id": "repo_architecture_and_doc_audit", "reason": "--repo-audit not enabled; skipped engine repository check2/check3/check4 scan"})
+    if lic["unverified_remote_targets"]:
+        plan_not_run_checks.append({
+            "id": "P7_remote_gpu_worker_runtime",
+            "reason": f"offline read-only audit did not SSH-probe remote GPU worker target(s): {lic['unverified_remote_targets']}",
+        })
 
     fds_after = count_open_fds()
     fd_delta = len(fds_after - fds_before)
@@ -2019,6 +2753,7 @@ def generate_plan(
             "active_problem_queue": [pr["id"] for pr in problems if pr["status"] in ("OPEN", "PARTIAL")],
         },
         "summary": status_counts,
+        "not_run_checks": plan_not_run_checks,
     }
     payload["plan_digest"] = compute_plan_digest(payload)
     return payload

@@ -6,7 +6,8 @@
   check5 (账实相符): Formula vs hospital-printed lab values & cross-modality (CT vs MR) 3D organ ratio parity
   check6 (账表相符): Cryptographic SHA-256 manifest verification across all deliverable HTML reports (zero 'working-tree' or stale commit)
 """
-import datetime, hashlib, json, os, re, sqlite3, subprocess
+import datetime, errno, hashlib, json, os, re, sqlite3, stat, subprocess
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from . import clinical, evidence, plugin_loader, probe, sync, viewer
 from .viewer import ENGINE_ROOT
@@ -14,6 +15,14 @@ from .viewer import ENGINE_ROOT
 MANIFEST_SCHEMA = "medcare-reconcile-chain.v1"
 _MANIFEST_TAG_RE = re.compile(
     r'<script\s+type="application/json"\s+id="medcare-reconcile-manifest">\s*([\s\S]*?)\s*</script>\r?\n?',
+    re.IGNORECASE,
+)
+_META_TRACK_FWD_RE = re.compile(
+    r'<meta\b[^>]*\bname\s*=\s*["\']medcare-track["\'][^>]*\bcontent\s*=\s*["\']([^"\']+)["\'][^>]*>',
+    re.IGNORECASE,
+)
+_META_TRACK_REV_RE = re.compile(
+    r'<meta\b[^>]*\bcontent\s*=\s*["\']([^"\']+)["\'][^>]*\bname\s*=\s*["\']medcare-track["\'][^>]*>',
     re.IGNORECASE,
 )
 _LAN_IP_RE = re.compile(r"(?<!\d)(?:172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?!\d)")
@@ -52,58 +61,222 @@ def _strip_manifest_block(txt: str) -> str:
     return _MANIFEST_TAG_RE.sub("", txt)
 
 
+def _parse_decimal_strict(raw: str | int | float) -> Decimal | None:
+    s = str(raw).strip() if raw is not None else ""
+    if not s or not re.fullmatch(r"[-+]?\d+(?:\.\d+)?", s):
+        return None
+    try:
+        d = Decimal(s)
+    except InvalidOperation:
+        return None
+    return d if d.is_finite() else None
+
+
+def _extract_source_decimal(raw_recorded: str, fallback_val: float) -> Decimal:
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", raw_recorded or "")
+    if m:
+        d = _parse_decimal_strict(m.group(0))
+        if d is not None:
+            return d
+    return Decimal(str(fallback_val))
+
+
+def _read_rel_nofollow_from_fd(dir_fd: int, rel_name: str, *, max_bytes: int = 16_000_000) -> bytes | None:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        ffd = os.open(rel_name, os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink forbidden in state directory: {rel_name}") from exc
+        raise
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular file forbidden in state directory: {rel_name}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"state file exceeds size cap: {rel_name}")
+        chunks: list[bytes] = []
+        rem = st.st_size
+        while rem > 0:
+            buf = os.read(ffd, min(65536, rem))
+            if not buf:
+                break
+            chunks.append(buf)
+            rem -= len(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(ffd)
+
+
+def _read_catalog_bytes_pinned(
+    *,
+    state_dir: str | Path | None = None,
+    state_fd: int | None = None,
+    catalog_bytes: bytes | None = None,
+) -> tuple[bytes | None, str | None]:
+    if catalog_bytes is not None:
+        return catalog_bytes, None
+    if state_fd is not None:
+        try:
+            return _read_rel_nofollow_from_fd(state_fd, "catalog.json"), None
+        except Exception as exc:
+            return None, f"state/catalog.json read failed on pinned state_fd: {exc}"
+    if state_dir:
+        from . import packs
+        st_p = Path(state_dir)
+        try:
+            sfd = packs._open_dir_fd_strict_nofollow(st_p, create=False)
+        except FileNotFoundError:
+            return None, None
+        except PermissionError:
+            try:
+                return _read_bytes_cli(st_p / "catalog.json"), None
+            except FileNotFoundError:
+                return None, None
+            except Exception as exc:
+                return None, f"state/catalog.json service read failed: {exc}"
+        except Exception as exc:
+            return None, f"state_dir isolation check failed ({st_p}): {exc}"
+        try:
+            return _read_rel_nofollow_from_fd(sfd, "catalog.json"), None
+        except Exception as exc:
+            return None, f"state/catalog.json read failed: {exc}"
+        finally:
+            os.close(sfd)
+    return None, None
+
+
+_PHYS_MEAS_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*(mm|cm|mL|ml|cm3|HU)\b(?!\s*/\s*(?:min|kg|h|d|L))")
+
+
 def build_ground_truth_ledger(
     files: dict,
     commit: str,
     age: float | None = None,
     sex: str = "",
     state_dir: str | Path | None = None,
+    *,
+    state_fd: int | None = None,
+    catalog_bytes: bytes | None = None,
 ) -> dict:
-    """Build an authoritative claim-verification ledger from published patient files & audited DICOM state."""
+    """Build an authoritative claim-verification ledger from published patient files & pinned DICOM state."""
     from . import periop
 
     metrics: dict[str, dict] = {}
+    labs_by_canon: dict[str, list[dict]] = {}
     rows = clinical.load_all_labs(files)
     for r in rows:
         c = r["canonical"]
-        v = r["harmonized_value"] if r["harmonized_value"] is not None else r["value"]
-        if not c or v is None:
+        if not c or r["value"] is None:
             continue
-        rec = dict(value=float(v), raw_value=float(r["value"]), unit=r["unit"], source=r["record"], review=r["review"])
-        metrics[f"lab:{c}:{r['date']}"] = dict(value=float(r["value"]), harmonized=float(v), source=r["record"])
+        dec = _extract_source_decimal(r["result_as_recorded"], float(r["value"]))
+        rec = dict(
+            kind="source",
+            max_tol="0",
+            value=float(r["value"]),
+            decimal=str(dec),
+            raw_as_recorded=r["result_as_recorded"],
+            unit=(r["unit"] or "").strip(),
+            ref_range=(r["ref_range"] or "").strip(),
+            flag=r["flag"] or "",
+            comparator=r["comparator"] or "",
+            source=r["record"],
+            review=r["review"],
+            date=r["date"],
+            sample_time=r["sample_time"],
+            canonical=c,
+        )
+        labs_by_canon.setdefault(c, []).append(rec)
+        metrics[f"lab_row:{r['record']}"] = rec
+        dkey = f"lab:{c}:{r['date']}"
+        prev_d = metrics.get(dkey)
+        variants = list(prev_d.get("variants", [prev_d])) if prev_d else []
+        variants.append(rec)
+        metrics[dkey] = dict(rec, variants=variants)
+        if r["sample_time"]:
+            metrics[f"lab:{c}:{r['date']}:{r['sample_time']}"] = rec
         metrics[f"lab_latest:{c}"] = rec
         pk = f"lab_peak:{c}"
-        if pk not in metrics or float(r["value"]) >= metrics[pk]["value"]:
-            metrics[pk] = dict(value=float(r["value"]), harmonized=float(v), source=r["record"])
+        if pk not in metrics or dec >= Decimal(metrics[pk]["decimal"]):
+            metrics[pk] = rec
+        if r["harmonized_value"] is not None:
+            hv = round(float(r["harmonized_value"]), 4)
+            hrec = dict(
+                kind="derived",
+                max_tol="0.05",
+                value=hv,
+                decimal=str(Decimal(str(hv))),
+                unit=(r["harmonized_unit"] or "").strip(),
+                source=r["record"],
+            )
+            metrics[f"derived:lab_harmonized:{c}:{r['date']}"] = hrec
+            metrics[f"derived:lab_harmonized_latest:{c}"] = hrec
+
+    metrics["derived:labs_total_rows"] = dict(
+        kind="derived", max_tol="0", value=float(len(rows)), decimal=str(len(rows)), unit="", source="clinical.labs_overview"
+    )
+    if "lab_peak:tbil" in metrics and "lab_latest:tbil" in metrics:
+        tbil_pk = max(metrics["lab_peak:tbil"]["value"], 1.0)
+        tbil_cur = metrics["lab_latest:tbil"]["value"]
+        pct_int = min(100, int(round((tbil_cur / tbil_pk) * 100)))
+        metrics["derived:tbil_pct_of_peak"] = dict(
+            kind="derived", max_tol="0.5", value=float(pct_int), decimal=str(pct_int), unit="%", source="family.tbil_pct_of_peak"
+        )
 
     cov = clinical.clinical_overview(files, commit, age=age, sex=sex)
     prc = periop.perioperative_risk_card(files, commit, age=age, sex=sex)
     renal = cov["calculators"].get("renal_and_dosing") or {}
     if renal.get("ckd_epi_2021_egfr_ml_min_173m2") is not None:
-        metrics["score:egfr"] = dict(value=float(renal["ckd_epi_2021_egfr_ml_min_173m2"]), source="clinical_overview.ckd_epi_2021")
+        ev = renal["ckd_epi_2021_egfr_ml_min_173m2"]
+        metrics["score:egfr"] = dict(
+            kind="derived", max_tol="0.05", value=float(ev), decimal=str(Decimal(str(ev))),
+            unit="mL/min/1.73m²", source="clinical_overview.ckd_epi_2021",
+        )
     albi = (cov["calculators"].get("albi_liver_reserve") or {}).get("latest") or {}
     if albi.get("albi_score") is not None:
-        metrics["score:albi"] = dict(value=float(albi["albi_score"]), source="clinical_overview.albi")
+        av = albi["albi_score"]
+        metrics["score:albi"] = dict(
+            kind="derived", max_tol="0.05", value=float(av), decimal=str(Decimal(str(av))),
+            unit="", source="clinical_overview.albi",
+        )
     ni = cov["calculators"].get("nutrition_and_inflammation") or {}
     imm = ni.get("latest") or ((ni.get("trajectory") or [{}])[-1])
     pni_val = imm.get("pni_onodera") if imm.get("pni_onodera") is not None else imm.get("pni")
     if pni_val is not None:
-        metrics["score:pni"] = dict(value=float(pni_val), source="clinical_overview.pni_onodera")
-    if prc.get("nrs2002_and_espen_nutrition", {}).get("nrs2002_score") is not None:
-        metrics["score:nrs2002"] = dict(value=float(prc["nrs2002_and_espen_nutrition"]["nrs2002_score"]), source="perioperative_risk_card.nrs2002")
-    if prc.get("caprini_vte_risk", {}).get("score") is not None:
-        metrics["score:caprini"] = dict(value=float(prc["caprini_vte_risk"]["score"]), source="perioperative_risk_card.caprini")
-    if prc.get("ariscat_pulmonary_risk", {}).get("score") is not None:
-        metrics["score:ariscat"] = dict(value=float(prc["ariscat_pulmonary_risk"]["score"]), source="perioperative_risk_card.ariscat")
-    if prc.get("rcri_cardiac_risk", {}).get("score") is not None:
-        metrics["score:rcri"] = dict(value=float(prc["rcri_cardiac_risk"]["score"]), source="perioperative_risk_card.rcri")
+        metrics["score:pni"] = dict(
+            kind="derived", max_tol="0.05", value=float(pni_val), decimal=str(Decimal(str(pni_val))),
+            unit="", source="clinical_overview.pni_onodera",
+        )
+    for skey, raw_sv, ssrc in (
+        ("score:nrs2002", prc.get("nrs2002_and_espen_nutrition", {}).get("nrs2002_score"), "perioperative_risk_card.nrs2002"),
+        ("score:caprini", prc.get("caprini_vte_risk", {}).get("score"), "perioperative_risk_card.caprini"),
+        ("score:ariscat", prc.get("ariscat_pulmonary_risk", {}).get("score"), "perioperative_risk_card.ariscat"),
+        ("score:rcri", prc.get("rcri_cardiac_risk", {}).get("score"), "perioperative_risk_card.rcri"),
+    ):
+        if raw_sv is not None:
+            dec_s = str(int(raw_sv)) if float(raw_sv).is_integer() else str(Decimal(str(raw_sv)))
+            metrics[skey] = dict(kind="derived", max_tol="0", value=float(raw_sv), decimal=dec_s, unit="", source=ssrc)
 
     file_lines = {fp: len(content.splitlines()) for fp, content in files.items()}
+    imaging_measurements: set[tuple[Decimal, str]] = set()
+    for fp, content in files.items():
+        for m_pm in _PHYS_MEAS_RE.finditer(content):
+            d_pm = _parse_decimal_strict(m_pm.group(1))
+            if d_pm is not None:
+                u_pm = m_pm.group(2)
+                u_norm = "ml" if u_pm.lower() == "ml" else (u_pm.upper() if u_pm.upper() == "HU" else u_pm.lower())
+                imaging_measurements.add((d_pm.normalize(), u_norm))
+
     dicom_series: dict[str, int] = {}
-    if state_dir:
-        cat_f = Path(state_dir) / "catalog.json"
+    dicom_series_meta: dict[str, dict] = {}
+    cat_raw, catalog_error = _read_catalog_bytes_pinned(
+        state_dir=state_dir, state_fd=state_fd, catalog_bytes=catalog_bytes
+    )
+    if cat_raw is not None and catalog_error is None:
         try:
-            cat = json.loads(_read_bytes_cli(cat_f).decode("utf-8"))
+            cat = json.loads(cat_raw.decode("utf-8"))
             raw_cat = cat.get("catalog") or cat.get("series") or []
             cat_items = list(raw_cat.values()) if isinstance(raw_cat, dict) else list(raw_cat)
             for s in cat_items:
@@ -111,14 +284,37 @@ def build_ground_truth_ledger(
                     continue
                 fc = int(s.get("frames", 0))
                 sid = str(s.get("series", ""))
+                meta_entry = {
+                    "series": sid,
+                    "frames": fc,
+                    "study_date": str(s.get("study_date", "")),
+                    "series_number": str(s.get("series_number", "")),
+                    "modality": str(s.get("modality", "")),
+                    "slice_thickness_mm": s.get("slice_thickness_mm"),
+                    "spacing_review": bool(s.get("spacing_review", False)),
+                }
+                if s.get("slice_thickness_mm") is not None:
+                    d_th = _parse_decimal_strict(s["slice_thickness_mm"])
+                    if d_th is not None:
+                        imaging_measurements.add((d_th.normalize(), "mm"))
                 if sid:
                     dicom_series[sid] = max(dicom_series.get(sid, 0), fc)
+                    dicom_series_meta[sid] = meta_entry
                 k2 = f"{s.get('study_date','')}:{s.get('series_number','')}"
                 dicom_series[k2] = max(dicom_series.get(k2, 0), fc)
-        except Exception:
-            pass
+                dicom_series_meta.setdefault(k2, meta_entry)
+        except Exception as exc:
+            catalog_error = f"state/catalog.json malformed JSON: {exc}"
 
-    return dict(metrics=metrics, file_lines=file_lines, dicom_series=dicom_series)
+    return dict(
+        metrics=metrics,
+        labs_by_canon=labs_by_canon,
+        file_lines=file_lines,
+        dicom_series=dicom_series,
+        dicom_series_meta=dicom_series_meta,
+        imaging_measurements=imaging_measurements,
+        catalog_error=catalog_error,
+    )
 
 
 _TAG_ATTR_RE = re.compile(r"<[a-zA-Z0-9]+\b[^>]*\bdata-mc-(?:claim|src|slice|lab-val)\s*=\s*['\"][^>]*>", re.IGNORECASE)
@@ -129,32 +325,191 @@ _TD_RE = re.compile(r"<td\b([^>]*)>([\s\S]*?)</td>", re.IGNORECASE)
 _ASCII_NUM_RE = re.compile(r"[-+]?[0-9]+(?:\.[0-9]+)?")
 
 
-def _extract_anchor_elements_with_text(html_txt: str) -> list[tuple[dict[str, str], str]]:
+_UNIT_SKIP_LOWER = frozenset({
+    "—", "-", "未测", "未复测", "u/l", "μmol/l", "umol/l", "mmol/l", "g/l", "mg/l", "mg/dl", "g/dl",
+    "ng/ml", "pg/ml", "iu/ml", "u/ml", "%", "s", "mmhg", "10^9/l", "10⁹/l", "10^12/l", "10¹²/l",
+    "ml/min/1.73m²", "ml/min/1.73m2", "ml/min", "g/l / u/l", "g/l / 10⁹/l", "— / mg/l", "u/ml / %", "比值",
+})
+_UNIT_TOKEN_RE = re.compile(
+    r"^(μmol/L|umol/L|mmol/L|mg/dL|g/dL|g/L|mg/L|ng/mL|pg/mL|IU/mL|U/mL|U/L|10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|mL/min|mmHg|%|s|比值)$",
+    re.IGNORECASE,
+)
+_INLINE_REF_RE = re.compile(
+    r"(?:[\[(（]\s*(?:ref(?:erence)?|参考(?:范围|区间)?)?\s*[:：]?\s*"
+    r"((?:<=|≤|<|＜|>=|≥|>|＞)\s*[-+]?\d+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?\s*(?:–|—|-|~|～|至)\s*[-+]?\d+(?:\.\d+)?)"
+    r"\s*[\])）])",
+    re.IGNORECASE,
+)
+
+
+def _extract_vis_flag_safe(s: str) -> str:
+    if "↑" in s:
+        return "↑"
+    if "↓" in s:
+        return "↓"
+    if re.search(r"(?<![A-Za-z/])H(?![A-Za-z/])", s):
+        return "↑"
+    if re.search(r"(?<![A-Za-z/])L(?![A-Za-z/])", s):
+        return "↓"
+    if any(k in s for k in ("阳性", "弱阳性")) and "阴性" not in s:
+        return "pos"
+    return ""
+
+
+def _norm_ref_str(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "")).replace("–", "-").replace("—", "-").replace("～", "~").replace("＜", "<").replace("＞", ">")
+
+
+def _extract_explicit_report_role(html_txt: str) -> tuple[str | None, str | None]:
+    vals = {
+        v.strip().lower()
+        for v in (_META_TRACK_FWD_RE.findall(html_txt) + _META_TRACK_REV_RE.findall(html_txt))
+        if v and v.strip()
+    }
+    if not vals:
+        return None, None
+    if len(vals) > 1:
+        return None, f"conflicting multiple medcare-track role declarations: {sorted(vals)}"
+    only = next(iter(vals))
+    if only not in ("clinician_mdt", "family_guide"):
+        return None, f"unsupported medcare-track role {only!r}"
+    return only, None
+
+
+def _build_prose_claim_regex() -> tuple[re.Pattern, dict[str, str]]:
+    label_to_key: dict[str, str] = {}
+    ambiguous_short = {"磷", "钙", "镁", "氯", "钠", "钾", "p", "k", "ca", "mg", "na", "cl", "dd"}
+    for canon, names in clinical.ALIASES.items():
+        for nm in (canon, *names):
+            s = nm.strip()
+            if not s or s.lower() in ambiguous_short:
+                continue
+            if re.fullmatch(r"[A-Za-z0-9_+\-]+", s) and len(s) < 2:
+                continue
+            label_to_key[s.lower()] = f"lab:{canon}"
+    score_aliases = {
+        "score:egfr": ("估算肾小球滤过率", "肾小球滤过率", "egfr"),
+        "score:albi": ("albi",),
+        "score:pni": ("onodera pni",),
+        "score:nrs2002": ("nrs-2002", "nrs2002"),
+        "score:caprini": ("caprini",),
+        "score:ariscat": ("ariscat",),
+        "score:rcri": ("rcri",),
+    }
+    for sk, snames in score_aliases.items():
+        for sn in snames:
+            label_to_key[sn.lower()] = sk
+    sorted_labels = sorted(label_to_key.keys(), key=len, reverse=True)
+    parts = []
+    for lbl in sorted_labels:
+        esc = re.escape(lbl)
+        if re.fullmatch(r"[a-z0-9_+\- ]+", lbl):
+            parts.append(rf"(?<![A-Za-z0-9_-]){esc}(?![A-Za-z0-9_-])")
+        else:
+            parts.append(esc)
+    pat = re.compile(
+        r"(?P<label>" + "|".join(parts) + r")"
+        r"(?:\s*[（(][^)）]{1,16}[)）])?"
+        r"\s*(?P<conn>为|是|达|当前(?:为)?|最新(?:为)?|峰值(?:为)?|实算(?:为)?|=|:|：|\bis\b|\bof\b|\bat\b|\s+)?"
+        r"\s*(?P<cmp>≈|~|>=|<=|≥|≤|>|＞|<|＜)?\s*(?P<num>[-+]?\d+(?:\.\d+)?)"
+        r"(?:\s*(?P<flag>[↑↓]))?"
+        r"(?:\s*(?P<unit>μmol/L|umol/L|mmol/L|mg/dL|g/dL|g/L|mg/L|ng/mL|pg/mL|IU/mL|U/mL|U/L|10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|mL/min|%))?",
+        re.IGNORECASE,
+    )
+    return pat, label_to_key
+
+
+_PROSE_CLAIM_RE, _PROSE_LABEL_MAP = _build_prose_claim_regex()
+
+
+def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict]]:
     from html.parser import HTMLParser
 
-    class _AnchorParser(HTMLParser):
+    class _DomAuditParser(HTMLParser):
         def __init__(self) -> None:
             super().__init__(convert_charrefs=True)
             self.stack: list[dict] = []
             self.items: list[tuple[dict[str, str], str]] = []
+            self.tables: list[dict] = []
+            self.prose_runs: list[dict] = []
+
+        def _in_skip_tag(self) -> bool:
+            return any(n["tag"] in ("script", "style", "head", "title") for n in self.stack)
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
             amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
-            tracked = any(k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val"))
-            node = {"tag": tag.lower(), "attrs": amap, "tracked": tracked, "buf": [], "order": len(self.items)}
+            tracked = any(
+                k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val", "data-mc-ref")
+            )
+            node = {"tag": t, "attrs": amap, "tracked": tracked, "buf": [], "order": len(self.items)}
             if tracked:
                 self.items.append((amap, ""))
+            if t == "table":
+                node["tbl"] = {"attrs": amap, "rows": []}
+            elif t == "tr":
+                for anc in reversed(self.stack):
+                    if "tbl" in anc:
+                        row_obj = {"cells": []}
+                        node["tr"] = row_obj
+                        anc["tbl"]["rows"].append(row_obj)
+                        break
+            elif t in ("th", "td"):
+                for anc in reversed(self.stack):
+                    if "tr" in anc:
+                        cell_obj = {"tag": t, "attrs": amap, "buf": [], "child_claims": [], "child_refs": []}
+                        node["cell"] = cell_obj
+                        anc["tr"]["cells"].append(cell_obj)
+                        break
+            if amap.get("data-mc-claim"):
+                for anc in reversed(self.stack):
+                    if "cell" in anc:
+                        anc["cell"]["child_claims"].append(amap["data-mc-claim"])
+                        break
+            if "data-mc-ref" in amap:
+                for anc in reversed(self.stack):
+                    if "cell" in anc:
+                        anc["cell"]["child_refs"].append(amap["data-mc-ref"])
+                        break
             self.stack.append(node)
 
         def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
             amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
-            if any(k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val")):
+            if any(k in amap for k in ("data-mc-claim", "data-mc-src", "data-mc-slice", "data-mc-lab-val", "data-mc-ref")):
                 self.items.append((amap, ""))
 
         def handle_data(self, data: str) -> None:
+            if self._in_skip_tag():
+                return
             for node in self.stack:
                 if node["tracked"]:
                     node["buf"].append(data)
+                if "cell" in node:
+                    node["cell"]["buf"].append(data)
+            in_claim = any("data-mc-claim" in n["attrs"] or "data-mc-slice" in n["attrs"] for n in self.stack)
+            in_strict_tbl = any(
+                n["tag"] == "table" and n["attrs"].get("data-mc-lab-table", "").lower() == "strict"
+                for n in self.stack
+            )
+            in_verbatim_q = any(
+                n["attrs"].get("data-mc-verbatim", "").lower() in ("1", "true", "yes")
+                or n["attrs"].get("data-mc-evidence-role", "").lower() == "hospital_verbatim"
+                for n in self.stack
+            )
+            if not in_claim and not in_strict_tbl and data.strip():
+                in_cap = any(
+                    n["tag"] == "figcaption"
+                    or "fig-cap" in n["attrs"].get("class", "")
+                    or n["attrs"].get("data-mc-role", "").lower() == "caption"
+                    for n in self.stack
+                )
+                in_td = any(n["tag"] in ("td", "th") for n in self.stack)
+                self.prose_runs.append({
+                    "text": data,
+                    "in_caption": in_cap,
+                    "in_verbatim": in_verbatim_q,
+                    "in_table_cell": in_td,
+                })
 
         def handle_endtag(self, tag: str) -> None:
             t_low = tag.lower()
@@ -163,64 +518,185 @@ def _extract_anchor_elements_with_text(html_txt: str) -> list[tuple[dict[str, st
                     popped = self.stack.pop(idx)
                     if popped["tracked"]:
                         self.items[popped["order"]] = (popped["attrs"], "".join(popped["buf"]).strip())
+                    if "tbl" in popped:
+                        self.tables.append(popped["tbl"])
                     break
 
-    parser = _AnchorParser()
+    parser = _DomAuditParser()
     parser.feed(_strip_manifest_block(html_txt))
     for rem_node in reversed(parser.stack):
         if rem_node["tracked"]:
             parser.items[rem_node["order"]] = (rem_node["attrs"], "".join(rem_node["buf"]).strip())
-    return parser.items
+        if "tbl" in rem_node:
+            parser.tables.append(rem_node["tbl"])
+    return parser.items, parser.tables, parser.prose_runs
+
+
+def _extract_anchor_elements_with_text(html_txt: str) -> list[tuple[dict[str, str], str]]:
+    items, _, _ = _extract_dom_audit_data(html_txt)
+    return items
+
+
+def _parse_visible_claim_details(vis_txt: str) -> tuple[Decimal | None, str, str, str, str, str | None]:
+    clean = re.sub(r"\s+", " ", (vis_txt or "")).strip()
+    if not clean:
+        return None, "", "", "", "", "empty visible text"
+    vis_ref = ""
+    m_ref = _INLINE_REF_RE.search(clean)
+    if m_ref:
+        vis_ref = _norm_ref_str(m_ref.group(1))
+        clean = (clean[:m_ref.start()] + " " + clean[m_ref.end():]).strip()
+
+    m_lead = re.match(
+        r"^(?P<pfx>(?:≥|<=|>=|≤|>|＞|<|＜|≈|~)?)\s*(?P<num>[-+]?\d+(?:\.\d+)?)\s*(?P<tail>.*)$",
+        clean,
+    )
+    if not m_lead:
+        m_any = re.search(r"(?P<cmp>≥|<=|>=|≤|>|＞|<|＜|≈|~)?\s*(?P<num>[-+]?\d+(?:\.\d+)?)", clean)
+        if not m_any:
+            return None, "", "", "", vis_ref, f"no visible numeric value in '{clean[:40]}'"
+        all_nums = _ASCII_NUM_RE.findall(clean)
+        if len(all_nums) > 1:
+            return None, "", "", "", vis_ref, f"multiple conflicting numbers in visible text '{clean[:40]}'"
+        dec = _parse_decimal_strict(m_any.group("num"))
+        raw_c = m_any.group("cmp") or ""
+        cmp_n = {"＞": ">", "＜": "<", "≥": ">=", "≤": "<=", "~": "≈"}.get(raw_c, raw_c)
+        tail = clean[m_any.end():].strip()
+    else:
+        dec = _parse_decimal_strict(m_lead.group("num"))
+        raw_c = m_lead.group("pfx") or ""
+        cmp_n = {"＞": ">", "＜": "<", "≥": ">=", "≤": "<=", "~": "≈"}.get(raw_c, raw_c)
+        tail = m_lead.group("tail").strip()
+
+    if dec is None:
+        return None, "", "", "", vis_ref, f"invalid decimal value in '{clean[:40]}'"
+
+    vis_flag = _extract_vis_flag_safe(tail)
+    tail_no_flag = re.sub(r"^(?:[↑↓]+|(?<![A-Za-z/])[HL](?![A-Za-z/]))\s*", "", tail).strip()
+    tail_scrub = re.sub(
+        r"(?:10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2)",
+        "",
+        tail_no_flag,
+        flags=re.IGNORECASE,
+    )
+    extra_nums = _ASCII_NUM_RE.findall(tail_scrub)
+    if extra_nums:
+        return None, cmp_n, vis_flag, "", vis_ref, f"ambiguous multiple numbers in visible cell '{clean[:40]}'"
+
+    cand_u = tail_no_flag.strip(" ()（）[],，;；")
+    vis_unit = cand_u if _UNIT_TOKEN_RE.match(cand_u) else ""
+    return dec, cmp_n, vis_flag, vis_unit, vis_ref, None
 
 
 def _parse_visible_claim_number(vis_txt: str) -> tuple[float | None, str | None]:
-    clean = re.sub(r"\s+", " ", (vis_txt or "")).strip()
-    if not clean:
-        return None, "empty visible text"
-    pv = clinical.parse_lab_value(clean).get("value")
-    nums = _ASCII_NUM_RE.findall(clean)
-    if pv is not None:
-        if len(nums) > 1:
-            vals = [float(n) for n in nums]
-            if max(abs(v - float(pv)) for v in vals) > 1e-6:
-                return None, f"ambiguous multiple numbers in visible cell '{clean[:40]}'"
-        return float(pv), None
-    if len(nums) == 1:
-        return float(nums[0]), None
-    if not nums:
-        return None, f"no visible numeric value in '{clean[:40]}'"
-    return None, f"multiple conflicting numbers in visible text '{clean[:40]}'"
+    dec, _, _, _, _, err = _parse_visible_claim_details(vis_txt)
+    return (float(dec) if dec is not None else None), err
 
 
 def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list[dict], list[str]]:
-    """Verify every `data-mc-claim`, `data-mc-src`, `data-mc-slice` anchor, visible cell number parity,
-    AND zero untagged numeric data cells inside any `<table data-mc-lab-table='strict'>`."""
+    """Verify every `data-mc-claim`, `data-mc-src`, `data-mc-slice` anchor with exact tol=0.0 on source values,
+    unit/ref-range/abnormal-flag parity, explicit derived separation, strict table cell `data-mc-claim` enforcement,
+    and visible prose / figure-caption numeric verification."""
     verified, violations = [], []
+    if ledger.get("catalog_error"):
+        violations.append(str(ledger["catalog_error"]))
     metrics = ledger["metrics"]
+    labs_by_canon = ledger.get("labs_by_canon") or {}
     file_lines = ledger["file_lines"]
     dicom_series = ledger["dicom_series"]
-    unit_skip = {
-        "—", "-", "未测", "未复测", "u/l", "μmol/l", "umol/l", "mmol/l", "g/l", "mg/l", "mg/dl",
-        "ng/ml", "pg/ml", "iu/ml", "u/ml", "%", "s", "mmhg", "10^9/l", "10⁹/l", "10^12/l", "10¹²/l",
-        "ml/min/1.73m²", "ml/min", "g/l / u/l", "g/l / 10⁹/l", "— / mg/l", "u/ml / %",
-    }
+    dicom_meta = ledger.get("dicom_series_meta") or {}
+    imaging_meas = ledger.get("imaging_measurements") or set()
 
-    for tbody in _STRICT_TBL_RE.findall(html_txt):
-        for tr_inner in _TR_RE.findall(tbody):
-            tds = _TD_RE.findall(tr_inner)
-            if len(tds) < 2:
+    anchor_items, tables, prose_runs = _extract_dom_audit_data(html_txt)
+    role_meta, _ = _extract_explicit_report_role(html_txt)
+    is_strict_paper = role_meta is not None or ('class="paper"' in html_txt)
+
+    for tbl in tables:
+        is_strict_tbl = tbl["attrs"].get("data-mc-lab-table", "").lower() == "strict"
+        unit_col: int | None = None
+        ref_col: int | None = None
+        write_cols: set[int] = set()
+        for r_obj in tbl["rows"]:
+            cells = r_obj["cells"]
+            if cells and all(c["tag"] == "th" for c in cells):
+                for cidx, th_c in enumerate(cells):
+                    th_txt = re.sub(r"\s+", " ", "".join(th_c["buf"])).strip().lower()
+                    if th_txt in ("单位", "unit", "units"):
+                        unit_col = cidx
+                    elif any(k in th_txt for k in ("参考", "区间", "ref", "range")):
+                        ref_col = cidx
+                    elif any(k in th_txt for k in ("手填", "handwritten")):
+                        write_cols.add(cidx)
+                break
+
+        for r_obj in tbl["rows"]:
+            cells = r_obj["cells"]
+            if len(cells) < 2 or all(c["tag"] == "th" for c in cells):
                 continue
-            for td_attrs, td_inner in tds[1:]:
-                full_td = f"<td{td_attrs}>{td_inner}</td>"
-                if "col-write" in td_attrs or "write-cell" in td_attrs:
-                    continue
-                plain = re.sub(r"<[^>]+>", "", td_inner).strip()
-                if not plain or plain.lower() in unit_skip:
-                    continue
-                if re.search(r"\d", plain) and "data-mc-claim=" not in full_td and "data-mc-src=" not in full_td:
-                    violations.append(f"unverified numeric cell in strict lab table (missing data-mc-claim): '{plain[:40]}'")
+            row_claims: list[str] = []
+            for c_item in cells:
+                if c_item["attrs"].get("data-mc-claim"):
+                    row_claims.append(c_item["attrs"]["data-mc-claim"])
+                row_claims.extend(c_item["child_claims"])
+            row_lab_truths = [
+                metrics[ck] for ck in row_claims
+                if ck in metrics and metrics[ck].get("kind") == "source" and ck.startswith("lab")
+            ]
 
-    for attrs, vis_txt in _extract_anchor_elements_with_text(html_txt):
+            if unit_col is None and row_lab_truths:
+                c0_txt = re.sub(r"\s+", " ", "".join(cells[0]["buf"])).strip()
+                m_u0 = re.search(r"[（(]([^()（）]+)[)）]\s*$", c0_txt)
+                if m_u0 and _UNIT_TOKEN_RE.match(m_u0.group(1).strip()):
+                    u0 = m_u0.group(1).strip()
+                    for rt in row_lab_truths:
+                        if rt.get("unit") and u0 != rt["unit"]:
+                            violations.append(
+                                f"unit mismatch in table row '{c0_txt[:32]}': row declares '{u0}' != source '{rt['unit']}' ({rt['source']})"
+                            )
+
+            for cidx, cell in enumerate(cells[1:], start=1):
+                cattrs = cell["attrs"]
+                c_cls = cattrs.get("class", "")
+                if cidx in write_cols or "col-write" in c_cls or "write-cell" in c_cls:
+                    continue
+                plain = re.sub(r"\s+", " ", "".join(cell["buf"])).strip()
+                if cidx == unit_col:
+                    if plain and plain not in ("—", "-") and row_lab_truths:
+                        for rt in row_lab_truths:
+                            if rt.get("unit") and plain != rt["unit"]:
+                                violations.append(
+                                    f"unit column mismatch: HTML shows '{plain}' != source '{rt['unit']}' ({rt['source']})"
+                                )
+                    if not plain or plain.lower() in _UNIT_SKIP_LOWER:
+                        continue
+                if cidx == ref_col:
+                    if plain and plain not in ("—", "-"):
+                        if not row_lab_truths and "data-mc-ref" not in cattrs and not cell["child_refs"]:
+                            violations.append(f"unanchored reference range cell '{plain[:32]}' in lab table")
+                        for rt in row_lab_truths:
+                            if _norm_ref_str(plain) != _norm_ref_str(rt.get("ref_range", "")):
+                                violations.append(
+                                    f"reference-range mismatch: HTML shows '{plain}' != source '{rt.get('ref_range', '')}' ({rt['source']})"
+                                )
+                    elif row_lab_truths and any(rt.get("ref_range") for rt in row_lab_truths) and is_strict_tbl:
+                        exp_refs = {rt["ref_range"] for rt in row_lab_truths if rt.get("ref_range")}
+                        if len(exp_refs) == 1:
+                            violations.append(
+                                f"missing source reference range {next(iter(exp_refs))!r} in reference-range column"
+                            )
+                    continue
+
+                if not is_strict_tbl:
+                    continue
+                if not plain or plain.lower() in _UNIT_SKIP_LOWER:
+                    continue
+                has_claim_anchor = bool(cattrs.get("data-mc-claim") or cell["child_claims"])
+                if re.search(r"\d", plain) and not has_claim_anchor:
+                    violations.append(
+                        f"unverified numeric cell in strict lab table (missing data-mc-claim; data-mc-src alone is insufficient): '{plain[:40]}'"
+                    )
+
+    for attrs, vis_txt in anchor_items:
         src = attrs.get("data-mc-src", "")
         if src:
             fp, _, loc = src.partition("#")
@@ -251,55 +727,257 @@ def verify_html_claims_against_ledger(html_txt: str, ledger: dict) -> tuple[list
                     violations.append(f"unknown DICOM series reference '{slc}'")
                 elif not (1 <= fnum <= dicom_series[skey]):
                     violations.append(f"out-of-bounds DICOM slice '{slc}' (series has 1..{dicom_series[skey]} frames)")
+                else:
+                    smeta = dicom_meta.get(skey) or {}
+                    m_fc = re.search(r"(\d+)\s*(?:帧|frames?)\b", vis_txt, re.IGNORECASE)
+                    if m_fc and int(m_fc.group(1)) != dicom_series[skey]:
+                        violations.append(
+                            f"DICOM slice cell frame-count mismatch on '{slc}': visible {m_fc.group(1)} != catalog {dicom_series[skey]}"
+                        )
+                    m_th = re.search(r"[（(]\s*(\d+(?:\.\d+)?)\s*mm\s*[)）]", vis_txt, re.IGNORECASE)
+                    if m_th and smeta.get("slice_thickness_mm") is not None:
+                        d_vis_th = _parse_decimal_strict(m_th.group(1))
+                        d_cat_th = _parse_decimal_strict(smeta["slice_thickness_mm"])
+                        if d_vis_th is not None and d_cat_th is not None and d_vis_th != d_cat_th:
+                            violations.append(
+                                f"DICOM slice thickness mismatch on '{slc}': visible {d_vis_th}mm != catalog {d_cat_th}mm"
+                            )
 
         ckey = attrs.get("data-mc-claim", "")
         has_lab_val = "data-mc-lab-val" in attrs
         if has_lab_val and not ckey:
             violations.append(f"data-mc-lab-val='{attrs['data-mc-lab-val']}' missing paired data-mc-claim key")
             continue
-        if ckey:
-            if ckey not in metrics:
-                violations.append(f"unbacked claim key '{ckey}' not found in ground-truth ledger")
+        if not ckey:
+            continue
+        if ckey not in metrics:
+            violations.append(f"unbacked claim key '{ckey}' not found in ground-truth ledger")
+            continue
+
+        truth = metrics[ckey]
+        if src and f"lab_row:{src}" in metrics and truth.get("kind") == "source":
+            row_truth = metrics[f"lab_row:{src}"]
+            if truth.get("canonical") and row_truth.get("canonical") != truth.get("canonical"):
+                violations.append(
+                    f"claim '{ckey}' source row '{src}' belongs to analyte '{row_truth.get('canonical')}', not '{truth.get('canonical')}'"
+                )
                 continue
-            if has_lab_val and "data-mc-val" in attrs:
-                try:
-                    if abs(float(attrs["data-mc-lab-val"]) - float(attrs["data-mc-val"])) > 1e-6:
-                        violations.append(
-                            f"claim '{ckey}' conflicting data-mc-lab-val ({attrs['data-mc-lab-val']}) vs data-mc-val ({attrs['data-mc-val']})"
-                        )
-                        continue
-                except ValueError:
-                    violations.append(f"claim '{ckey}' has non-numeric data-mc-lab-val/data-mc-val")
+            truth = row_truth
+
+        if has_lab_val and "data-mc-val" in attrs:
+            d_lv = _parse_decimal_strict(attrs["data-mc-lab-val"])
+            d_mv = _parse_decimal_strict(attrs["data-mc-val"])
+            if d_lv is None or d_mv is None:
+                violations.append(f"claim '{ckey}' has non-numeric data-mc-lab-val/data-mc-val")
+                continue
+            if d_lv != d_mv:
+                violations.append(
+                    f"claim '{ckey}' conflicting data-mc-lab-val ({attrs['data-mc-lab-val']}) vs data-mc-val ({attrs['data-mc-val']})"
+                )
+                continue
+
+        raw_v = attrs["data-mc-lab-val"] if has_lab_val else attrs.get("data-mc-val", "")
+        claimed_dec = _parse_decimal_strict(raw_v)
+        if claimed_dec is None:
+            violations.append(f"claim '{ckey}' has non-numeric declared value '{raw_v}'")
+            continue
+
+        is_source_claim = truth.get("kind") == "source"
+        marked_derived = (
+            attrs.get("data-mc-claim-kind", "").strip().lower() == "derived"
+            or attrs.get("data-mc-derived", "").strip().lower() in ("1", "true", "yes")
+        )
+        claim_ok = True
+
+        if is_source_claim:
+            if marked_derived:
+                violations.append(f"direct source claim '{ckey}' cannot be marked as derived")
+                claim_ok = False
+            if "data-mc-tol" in attrs:
+                d_tol = _parse_decimal_strict(attrs["data-mc-tol"])
+                if d_tol is None or d_tol != Decimal("0"):
+                    violations.append(
+                        f"direct source claim '{ckey}' forbids non-zero report tolerance data-mc-tol={attrs['data-mc-tol']!r} (exact tol=0.0 enforced)"
+                    )
+                    claim_ok = False
+            eff_tol = Decimal("0")
+        else:
+            max_tol = Decimal(str(truth.get("max_tol", "0.05")))
+            if not marked_derived:
+                violations.append(
+                    f"derived/calculated claim '{ckey}' must be explicitly marked with data-mc-claim-kind='derived'"
+                )
+                claim_ok = False
+            if "data-mc-tol" in attrs:
+                d_tol = _parse_decimal_strict(attrs["data-mc-tol"])
+                if d_tol is None or d_tol < Decimal("0") or d_tol > max_tol:
+                    violations.append(
+                        f"derived claim '{ckey}' data-mc-tol={attrs['data-mc-tol']!r} exceeds bounded rounding cap {max_tol}"
+                    )
+                    claim_ok = False
+                    eff_tol = max_tol
+                else:
+                    eff_tol = d_tol
+            else:
+                eff_tol = max_tol
+
+        vis_dec, vis_cmp, vis_flag, vis_unit, vis_ref, vis_err = _parse_visible_claim_details(vis_txt)
+        if vis_dec is None:
+            violations.append(f"claim '{ckey}' visible value check failed ({vis_err}) vs declared {claimed_dec}")
+            claim_ok = False
+        elif vis_dec != claimed_dec:
+            violations.append(
+                f"claim '{ckey}' visible number tampered: visible '{vis_txt[:32]}' ({vis_dec}) != declared {claimed_dec}"
+            )
+            claim_ok = False
+
+        cand_truths = truth.get("variants") or [truth]
+        truth_decs = [Decimal(str(ct["decimal"])) for ct in cand_truths]
+        diff = min(abs(claimed_dec - td) for td in truth_decs)
+        vis_diff = min(abs(vis_dec - td) for td in truth_decs) if vis_dec is not None else Decimal("0")
+        if diff > eff_tol or vis_diff > eff_tol:
+            violations.append(
+                f"claim mismatch on '{ckey}': HTML shows {vis_dec if vis_dec is not None else raw_v} (attr {claimed_dec}) "
+                f"vs ledger {truth['decimal']} ({truth['source']}, diff={max(diff, vis_diff)} > tol={eff_tol})"
+            )
+            claim_ok = False
+
+        if is_source_claim:
+            matched_ct = next((ct for ct in cand_truths if Decimal(str(ct["decimal"])) == claimed_dec), truth)
+            exp_flag = matched_ct.get("flag", "")
+            exp_cmp = matched_ct.get("comparator", "")
+            exp_unit = matched_ct.get("unit", "")
+            exp_ref = matched_ct.get("ref_range", "")
+
+            if "data-mc-flag" in attrs:
+                attr_f = _extract_vis_flag_safe(attrs["data-mc-flag"]) or attrs["data-mc-flag"].strip()
+                if attr_f != exp_flag:
+                    violations.append(
+                        f"claim '{ckey}' abnormal-flag attribute mismatch: {attrs['data-mc-flag']!r} != source {exp_flag!r}"
+                    )
+                    claim_ok = False
+            if vis_dec is not None and vis_flag != exp_flag:
+                violations.append(
+                    f"claim '{ckey}' visible abnormal-flag mismatch: visible '{vis_txt[:32]}' (flag={vis_flag!r}) != source {exp_flag!r}"
+                )
+                claim_ok = False
+            if vis_dec is not None and vis_cmp != exp_cmp:
+                violations.append(
+                    f"claim '{ckey}' comparator mismatch: visible {vis_cmp!r} != source {exp_cmp!r}"
+                )
+                claim_ok = False
+            if "data-mc-unit" in attrs and attrs["data-mc-unit"].strip() != exp_unit:
+                violations.append(
+                    f"claim '{ckey}' data-mc-unit mismatch: {attrs['data-mc-unit']!r} != source {exp_unit!r}"
+                )
+                claim_ok = False
+            if vis_unit and exp_unit and vis_unit != exp_unit:
+                violations.append(
+                    f"claim '{ckey}' visible unit mismatch: {vis_unit!r} != source {exp_unit!r}"
+                )
+                claim_ok = False
+            if "data-mc-ref" in attrs and _norm_ref_str(attrs["data-mc-ref"]) != _norm_ref_str(exp_ref):
+                violations.append(
+                    f"claim '{ckey}' data-mc-ref mismatch: {attrs['data-mc-ref']!r} != source {exp_ref!r}"
+                )
+                claim_ok = False
+            if vis_ref and _norm_ref_str(vis_ref) != _norm_ref_str(exp_ref):
+                violations.append(
+                    f"claim '{ckey}' visible reference-range mismatch: {vis_ref!r} != source {exp_ref!r}"
+                )
+                claim_ok = False
+        elif "data-mc-unit" in attrs and truth.get("unit") and attrs["data-mc-unit"].strip() != truth["unit"]:
+            violations.append(f"derived claim '{ckey}' unit mismatch: {attrs['data-mc-unit']!r} != {truth['unit']!r}")
+            claim_ok = False
+
+        if claim_ok and vis_dec is not None:
+            verified.append(dict(
+                claim=ckey,
+                kind=truth.get("kind", "source"),
+                value=float(claimed_dec),
+                visible=float(vis_dec),
+                truth=truth["value"],
+                source=src or truth["source"],
+            ))
+
+    # Prose & figure-caption numeric claim verification
+    for pr in prose_runs:
+        seg = pr["text"]
+        in_cap = pr["in_caption"]
+        if pr["in_verbatim"]:
+            continue
+        if in_cap or (is_strict_paper and not pr["in_table_cell"]):
+            for m_pm in _PHYS_MEAS_RE.finditer(seg):
+                d_pm = _parse_decimal_strict(m_pm.group(1))
+                u_pm = m_pm.group(2)
+                u_norm = "ml" if u_pm.lower() == "ml" else (u_pm.upper() if u_pm.upper() == "HU" else u_pm.lower())
+                if d_pm is not None and (d_pm.normalize(), u_norm) not in imaging_meas:
+                    violations.append(
+                        f"unbacked {'figure-caption' if in_cap else 'prose'} quantitative measurement '{m_pm.group(0)}' not found in ledger"
+                    )
+        if pr["in_table_cell"] and not in_cap:
+            continue
+        for m_pc in _PROSE_CLAIM_RE.finditer(seg):
+            conn = (m_pc.group("conn") or "")
+            unit_p = (m_pc.group("unit") or "").strip()
+            cmp_p = (m_pc.group("cmp") or "").strip()
+            flag_p = (m_pc.group("flag") or "").strip()
+            num_s = m_pc.group("num")
+            if not conn.strip() and not unit_p and not cmp_p and not flag_p:
+                # Require explicit connector, comparator, flag, or unit unless separated by whitespace without hyphenated code
+                if not conn:
                     continue
-            raw_v = attrs["data-mc-lab-val"] if has_lab_val else attrs.get("data-mc-val", "")
-            try:
-                claimed_v = float(raw_v)
-            except ValueError:
-                violations.append(f"claim '{ckey}' has non-numeric declared value '{raw_v}'")
+            after_seg = seg[m_pc.end():m_pc.end() + 18]
+            if cmp_p and re.match(r"^\s*(?:分|点|pts?)?\s*(?:提示|建议|需|考虑|属于|定义为|indicates|suggests)", after_seg, re.IGNORECASE):
                 continue
-            tol = float(attrs.get("data-mc-tol", "0.15"))
-            vis_v, vis_err = _parse_visible_claim_number(vis_txt)
-            vis_ok = True
-            if vis_v is None:
-                violations.append(f"claim '{ckey}' visible value check failed ({vis_err}) vs declared {claimed_v}")
-                vis_ok = False
-            elif abs(vis_v - claimed_v) > max(tol, 1e-6):
-                violations.append(
-                    f"claim '{ckey}' visible number tampered: visible '{vis_txt[:32]}' ({vis_v}) != declared {claimed_v}"
+            if re.match(r"^\s*[-/]\s*\d", after_seg):
+                # Date or range interval rather than standalone patient claim
+                continue
+            d_pc = _parse_decimal_strict(num_s)
+            if d_pc is None:
+                continue
+            lbl_key = _PROSE_LABEL_MAP.get(m_pc.group("label").lower(), "")
+            if lbl_key.startswith("lab:"):
+                canon = lbl_key.split(":", 1)[1]
+                c_recs = labs_by_canon.get(canon) or []
+                if not c_recs:
+                    violations.append(
+                        f"unbacked prose/caption lab claim '{m_pc.group(0).strip()}' (analyte '{canon}' absent from ledger)"
+                    )
+                    continue
+                exact_hit = next(
+                    (
+                        cr for cr in c_recs
+                        if Decimal(str(cr["decimal"])) == d_pc
+                        and (not unit_p or unit_p == cr["unit"])
+                        and (not flag_p or flag_p == cr["flag"])
+                    ),
+                    None,
                 )
-                vis_ok = False
-            truth = metrics[ckey]
-            candidates = [truth["value"]]
-            if "harmonized" in truth:
-                candidates.append(truth["harmonized"])
-            diff = min(abs(claimed_v - tv) for tv in candidates)
-            vis_diff = min(abs(vis_v - tv) for tv in candidates) if vis_v is not None else 0.0
-            if diff > tol or vis_diff > tol:
-                violations.append(
-                    f"claim mismatch on '{ckey}': HTML shows {vis_v if vis_v is not None else raw_v} (attr {claimed_v}) vs ledger {truth['value']} ({truth['source']}, diff={max(diff, vis_diff):.3f} > tol={tol})"
-                )
-            elif vis_ok:
-                verified.append(dict(claim=ckey, value=claimed_v, visible=vis_v, truth=truth["value"], source=src or truth["source"]))
+                if exact_hit is None:
+                    violations.append(
+                        f"prose/caption lab value/unit/flag mismatch '{m_pc.group(0).strip()}' against ground-truth ledger"
+                    )
+                elif is_strict_paper or in_cap:
+                    violations.append(
+                        f"unanchored clinical numeric claim in {'figure caption' if in_cap else 'prose'} "
+                        f"(wrap in data-mc-claim): '{m_pc.group(0).strip()}'"
+                    )
+            elif lbl_key.startswith("score:"):
+                if lbl_key not in metrics:
+                    violations.append(f"unbacked prose/caption score claim '{m_pc.group(0).strip()}' ({lbl_key} absent from ledger)")
+                    continue
+                st_rec = metrics[lbl_key]
+                st_tol = Decimal(str(st_rec.get("max_tol", "0.05")))
+                if abs(d_pc - Decimal(str(st_rec["decimal"]))) > st_tol:
+                    violations.append(
+                        f"prose/caption score mismatch '{m_pc.group(0).strip()}' != ledger {st_rec['decimal']} ({lbl_key})"
+                    )
+                elif is_strict_paper or in_cap:
+                    violations.append(
+                        f"unanchored score claim in {'figure caption' if in_cap else 'prose'} "
+                        f"(wrap in data-mc-claim): '{m_pc.group(0).strip()}'"
+                    )
 
     return verified, violations
 
@@ -355,13 +1033,19 @@ def stamp_html_report_manifest(
     txt = re.sub(r"MedCare Engine v\d+\s*\([0-9a-f]{7,12}\)\s*·\s*\d+\s*Verified MCP Tools",
                  f"MedCare Engine v9 ({e_head[:7]}) · {t_cnt} Verified MCP Tools", txt)
 
+    role_meta, role_err = _extract_explicit_report_role(txt)
+    if role_err:
+        raise ValueError(f"{p.name} has invalid medcare-track metadata: {role_err}")
+
     claims_cnt = 0
+    src_claims_cnt = 0
     if files is not None:
         ledger = build_ground_truth_ledger(files, records_commit, age=age, sex=sex, state_dir=state_dir)
         ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger)
         if claim_errs:
             raise ValueError(f"{p.name} failed ground-truth claim reconciliation before stamping: {claim_errs}")
         claims_cnt = len(ver_claims)
+        src_claims_cnt = sum(1 for c in ver_claims if c.get("kind") == "source")
 
     clean_body = _strip_manifest_block(txt)
     body_sha = _sha256_bytes(clean_body.encode("utf-8"))
@@ -376,8 +1060,11 @@ def stamp_html_report_manifest(
         total_tools_count=t_cnt,
         body_sha256=body_sha,
         claims_verified_count=claims_cnt,
+        source_claims_verified_count=src_claims_cnt,
         stamped_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
+    if role_meta is not None:
+        manifest["report_role"] = role_meta
     if rec_sha is not None:
         manifest["records_sha256"] = rec_sha
     if norm_prof is not None:
@@ -399,7 +1086,12 @@ def stamp_html_report_manifest(
 
 
 # ==================== CHECK 1: 账理相符 ====================
-def check1_conservation(files: dict, state_dir: str | Path | None = None) -> dict:
+def check1_conservation(
+    files: dict,
+    state_dir: str | Path | None = None,
+    *,
+    state_fd: int | None = None,
+) -> dict:
     rows = clinical.load_all_labs(files)
     violations = []
     identities_checked = 0
@@ -459,9 +1151,23 @@ def check1_conservation(files: dict, state_dir: str | Path | None = None) -> dic
 
     # 5. 3D Couinaud Segmental Volume Sum Conservation (if cached)
     seg_checks = 0
-    if state_dir:
+    has_ts_dir = False
+    if state_fd is not None:
+        try:
+            ts_st = os.stat("totalseg", dir_fd=state_fd, follow_symlinks=False)
+            if stat.S_ISLNK(ts_st.st_mode):
+                violations.append("symlink forbidden at state/totalseg")
+            else:
+                has_ts_dir = stat.S_ISDIR(ts_st.st_mode)
+        except FileNotFoundError:
+            has_ts_dir = False
+    elif state_dir:
+        sdir_cand = Path(state_dir) / "totalseg"
+        has_ts_dir = not sdir_cand.is_symlink() and sdir_cand.is_dir() and os.access(sdir_cand, os.R_OK)
+
+    if has_ts_dir and state_dir:
         sdir = Path(state_dir) / "totalseg"
-        if sdir.is_dir() and os.access(sdir, os.R_OK):
+        if os.access(sdir, os.R_OK):
             import SimpleITK as sitk
             for sub in sorted(sdir.rglob("*_liver_segments*")):
                 if not sub.is_dir():
@@ -491,8 +1197,41 @@ def check1_conservation(files: dict, state_dir: str | Path | None = None) -> dic
     )
 
 
+def load_engine_repo_snapshot(
+    *,
+    eng_fd: int | None = None,
+) -> tuple[dict[str, bytes], list[str], list[str]]:
+    from . import packs, planner
+
+    skip_d = frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist"})
+    close_fd = False
+    fd = eng_fd
+    if fd is None:
+        fd = packs._open_dir_fd_strict_nofollow(ENGINE_ROOT, create=False)
+        close_fd = True
+    try:
+        reg_files, symlinks, irregulars = planner.scan_tree_at_fd(fd, "", skip_dirs=skip_d)
+        blobs: dict[str, bytes] = {}
+        for rel_p in reg_files:
+            if rel_p.endswith(".egg-info") or any(seg.endswith(".egg-info") for seg in Path(rel_p).parts):
+                continue
+            raw_b = planner.read_rel_bytes_at_fd(fd, ENGINE_ROOT, rel_p, max_bytes=32_000_000)
+            if raw_b is not None:
+                blobs[rel_p] = raw_b
+        return blobs, symlinks, irregulars
+    finally:
+        if close_fd and fd is not None:
+            os.close(fd)
+
+
 # ==================== CHECK 2: 账构相符 ====================
-def check2_architecture() -> dict:
+def check2_architecture(
+    repo_blobs: dict[str, bytes] | None = None,
+    *,
+    eng_fd: int | None = None,
+    repo_symlinks: list[str] | None = None,
+    repo_irregulars: list[str] | None = None,
+) -> dict:
     import ast
 
     violations = []
@@ -502,60 +1241,68 @@ def check2_architecture() -> dict:
     pem_hdr = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
     rsa_hdr = "-----BEGIN " + "PRIVATE KEY-----"
 
-    # 1. Pure VM-Core zero-GPU coupling (literal + AST import graph check)
-    core_dir = ENGINE_ROOT / "src/medcare_engine"
-    core_files = sorted(p for p in core_dir.glob("*.py") if not p.is_symlink())
-    for sym_p in sorted(core_dir.glob("*.py")):
-        if sym_p.is_symlink():
-            violations.append(f"symlink forbidden in VM Core directory: {sym_p.name}")
-    for pf in core_files:
-        src_txt = pf.read_text(encoding="utf-8")
+    if repo_blobs is None:
+        blobs, symlinks, irregulars = load_engine_repo_snapshot(eng_fd=eng_fd)
+    else:
+        blobs = repo_blobs
+        symlinks = list(repo_symlinks or [])
+        irregulars = list(repo_irregulars or [])
+
+    for sym_rel in symlinks:
+        if sym_rel.startswith("src/medcare_engine/"):
+            violations.append(f"symlink forbidden in VM Core directory: {Path(sym_rel).name}")
+        violations.append(f"symlink forbidden in engine repo: {sym_rel}")
+    for irr_rel in irregulars:
+        violations.append(f"non-regular file forbidden in engine repo: {irr_rel}")
+
+    # 1. Pure VM-Core zero-GPU coupling (literal + AST import graph check from pinned blobs)
+    core_rels = sorted(
+        rel for rel in blobs
+        if rel.startswith("src/medcare_engine/") and "/" not in rel[len("src/medcare_engine/"):] and rel.endswith(".py")
+    )
+    for rel in core_rels:
+        fname = Path(rel).name
+        src_txt = blobs[rel].decode("utf-8", errors="replace")
         low = src_txt.lower()
         if gpu_pkg_word in low or torch_imp_word in low:
-            violations.append(f"GPU dependency leaked into VM Core file: {pf.name}")
+            violations.append(f"GPU dependency leaked into VM Core file: {fname}")
             continue
         try:
-            tree = ast.parse(src_txt, filename=pf.name)
+            tree = ast.parse(src_txt, filename=fname)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         if alias.name.split(".")[0].lower() in forbidden_gpu_roots:
-                            violations.append(f"AST GPU import '{alias.name}' leaked into VM Core file: {pf.name}")
+                            violations.append(f"AST GPU import '{alias.name}' leaked into VM Core file: {fname}")
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     if node.module.split(".")[0].lower() in forbidden_gpu_roots:
-                        violations.append(f"AST GPU from-import '{node.module}' leaked into VM Core file: {pf.name}")
+                        violations.append(f"AST GPU from-import '{node.module}' leaked into VM Core file: {fname}")
         except SyntaxError as exc:
-            violations.append(f"syntax error in VM Core file {pf.name}: {exc}")
+            violations.append(f"syntax error in VM Core file {fname}: {exc}")
 
-    # 2. Zero-PHI & zero private LAN IP / private key / DICOM binary / symlink in engine repository
+    # 2. Zero-PHI & zero private LAN IP / private key / DICOM binary in engine repository (reusing pinned blobs)
     scanned_files = 0
-    for p in sorted(ENGINE_ROOT.rglob("*")):
-        if any(part in p.parts for part in (".git", ".venv", "venv", "__pycache__")):
+    for rel, raw in sorted(blobs.items()):
+        scanned_files += 1
+        if len(raw) >= 132 and raw[128:132] == b"DICM":
+            violations.append(f"raw DICOM binary found in engine repo: {rel}")
             continue
-        if p.is_symlink():
-            violations.append(f"symlink forbidden in engine repo: {p.relative_to(ENGINE_ROOT)}")
+        p_rel = Path(rel)
+        if p_rel.name in ("test_engine.py", "reconcile.py") or p_rel.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
             continue
-        if p.is_file():
-            if not os.access(p, os.R_OK):
-                continue
-            scanned_files += 1
-            raw = p.read_bytes()
-            if len(raw) >= 132 and raw[128:132] == b"DICM":
-                violations.append(f"raw DICOM binary found in engine repo: {p.relative_to(ENGINE_ROOT)}")
-                continue
-            if p.name in ("test_engine.py", "reconcile.py") or p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
-                continue
-            txt = raw.decode("utf-8", errors="replace")
-            if pem_hdr in txt or rsa_hdr in txt:
-                violations.append(f"private key block found in {p.relative_to(ENGINE_ROOT)}")
-            if _LAN_IP_RE.search(txt):
-                violations.append(f"hardcoded private LAN IP found in {p.relative_to(ENGINE_ROOT)}")
+        txt = raw.decode("utf-8", errors="replace")
+        if pem_hdr in txt or rsa_hdr in txt:
+            violations.append(f"private key block found in {rel}")
+        if _LAN_IP_RE.search(txt):
+            violations.append(f"hardcoded private LAN IP found in {rel}")
 
-    # 3. GPU Worker Zero-Silent-Fallback check
-    worker_f = ENGINE_ROOT / "plugins/gpu/medcare_gpu_plugin/worker.py"
-    if worker_f.is_file():
-        w_txt = worker_f.read_text(encoding="utf-8")
-        if 'dev = "cpu"' in w_txt or "Zero-Fallback gate" not in w_txt:
+    # 3. GPU Worker Zero-Silent-Fallback check (reusing pinned worker blob)
+    worker_raw = blobs.get("plugins/gpu/medcare_gpu_plugin/worker.py")
+    zero_fallback_ok = False
+    if worker_raw is not None:
+        w_txt = worker_raw.decode("utf-8", errors="replace")
+        zero_fallback_ok = 'dev = "cpu"' not in w_txt and "Zero-Fallback gate" in w_txt
+        if not zero_fallback_ok:
             violations.append("GPU worker.py violates Zero-Silent-Fallback (contains silent CPU fallback or lacks Zero-Fallback gate)")
     else:
         violations.append("missing plugins/gpu/medcare_gpu_plugin/worker.py")
@@ -563,9 +1310,9 @@ def check2_architecture() -> dict:
     return dict(
         principle="check2_architecture (账构相符)",
         verdict="PASS" if not violations else "FAIL",
-        vm_core_modules_checked=len(core_files),
+        vm_core_modules_checked=len(core_rels),
         repo_files_scanned=scanned_files,
-        zero_silent_fallback_enforced=("Zero-Fallback gate" in worker_f.read_text(encoding="utf-8") if worker_f.is_file() else False),
+        zero_silent_fallback_enforced=zero_fallback_ok,
         violations=violations,
     )
 
@@ -1150,10 +1897,14 @@ def check6_report_manifests_map(
     age: float | None = None,
     sex: str = "",
     state_dir: str | Path | None = None,
+    state_fd: int | None = None,
+    catalog_bytes: bytes | None = None,
+    ledger: dict | None = None,
     expected_profile: str | None = None,
     expected_profile_root: str | None = None,
     expected_workspace_id: str | None = None,
     require_records_sha: bool = False,
+    require_case_binding: bool = False,
 ) -> dict:
     from . import profiles as prof_mod
     norm_exp_prof = prof_mod.validate_slug(expected_profile) if expected_profile else None
@@ -1161,7 +1912,11 @@ def check6_report_manifests_map(
     if not html_texts:
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=["no .html deliverables provided"])
 
-    ledger = build_ground_truth_ledger(files, expected_commit, age=age, sex=sex, state_dir=state_dir) if files is not None else None
+    eff_ledger = ledger
+    if eff_ledger is None and files is not None:
+        eff_ledger = build_ground_truth_ledger(
+            files, expected_commit, age=age, sex=sex, state_dir=state_dir, state_fd=state_fd, catalog_bytes=catalog_bytes
+        )
     exp_rec_sha = compute_records_sha256(files) if files is not None else None
     verified = []
     total_claims_verified = 0
@@ -1194,33 +1949,44 @@ def check6_report_manifests_map(
             violations.append(f"{fname}: stale records_commit ({rc[:12]} != {expected_commit[:12]})")
         if mf.get("profile") != norm_exp_prof:
             violations.append(f"{fname}: report profile mismatch (manifest={mf.get('profile')!r}, expected={norm_exp_prof!r})")
-        if expected_profile_root is not None and (norm_exp_prof is not None or mf.get("profile_root") is not None):
+        if expected_profile_root is not None and (require_case_binding or norm_exp_prof is not None or mf.get("profile_root") is not None):
             if mf.get("profile_root") != expected_profile_root:
                 violations.append(f"{fname}: report profile_root mismatch ({mf.get('profile_root')!r} != {expected_profile_root!r})")
-        if expected_workspace_id is not None and (norm_exp_prof is not None or mf.get("workspace_id") is not None):
+        if expected_workspace_id is not None and (require_case_binding or norm_exp_prof is not None or mf.get("workspace_id") is not None):
             if mf.get("workspace_id") != expected_workspace_id:
-                violations.append(f"{fname}: report workspace provenance mismatch")
-        if exp_rec_sha is not None and (require_records_sha or norm_exp_prof is not None or mf.get("records_sha256") is not None):
+                violations.append(f"{fname}: report workspace case binding missing or mismatched ({mf.get('workspace_id')!r} != {expected_workspace_id!r})")
+        if exp_rec_sha is not None and (require_case_binding or require_records_sha or norm_exp_prof is not None or mf.get("records_sha256") is not None):
             if mf.get("records_sha256") != exp_rec_sha:
-                violations.append(f"{fname}: patient records_sha256 content digest mismatch")
+                violations.append(f"{fname}: patient records_sha256 content digest missing or mismatched")
+        role_dom, role_err = _extract_explicit_report_role(txt)
+        if role_err:
+            violations.append(f"{fname}: {role_err}")
+        elif mf.get("report_role") is not None and mf.get("report_role") != role_dom:
+            violations.append(f"{fname}: manifest report_role {mf.get('report_role')!r} != HTML meta role {role_dom!r}")
+        elif require_case_binding and (role_dom is None or mf.get("report_role") != role_dom):
+            violations.append(f"{fname}: deliverable missing explicit report_role binding in HTML <meta name=\"medcare-track\"> and manifest")
         if expected_token and mf.get("imaging_token") not in (expected_token, "not_applicable"):
             violations.append(f"{fname}: stale imaging_token ({str(mf.get('imaging_token'))[:12]} != {expected_token[:12]})")
         if expected_engine_head and mf.get("engine_head") != expected_engine_head:
             violations.append(f"{fname}: stale engine_head ({str(mf.get('engine_head'))[:8]} != {expected_engine_head[:8]})")
 
         claims_cnt = mf.get("claims_verified_count", 0)
-        if ledger is not None:
-            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, ledger)
+        src_claims_cnt = mf.get("source_claims_verified_count", 0)
+        if eff_ledger is not None:
+            ver_claims, claim_errs = verify_html_claims_against_ledger(txt, eff_ledger)
             for ce in claim_errs:
                 violations.append(f"{fname}: {ce}")
             claims_cnt = len(ver_claims)
+            src_claims_cnt = sum(1 for c in ver_claims if c.get("kind") == "source")
             total_claims_verified += claims_cnt
 
         verified.append(dict(
             file=fname,
             report_id=mf.get("report_id"),
+            report_role=role_dom,
             records_commit=rc[:12],
             claims_verified=claims_cnt,
+            source_claims_verified=src_claims_cnt,
             manifest_sha256=str(mf.get("manifest_sha256", ""))[:16],
         ))
 

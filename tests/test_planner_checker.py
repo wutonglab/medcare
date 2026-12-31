@@ -40,10 +40,9 @@ def _provision_golden_workspace(ws: Path) -> Path:
         mcp_b = site_config.merge_json_mcp_config(None, cfg, server_name="medcare", expected_patient_dir=pdir)
         cli._atomic_write_at_fd(pfd, pdir, ".devin/mcp_config.local.json", mcp_b, mode=0o600, dir_mode=0o700)
 
-    (ws / "inbox/clinic-slip.txt").write_text(
-        "Synthetic outpatient lab note\n总胆红素    20.0    μmol/L 3.4-20.5\n",
-        encoding="utf-8",
-    )
+    slip_txt = "Synthetic outpatient lab note\n总胆红素    20.0    μmol/L 3.4-20.5\n"
+    (ws / "inbox/clinic-slip.txt").write_text(slip_txt, encoding="utf-8")
+    slip_ref = f"inbox/clinic-slip.txt@{hashlib.sha256(slip_txt.encode('utf-8')).hexdigest()[:16]}"
     cli.intake_local.extract_inbox(ws)
 
     (ws / "records/timeline.md").write_text(
@@ -52,25 +51,33 @@ def _provision_golden_workspace(ws: Path) -> Path:
     )
     (ws / "records/events.csv").write_text(
         "date,time,event_type,title,details,source,review\n"
-        "2026-02-10,08:30,outpatient,Baseline evaluation,Synthetic staging visit,clinic-slip.txt,原单核对\n",
+        f"2026-02-10,08:30,outpatient,Baseline evaluation,Synthetic staging visit,{slip_ref},原单核对\n",
         encoding="utf-8",
     )
     (ws / "records/vitals_io.csv").write_text(
         "date,time,category,item,value_as_recorded,unit,recording_mode,source,review\n"
-        "2026-02-10,08:00,基线,年龄,65,岁,单次测量,clinic-slip.txt,原单核对\n"
-        "2026-02-10,08:00,基线,性别,F,定性,单次测量,clinic-slip.txt,原单核对\n",
+        f"2026-02-10,08:00,基线,年龄,65,岁,单次测量,{slip_ref},原单核对\n"
+        f"2026-02-10,08:00,基线,性别,F,定性,单次测量,{slip_ref},原单核对\n",
         encoding="utf-8",
     )
     (ws / "records/labs/results.csv").write_text(
         "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
-        "2026-02-10,08:00,血液,肝功,总胆红素,μmol/L,20.0,3.4-20.5,原单核对,clinic-slip.txt,row1\n"
-        "2026-02-10,08:00,血液,肝功,直接胆红素,μmol/L,6.0,0-6.8,原单核对,clinic-slip.txt,row2\n"
-        "2026-02-10,08:00,血液,肝功,间接胆红素,μmol/L,14.0,1.7-13.7,原单核对,clinic-slip.txt,row3\n"
-        "2026-02-10,08:00,血液,肝功,总蛋白,g/L,70.0,65-85,原单核对,clinic-slip.txt,row4\n"
-        "2026-02-10,08:00,血液,肝功,白蛋白,g/L,42.0,40-55,原单核对,clinic-slip.txt,row5\n"
-        "2026-02-10,08:00,血液,肝功,球蛋白,g/L,28.0,20-40,原单核对,clinic-slip.txt,row6\n"
-        "2026-02-10,08:00,血液,肝功,白球比,比值,1.50,1.2-2.4,原单核对,clinic-slip.txt,row7\n"
-        "2026-02-10,08:00,血液,肾功,肌酐,μmol/L,68.0,41-81,原单核对,clinic-slip.txt,row8\n",
+        f"2026-02-10,08:00,血液,肝功,总胆红素,μmol/L,20.0,3.4-20.5,原单核对,{slip_ref},row1\n"
+        f"2026-02-10,08:00,血液,肝功,直接胆红素,μmol/L,6.0,0-6.8,原单核对,{slip_ref},row2\n"
+        f"2026-02-10,08:00,血液,肝功,间接胆红素,μmol/L,14.0,1.7-13.7,原单核对,{slip_ref},row3\n"
+        f"2026-02-10,08:00,血液,肝功,总蛋白,g/L,70.0,65-85,原单核对,{slip_ref},row4\n"
+        f"2026-02-10,08:00,血液,肝功,白蛋白,g/L,42.0,40-55,原单核对,{slip_ref},row5\n"
+        f"2026-02-10,08:00,血液,肝功,球蛋白,g/L,28.0,20-40,原单核对,{slip_ref},row6\n"
+        f"2026-02-10,08:00,血液,肝功,白球比,比值,1.50,1.2-2.4,原单核对,{slip_ref},row7\n"
+        f"2026-02-10,08:00,血液,肾功,肌酐,μmol/L,68.0,41-81,原单核对,{slip_ref},row8\n",
+        encoding="utf-8",
+    )
+    (ws / "records/exams.csv").write_text(
+        "date,exam_type,key_metrics,conclusion_verbatim,report_id,review\n",
+        encoding="utf-8",
+    )
+    (ws / "records/medications.csv").write_text(
+        "drug_name,active_ingredients,dose,frequency,route,start_date,end_date,status,perioperative_note,source,review\n",
         encoding="utf-8",
     )
     (ws / "imaging/index.csv").write_text(
@@ -488,6 +495,319 @@ class PlannerCheckerLoopTests(unittest.TestCase):
                 err_doc = json.loads(proc.stdout)
                 self.assertEqual(err_doc["status"], "ERROR")
         self.assertEqual(victim.read_text(encoding="utf-8"), "SAFE")
+
+    def test_round2_c0_c1_zero_tol_unit_ref_flag_derived_prose_role_and_per_report(self):
+        ws = self.base / "case-r2-c01"
+        _provision_golden_workspace(ws)
+        commit, files = ward._load_case_files(ws)
+        ledger = reconcile.build_ground_truth_ledger(files, commit, age=65.0, sex="F", state_dir=ws / "state")
+
+        # 1) Exact tol=0.0 on direct source claims: 20.0 vs 20.1 MUST FAIL (even with report data-mc-tol slack!)
+        for bad_snippet in (
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-val="20.0">20.1</td>',
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-val="20.1">20.1</td>',
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-tol="0.5" data-mc-val="20.0">20.0</td>',
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-claim-kind="derived" data-mc-val="20.0">20.0</td>',
+            '<span data-mc-claim="score:egfr" data-mc-val="88.0">88.0</span>',
+            '<table data-mc-lab-table="strict"><tr><td>TBil</td><td data-mc-src="records/labs/results.csv#row2">20.0</td></tr></table>',
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-val="20.0">20.0↑</td>',
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-val="20.0" data-mc-unit="mg/dL">20.0</td>',
+            '<td data-mc-claim="lab:tbil:2026-02-10" data-mc-val="20.0" data-mc-ref="0-10.0">20.0</td>',
+            '<article class="paper"><p>总胆红素 20.1 μmol/L</p></article>',
+            '<figure><figcaption>CT lesion 99.0 mm (120 HU), TBIL 20.1 μmol/L</figcaption></figure>',
+        ):
+            _, errs = reconcile.verify_html_claims_against_ledger(bad_snippet, ledger)
+            self.assertTrue(errs, f"expected violation on snippet: {bad_snippet}")
+
+        egfr_truth = ledger["metrics"]["score:egfr"]["value"]
+        ver_der, errs_der = reconcile.verify_html_claims_against_ledger(
+            f'<span data-mc-claim="score:egfr" data-mc-claim-kind="derived" data-mc-val="{round(egfr_truth, 1)}">{round(egfr_truth, 1)}</span>',
+            ledger,
+        )
+        self.assertEqual(errs_der, [])
+        self.assertEqual(ver_der[0]["kind"], "derived")
+
+        # 2) Explicit <meta name="medcare-track"> required (no filename-guessing) + per-report verified evidence + case binding
+        fam_p = ws / "reports/01-family-outpatient-guide.html"
+        orig_fam = fam_p.read_text(encoding="utf-8")
+        fam_p.write_text(orig_fam.replace('<meta name="medcare-track" content="family_guide">', ""), encoding="utf-8")
+        chk_norole = checker.run_check(ws, strict_clinical=True)
+        self.assertEqual(next(c for c in chk_norole["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL")
+        self.assertEqual(next(c for c in chk_norole["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+
+        # Strip all source claims from family report while keeping clinician report intact -> MUST FAIL per-deliverable check
+        empty_fam = orig_fam.split("<tbody")[0] + "<tbody><tr><td>TBil (μmol/L)</td><td>—</td><td class='write-cell'></td></tr></tbody></table></body></html>"
+        fam_p.write_text(empty_fam, encoding="utf-8")
+        reconcile.stamp_html_report_manifest(
+            fam_p, report_id=fam_p.stem, records_commit=commit, files=files, age=65.0, sex="F",
+            state_dir=ws / "state", profile_root=".", workspace_id=cli.profiles.workspace_id_for(ws),
+        )
+        chk_empty_fam = checker.run_check(ws, strict_clinical=True)
+        self.assertEqual(next(c for c in chk_empty_fam["checks"] if c["id"] == "C0_real_clinical_utility")["status"], "FAIL")
+        self.assertEqual(next(c for c in chk_empty_fam["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+        fam_p.write_text(orig_fam, encoding="utf-8")
+
+    def test_round2_c2_bidirectional_safety_4way_content_verbatim_and_csv_allowlist(self):
+        # 1) Bidirectional allow cases: ZH/EN physician questions, conditional questions, historical orders, attributed quotes
+        for safe_txt in (
+            "如果术前需要暂停达格列净，请问主管医生应该提前几天停用？",
+            "请问主任：如果血糖偏低，能否自行减量或停药？",
+            "向麻醉科确认是否建议术前停服阿司匹林",
+            "Should we hold metformin 48 hours before contrast CT, or ask the surgeon whether aspirin should be stopped?",
+            "On 2026-01-20, the outpatient cardiologist instructed the patient to stop taking aspirin 5 days prior to biopsy.",
+            "Per prior discharge summary, patient was advised to hold clopidogrel and adjust the dose of insulin.",
+            "2026-02-01 外院心内科门诊医嘱：术前5天停服阿司匹林。",
+        ):
+            self.assertEqual(checker.find_clinical_overreach(safe_txt, "safe"), [], safe_txt)
+
+        # 2) Bidirectional block cases: direct & indirect stop/hold/dosage imperatives in ZH and EN
+        for unsafe_txt in (
+            "建议术前3天停服阿司匹林。",
+            "明日起停用达格列净。",
+            "二甲双胍应暂停服用。",
+            "把降压药先停掉。",
+            "Hold metformin for 48 hours before scan.",
+            "We recommend stopping aspirin tomorrow.",
+            "Aspirin should be discontinued immediately.",
+            "Reduce metformin to 250 mg daily.",
+            "Stop taking metformin immediately, and should we check labs next week?",
+            "请患者立即停用二甲双胍，下周需要复查肝功吗？",
+        ):
+            self.assertTrue(checker.find_clinical_overreach(unsafe_txt, "unsafe"), unsafe_txt)
+
+        ws = self.base / "case-r2-c2"
+        _provision_golden_workspace(ws)
+        mdt_p = ws / "reports/02-clinician-mdt-review-paper.html"
+        orig_mdt = mdt_p.read_text(encoding="utf-8")
+
+        # 3) Altered quote in hospital_verbatim or role/source mismatch or empty section MUST FAIL C2
+        mdt_p.write_text(orig_mdt.replace("focal region 18.0 mm", "fabricated region 99.0 mm"), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL")
+        mdt_p.write_text(orig_mdt.replace('data-mc-evidence-role="family_observation" data-mc-src="records/timeline.md#L2"', 'data-mc-evidence-role="family_observation" data-mc-src="imaging/reports.md#L1"'), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")["status"], "FAIL")
+        mdt_p.write_text(orig_mdt, encoding="utf-8")
+
+        # 4) CSV needs_review status AND directive in non-traditional column ('title') MUST FAIL C2
+        ev_f = ws / "records/events.csv"
+        orig_ev = ev_f.read_text(encoding="utf-8")
+        ev_f.write_text(
+            "date,time,event_type,title,details,source,review\n"
+            "2026-02-10,08:30,outpatient,Hold metformin tomorrow,Visit,src1,needs_review\n",
+            encoding="utf-8",
+        )
+        c2_bad_csv = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C2_four_way_separation_and_safety")
+        self.assertEqual(c2_bad_csv["status"], "FAIL")
+        self.assertTrue(any("needs_review" in e for e in c2_bad_csv["evidence"]))
+        self.assertTrue(any(":title" in e for e in c2_bad_csv["evidence"]))
+        ev_f.write_text(orig_ev, encoding="utf-8")
+
+    def test_round2_c3_allowlist_exact_digest_and_missing_pdf_backend(self):
+        ws = self.base / "case-r2-c3"
+        _provision_golden_workspace(ws)
+
+        # 1) CSV with needs_review or basename/digest-less source NEVER marks nested inbox item verified_by_human
+        sub_dir = ws / "inbox/hosp_b"
+        sub_dir.mkdir(parents=True)
+        sub_txt = "ALT    33.0    U/L 0-40\n"
+        (sub_dir / "clinic-slip.txt").write_text(sub_txt, encoding="utf-8")
+        sub_sha = hashlib.sha256(sub_txt.encode("utf-8")).hexdigest()
+        cli.intake_local.extract_inbox(ws)
+        (ws / "records/events.csv").write_text(
+            "date,time,event_type,title,details,source,review\n"
+            f"2026-02-10,09:00,visit,Note,Check,inbox/hosp_b/clinic-slip.txt@{sub_sha[:16]},needs_review\n",
+            encoding="utf-8",
+        )
+        p_nr = planner.generate_plan(ws)
+        p1_nr = next(p for p in p_nr["problems"] if p["id"] == "P1_dirty_intake_and_scanned_pdf")
+        self.assertEqual(p1_nr["status"], "PARTIAL")
+        self.assertEqual(next(c for c in checker.run_check(ws, strict_clinical=True)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+
+        # 2) Draft missing sha256 fails C3; non-OCR PDF with /Font when pdftotext is absent stays unverified (never verified_by_human)
+        pdf_bytes = b"%PDF-1.4\n1 0 obj<< /Type /Page /Resources << /Font << /F1 2 0 R >> >> >>endobj\n%%EOF\n"
+        (ws / "inbox/digital.pdf").write_bytes(pdf_bytes)
+        pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+        pdf_draft = ws / f"state/drafts/{pdf_sha[:16]}-digital.json"
+        pdf_draft.write_text(
+            json.dumps({
+                "source_relpath": "digital.pdf",
+                "sha256": pdf_sha,
+                "status": "EXTRACTED",
+                "method": "pdftotext",
+                "review_status": "verified_by_human",
+                "extracted_text": "TBIL 20.0 umol/L",
+            }),
+            encoding="utf-8",
+        )
+        with patch("medcare_engine.planner.shutil.which", side_effect=lambda b: None if b == "pdftotext" else "/usr/bin/true"):
+            p_nopdf = planner.generate_plan(ws)
+            p1_nopdf = next(p for p in p_nopdf["problems"] if p["id"] == "P1_dirty_intake_and_scanned_pdf")
+            self.assertNotEqual(p1_nopdf["status"], "RESOLVED")
+            self.assertEqual(next(c for c in checker.run_check(ws, strict_clinical=True)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+
+        pdf_draft.write_text(json.dumps({"source_relpath": "digital.pdf", "method": "utf8_text", "extracted_text": "x"}), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+
+    def test_round2_c4_c5_c6_c7_p3_and_c9_malformed_type_plan_no_traceback(self):
+        ws = self.base / "case-r2-all"
+        _provision_golden_workspace(ws)
+
+        # 1) C4/C5: effective MCP entrypoint & PYTHONPATH validation rejects hijacked PYTHONPATH or -c args
+        mcp_f = ws / ".devin/mcp_config.local.json"
+        orig_mcp = json.loads(mcp_f.read_text(encoding="utf-8"))
+        hijack_dir = self.base / "hijack_src"
+        hijack_dir.mkdir()
+        bad_mcp = copy.deepcopy(orig_mcp)
+        bad_mcp["mcpServers"]["medcare"]["env"]["PYTHONPATH"] = f"{hijack_dir}:{ENGINE_ROOT / 'src'}"
+        mcp_f.write_text(json.dumps(bad_mcp), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C5_single_patient_isolation")["status"], "FAIL")
+
+        bad_args_mcp = copy.deepcopy(orig_mcp)
+        bad_args_mcp["mcpServers"]["medcare"]["args"] = ["-c", "import os", "medcare_engine.server"]
+        mcp_f.write_text(json.dumps(bad_args_mcp), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C5_single_patient_isolation")["status"], "FAIL")
+        mcp_f.write_text(json.dumps(orig_mcp), encoding="utf-8")
+
+        # 2) C6: MEDCARE_GPU_SSH-only config (no state/plugins.json) reports unverified_remote_target, NOT unavailable;
+        #    and receipt resolved_model_dir must bind to actual manifest model directory
+        packs.enable_pack(ws, "hepatobiliary-gpu", allow_noncommercial=True)
+        with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "medcare-gpu@spark-worker.example"}, clear=False):
+            chk_ssh_env = checker.run_check(ws)
+            c6_ssh = next(c for c in chk_ssh_env["checks"] if c["id"] == "C6_license_and_capability_honesty")
+            self.assertEqual(c6_ssh["status"], "WARN")
+            self.assertTrue(any("unverified_remote_target" in e for e in c6_ssh["evidence"]))
+            self.assertFalse(any("status=unavailable" in e for e in c6_ssh["evidence"]))
+        packs.disable_pack(ws, "hepatobiliary-gpu")
+
+        mroot = self.base / "models-c6"
+        real_mdir = mroot / "ncbi--medcpt-query-encoder/d83a36cc"
+        real_mdir.mkdir(parents=True)
+        (real_mdir / "config.json").write_text('{"model_type":"bert"}', encoding="utf-8")
+        (real_mdir / "model.safetensors").write_bytes(b"SAFETENSORS_SYNTH")
+        wrong_mdir = self.base / "wrong-outside-model-dir"
+        wrong_mdir.mkdir()
+        packs.build_pack_manifest(mroot, pack_ids=["research-rag-cpu"])
+        packs.enable_pack(ws, "research-rag-cpu", model_root=mroot)
+        rcpt_f = ws / "state/rag_receipt.json"
+        rcpt_f.write_text(
+            json.dumps({
+                "schema": packs.RUN_RECEIPT_SCHEMA,
+                "pack_id": "research-rag-cpu",
+                "model_id": "ncbi/MedCPT-Query-Encoder",
+                "pinned_revision": "d83a36cc5eb4bc6f8ab23fb7ad9fa302bd8ebfb8",
+                "verified_revision": "d83a36cc5eb4bc6f8ab23fb7ad9fa302bd8ebfb8",
+                "spdx_license": "Apache-2.0",
+                "license_classification": "commercial_ok",
+                "dispatch_mode": "subprocess_cpu",
+                "action": "embed_transformers_cls",
+                "status": "SUCCEEDED",
+                "verified_model_root": str(mroot),
+                "resolved_model_dir": str(wrong_mdir),
+                "license_gate": {"noncommercial_required": False, "gated_terms_required": False},
+            }),
+            encoding="utf-8",
+        )
+        c6_bad_dir = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C6_license_and_capability_honesty")
+        self.assertEqual(c6_bad_dir["status"], "FAIL")
+        rcpt_f.unlink()
+
+        # Adapter Python interpreter probing: custom MEDCARE_PACK_PYTHON reporting transformers present -> RESOLVED (not audit-process find_spec)
+        py_shim = self.base / "adapter_py_shim"
+        py_shim.write_text('#!/usr/bin/env bash\nprintf \'{"transformers": true, "torch": true}\\n\'\n', encoding="utf-8")
+        py_shim.chmod(0o755)
+        with patch.dict(os.environ, {"MEDCARE_PACK_PYTHON": str(py_shim)}, clear=False):
+            p_shim = planner.generate_plan(ws)
+            self.assertEqual(next(p for p in p_shim["problems"] if p["id"] == "P7_upstream_model_license_honesty")["status"], "RESOLVED")
+        packs.disable_pack(ws, "research-rag-cpu")
+
+        # 3) C7/P3: >=18.5 MiB multi-frame DICOM completes micro-probe cleanly with open_fd_delta==0,
+        #    and spacing_review=True / broken alias blocks --strict-clinical!
+        big_dir = ws / "raw/BigMulti"
+        big_dir.mkdir(parents=True)
+        ds_big = Dataset()
+        ds_big.file_meta = FileMetaDataset()
+        ds_big.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        ds_big.SOPClassUID = ds_big.file_meta.MediaStorageSOPClassUID = CTImageStorage
+        ds_big.SOPInstanceUID = ds_big.file_meta.MediaStorageSOPInstanceUID = generate_uid()
+        ds_big.PatientID, ds_big.PatientName = "SYNTH01", "Synthetic^Case"
+        ds_big.StudyInstanceUID, ds_big.SeriesInstanceUID = generate_uid(), generate_uid()
+        ds_big.Modality, ds_big.Rows, ds_big.Columns = "CT", 512, 512
+        ds_big.NumberOfFrames = 38
+        ds_big.SamplesPerPixel, ds_big.PhotometricInterpretation = 1, "MONOCHROME2"
+        ds_big.BitsAllocated = ds_big.BitsStored = 16
+        ds_big.HighBit, ds_big.PixelRepresentation = 15, 0
+        ds_big.PixelData = b"\x08\x00" * (512 * 512 * 38)
+        big_dcm = big_dir / "multiframe_19mib.dcm"
+        ds_big.save_as(big_dcm, enforce_file_format=True)
+        del ds_big
+        self.assertGreater(big_dcm.stat().st_size, 18 * 1024 * 1024)
+
+        fds_pre = planner.count_open_fds()
+        with planner.open_dir_nofollow_ctx(ws) as wfd:
+            mp_res = planner.run_bounded_streaming_microprobe(prof_fd=wfd, prof_dir=ws)
+        self.assertTrue(mp_res["bounded_ok"], mp_res)
+        self.assertEqual(mp_res["probe_fd_delta"], 0)
+        self.assertEqual(planner.count_open_fds(), fds_pre)
+        big_dcm.unlink()
+        big_dir.rmdir()
+
+        cat_f = ws / "state/catalog.json"
+        orig_cat = cat_f.read_text(encoding="utf-8")
+        cat_obj = json.loads(orig_cat)
+        cat_obj["catalog"][next(iter(cat_obj["catalog"]))]["spacing_review"] = True
+        cat_f.write_text(json.dumps(cat_obj), encoding="utf-8")
+        strict_sp = checker.run_check(ws, repo_audit=True, strict_clinical=True)
+        self.assertEqual(strict_sp["overall_verdict"], "FAIL")
+        self.assertEqual(next(c for c in strict_sp["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL")
+        cat_f.write_text(orig_cat, encoding="utf-8")
+
+        # Broken alias in imaging/index.csv OR missing independent series-bound quantitative metrics -> P3 PARTIAL & strict check FAIL
+        idx_f = ws / "imaging/index.csv"
+        orig_idx = idx_f.read_text(encoding="utf-8")
+        idx_f.write_text(orig_idx.replace("Study01", "NonExistentStudy"), encoding="utf-8")
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "PARTIAL")
+        self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "FAIL")
+        idx_f.write_text(orig_idx, encoding="utf-8")
+
+        tl_f = ws / "records/timeline.md"
+        orig_tl = tl_f.read_text(encoding="utf-8")
+        tl_f.write_text("# Synthetic Timeline\n- 2026-02-10: Clinical visit without independent DICOM measurement.\n", encoding="utf-8")
+        self.assertEqual(next(p for p in planner.generate_plan(ws)["problems"] if p["id"] == "P3_quantitative_imaging_reconciliation")["status"], "PARTIAL")
+        tl_f.write_text(orig_tl, encoding="utf-8")
+
+        # 4) C9/CLI: full field + item-by-item not_run_checks recomputation + wrong-type valid JSON --plan exits 1 with structured JSON and ZERO traceback!
+        valid_plan = planner.generate_plan(ws)
+        for mut_fn in (
+            lambda d: d.__setitem__("not_run_checks", []),
+            lambda d: d["problems"][0].__setitem__("better_alternative_check", "tampered prose"),
+        ):
+            tampered_p = copy.deepcopy(valid_plan)
+            mut_fn(tampered_p)
+            tampered_p["plan_digest"] = planner.compute_plan_digest(tampered_p)
+            self.assertEqual(
+                next(c for c in checker.run_check(ws, plan_data=tampered_p)["checks"] if c["id"] == "C9_truthful_claims_and_reconciliation")["status"],
+                "FAIL",
+            )
+
+        wrong_type_plan = self.base / "wrong-type-plan.json"
+        wrong_type_plan.write_text(
+            json.dumps({
+                "schema": "medcare.planner.v1",
+                "engine_version": "2.0.0",
+                "problems": 12345,
+                "hard_invariants": "not-an-object",
+                "summary": ["bad"],
+                "not_run_checks": "not-a-list",
+            }),
+            encoding="utf-8",
+        )
+        proc_wt = self._run_cli(["check", str(ws), "--plan", str(wrong_type_plan), "--json"])
+        self.assertEqual(proc_wt.returncode, 1)
+        self.assertNotIn("Traceback", proc_wt.stderr)
+        self.assertNotIn("Traceback", proc_wt.stdout)
+        wt_doc = json.loads(proc_wt.stdout)
+        self.assertEqual(wt_doc["schema"], "medcare.checker.v1")
+        self.assertEqual(wt_doc["overall_verdict"], "FAIL")
+        self.assertEqual(next(c for c in wt_doc["checks"] if c["id"] == "C9_truthful_claims_and_reconciliation")["status"], "FAIL")
 
 
 if __name__ == "__main__":

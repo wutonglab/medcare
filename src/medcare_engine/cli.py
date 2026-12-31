@@ -1238,7 +1238,7 @@ def main(argv=None):
             )
             if args.output:
                 planner.write_json_output_nofollow(args.output, plan_obj)
-        except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
+        except (ValueError, TypeError, KeyError, FileNotFoundError, PermissionError, OSError) as exc:
             if args.json:
                 print(json.dumps({"schema": planner.PLANNER_SCHEMA, "status": "ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
             else:
@@ -1267,7 +1267,7 @@ def main(argv=None):
             )
             if args.report_out:
                 planner.write_json_output_nofollow(args.report_out, chk_obj)
-        except (ValueError, FileNotFoundError, PermissionError, OSError) as exc:
+        except (ValueError, TypeError, KeyError, FileNotFoundError, PermissionError, OSError) as exc:
             if args.json:
                 print(json.dumps({"schema": checker.CHECKER_SCHEMA, "overall_verdict": "FAIL", "status": "ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
             else:

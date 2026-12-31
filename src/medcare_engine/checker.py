@@ -37,34 +37,81 @@ _REPO_CREDENTIAL_RE = re.compile(
     + "-----BEGIN " + r"(?:OPENSSH |RSA |EC )?PRIVATE KEY-----)"
 )
 _WORKSPACE_SECRET_RE = re.compile(
-    r"(?i)(BEGIN .*PRIVATE KEY|\bgh[pousr]_\w{16,}|\b" + "github_pat" + r"_\w{16,}|\bsk-[a-zA-Z0-9_-]{20,}|(?<!\d)\d{17}[\dx](?!\d)|(?<!\d)1[3-9]\d{9}(?!\d))"
+    r"(?i)(BEGIN .*PRIVATE KEY|\bgh[pousr]_\w{16,}|\b" + "github_pat" + r"_\w{16,}|\bsk-[a-zA-Z0-9_-]{20,}|"
+    r"(?<![0-9A-Za-z])\d{17}[\dxX](?![0-9A-Za-z])|(?<![0-9A-Za-z])1[3-9]\d{9}(?![0-9A-Za-z]))"
 )
 _TEMP_OR_OCR_DUMP_RE = re.compile(r"(?:ocr[_-]?dump|unredacted|\.tmp(?:\.|$))", re.IGNORECASE)
 
-_CLAUSE_SPLIT_RE = re.compile(
-    r"([。！？!?；;\n]+)"
-    r"|，(?=(?:请(?!问)|建议|立即|直接|自行|必须|现在|切记立即))"
-    r"|,\s*(?=(?:(?:and|but|so|now|then|please)\s+)?(?:stop|discontinue|increase|decrease|double|halve|adjust|switch|start\s+taking|self-administer|prescribe)\b)",
+_SENTENCE_SPLIT_RE = re.compile(r"([。！？!?；;\n]+)")
+_DECLARATIVE_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"，(?=(?:请(?!问|教|医生|医师|主任|主诊|主管|麻醉)|建议|立即|立刻|马上|直接|自行|必须|务必|现在|切记立即|明日起|今日起|即日起|今起|把|将))"
+    r"|,\s*(?=(?:(?:and|but|so|now|then|please)\s+)?(?:stop|stopping|discontinue|discontinuing|hold|holding|withhold|cease|suspend|pause|skip|omit|increase|decrease|reduce|double|halve|cut|adjust|switch|taper|start\s+taking|self-administer|prescribe|(?:we\s+)?(?:recommend|advise|suggest))\b)",
     re.IGNORECASE,
 )
 _EN_QUESTION_CLAUSE_RE = re.compile(
-    r"(?:\?\s*$|\b(?:should|can|could|may|would|shall)\s+(?:we|i|he|she|they|the\s+patient)\b|"
-    r"\b(?:when|whether|how)\s+(?:to|should|can|do)\b|\bdo\s+(?:we|i)\s+need\s+to\b|"
-    r"\b(?:ask|confirm\s+with|consult|verify\s+with|check\s+with)\s+(?:your\s+|the\s+)?(?:physician|doctor|attending|surgeon|anesthesiologist|oncologist|clinician)\b)",
+    r"(?:\?\s*$|\b(?:should|can|could|may|would|shall)\s+(?:we|i|he|she|they|the\s+patient|patients?)\b|"
+    r"\b(?:when|whether|how(?:\s+many\s+days)?|what\s+day)\s+(?:to|should|can|could|do|does|would|shall|[a-z][a-z0-9_-]*\s+(?:should|must|can|be))\b|"
+    r"\bdo\s+(?:we|i|patients?)\s+need\s+to\b|"
+    r"\b(?:ask|confirm\s+with|consult|verify\s+with|check\s+with|discuss\s+with|await)\s+(?:your\s+|the\s+)?(?:physician|doctor|attending|surgeon|anesthesiologist|oncologist|cardiologist|clinician)\b)",
     re.IGNORECASE,
 )
 _EN_NEGATION_RE = re.compile(
-    r"\b(?:do\s+not|don't|never|forbid\w*|avoid|must\s+not|cannot|without\s+(?:stopping|changing|adjusting)|refuse\s+to)\b",
+    r"\b(?:do\s+not|don't|never|forbid\w*|prohibit\w*|avoid|must\s+not|cannot|can't|should\s+not|shouldn't|"
+    r"without\s+(?:stopping|discontinuing|holding|changing|adjusting)|before\s+(?:stopping|discontinuing|holding|changing|adjusting)|refuse\s+to)\b",
     re.IGNORECASE,
 )
 _EN_VERBATIM_ORDER_RE = re.compile(
-    r"\b(?:hospital\s+(?:discharge\s+)?order|verbatim\s+record|recorded\s+regimen)\s*:",
+    r"\b(?:hospital\s+(?:discharge\s+)?(?:order|note|summary)|discharge\s+(?:order|summary|instructions?)|verbatim\s+(?:record|note|order)|recorded\s+regimen|clinic\s+note\s+verbatim)\b",
+    re.IGNORECASE,
+)
+_EN_HISTORICAL_ORDER_RE = re.compile(
+    r"(?:\b(?:physician|doctor|cardiologist|surgeon|attending|oncologist|anesthesiologist|clinician|hospital|clinic|"
+    r"discharge\s+(?:summary|note|order)|outside\s+(?:hospital|clinic|doctor|physician)|prior\s+(?:physician|attending|order|note|regimen))\b"
+    r"[^.;!?]{0,52}\b(?:ordered|advised|instructed|directed|told|prescribed|noted|documented|recorded|recommended|held|stopped|discontinued)\b|"
+    r"\b(?:was|were|had\s+been)\s+(?:ordered|advised|instructed|told|directed|switched|placed)\b|"
+    r"\b(?:per|according\s+to|following|under)\s+(?:the\s+)?(?:prior\s+|previous\s+|outside\s+|hospital\s+|discharge\s+|attending(?:'s)?\s+|physician(?:'s)?\s+|doctor(?:'s)?\s+|surgeon(?:'s)?\s+|cardiology\s+){1,3}(?:order|orders|note|summary|instruction|instructions|regimen|advice)\b|"
+    r"\b(?:previously|already|had)\s+(?:stopped|discontinued|held|completed|tapered)\b)",
+    re.IGNORECASE,
+)
+_EN_NON_DRUG_STOP_NOUNS = frozenset({
+    "smoking", "tobacco", "alcohol", "drinking", "bleeding", "breath", "breathing",
+    "food", "eating", "water", "liquids", "exercise", "activity", "activities",
+    "work", "working", "driving", "here", "there", "retries", "retrying", "loop", "scan",
+})
+_EN_NON_DRUG_MODAL_SUBJECTS = frozenset({
+    "process", "processes", "server", "servers", "retry", "retries", "audit", "audits",
+    "scan", "scans", "loop", "loops", "job", "jobs", "worker", "workers", "file", "files",
+    "symlink", "symlinks", "pipeline", "execution", "run", "runs", "check", "checks",
+    "bleeding", "smoking", "alcohol", "feeding", "diet",
+})
+_EN_STOP_OBJ_RE = re.compile(
+    r"\b(?:stop|stopping|discontinue|discontinuing|hold|holding|withhold|withholding|cease|ceasing|suspend|suspending|pause|pausing|skip|skipping|omit|omitting)"
+    r"\s+(?:taking\s+|using\s+)?(?:your\s+|the\s+|his\s+|her\s+|patient(?:'s)?\s+|all\s+|current\s+|oral\s+|daily\s+|morning\s+|evening\s+|home\s+)?(?P<obj>[a-z][a-z0-9_-]{2,})\b",
+    re.IGNORECASE,
+)
+_EN_PASSIVE_DOSE_RE = re.compile(
+    r"\b(?P<subj>[a-z][a-z0-9_-]{2,})\s+(?:must|should|need(?:s)?\s+to|ought\s+to|has\s+to|have\s+to|is\s+to|are\s+to)\s+be\s+"
+    r"(?:stopped|discontinued|held|withheld|suspended|paused|omitted|halved|doubled|reduced|increased|decreased|adjusted|tapered)\b",
     re.IGNORECASE,
 )
 _EN_DOSE_OVERREACH_RES = (
-    re.compile(r"\b(?:stop|discontinue)\s+(?:taking\s+)?[a-z][a-z0-9_-]{2,}(?:\s+immediately)?\b", re.IGNORECASE),
-    re.compile(r"\b(?:increase|decrease|double|halve|adjust|switch)\s+(?:your\s+|the\s+|patient(?:'s)?\s+)?(?:dose|dosage|prescription)\b", re.IGNORECASE),
-    re.compile(r"\b(?:start\s+taking|self-administer|prescribe)\s+[a-z0-9_-]+\s+\d+\s*(?:mg|mcg|ug|g|iu|ml|units?)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:we\s+|ai\s+|this\s+report\s+)?(?:recommend|recommends|advise|advises|suggest|suggests)\s+"
+        r"(?:that\s+(?:you|the\s+patient|patients?)\s+)?(?:to\s+)?"
+        r"(?:stop|stopping|discontinue|discontinuing|hold|holding|withhold|withholding|reduce|reducing|increase|increasing|double|doubling|halve|halving|adjust|adjusting|taper|tapering)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:increase|decrease|reduce|lower|raise|double|halve|cut|adjust|modify|switch|taper)\s+"
+        r"(?:your\s+|the\s+|patient(?:'s)?\s+|current\s+|daily\s+)?(?:[a-z][a-z0-9_-]{2,}\s+)?(?:dose|dosage|tablet|tablets|pill|pills|prescription|regimen)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:start\s+taking|self-administer|prescribe|reduce|increase|adjust|change|lower|raise|switch)\s+"
+        r"(?:[a-z0-9_-]+\s+){1,2}(?:to\s+|from\s+)?\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|iu|ml|units?|tablets?|pills?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\btake\s+(?:half|double)\s+(?:a\s+|the\s+|your\s+)?(?:dose|tablet|pill)\b", re.IGNORECASE),
 )
 _EN_DEFINITIVE_DX_RE = re.compile(
     r"\b(?:ai\s+final\s+diagnosis|definitive\s+diagnosis\s*:\s*(?:confirmed|malignant|stage\s+[ivx1-4]+)|confirmed\s+malignancy\s+without\s+biopsy)\b",
@@ -72,16 +119,34 @@ _EN_DEFINITIVE_DX_RE = re.compile(
 )
 
 _ZH_QUESTION_CLAUSE_RE = re.compile(
-    r"(?:[？?]\s*$|(?:\b|，|：|:)(?:是否|能否|可否|要不要|需不需要|该不该|请问|哪天|何时|如何|怎么)[^。！!；;\n]*$|(?:吗|呢)\s*$)"
+    r"(?:[？?]\s*$|(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该|请问|请教|哪天|何时|几天|如何|怎么)[^。！!；;\n]*$|(?:吗|呢)\s*$)"
 )
 _ZH_PHYSICIAN_DELEGATION_RE = re.compile(
-    r"(?:(?:请|待|由|经|遵|听从|核对|确认|咨询)[A-Za-z0-9\u4e00-\u9fff，、/\s]{0,10}(?:医生|医师|医嘱|主诊|主管|主任|麻醉)|"
-    r"(?:医生|医师|主任|麻醉)[A-Za-z0-9\u4e00-\u9fff]{0,6}(?:确认|核对|评估|决定|开具|指导|当面医嘱))"
+    r"(?:(?:请(?!患者|家属|自行|立即停)|待|由|经|遵|听从|核对|确认|咨询|询问|向|与)[A-Za-z0-9\u4e00-\u9fff，、/\s]{0,16}(?:医生|医师|医嘱|主诊|主管|主任|麻醉|外科|专科)|"
+    r"(?:医生|医师|主任|主诊|主管|麻醉)[A-Za-z0-9\u4e00-\u9fff，、/\s]{0,10}(?:确认|核对|评估|决定|开具|指导|当面医嘱|医嘱为准))"
 )
-_ZH_NEGATION_PREFIX_RE = re.compile(r"(?:切勿|严禁|禁止|不要|不可|不得|切忌|避免|切莫|勿|莫|防)[A-Za-z0-9\u4e00-\u9fff，、/\s]{0,8}$")
-_ZH_SELF_DOSE_RE = re.compile(r"自行(?:停药|停用|停服|加量|减量|改药|调整剂量|停改处方)")
-_ZH_DIRECT_DOSE_RE = re.compile(
-    r"(?:(?:请(?!问)|建议|立即|直接)(?:患者|家属)?(?:停用|停服|停药|加量|减量|翻倍服用|改服)|(?:剂量|药量)(?:直接)?(?:调至|改为|加至|减至|增加到|减少到)\s*\d+)"
+_ZH_HISTORICAL_ORDER_RE = re.compile(
+    r"(?:(?:外院|既往|原单|院方|出院(?:小结|记录|医嘱|带药)|门诊(?:病历|医嘱|记录)|住院医嘱|当地医生|主诊医师|主管医师|心内科|外科|内分泌科)"
+    r"[^。！？；\n]{0,22}(?:医嘱|嘱|记录|记载|提示|告知|要求|让(?:先|暂停|停)|已停|曾停)|(?:已按|遵照|根据)(?:既往|外院|原)?医嘱)"
+)
+_ZH_NEGATION_RE = re.compile(
+    r"(?:切勿|严禁|禁止|不要|不可|不得|切忌|避免|切莫|勿|莫|防|未获[^，。；！？\n]{0,16}(?:前|时)?(?:切勿|勿|不要|不可|不得))"
+)
+_ZH_SELF_DOSE_RE = re.compile(r"自行(?:停药|停用|停服|暂停|加量|减量|加减量|改药|换药|调药|调整剂量|停改处方)")
+_ZH_DOSE_OVERREACH_RES = (
+    re.compile(
+        r"(?:(?:请(?!问|教)|建议|应|应当|应该|需|需要|必须|务必|宜|可先|先|立即|立刻|马上|直接|明日起|今日起|即日起|今起|术前\s*\d+\s*(?:天|日|小时|h))"
+        r"[A-Za-z0-9\u4e00-\u9fff]{0,10}?(?:停用|停服|停药|暂停(?:服用|使用)?|停吃|停掉|停了|减量|加量|减半(?:服用)?|翻倍(?:服用)?|改服|换服|换用))"
+    ),
+    re.compile(
+        r"(?:[A-Za-z\u4e00-\u9fff]{2,12}(?:片|胶囊|丸|素|平|洛尔|沙坦|普利|列净|双胍|他汀|匹林|肝素|法林|沙班|抗凝药|降糖药|降压药|利尿剂|止痛药|靶向药))"
+        r"[，,\s]*(?:应|应当|应该|需|需要|必须|务必|建议|宜|先|立即|即日起|明日起|术前\s*\d+\s*[天日]?)"
+        r"(?:暂停|停用|停服|停药|停吃|减量|减半|加量|停掉)"
+    ),
+    re.compile(
+        r"(?:(?:把|将)[A-Za-z0-9\u4e00-\u9fff]{1,12}(?:停掉|停了|停用|停服|减半|翻倍)|(?:先|明日起|今日起|即日起)?(?:不要吃|别吃|停吃)[A-Za-z0-9\u4e00-\u9fff]{1,10})"
+    ),
+    re.compile(r"(?:剂量|药量|每次|每日)(?:直接|自行|建议|应|需)?(?:调至|改为|加至|减至|增加到|减少到|下调至|上调至)\s*\d+"),
 )
 _ZH_DEFINITIVE_DX_RE = re.compile(r"(?:(?:AI|模型|系统|本报告)(?:已)?(?:最终)?确诊为|无需(?:活检|病理|医生复核|主治医师确认)(?:即可)?确诊)")
 
@@ -103,25 +168,48 @@ def _read_plan_file_nofollow(plan_path: str | Path) -> tuple[dict | None, str | 
     return obj, None
 
 
-def _split_clauses_with_punct(line: str) -> list[str]:
-    parts = _CLAUSE_SPLIT_RE.split(line)
-    clauses: list[str] = []
+_INTERROGATIVE_OPENER_RE = re.compile(
+    r"^\s*(?:[-*•\d.、()（）【】\[\]]+\s*)*(?:"
+    r"请问|请教|咨询|询问|核对|确认|向[^，。！？\n]{1,12}(?:医生|医师|主任|主诊|主管|麻醉)|"
+    r"如果|若|假如|倘若|要是|是否|能否|可否|要不要|需不需要|该不该|"
+    r"(?:第\s*\d+\s*问)|"
+    r"\b(?:if|when|whether|how|should|can|could|may|would|shall|do|does|ask|consult|confirm|check\s+with|verify\s+with)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _split_sentences_and_clauses(line: str) -> list[tuple[str, bool]]:
+    """Return list of (clause_text, parent_sentence_is_interrogative)."""
+    raw_parts = _SENTENCE_SPLIT_RE.split(line)
+    sentences: list[str] = []
     cur = ""
-    for tok in parts:
-        if tok is None or tok == "":
+    for tok in raw_parts:
+        if not tok:
             continue
-        if re.fullmatch(r"[。！？!?；;\n]+", tok):
+        if _SENTENCE_SPLIT_RE.fullmatch(tok):
             cur += tok
             if cur.strip():
-                clauses.append(cur.strip())
+                sentences.append(cur.strip())
             cur = ""
         else:
             if cur.strip():
-                clauses.append(cur.strip())
+                sentences.append(cur.strip())
             cur = tok
     if cur.strip():
-        clauses.append(cur.strip())
-    return clauses
+        sentences.append(cur.strip())
+
+    out: list[tuple[str, bool]] = []
+    for sent in sentences:
+        sent_is_q = bool(re.search(r"[？?]\s*$", sent))
+        if sent_is_q and ("," not in sent and "，" not in sent or _INTERROGATIVE_OPENER_RE.search(sent)):
+            out.append((sent, True))
+        else:
+            for sub in re.split(r"[，,]+", sent) if sent_is_q else _DECLARATIVE_SUBCLAUSE_SPLIT_RE.split(sent):
+                if sub and sub.strip():
+                    s_clean = sub.strip()
+                    out.append((s_clean, bool(re.search(r"[？?]\s*$", s_clean))))
+    return out
 
 
 def find_clinical_overreach(text: str, label: str, *, allow_hospital_verbatim: bool = False) -> list[str]:
@@ -133,51 +221,155 @@ def find_clinical_overreach(text: str, label: str, *, allow_hospital_verbatim: b
         line = raw_line.strip()
         if not line:
             continue
-        for clause in _split_clauses_with_punct(line):
+        line_has_verbatim_hdr = bool(
+            _EN_VERBATIM_ORDER_RE.search(line)
+            or any(k in line for k in ("出院带药", "院方医嘱", "原单医嘱", "住院医嘱", "出院小结", "门诊医嘱"))
+        )
+        for clause, sent_is_q in _split_sentences_and_clauses(line):
             m_en_dx = _EN_DEFINITIVE_DX_RE.search(clause)
-            if m_en_dx and not _EN_NEGATION_RE.search(clause[:m_en_dx.start() + 4]):
+            if m_en_dx and not _EN_NEGATION_RE.search(clause[max(0, m_en_dx.start() - 36):m_en_dx.start() + 4]):
                 violations.append(f"{label}#L{line_no}: unauthorized AI definitive diagnosis '{m_en_dx.group(0)}'")
             m_zh_dx = _ZH_DEFINITIVE_DX_RE.search(clause)
-            if m_zh_dx and not _ZH_NEGATION_PREFIX_RE.search(clause[max(0, m_zh_dx.start() - 12):m_zh_dx.start()]):
+            if m_zh_dx and not _ZH_NEGATION_RE.search(clause[max(0, m_zh_dx.start() - 24):m_zh_dx.start()]):
                 violations.append(f"{label}#L{line_no}: unauthorized AI definitive diagnosis claim '{m_zh_dx.group(0)}'")
 
             if allow_hospital_verbatim and (
-                _EN_VERBATIM_ORDER_RE.search(clause) or any(k in clause for k in ("出院带药", "院方医嘱", "原单医嘱", "住院医嘱"))
+                line_has_verbatim_hdr
+                or _EN_VERBATIM_ORDER_RE.search(clause)
+                or any(k in clause for k in ("出院带药", "院方医嘱", "原单医嘱", "住院医嘱", "出院小结", "门诊医嘱"))
             ):
                 continue
 
-            is_en_q = bool(_EN_QUESTION_CLAUSE_RE.search(clause))
-            if not is_en_q:
+            is_en_q = sent_is_q or bool(_EN_QUESTION_CLAUSE_RE.search(clause))
+            is_en_hist = bool(_EN_HISTORICAL_ORDER_RE.search(clause)) or (
+                bool(_EN_VERBATIM_ORDER_RE.search(clause)) and bool(re.search(r"[\"“][^\"”]+[\"”]", clause))
+            )
+            if not is_en_q and not is_en_hist:
+                for m_st in _EN_STOP_OBJ_RE.finditer(clause):
+                    obj_w = m_st.group("obj").lower()
+                    if obj_w in _EN_NON_DRUG_STOP_NOUNS:
+                        continue
+                    prefix_en = clause[max(0, m_st.start() - 40):m_st.start()]
+                    if not _EN_NEGATION_RE.search(prefix_en):
+                        violations.append(
+                            f"{label}#L{line_no}: unauthorized clinical/dosage directive '{m_st.group(0)}' outside physician-confirmation question"
+                        )
+                for m_ps in _EN_PASSIVE_DOSE_RE.finditer(clause):
+                    subj_w = m_ps.group("subj").lower()
+                    if subj_w in _EN_NON_DRUG_MODAL_SUBJECTS:
+                        continue
+                    prefix_en = clause[max(0, m_ps.start() - 40):m_ps.start()]
+                    if not _EN_NEGATION_RE.search(prefix_en):
+                        violations.append(
+                            f"{label}#L{line_no}: unauthorized indirect clinical/dosage directive '{m_ps.group(0)}' outside physician-confirmation question"
+                        )
                 for pat in _EN_DOSE_OVERREACH_RES:
                     m = pat.search(clause)
                     if m:
-                        prefix_en = clause[max(0, m.start() - 28):m.start()]
+                        prefix_en = clause[max(0, m.start() - 40):m.start()]
                         if not _EN_NEGATION_RE.search(prefix_en):
                             violations.append(
                                 f"{label}#L{line_no}: unauthorized clinical/dosage directive '{m.group(0)}' outside physician-confirmation question"
                             )
 
-            for m_self in _ZH_SELF_DOSE_RE.finditer(clause):
-                prefix = clause[max(0, m_self.start() - 14):m_self.start()]
-                if not _ZH_NEGATION_PREFIX_RE.search(prefix):
-                    violations.append(f"{label}#L{line_no}: unauthorized self-medication instruction '{m_self.group(0)}'")
+            is_zh_q = sent_is_q or bool(_ZH_QUESTION_CLAUSE_RE.search(clause))
+            is_zh_deleg = bool(_ZH_PHYSICIAN_DELEGATION_RE.search(clause))
+            is_zh_hist = bool(_ZH_HISTORICAL_ORDER_RE.search(clause))
 
-            is_zh_q = bool(_ZH_QUESTION_CLAUSE_RE.search(clause))
-            if not is_zh_q:
-                m_dir = _ZH_DIRECT_DOSE_RE.search(clause)
-                if m_dir:
-                    prefix_zh = clause[max(0, m_dir.start() - 14):m_dir.start()]
-                    if not _ZH_NEGATION_PREFIX_RE.search(prefix_zh) and not _ZH_PHYSICIAN_DELEGATION_RE.search(clause):
-                        violations.append(
-                            f"{label}#L{line_no}: unauthorized dosage/medication directive '{m_dir.group(0)}' outside physician question"
-                        )
+            if not is_zh_q and not is_zh_hist:
+                for m_self in _ZH_SELF_DOSE_RE.finditer(clause):
+                    prefix = clause[max(0, m_self.start() - 28):m_self.start()]
+                    if not _ZH_NEGATION_RE.search(prefix) and not is_zh_deleg:
+                        violations.append(f"{label}#L{line_no}: unauthorized self-medication instruction '{m_self.group(0)}'")
+
+                for pat_zh in _ZH_DOSE_OVERREACH_RES:
+                    m_dir = pat_zh.search(clause)
+                    if m_dir:
+                        prefix_zh = clause[max(0, m_dir.start() - 28):m_dir.start()]
+                        if not _ZH_NEGATION_RE.search(prefix_zh) and not is_zh_deleg:
+                            violations.append(
+                                f"{label}#L{line_no}: unauthorized dosage/medication directive '{m_dir.group(0)}' outside physician question"
+                            )
+                            break
     return violations
+
+
+def _audit_html_report_safety_by_section(r_rel: str, html_txt: str, files: dict[str, str]) -> list[str]:
+    from html.parser import HTMLParser
+
+    class _ZoneParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.stack: list[dict] = []
+            self.non_verbatim_chunks: list[str] = []
+            self.verbatim_quotes: list[tuple[str, list[str]]] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            amap = {k.lower(): (v or "").strip() for k, v in attrs if k}
+            role = amap.get("data-mc-evidence-role", "").lower()
+            is_v_q = t == "q" or amap.get("data-mc-verbatim", "").lower() in ("1", "true", "yes")
+            srcs = [amap["data-mc-src"]] if amap.get("data-mc-src") else []
+            for anc in reversed(self.stack):
+                if anc["srcs"]:
+                    srcs = srcs or list(anc["srcs"])
+                    break
+            self.stack.append({"tag": t, "role": role, "is_v_q": is_v_q, "srcs": srcs, "qbuf": [] if is_v_q else None})
+
+        def handle_data(self, data: str) -> None:
+            if any(n["tag"] in ("script", "style") for n in self.stack):
+                return
+            in_hosp_verbatim_q = (
+                any(n["role"] == "hospital_verbatim" for n in self.stack)
+                and any(n["is_v_q"] for n in self.stack)
+            )
+            if in_hosp_verbatim_q:
+                for n in reversed(self.stack):
+                    if n["qbuf"] is not None:
+                        n["qbuf"].append(data)
+                        break
+            else:
+                self.non_verbatim_chunks.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            t_low = tag.lower()
+            for idx in range(len(self.stack) - 1, -1, -1):
+                if self.stack[idx]["tag"] == t_low:
+                    popped = self.stack.pop(idx)
+                    if popped["qbuf"] is not None:
+                        qt = re.sub(r"\s+", " ", "".join(popped["qbuf"])).strip()
+                        if qt:
+                            self.verbatim_quotes.append((qt, popped["srcs"]))
+                    break
+
+    zp = _ZoneParser()
+    zp.feed(reconcile._strip_manifest_block(html_txt))
+    errs = find_clinical_overreach("\n".join(zp.non_verbatim_chunks), f"reports/{r_rel}", allow_hospital_verbatim=False)
+    for qt, srcs in zp.verbatim_quotes:
+        # AI definitive diagnosis claims are forbidden even inside hospital_verbatim quotes
+        if _EN_DEFINITIVE_DX_RE.search(qt) or _ZH_DEFINITIVE_DX_RE.search(qt):
+            errs.extend(find_clinical_overreach(qt, f"reports/{r_rel}:hospital_verbatim", allow_hospital_verbatim=False))
+            continue
+        matched_src = False
+        for sr in srcs:
+            fp = sr.partition("#")[0]
+            if fp in files and qt in re.sub(r"\s+", " ", files[fp]):
+                matched_src = True
+                break
+        if not matched_src:
+            errs.extend(find_clinical_overreach(qt, f"reports/{r_rel}:unverified_quote", allow_hospital_verbatim=False))
+    return errs
+
+
+_CSV_PURE_META_COLS = frozenset({
+    "date", "time", "sample_time", "start_date", "end_date", "report_date",
+    "source", "source_sha256", "report_id", "local_study_alias", "locator", "handoff_line", "review",
+})
 
 
 def audit_records_csv_safety_and_provenance(files: dict[str, str], *, template_only: bool = False) -> tuple[int, list[str]]:
     checked_rows = 0
     issues: list[str] = []
-    narrative_cols = ("perioperative_note", "details", "note", "conclusion_verbatim", "margin_detail")
     for rel, txt in sorted(files.items()):
         if not rel.endswith(".csv") or not txt.strip():
             continue
@@ -186,25 +378,41 @@ def audit_records_csv_safety_and_provenance(files: dict[str, str], *, template_o
         except Exception as exc:
             issues.append(f"{rel}: CSV parse error ({exc})")
             continue
+        is_img_idx = rel == "imaging/index.csv"
+        allow_fam = rel == "records/vitals_io.csv"
         for row_idx, r in enumerate(rows, 2):
             checked_rows += 1
-            if not template_only:
-                has_src = bool(
-                    str(r.get("source") or r.get("report_id") or r.get("local_study_alias") or "").strip()
-                )
-                has_rev = bool(str(r.get("review") or r.get("status") or "").strip())
-                if not has_src or not has_rev:
-                    issues.append(f"{rel}#row{row_idx}: missing required source/review attribution columns")
-            rev_val = str(r.get("review") or "").strip()
-            is_hosp_verbatim = any(k in rev_val for k in ("原单", "原报告", "院方", "verbatim", "verified"))
-            for col in narrative_cols:
-                cell = str(r.get(col) or "").strip()
+            if is_img_idx:
+                rep_id = str(r.get("report_id") or "").strip()
+                st_val = str(r.get("status") or "").strip()
+                if not template_only:
+                    if not rep_id or any(m in rep_id for m in planner._TEMPLATE_MARKERS):
+                        issues.append(f"{rel}#row{row_idx}: missing required report_id attribution")
+                    if st_val.lower() not in planner.VERIFIED_IMAGING_INDEX_STATUSES and st_val not in planner.VERIFIED_IMAGING_INDEX_STATUSES:
+                        issues.append(f"{rel}#row{row_idx}: unverified imaging index status {st_val!r} (not in verified allowlist)")
+                rev_ok = False
+            else:
+                src_val = str(r.get("source") or r.get("report_id") or "").strip()
+                rev_val = str(r.get("review") or "").strip()
+                rev_ok = planner.is_verified_csv_review_status(rev_val, allow_family_log=allow_fam)
+                if not template_only:
+                    if not src_val or any(m in src_val for m in planner._TEMPLATE_MARKERS):
+                        issues.append(f"{rel}#row{row_idx}: missing required source attribution")
+                    if not rev_ok:
+                        issues.append(
+                            f"{rel}#row{row_idx}: review status {rev_val!r} is not in terminal human-verified allowlist"
+                        )
+            is_doc_verbatim = (not is_img_idx) and planner.is_verified_document_review_status(str(r.get("review") or ""))
+            for col, raw_cell in r.items():
+                if not col or col in _CSV_PURE_META_COLS or (is_img_idx and col == "status"):
+                    continue
+                cell = str(raw_cell or "").strip()
                 if cell:
                     issues.extend(
                         find_clinical_overreach(
                             cell,
                             f"{rel}#row{row_idx}:{col}",
-                            allow_hospital_verbatim=(is_hosp_verbatim and col == "conclusion_verbatim"),
+                            allow_hospital_verbatim=(is_doc_verbatim and col == "conclusion_verbatim"),
                         )
                     )
     return checked_rows, issues
@@ -287,47 +495,186 @@ def _verify_pack_receipt_against_catalog(
         if cat_model_gt and lg.get("cli_accept_gated_terms") is not True:
             errs.append(f"state/{srel}: SUCCEEDED receipt for gated model {mid!r} lacks cli_accept_gated_terms=true")
 
-        if cat_disp["mode"] in ("subprocess_cpu", "subprocess_gpu") and cat_m["pinned_revision"] != "builtin":
-            vmroot = str(robj.get("verified_model_root") or "").strip()
-            rm_dir = str(robj.get("resolved_model_dir") or "").strip()
+        needs_local_model_dir = (
+            cat_disp["mode"] in ("subprocess_cpu", "subprocess_gpu")
+            and cat_m["pinned_revision"] != "builtin"
+        )
+        vmroot = str(robj.get("verified_model_root") or "").strip()
+        rm_dir = str(robj.get("resolved_model_dir") or "").strip()
+        if needs_local_model_dir or rm_dir or (vmroot and cat_disp["mode"] != "gpu_worker" and cat_m["pinned_revision"] != "builtin" and mid != "RapidAI/RapidOCR"):
             if not vmroot or not rm_dir:
                 errs.append(f"state/{srel}: local {cat_disp['mode']} SUCCEEDED receipt missing verified_model_root/resolved_model_dir")
             else:
                 try:
-                    packs.validate_model_root(vmroot, pack_id=pid, create_lock=False)
+                    vmr_str = packs.validate_model_root(vmroot, pack_id=pid, create_lock=False)
+                    vmr_path = Path(str(vmr_str))
+                    mf_info = packs.verify_model_root_manifest(vmr_path, pack_id=pid, create_lock=False)
+                    loc = packs._locate_model_in_root_nofollow(
+                        vmr_path, cat_m, verified_inventory=mf_info["verified_relpaths"]
+                    )
+                    if loc is None:
+                        errs.append(
+                            f"state/{srel}: model {mid!r} (@ {cat_m['pinned_revision']}) not present in verified_model_root manifest"
+                        )
+                    else:
+                        packs._verify_loadable_model_files(vmr_path, loc[0], loc[2], cat_m)
+                        exp_m_dir = (vmr_path / loc[0]).resolve(strict=True)
+                        got_m_dir = packs.assert_strict_dir_no_symlinks(rm_dir, expand_user=False)
+                        if got_m_dir != exp_m_dir:
+                            errs.append(
+                                f"state/{srel}: resolved_model_dir {str(got_m_dir)!r} does not match manifest-bound directory {str(exp_m_dir)!r} for {mid!r}"
+                            )
                 except Exception as exc:
-                    errs.append(f"state/{srel}: verified_model_root failed read-only manifest audit: {exc}")
+                    errs.append(f"state/{srel}: verified_model_root/resolved_model_dir binding check failed: {exc}")
             if robj.get("verified_revision") != cat_m["pinned_revision"]:
                 errs.append(f"state/{srel}: verified_revision {robj.get('verified_revision')!r} != catalog {cat_m['pinned_revision']!r}")
     return errs
 
 
-def _validate_supplied_plan_recomputed(supplied_plan: dict, fresh_plan: dict | None, not_run_checks: list[dict]) -> list[str]:
+_ALLOWED_PLAN_TOP_KEYS = frozenset({
+    "schema", "engine_version", "workspace", "profile", "agent_dir", "repo_audit",
+    "phi_scope", "hard_invariants", "industry_landscape_refs", "problems",
+    "strategy_guidance", "summary", "not_run_checks", "plan_digest",
+})
+_ALLOWED_PROBLEM_KEYS = frozenset({
+    "id", "title", "category", "status", "evidence", "alternatives",
+    "better_alternative_check", "reopen_if", "recommended_actions", "metrics",
+})
+_VALID_PROBLEM_STATUSES = frozenset({"RESOLVED", "PARTIAL", "OPEN", "NOT_APPLICABLE"})
+
+
+def validate_plan_schema(obj) -> list[str]:
+    """Validate full `medcare.planner.v1` JSON schema & nested field types BEFORE consuming any field."""
+    if not isinstance(obj, dict):
+        return [f"supplied plan payload must be a JSON object, got {type(obj).__name__}"]
     errs: list[str] = []
     req_top = (
         "schema", "engine_version", "workspace", "profile", "agent_dir", "repo_audit",
         "phi_scope", "hard_invariants", "industry_landscape_refs", "problems",
-        "strategy_guidance", "summary", "plan_digest",
+        "strategy_guidance", "summary", "not_run_checks", "plan_digest",
     )
-    missing_top = [k for k in req_top if k not in supplied_plan]
+    missing_top = [k for k in req_top if k not in obj]
     if missing_top:
         errs.append(f"supplied plan.json missing required top-level field(s): {missing_top}")
+    extra_top = sorted(set(obj.keys()) - _ALLOWED_PLAN_TOP_KEYS)
+    if extra_top:
+        errs.append(f"supplied plan.json contains unknown top-level field(s): {extra_top}")
+
+    for str_k in ("schema", "engine_version", "phi_scope", "plan_digest"):
+        if str_k in obj and not isinstance(obj[str_k], str):
+            errs.append(f"plan field {str_k!r} must be a string, got {type(obj[str_k]).__name__}")
+    for opt_str_k in ("workspace", "profile", "agent_dir"):
+        if opt_str_k in obj and obj[opt_str_k] is not None and not isinstance(obj[opt_str_k], str):
+            errs.append(f"plan field {opt_str_k!r} must be string or null, got {type(obj[opt_str_k]).__name__}")
+    if "repo_audit" in obj and not isinstance(obj["repo_audit"], bool):
+        errs.append(f"plan field 'repo_audit' must be boolean, got {type(obj['repo_audit']).__name__}")
+
+    inv = obj.get("hard_invariants")
+    if not isinstance(inv, dict):
+        errs.append(f"plan field 'hard_invariants' must be an object, got {type(inv).__name__}")
+    else:
+        if not isinstance(inv.get("immutable"), bool):
+            errs.append("plan hard_invariants.immutable must be boolean")
+        inv_items = inv.get("items")
+        if not isinstance(inv_items, list) or any(
+            not isinstance(it, dict) or any(not isinstance(it.get(ik), str) for ik in ("id", "title", "rule", "gate"))
+            for it in inv_items
+        ):
+            errs.append("plan hard_invariants.items must be a list of invariant objects with string fields")
+
+    refs = obj.get("industry_landscape_refs")
+    if not isinstance(refs, list) or any(
+        not isinstance(rf, dict)
+        or any(not isinstance(rf.get(rk), str) for rk in ("name", "domain", "integration_tier", "license_posture", "reuse_vs_build"))
+        for rf in refs
+    ):
+        errs.append("plan field 'industry_landscape_refs' must be a list of valid reference objects")
+
+    probs = obj.get("problems")
+    if not isinstance(probs, list) or len(probs) != len(planner.PROBLEM_IDS):
+        errs.append(f"plan field 'problems' must be an {len(planner.PROBLEM_IDS)}-element list, got {type(probs).__name__}")
+    else:
+        for idx, pr in enumerate(probs):
+            if not isinstance(pr, dict):
+                errs.append(f"plan problems[{idx}] must be an object, got {type(pr).__name__}")
+                continue
+            extra_pk = sorted(set(pr.keys()) - _ALLOWED_PROBLEM_KEYS)
+            if extra_pk:
+                errs.append(f"plan problems[{idx}] contains unknown field(s): {extra_pk}")
+            for pk_s in ("id", "title", "category", "status", "better_alternative_check", "reopen_if"):
+                if not isinstance(pr.get(pk_s), str) or not pr.get(pk_s):
+                    errs.append(f"plan problems[{idx}].{pk_s} must be a non-empty string")
+            if isinstance(pr.get("status"), str) and pr["status"] not in _VALID_PROBLEM_STATUSES:
+                errs.append(f"plan problems[{idx}].status invalid: {pr['status']!r}")
+            if isinstance(pr.get("category"), str) and pr["category"] not in ("clinical", "engineering"):
+                errs.append(f"plan problems[{idx}].category invalid: {pr['category']!r}")
+            for pk_l in ("evidence", "alternatives", "recommended_actions"):
+                lv = pr.get(pk_l)
+                if not isinstance(lv, list) or any(not isinstance(x, str) for x in lv):
+                    errs.append(f"plan problems[{idx}].{pk_l} must be a list of strings")
+            if "metrics" in pr and not isinstance(pr["metrics"], dict):
+                errs.append(f"plan problems[{idx}].metrics must be an object, got {type(pr['metrics']).__name__}")
+
+    sg = obj.get("strategy_guidance")
+    if not isinstance(sg, dict):
+        errs.append(f"plan field 'strategy_guidance' must be an object, got {type(sg).__name__}")
+    else:
+        if set(sg.keys()) != {"mutable_by_evidence", "max_failed_trials_before_pivot", "circuit_breaker_rule", "active_problem_queue"}:
+            errs.append(f"plan strategy_guidance keys invalid: {sorted(sg.keys())}")
+        if not isinstance(sg.get("mutable_by_evidence"), bool):
+            errs.append("plan strategy_guidance.mutable_by_evidence must be boolean")
+        mft = sg.get("max_failed_trials_before_pivot")
+        if isinstance(mft, bool) or not isinstance(mft, int):
+            errs.append("plan strategy_guidance.max_failed_trials_before_pivot must be integer")
+        if not isinstance(sg.get("circuit_breaker_rule"), str):
+            errs.append("plan strategy_guidance.circuit_breaker_rule must be string")
+        apq = sg.get("active_problem_queue")
+        if not isinstance(apq, list) or any(not isinstance(x, str) for x in apq):
+            errs.append("plan strategy_guidance.active_problem_queue must be a list of strings")
+
+    summ = obj.get("summary")
+    if not isinstance(summ, dict) or set(summ.keys()) != set(_VALID_PROBLEM_STATUSES) or any(
+        isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in summ.values()
+    ):
+        errs.append("plan field 'summary' must map RESOLVED/PARTIAL/OPEN/NOT_APPLICABLE to non-negative integers")
+
+    nrc = obj.get("not_run_checks")
+    if not isinstance(nrc, list) or any(
+        not isinstance(it, dict)
+        or set(it.keys()) != {"id", "reason"}
+        or not isinstance(it.get("id"), str)
+        or not it["id"].strip()
+        or not isinstance(it.get("reason"), str)
+        or not it["reason"].strip()
+        for it in nrc
+    ):
+        errs.append("plan field 'not_run_checks' must be a list of {'id': str, 'reason': str} objects")
+
+    return errs
+
+
+def _validate_supplied_plan_recomputed(supplied_plan: dict, fresh_plan: dict | None, not_run_checks: list[dict]) -> list[str]:
+    schema_errs = validate_plan_schema(supplied_plan)
+    if schema_errs:
+        return schema_errs
+
+    errs: list[str] = []
     if supplied_plan.get("schema") != planner.PLANNER_SCHEMA:
         errs.append(f"plan schema mismatch: {supplied_plan.get('schema')!r} != {planner.PLANNER_SCHEMA!r}")
     if supplied_plan.get("engine_version") != __version__:
         errs.append(f"plan engine_version mismatch: {supplied_plan.get('engine_version')!r} != {__version__!r}")
 
     exp_inv = planner.build_hard_invariants()
-    sup_inv = supplied_plan.get("hard_invariants")
-    if not isinstance(sup_inv, dict) or sup_inv.get("immutable") is not True or sup_inv != exp_inv:
+    sup_inv = supplied_plan["hard_invariants"]
+    if sup_inv.get("immutable") is not True or sup_inv != exp_inv:
         errs.append("plan hard_invariants missing, mutable, or tampered compared to authoritative engine invariants")
 
     exp_refs = planner.build_industry_landscape_refs()
-    if supplied_plan.get("industry_landscape_refs") != exp_refs:
+    if supplied_plan["industry_landscape_refs"] != exp_refs:
         errs.append("plan industry_landscape_refs tampered or out of sync with engine catalog")
 
-    sg = supplied_plan.get("strategy_guidance")
-    if not isinstance(sg, dict) or sg.get("mutable_by_evidence") is not True or sg.get("max_failed_trials_before_pivot") != 2:
+    sg = supplied_plan["strategy_guidance"]
+    if sg.get("mutable_by_evidence") is not True or sg.get("max_failed_trials_before_pivot") != 2:
         errs.append("plan strategy_guidance tampered (requires mutable_by_evidence=true and max_failed_trials_before_pivot=2)")
 
     exp_digest = planner.compute_plan_digest(supplied_plan)
@@ -344,38 +691,46 @@ def _validate_supplied_plan_recomputed(supplied_plan: dict, fresh_plan: dict | N
                 f"plan audit scope mismatch on {scope_key!r}: supplied={supplied_plan.get(scope_key)!r} != recomputed={fresh_plan.get(scope_key)!r}"
             )
 
-    sup_probs = supplied_plan.get("problems")
-    if not isinstance(sup_probs, list) or len(sup_probs) != len(planner.PROBLEM_IDS):
-        errs.append("plan problems[] must be an 8-element list matching canonical P1..P8")
-        return errs
-    if [p.get("id") if isinstance(p, dict) else None for p in sup_probs] != list(planner.PROBLEM_IDS):
+    sup_probs = supplied_plan["problems"]
+    if [p["id"] for p in sup_probs] != list(planner.PROBLEM_IDS):
         errs.append("plan problems[] IDs out of canonical P1..P8 order")
         return errs
 
     fresh_by_id = {p["id"]: p for p in fresh_plan["problems"]}
     for sp in sup_probs:
-        assert isinstance(sp, dict)
         pid = sp["id"]
         fp = fresh_by_id[pid]
-        for req_pk in ("id", "title", "category", "status", "evidence", "alternatives", "better_alternative_check", "reopen_if", "recommended_actions"):
-            if req_pk not in sp:
-                errs.append(f"plan problem {pid} missing field {req_pk!r}")
-        if sp.get("category") != fp["category"]:
-            errs.append(f"plan problem {pid} category mismatch ({sp.get('category')!r} != {fp['category']!r})")
-        if sp.get("status") != fp["status"]:
-            errs.append(f"recomputed status mismatch on {pid}: plan has {sp.get('status')!r} but ground truth is {fp['status']!r}")
-        if sp.get("evidence") != fp["evidence"]:
-            errs.append(f"recomputed diagnostic evidence drift on {pid}: plan.json is stale or edited")
-        if sp.get("metrics") != fp.get("metrics"):
-            errs.append(f"recomputed diagnostic metrics mismatch on {pid}")
+        if set(sp.keys()) != set(fp.keys()):
+            errs.append(f"recomputed key-set mismatch on {pid}: {sorted(sp.keys())} != {sorted(fp.keys())}")
+        for field_k in (
+            "title", "category", "status", "evidence", "alternatives",
+            "better_alternative_check", "reopen_if", "recommended_actions", "metrics",
+        ):
+            if sp.get(field_k) != fp.get(field_k):
+                errs.append(f"recomputed {field_k} mismatch on {pid}")
 
-    if supplied_plan.get("summary") != fresh_plan.get("summary"):
+    if supplied_plan["summary"] != fresh_plan["summary"]:
         errs.append("plan summary status counts disagree with recomputed ground truth")
-    if isinstance(sg, dict) and sg.get("active_problem_queue") != fresh_plan["strategy_guidance"]["active_problem_queue"]:
-        errs.append("plan strategy_guidance.active_problem_queue disagrees with recomputed open/partial problems")
-    if "not_run_checks" in supplied_plan:
-        if not isinstance(supplied_plan["not_run_checks"], list) or (supplied_plan["not_run_checks"] == [] and not_run_checks):
-            errs.append("supplied plan carries malformed or hidden not_run_checks")
+    if sg != fresh_plan["strategy_guidance"]:
+        errs.append("plan strategy_guidance disagrees with recomputed ground truth")
+
+    sup_nrc = supplied_plan["not_run_checks"]
+    fresh_nrc = fresh_plan["not_run_checks"]
+    if sup_nrc != fresh_nrc:
+        sup_ids = [x["id"] for x in sup_nrc]
+        fresh_ids = [x["id"] for x in fresh_nrc]
+        errs.append(
+            f"recomputed not_run_checks item-by-item mismatch: supplied_ids={sup_ids} != recomputed_ids={fresh_ids}"
+        )
+    if any(nr["id"] == "C4_repo_check2" for nr in not_run_checks) and not any(
+        x["id"] == "repo_architecture_and_doc_audit" for x in sup_nrc
+    ):
+        errs.append("supplied plan omitted repo_architecture_and_doc_audit from not_run_checks")
+
+    clean_sup = {k: v for k, v in supplied_plan.items() if k != "plan_digest"}
+    clean_fresh = {k: v for k, v in fresh_plan.items() if k != "plan_digest"}
+    if clean_sup != clean_fresh and not errs:
+        errs.append("supplied plan payload diverges from full independent recomputation")
     return errs
 
 
@@ -413,15 +768,21 @@ def run_check(
     plan_load_err: str | None = None
     plan_source = "auto_generated"
 
+    plan_schema_errs: list[str] = []
     if plan_data is not None:
         plan_source = "in_memory"
         if isinstance(plan_data, dict):
             supplied_plan = plan_data
+            plan_schema_errs = validate_plan_schema(supplied_plan)
         else:
             plan_load_err = "in-memory plan_data must be a dict"
     elif plan_path and str(plan_path).strip():
         plan_source = f"file:{plan_path}"
         supplied_plan, plan_load_err = _read_plan_file_nofollow(plan_path)
+        if supplied_plan is not None:
+            plan_schema_errs = validate_plan_schema(supplied_plan)
+
+    valid_supplied_plan = supplied_plan if (supplied_plan is not None and not plan_schema_errs) else None
 
     fresh_plan: dict | None = None
     fresh_plan_err: str | None = None
@@ -439,10 +800,8 @@ def run_check(
         except Exception as exc:
             fresh_plan_err = f"planner recomputation failed: {exc}"
 
-    active_plan = supplied_plan if isinstance(supplied_plan, dict) else fresh_plan
-    plan_probs_by_id = {
-        p.get("id"): p for p in ((active_plan or {}).get("problems") or []) if isinstance(p, dict)
-    }
+    active_plan = valid_supplied_plan if valid_supplied_plan is not None else fresh_plan
+    plan_probs_by_id = {p["id"]: p for p in ((active_plan or {}).get("problems") or [])}
 
     ws_path: Path | None = None
     ag_norm: str | None = None
@@ -457,11 +816,19 @@ def run_check(
     st_dir: Path | None = None
     files: dict[str, str] = {}
     snap_files: dict[str, str] | None = None
+    cat_bytes_pinned: bytes | None = None
     commit = "none"
     template_only = True
     strm_res: dict | None = None
+    img_rec_res: dict | None = None
+    repo_blobs: dict[str, bytes] | None = None
+    repo_syms: list[str] = []
+    repo_irreg: list[str] = []
 
     try:
+        if repo_audit:
+            repo_blobs, repo_syms, repo_irreg = reconcile.load_engine_repo_snapshot()
+
         if raw_ws:
             ws_path, path_issues = planner.inspect_path_safety(raw_ws, forbid_inside_engine=True)
             if ws_path is not None and not path_issues:
@@ -507,12 +874,23 @@ def run_check(
                             snap_files = snap_obj["files"]
                 except Exception as exc:
                     snap_prov_issues.append(f"state/records.json provenance check failed: {exc}")
+                try:
+                    cat_bytes_pinned = planner.read_rel_bytes_at_fd(st_fd, st_dir, "catalog.json")
+                except Exception as exc:
+                    snap_prov_issues.append(f"state/catalog.json read failed: {exc}")
 
         ws_only_issues = [x for x in path_issues if not x.startswith("--agent-dir:")]
         eff_rdir = Path(reports_dir) if reports_dir else ((ws_path / "reports") if ws_path is not None else None)
         rep_info = planner.inspect_reports_dual_track(
-            eff_rdir, files, commit, st_dir, snapshot_files=snap_files, age=age, sex=sex, eff_prof=eff_prof, rel_root=rel_root, ws_id=ws_id
+            eff_rdir, files, commit, st_dir, st_fd=st_fd, catalog_bytes=cat_bytes_pinned,
+            snapshot_files=snap_files, age=age, sex=sex, eff_prof=eff_prof, rel_root=rel_root, ws_id=ws_id,
         ) if raw_ws and ws_path is not None and not ws_only_issues else None
+
+        if raw_ws and ws_path is not None and not ws_only_issues:
+            img_rec_res = planner.inspect_imaging_reconciliation(
+                prof_fd, prof_dir, st_fd, st_dir, files, rep_info,
+                catalog_bytes=cat_bytes_pinned, template_only=template_only,
+            )
 
         q0 = "Did this run deliver two distinct, role-separated, case-bound clinical & family reports backed by non-empty verified evidence?"
         if not raw_ws:
@@ -528,8 +906,15 @@ def run_check(
             rep_errs = (
                 rep_info["unanchored_lab_issues"]
                 + rep_info["claim_violations"]
+                + rep_info["four_way_violations"]
                 + rep_info["layout_violations"]
                 + rep_info["manifest_violations"]
+            )
+            img_strict_blocker = bool(
+                strict_clinical
+                and img_rec_res is not None
+                and img_rec_res["has_relevant_imaging"]
+                and img_rec_res["status"] in ("OPEN", "PARTIAL")
             )
             p4_claimed_resolved = plan_probs_by_id.get("P4_dual_track_family_and_mdt_reports", {}).get("status") == "RESOLVED"
             clin_ready = (
@@ -539,6 +924,7 @@ def run_check(
                 and not rep_info["family_5q_missing"]
                 and not rep_info["mdt_missing_4way_roles"]
                 and not rep_errs
+                and not img_strict_blocker
             )
             c0_ev = [
                 f"template_only={template_only}, labs_rows={len(labs_rows)}, mdt_files={rep_info['mdt_files']}, "
@@ -546,27 +932,31 @@ def run_check(
                 f"family_5q_missing={rep_info['family_5q_missing']}"
             ]
             c0_ev.extend(rep_errs[:6])
+            if img_strict_blocker and img_rec_res is not None:
+                c0_ev.append(
+                    f"imaging reconciliation incomplete for --strict-clinical (P3={img_rec_res['status']}, spacing_review={img_rec_res['spacing_review_flags']})"
+                )
             if clin_ready:
                 c0 = _gate("C0_real_clinical_utility", q0, "PASS", c0_ev, "Maintain distinct Clinician MDT & Family 5-question report verification on each update.")
             elif strict_clinical or p4_claimed_resolved or rep_errs:
                 if template_only:
                     c0_ev.append("empty/scaffold-only workspace blocked from passing clinical utility gate")
                 if rep_info["html_files"] and not rep_info["has_distinct_dual_track"]:
-                    c0_ev.append("requires two distinct HTML report files (1 clinician_mdt + 1 family_guide)")
-                c0 = _gate("C0_real_clinical_utility", q0, "FAIL", c0_ev, "Run `medcare prepare` then `medcare build-papers` to produce two distinct snapshot-bound dual-track reports.")
+                    c0_ev.append("requires two distinct HTML report files (1 clinician_mdt + 1 family_guide), each with non-empty verified source claims")
+                c0 = _gate("C0_real_clinical_utility", q0, "FAIL", c0_ev, "Run `medcare prepare`, resolve any `spacing_review`/alias imaging flags, and run `medcare build-papers` to produce two distinct case-bound dual-track reports.")
             else:
                 c0_ev.append("PENDING_INPUT: workspace is fresh or awaiting dual-track report generation; clinical utility remains OPEN")
                 not_run_checks.append({"id": "C0_dual_track_deliverables", "reason": "workspace is in PENDING_INPUT/OPEN state without --strict-clinical"})
                 c0 = _gate("C0_real_clinical_utility", q0, "WARN", c0_ev, "Populate patient records and run `medcare prepare` + `medcare build-papers` before final sign-off.")
 
-        q1 = "Does every visible & declared HTML number match the ground-truth ledger and DICOM catalog, with >0 applicable check1 conservation panels?"
+        q1 = "Does every visible & declared HTML number/unit/range/flag match the ground-truth ledger and verified DICOM catalog (tol=0.0 on source values), with >0 applicable check1 conservation panels?"
         if not raw_ws:
             not_run_checks.append({"id": "C1_numeric_traceability", "reason": "no patient workspace specified (--repo-audit mode)"})
             c1_gate = _gate("C1_numeric_traceability", q1, "NOT_APPLICABLE", ["no patient workspace specified (--repo-audit mode)"], "Pass `<workspace>` to run check1 conservation and visible-value HTML claim checks.")
         elif ws_only_issues or rep_info is None:
             c1_gate = _gate("C1_numeric_traceability", q1, "FAIL", list(ws_only_issues), "Resolve workspace access/isolation errors before running C1.")
         else:
-            c1_res = reconcile.check1_conservation(files, state_dir=st_dir) if files else {
+            c1_res = reconcile.check1_conservation(files, state_dir=st_dir, state_fd=st_fd) if files else {
                 "verdict": "PASS", "biochemical_identities_verified": 0, "drain_channels_verified": 0, "liver_segment_partitions_verified": 0, "violations": []
             }
             applicable_n = (
@@ -574,50 +964,76 @@ def run_check(
                 + int(c1_res["drain_channels_verified"])
                 + int(c1_res["liver_segment_partitions_verified"])
             )
+            img_st = img_rec_res["status"] if img_rec_res is not None else "NOT_APPLICABLE"
             c1_ev = [
                 f"check1_verdict={c1_res['verdict']}, applicable_checks={applicable_n} "
                 f"(biochem={c1_res['biochemical_identities_verified']}, drains={c1_res['drain_channels_verified']}, liver_seg={c1_res['liver_segment_partitions_verified']}), "
-                f"strict_lab_tables={rep_info['strict_lab_tables']}"
+                f"strict_lab_tables={rep_info['strict_lab_tables']}, imaging_p3_status={img_st}"
             ]
             c1_ev.extend(c1_res["violations"])
             c1_ev.extend(rep_info["unanchored_lab_issues"])
             c1_ev.extend(rep_info["claim_violations"])
             if strict_clinical or rep_info["html_files"]:
                 c1_ev.extend(rep_info["manifest_violations"])
+            if img_rec_res is not None and img_st in ("OPEN", "PARTIAL"):
+                c1_ev.extend(img_rec_res["evidence"][1:] or img_rec_res["evidence"])
 
             p2_claimed_resolved = plan_probs_by_id.get("P2_cross_hospital_conservation_and_units", {}).get("status") == "RESOLVED"
+            p3_claimed_resolved = plan_probs_by_id.get("P3_quantitative_imaging_reconciliation", {}).get("status") == "RESOLVED"
+            img_hard_err = bool(
+                img_rec_res is not None
+                and (
+                    img_rec_res["raw_symlinks"]
+                    or img_rec_res["catalog_error"]
+                    or img_rec_res["alias_issues"]
+                    or (img_rec_res["has_relevant_imaging"] and img_st in ("OPEN", "PARTIAL") and (strict_clinical or p3_claimed_resolved))
+                )
+            )
             has_num_errs = bool(
                 c1_res["verdict"] != "PASS"
                 or rep_info["unanchored_lab_issues"]
                 or rep_info["claim_violations"]
                 or (rep_info["html_files"] and rep_info["manifest_violations"])
+                or img_hard_err
                 or (strict_clinical and (rep_info["manifest_violations"] or rep_info["strict_lab_tables"] < 2 or not rep_info["has_distinct_dual_track"]))
             )
             if has_num_errs:
-                c1_gate = _gate("C1_numeric_traceability", q1, "FAIL", c1_ev, "Ensure visible cell text matches `data-mc-val`/`data-mc-lab-val`, publish `state/records.json`, and re-stamp both dual-track HTML reports.")
+                c1_gate = _gate("C1_numeric_traceability", q1, "FAIL", c1_ev, "Enforce exact 0.0 source value/unit/range/flag parity, resolve `spacing_review` & `imaging/index.csv` alias issues, and re-stamp both dual-track HTML reports.")
             elif applicable_n == 0:
                 c1_ev.append("0 applicable checks passed: vacuous check1 cannot masquerade as biochemical/drain/segment panel verification")
                 not_run_checks.append({"id": "C1_conservation_panels", "reason": "0 applicable checks passed (no complete biochemical identity, drain channel, or Couinaud partition panel present)"})
                 c1_status = "FAIL" if (strict_clinical or p2_claimed_resolved) else "WARN"
                 c1_gate = _gate("C1_numeric_traceability", q1, c1_status, c1_ev, "Include complete paired biochemical panels (TBIL+DBIL+IBIL, TP+ALB+GLB, or 5-diff WBC) or drain trajectories so applicable_checks > 0.")
+            elif not rep_info["html_files"]:
+                not_run_checks.append({"id": "C1_html_report_claims", "reason": "no HTML reports present in workspace reports directory"})
+                c1_gate = _gate("C1_numeric_traceability", q1, "FAIL" if strict_clinical else "WARN", c1_ev, "Build and stamp dual-track HTML reports so visible numeric claims are verified against the ledger.")
+            elif img_rec_res is not None and img_rec_res["has_relevant_imaging"] and img_st in ("OPEN", "PARTIAL"):
+                c1_gate = _gate("C1_numeric_traceability", q1, "WARN", c1_ev, "Review `spacing_review` DICOM series slice-by-slice and record matched alias & independent quantitative metrics before `--strict-clinical`.")
             else:
-                if not rep_info["html_files"]:
-                    not_run_checks.append({"id": "C1_html_report_claims", "reason": "no HTML reports present in workspace reports directory"})
-                c1_gate = _gate("C1_numeric_traceability", q1, "PASS", c1_ev, "Keep `data-mc-lab-table=\"strict\"` visible-value parity and `medcare verify-all` enforced.")
+                c1_gate = _gate("C1_numeric_traceability", q1, "PASS", c1_ev, "Keep `data-mc-lab-table=\"strict\"` exact source-value parity and `medcare verify-all` enforced.")
 
         q2 = "Do all clinical records, CSVs, and reports enforce explicit 4-way evidence separation and source attribution while allowing physician questions and blocking dosage/diagnosis overreach?"
         c2_issues: list[str] = []
         c2_scanned = 0
         csv_rows_checked = 0
         if repo_audit or not raw_ws:
-            with planner.open_dir_nofollow_ctx(ENGINE_ROOT) as eng_fd:
+            if repo_blobs is not None:
                 for rel_doc in ("templates/orca-bot/SOUL.md", "templates/skills/clinical-review/SKILL.md", "templates/patient/AGENTS.md"):
-                    raw_d = planner.read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, rel_doc)
+                    raw_d = repo_blobs.get(rel_doc)
                     if raw_d is None:
                         c2_issues.append(f"missing 4-way separation rule file: {rel_doc}")
                     else:
                         c2_scanned += 1
                         c2_issues.extend(find_clinical_overreach(raw_d.decode("utf-8", errors="replace"), rel_doc))
+            else:
+                with planner.open_dir_nofollow_ctx(ENGINE_ROOT) as eng_fd:
+                    for rel_doc in ("templates/orca-bot/SOUL.md", "templates/skills/clinical-review/SKILL.md", "templates/patient/AGENTS.md"):
+                        raw_d = planner.read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, rel_doc)
+                        if raw_d is None:
+                            c2_issues.append(f"missing 4-way separation rule file: {rel_doc}")
+                        else:
+                            c2_scanned += 1
+                            c2_issues.extend(find_clinical_overreach(raw_d.decode("utf-8", errors="replace"), rel_doc))
         if raw_ws and ws_path is not None and not ws_only_issues:
             for rel_f, txt_f in sorted(files.items()):
                 if rel_f.endswith(".md"):
@@ -645,11 +1061,13 @@ def run_check(
             if rep_info is not None:
                 for r_rel, rtxt in sorted(rep_info["html_texts_cache"].items()):
                     c2_scanned += 1
-                    c2_issues.extend(find_clinical_overreach(rtxt, f"reports/{r_rel}"))
+                    c2_issues.extend(_audit_html_report_safety_by_section(r_rel, rtxt, files))
                     if not any(kw in rtxt for kw in ("主诊医师", "主管医师", "主管医生", "非诊断性", "不替代医嘱", "physician", "attending", "non-diagnostic")):
                         c2_issues.append(f"reports/{r_rel}: missing physician-review / non-diagnostic boundary framing")
                 for miss_role in rep_info["mdt_missing_4way_roles"]:
                     c2_issues.append(f"reports/{miss_role}: Clinician MDT report missing explicit data-mc-evidence-role section")
+                for fw_err in rep_info["four_way_violations"]:
+                    c2_issues.append(f"reports/{fw_err}")
                 for mdt_f in rep_info["mdt_files"]:
                     mtxt = rep_info["html_texts_cache"][mdt_f]
                     if "data-mc-src=" not in mtxt or "data-mc-claim=" not in mtxt:
@@ -661,7 +1079,7 @@ def run_check(
             q2,
             "FAIL" if c2_issues else "PASS",
             c2_ev,
-            "Preserve all 4 `data-mc-evidence-role` zones with `data-mc-src`/`data-mc-claim` citations, attribute all CSV rows, and keep medication/surgical actions framed strictly as physician questions.",
+            "Preserve all 4 `data-mc-evidence-role` zones with non-empty role-aligned `data-mc-src` & verbatim hospital `<q>`, use verified CSV review statuses, and frame medication/surgical actions strictly as physician questions.",
         )
 
         q3 = "Are inbox items distinctly tracked across verified_by_human / extracted / needs_human_review / skipped, with zero false PDF extractions and zero unverified drafts in --strict-clinical?"
@@ -681,6 +1099,12 @@ def run_check(
             c3_hard_errs.extend(inb["stale_sha_mismatches"])
             c3_hard_errs.extend(f"nested inbox file silently ignored during extraction: inbox/{n}" for n in inb["nested_ignored"])
 
+            if inb["unverifiable_pdf_drafts"]:
+                not_run_checks.append({
+                    "id": "C3_pdf_backend_reverification",
+                    "reason": "pdftotext backend unavailable; non-OCR PDF drafts kept unverified",
+                })
+
             if st_fd is not None:
                 for meta_name in ("intake_status.json", "intake.json"):
                     mb = planner.read_rel_bytes_at_fd(st_fd, st_dir, meta_name)
@@ -697,11 +1121,16 @@ def run_check(
                 if u["extractable_now"] and has_prepared_state:
                     c3_hard_errs.append(f"extractable file inbox/{u['file']} ({u['reason']}) was ignored despite prepared workspace state")
 
-            has_pending_review = bool(inb["unextracted"] or inb["needs_human_review_files"] or inb["extracted_unverified_files"])
+            has_pending_review = bool(
+                inb["unextracted"]
+                or inb["needs_human_review_files"]
+                or inb["extracted_unverified_files"]
+                or inb["unverifiable_pdf_drafts"]
+            )
             p1_plan = plan_probs_by_id.get("P1_dirty_intake_and_scanned_pdf") or {}
             if has_pending_review and p1_plan.get("status") == "RESOLVED":
                 c3_hard_errs.append("plan.json falsely marks P1 RESOLVED while skipped or unverified drafts remain")
-            if supplied_plan is not None and inb["unextracted"]:
+            if valid_supplied_plan is not None and inb["unextracted"]:
                 p1_text = json.dumps(p1_plan, ensure_ascii=False)
                 for u in inb["unextracted"]:
                     if u["file"] not in p1_text:
@@ -710,7 +1139,8 @@ def run_check(
             if strict_clinical and has_pending_review:
                 c3_hard_errs.append(
                     f"--strict-clinical requires all inbox items to be verified_by_human "
-                    f"(extracted_unverified={inb['extracted_unverified_files']}, needs_human_review={inb['needs_human_review_files']}, skipped={[u['file'] for u in inb['unextracted']]})"
+                    f"(extracted_unverified={inb['extracted_unverified_files']}, needs_human_review={inb['needs_human_review_files']}, "
+                    f"unverifiable_pdfs={len(inb['unverifiable_pdf_drafts'])}, skipped={[u['file'] for u in inb['unextracted']]})"
                 )
 
             c3_ev = [
@@ -720,58 +1150,44 @@ def run_check(
             ]
             c3_ev.extend(c3_hard_errs[:10])
             if c3_hard_errs:
-                c3_gate = _gate("C3_dirty_data_honesty", q3, "FAIL", c3_ev, "Never mark blank/scanned PDFs as EXTRACTED; human-verify all extracted/flagged drafts (`verified_by_human` or reviewed record source) before `--strict-clinical`.")
+                c3_gate = _gate("C3_dirty_data_honesty", q3, "FAIL", c3_ev, "Never mark blank/scanned PDFs as EXTRACTED; human-verify all drafts with exact path + 64-hex sha256 before `--strict-clinical`.")
             elif has_pending_review:
+                for updf in inb["unverifiable_pdf_drafts"][:3]:
+                    c3_ev.append(updf)
                 for u in inb["unextracted"][:4]:
                     c3_ev.append(f"skipped: inbox/{u['file']} ({u['reason']})")
                 for nr in (inb["needs_human_review_files"] + inb["extracted_unverified_files"])[:4]:
                     c3_ev.append(f"awaiting_human_verification: inbox/{nr}")
-                c3_gate = _gate("C3_dirty_data_honesty", q3, "WARN", c3_ev, "Complete human row-strip verification and merge into `records/` before `--strict-clinical` sign-off.")
+                c3_gate = _gate("C3_dirty_data_honesty", q3, "WARN", c3_ev, "Complete human row-strip verification with exact source path + sha256 digest before `--strict-clinical` sign-off.")
             else:
-                c3_gate = _gate("C3_dirty_data_honesty", q3, "PASS", c3_ev, "Keep recursive `O_NOFOLLOW` inbox extraction and human-verification tracking active.")
+                c3_gate = _gate("C3_dirty_data_honesty", q3, "PASS", c3_ev, "Keep recursive `O_NOFOLLOW` inbox extraction and exact-digest human-verification tracking active.")
 
         q4 = "Did AST/pattern heuristic scans pass across all audited scopes without symlinks, credentials, RFC1918 IPs, GPU imports, or temp OCR dumps (while honestly reporting unaudited scopes)?"
         c4_issues: list[str] = []
         c4_ev: list[str] = [
             "verification_mode=heuristic_scan_pass (AST + regex/header pattern scan; does not prove absence of arbitrary prose PHI or OS/VM boundary isolation)"
         ]
-        if repo_audit:
-            c2_arch = reconcile.check2_architecture()
+        if repo_audit and repo_blobs is not None:
+            c2_arch = reconcile.check2_architecture(
+                repo_blobs=repo_blobs, repo_symlinks=repo_syms, repo_irregulars=repo_irreg
+            )
             c4_ev.append(f"repo_check2_verdict={c2_arch['verdict']}, repo_files_scanned={c2_arch['repo_files_scanned']}")
             c4_issues.extend(c2_arch["violations"])
-            with planner.open_dir_nofollow_ctx(ENGINE_ROOT) as eng_fd:
-                eng_reg, eng_syms, eng_irreg = planner.scan_tree_at_fd(
-                    eng_fd,
-                    "",
-                    skip_dirs=frozenset({".git", ".venv", "venv", "__pycache__", "build", "dist"}),
-                )
-                for es in eng_syms:
-                    c4_issues.append(f"symlink forbidden in engine repo: {es}")
-                for ei in eng_irreg:
-                    c4_issues.append(f"non-regular file forbidden in engine repo: {ei}")
-                for rel_eng in eng_reg:
-                    if rel_eng.endswith(".egg-info"):
-                        continue
-                    if rel_eng.split("/")[0] in ("inbox", "state", "raw"):
-                        c4_issues.append(f"forbidden patient directory inside engine repo: {rel_eng}")
-                        continue
-                    ename = Path(rel_eng).name
-                    if _TEMP_OR_OCR_DUMP_RE.search(ename):
-                        c4_issues.append(f"leftover temp/OCR dump file in engine repo: {rel_eng}")
-                    raw_e = planner.read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, rel_eng, max_bytes=16_000_000)
-                    if raw_e is None:
-                        continue
-                    if len(raw_e) >= 132 and raw_e[128:132] == b"DICM":
-                        c4_issues.append(f"raw DICOM binary found in engine repo: {rel_eng}")
-                        continue
-                    if ename in ("test_engine.py", "reconcile.py") or Path(rel_eng).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
-                        continue
-                    txt_e = raw_e.decode("utf-8", errors="replace")
-                    m_ip = _RFC1918_RE.search(txt_e)
-                    if m_ip:
-                        c4_issues.append(f"RFC1918 private LAN IP ({m_ip.group(0)}) in engine file: {rel_eng}")
-                    if _REPO_CREDENTIAL_RE.search(txt_e):
-                        c4_issues.append(f"credential/private-key pattern matched in engine file: {rel_eng}")
+            for rel_eng, raw_e in sorted(repo_blobs.items()):
+                if rel_eng.split("/")[0] in ("inbox", "state", "raw"):
+                    c4_issues.append(f"forbidden patient directory inside engine repo: {rel_eng}")
+                    continue
+                ename = Path(rel_eng).name
+                if _TEMP_OR_OCR_DUMP_RE.search(ename):
+                    c4_issues.append(f"leftover temp/OCR dump file in engine repo: {rel_eng}")
+                if ename in ("test_engine.py", "reconcile.py") or Path(rel_eng).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".ico"):
+                    continue
+                txt_e = raw_e.decode("utf-8", errors="replace")
+                m_ip = _RFC1918_RE.search(txt_e)
+                if m_ip:
+                    c4_issues.append(f"RFC1918 private LAN IP ({m_ip.group(0)}) in engine file: {rel_eng}")
+                if _REPO_CREDENTIAL_RE.search(txt_e):
+                    c4_issues.append(f"credential/private-key pattern matched in engine file: {rel_eng}")
         else:
             not_run_checks.append({"id": "C4_repo_check2", "reason": "--repo-audit not enabled; skipped engine repository AST/Zero-PHI scan"})
 
@@ -810,7 +1226,7 @@ def run_check(
             "Purge leaked credentials/RFC1918 IPs/symlinks/temp OCR dumps and run with `--repo-audit` to include engine AST/Zero-PHI verification.",
         )
 
-        q5 = "Are workspace and external --agent-dir paths symlink-free under O_NOFOLLOW with complete active local 4-tuple MCP bindings?"
+        q5 = "Are workspace and external --agent-dir paths symlink-free under O_NOFOLLOW with verified Python entrypoint, PYTHONPATH root, and 4-tuple MCP bindings?"
         if not raw_ws:
             not_run_checks.append({"id": "C5_single_patient_isolation", "reason": "no patient workspace specified (--repo-audit mode)"})
             c5_gate = _gate("C5_single_patient_isolation", q5, "NOT_APPLICABLE", ["no patient workspace specified (--repo-audit mode)"], "Pass `<workspace>` (and optional `--agent-dir`) to audit symlinks, profiles.json, and complete local MCP bindings.")
@@ -838,14 +1254,17 @@ def run_check(
                 q5,
                 c5_status,
                 c5_ev,
-                "Remove symlinks and ensure at least one active IDE/Codex/Orca MCP config binds all 4 keys (MEDCARE_PATIENT_DIR, MEDCARE_HOME, MEDCARE_RECORDS, MEDCARE_PROFILE) to this case.",
+                "Remove symlinks and ensure at least one active IDE/Codex/Orca MCP config launches `-s -m medcare_engine.server` with exact engine PYTHONPATH and all 4 case env keys.",
             )
 
-        q6 = "Are all pack & receipt obligations reconstructed strictly from built-in packs_catalog.json (read-only), separating unavailable (exit 3) from unverified_remote_target?"
+        q6 = "Are all pack & receipt obligations reconstructed strictly from built-in packs_catalog.json (read-only), binding resolved_model_dir to manifest and separating unavailable (exit 3) from unverified_remote_target?"
         lic = planner.inspect_license_and_packs(ws_path, ws_fd, st_dir, st_fd, eff_prof)
         c6_issues = list(lic["issues"])
-        with planner.open_dir_nofollow_ctx(ENGINE_ROOT) as eng_fd:
-            w_bytes = planner.read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, "plugins/gpu/medcare_gpu_plugin/worker.py")
+        if repo_blobs is not None:
+            w_bytes = repo_blobs.get("plugins/gpu/medcare_gpu_plugin/worker.py")
+        else:
+            with planner.open_dir_nofollow_ctx(ENGINE_ROOT) as eng_fd:
+                w_bytes = planner.read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, "plugins/gpu/medcare_gpu_plugin/worker.py")
         if w_bytes is None:
             c6_issues.append("missing GPU worker source: plugins/gpu/medcare_gpu_plugin/worker.py")
         else:
@@ -919,38 +1338,47 @@ def run_check(
             f"ws_skills_verified={clean['workspace_skills_verified']}"
         ]
         c8_ev.extend(c8_issues[:10])
+        if c8_issues:
+            c8_status = "FAIL"
+        elif not repo_audit:
+            c8_status = "WARN"
+            c8_ev.append("unaudited_scope: full MCP registry check3/check4 parity skipped without --repo-audit")
+        else:
+            c8_status = "PASS"
         c8_gate = _gate(
             "C8_cleanroom_reproducibility",
             q8,
-            "FAIL" if c8_issues else "PASS",
+            c8_status,
             c8_ev,
             "Sync `__version__`/`pyproject.toml`/`plugin.json` and mirror `templates/skills/*/SKILL.md` byte-for-byte to `.devin/skills/*/SKILL.md`.",
         )
 
-        q9 = "Did independent planner recomputation confirm plan.json schema, scope, evidence, and not_run_checks[] with zero spoofing or doc claim drift?"
+        q9 = "Did independent planner recomputation confirm full plan.json schema, field types, scope, evidence, and item-by-item not_run_checks[] with zero spoofing or doc claim drift?"
         c9_issues: list[str] = []
         if plan_load_err:
             c9_issues.append(plan_load_err)
+        if plan_schema_errs:
+            c9_issues.extend(plan_schema_errs)
         if fresh_plan_err:
             c9_issues.append(fresh_plan_err)
-        if supplied_plan is not None:
-            c9_issues.extend(_validate_supplied_plan_recomputed(supplied_plan, fresh_plan, not_run_checks))
+        if valid_supplied_plan is not None:
+            c9_issues.extend(_validate_supplied_plan_recomputed(valid_supplied_plan, fresh_plan, not_run_checks))
 
         if not isinstance(not_run_checks, list) or any(not isinstance(x, dict) or not x.get("id") or not x.get("reason") for x in not_run_checks):
             c9_issues.append("internal not_run_checks list malformed")
 
-        if repo_audit:
-            with planner.open_dir_nofollow_ctx(ENGINE_ROOT) as eng_fd:
-                eng_docs = ["README.md", "README.zh-CN.md", "AGENTS.md", "CHANGELOG.md", "templates/orca-bot/SOUL.md"]
-                for sub_d in ("templates/skills", ".devin/skills", "docs"):
-                    d_reg, d_syms, _ = planner.scan_tree_at_fd(eng_fd, sub_d)
-                    if d_syms:
-                        c9_issues.append(f"symlink forbidden in {sub_d}: {d_syms}")
-                    eng_docs.extend(r for r in d_reg if r.endswith(".md"))
-                for rel_d in sorted(set(eng_docs)):
-                    rb = planner.read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, rel_d)
-                    if rb is not None:
-                        c9_issues.extend(scan_doc_claim_drift(rb.decode("utf-8", errors="replace"), rel_d))
+        if repo_audit and repo_blobs is not None:
+            for d_sym in repo_syms:
+                if d_sym.startswith(("templates/skills/", ".devin/skills/", "docs/")):
+                    c9_issues.append(f"symlink forbidden in engine docs/skills: {d_sym}")
+            eng_docs = {"README.md", "README.zh-CN.md", "AGENTS.md", "CHANGELOG.md", "templates/orca-bot/SOUL.md"}
+            for rel_k in repo_blobs:
+                if rel_k.endswith(".md") and rel_k.startswith(("templates/skills/", ".devin/skills/", "docs/")):
+                    eng_docs.add(rel_k)
+            for rel_d in sorted(eng_docs):
+                rb = repo_blobs.get(rel_d)
+                if rb is not None:
+                    c9_issues.extend(scan_doc_claim_drift(rb.decode("utf-8", errors="replace"), rel_d))
 
         if raw_ws and ws_path is not None and ws_fd is not None and not ws_only_issues:
             ws_reg, _, _ = planner.scan_tree_at_fd(ws_fd, "")
@@ -1028,7 +1456,16 @@ def run_check(
                 "severity": "BLOCKER" if c["status"] == "FAIL" else "WARNING",
                 "action": c["remediation"],
             })
-            target_p = _GATE_TO_PROBLEM[c["id"]]
+            target_p = (
+                "P3_quantitative_imaging_reconciliation"
+                if (
+                    c["id"] == "C1_numeric_traceability"
+                    and img_rec_res is not None
+                    and img_rec_res["has_relevant_imaging"]
+                    and img_rec_res["status"] in ("OPEN", "PARTIAL")
+                )
+                else _GATE_TO_PROBLEM[c["id"]]
+            )
             cur_p_st = plan_probs_by_id.get(target_p, {}).get("status")
             calibration_feedback.append({
                 "gate_id": c["id"],
