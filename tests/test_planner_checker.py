@@ -2377,6 +2377,299 @@ class PlannerCheckerLoopTests(unittest.TestCase):
             _, e_scan_deliv = reconcile.verify_pdf_deliverable_against_ledger(bad_pdf_scan, ledger)
         self.assertTrue(e_scan_deliv)
 
+    def test_pr12_l3_review_closure_all_five_blockers(self):
+        from PIL import Image, ImageDraw
+        from medcare_engine import clinical
+
+        fds0 = planner.count_open_fds()
+
+        def _make_scanned_pdf(page_texts: list[str]) -> bytes:
+            ims = []
+            for ptxt in page_texts:
+                im = Image.new("RGB", (520, 120), "white")
+                ImageDraw.Draw(im).text((24, 42), ptxt, fill="black")
+                ims.append(im)
+            buf = io.BytesIO()
+            ims[0].save(buf, format="PDF", save_all=True, append_images=ims[1:], resolution=150.0)
+            return buf.getvalue()
+
+        def _make_ascii_pdf(lines: list[str]) -> bytes:
+            ops = ["BT /F1 12 Tf 36 750 Td"]
+            for i_l, ln in enumerate(lines):
+                if i_l:
+                    ops.append("0 -18 Td")
+                esc = ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+                ops.append(f"({esc}) Tj")
+            ops.append("ET")
+            stream = "\n".join(ops).encode("latin-1")
+            objs = [
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+                b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+                f"5 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream\nendobj\n",
+            ]
+            out = bytearray(b"%PDF-1.4\n")
+            offs = [0]
+            for o in objs:
+                offs.append(len(out))
+                out.extend(o)
+            xref_pos = len(out)
+            out.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+            for off in offs[1:]:
+                out.extend(f"{off:010d} 00000 n \n".encode())
+            out.extend(f"trailer\n<< /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode())
+            return bytes(out)
+
+        # 1) P1: Preserve human sign-off on unchanged source; reset on sha256 change; forbid silent 41-page truncation
+        ws = self.base / "case-pr12"
+        _provision_golden_workspace(ws)
+        pdf_2p = _make_scanned_pdf(["ALT    31.0    U/L 0-40", "TBIL    20.0    umol/L 3.4-20.5"])
+        sha_2p = hashlib.sha256(pdf_2p).hexdigest()
+        scan_path = ws / "inbox/scanned-bundle.pdf"
+        scan_path.write_bytes(pdf_2p)
+        real_run = subprocess.run
+
+        def _synth_rapid(arr):
+            return [([[12, 20], [210, 20], [210, 48], [12, 48]], "ALT    31.0    U/L 0-40", 0.95)], None
+
+        def _sim_pdf_n(n_render_cap: int):
+            def _runner(cmd, *a, **kw):
+                if cmd and cmd[0] == "pdftotext":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+                if cmd and cmd[0] == "pdftoppm":
+                    cap = int(cmd[cmd.index("-l") + 1]) if "-l" in cmd else n_render_cap
+                    for idx_p in range(1, min(n_render_cap, cap) + 1):
+                        im_p = Image.new("RGB", (320, 80), "white")
+                        ImageDraw.Draw(im_p).text((16, 24), f"ALT    31.0    U/L 0-40", fill="black")
+                        im_p.save(f"{cmd[-1]}-{idx_p:02d}.png", format="PNG")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+                return real_run(cmd, *a, **kw)
+            return _runner
+
+        with patch("medcare_engine.intake_local.shutil.which", side_effect=lambda b: "/usr/bin/true" if b in ("pdftotext", "pdftoppm") else None), \
+             patch("medcare_engine.intake_local._load_rapidocr", return_value=_synth_rapid), \
+             patch("medcare_engine.intake_local.subprocess.run", side_effect=_sim_pdf_n(2)):
+            r1 = cli.intake_local.extract_inbox(ws)
+        it1 = next(x for x in r1["items"] if x["file"] == "scanned-bundle.pdf")
+        draft_p = Path(it1["draft"])
+        d1 = json.loads(draft_p.read_text(encoding="utf-8"))
+        d1.update(
+            status="VERIFIED_BY_HUMAN", review_status="verified_by_human", needs_human_review=False,
+            flags_resolved=True, verified_sha256=sha_2p, verified_by="clinician_reviewer", verified_at="2026-12-31T08:00:00Z",
+        )
+        draft_p.write_text(json.dumps(d1, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+
+        # Re-running intake on UNCHANGED source preserves VERIFIED_BY_HUMAN + sign-off metadata (strict C3 stays PASS)
+        with patch("medcare_engine.intake_local.shutil.which", side_effect=lambda b: "/usr/bin/true" if b in ("pdftotext", "pdftoppm") else None), \
+             patch("medcare_engine.intake_local._load_rapidocr", return_value=_synth_rapid), \
+             patch("medcare_engine.intake_local.subprocess.run", side_effect=_sim_pdf_n(2)):
+            r2 = cli.intake_local.extract_inbox(ws)
+        it2 = next(x for x in r2["items"] if x["file"] == "scanned-bundle.pdf")
+        self.assertFalse(it2["needs_human_review"])
+        d2 = json.loads(draft_p.read_text(encoding="utf-8"))
+        self.assertEqual((d2["status"], d2["verified_sha256"], d2["verified_by"]), ("VERIFIED_BY_HUMAN", sha_2p, "clinician_reviewer"))
+        self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+
+        # Changing source sha256 resets draft to NEEDS_HUMAN_REVIEW and fails strict C3
+        pdf_2p_mod = _make_scanned_pdf(["ALT    85.0    U/L 0-40", "TBIL    20.0    umol/L 3.4-20.5"])
+        scan_path.write_bytes(pdf_2p_mod)
+        with patch("medcare_engine.intake_local.shutil.which", side_effect=lambda b: "/usr/bin/true" if b in ("pdftotext", "pdftoppm") else None), \
+             patch("medcare_engine.intake_local._load_rapidocr", return_value=_synth_rapid), \
+             patch("medcare_engine.intake_local.subprocess.run", side_effect=_sim_pdf_n(2)):
+            r3 = cli.intake_local.extract_inbox(ws)
+        it3 = next(x for x in r3["items"] if x["file"] == "scanned-bundle.pdf")
+        d3 = json.loads(Path(it3["draft"]).read_text(encoding="utf-8"))
+        self.assertFalse(draft_p.exists())
+        self.assertEqual(d3["status"], "NEEDS_HUMAN_REVIEW")
+        self.assertNotIn("verified_sha256", d3)
+        self.assertEqual(next(c for c in checker.run_check(ws, strict_clinical=True)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+
+        # 41-page scanned PDF (> 40-page cap): explicit truncation metadata, skipped=1, coverage < 1.0, C3 blocks completeness
+        pdf_41p = _make_scanned_pdf([f"Page {i} ALT    31.0    U/L 0-40" for i in range(1, 42)])
+        sha_41p = hashlib.sha256(pdf_41p).hexdigest()
+        scan_path.write_bytes(pdf_41p)
+        with patch("medcare_engine.intake_local.shutil.which", side_effect=lambda b: "/usr/bin/true" if b in ("pdftotext", "pdftoppm", "pdfinfo") else None), \
+             patch("medcare_engine.intake_local._load_rapidocr", return_value=_synth_rapid), \
+             patch("medcare_engine.intake_local.subprocess.run", side_effect=_sim_pdf_n(41)):
+            r41 = cli.intake_local.extract_inbox(ws)
+        self.assertEqual((r41["skipped"], r41["truncated"]), (1, 1))
+        it41 = next(x for x in r41["items"] if x["file"] == "scanned-bundle.pdf")
+        d41_p = Path(it41["draft"])
+        d41 = json.loads(d41_p.read_text(encoding="utf-8"))
+        self.assertEqual((d41["truncated"], d41["total_pages"], d41["rendered_pages"], d41["unprocessed_pages"]), (True, 41, 40, 1))
+        p_41 = planner.generate_plan(ws)
+        p1_41 = next(p for p in p_41["problems"] if p["id"] == "P1_dirty_intake_and_scanned_pdf")
+        self.assertEqual(p1_41["status"], "OPEN")
+        self.assertLess(p1_41["metrics"]["scanned_pdf_ocr_coverage"], 1.0)
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "WARN")
+        self.assertEqual(next(c for c in checker.run_check(ws, strict_clinical=True)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+        d41_spoof = dict(d41, status="VERIFIED_BY_HUMAN", review_status="verified_by_human", needs_human_review=False, verified_sha256=sha_41p)
+        d41_p.write_text(json.dumps(d41_spoof, ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C3_dirty_data_honesty")["status"], "FAIL")
+        d41_p.unlink()
+        for vf in (ws / "state/drafts").glob("*-scanned-bundle*"):
+            vf.unlink()
+        if shutil.which("pdftotext") and shutil.which("pdftoppm") and shutil.which("tesseract") and shutil.which("pdfinfo"):
+            pdf_3p = _make_scanned_pdf(["ALT    31.0    U/L 0-40", "TBIL    20.0    umol/L 3.4-20.5", "AST    28.0    U/L 0-40"])
+            sha_3p = hashlib.sha256(pdf_3p).hexdigest()
+            scan_path.write_bytes(pdf_3p)
+            rt_tr = cli.intake_local.extract_inbox(ws, max_pdf_ocr_pages=2)
+            self.assertEqual((rt_tr["skipped"], rt_tr["truncated"]), (1, 1))
+            for vf in (ws / "state/drafts").glob("*-scanned-bundle*"):
+                vf.unlink()
+            rt_full = cli.intake_local.extract_inbox(ws)
+            rt_p = Path(next(x for x in rt_full["items"] if x["file"] == "scanned-bundle.pdf")["draft"])
+            rt_d = json.loads(rt_p.read_text(encoding="utf-8"))
+            rt_d.update(status="VERIFIED_BY_HUMAN", review_status="verified_by_human", needs_human_review=False, flags_resolved=True, verified_sha256=sha_3p)
+            rt_p.write_text(json.dumps(rt_d, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+            cli.intake_local.extract_inbox(ws)
+            self.assertEqual(json.loads(rt_p.read_text(encoding="utf-8"))["status"], "VERIFIED_BY_HUMAN")
+            self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+            for vf in (ws / "state/drafts").glob("*-scanned-bundle*"):
+                vf.unlink()
+        scan_path.unlink()
+
+        # 2) P2 Critical Jump: systemic blood specimen group + parsed datetime sorting ('9:00' vs '09:00' vs '13:00') + fluid isolation
+        for sp1, sp2, t1, t2, rev_order in (
+            ("血清", "血清", "09:00", "13:00", False),
+            ("血浆", "血浆", "09:00", "13:00", False),
+            ("血液", "血液", "9:00", "13:00", False),
+            ("静脉血", "血清", "9:00", "13:00", True),
+            ("whole blood", "plasma", "9:00", "13:00", True),
+        ):
+            r_pair = [f"2026-02-10,{t1},{sp1},电解质,血钾,mmol/L,3.8,3.5-5.3,原单核对,s1,r1", f"2026-02-10,{t2},{sp2},电解质,血钾,mmol/L,6.0↑,3.5-5.3,原单核对,s1,r2"]
+            if rev_order:
+                r_pair.reverse()
+            csv_k = "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n" + "\n".join(r_pair) + "\n"
+            al = clinical.evaluate_clinical_delta_checks(clinical.load_all_labs({"records/labs/results.csv": csv_k}))
+            self.assertEqual(len(al), 1, (sp1, sp2, t1, t2, rev_order))
+            self.assertEqual((al[0]["rule"], al[0]["interval_hours"], al[0]["from_value"], al[0]["to_value"]), ("DELTA_POTASSIUM_SHORT_INTERVAL", 4.0, 3.8, 6.0))
+        for non_blood in ("引流液", "腹水", "尿液", "脑脊液", "血性腹水"):
+            csv_nb = (
+                "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+                f"2026-02-10,09:00,血清,电解质,血钾,mmol/L,3.8,3.5-5.3,原单核对,s1,r1\n"
+                f"2026-02-10,13:00,{non_blood},体液生化,钾,mmol/L,9.5,3.5-5.3,原单核对,s1,r2\n"
+                f"2026-02-10,16:00,{non_blood},体液生化,钾,mmol/L,3.2,3.5-5.3,原单核对,s1,r3\n"
+            )
+            self.assertEqual(clinical.evaluate_clinical_delta_checks(clinical.load_all_labs({"records/labs/results.csv": csv_nb})), [], non_blood)
+
+        # 3) P2 Postop Temporal Causality: completed surgery ('按计划完成，顺利') vs unexecuted surgical plan
+        postop_lab_csv = (
+            "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+            "2026-02-12,08:00,血清,术后肝功,ALT,U/L,85.0,0-40,原单核对,s1,r1\n"
+        )
+        for done_detail in ("顺利完成", "按计划完成，顺利", "按原计划实施，预计出血150mL，术程顺利"):
+            ev_done = f"date,time,event_type,title,details,source,review\n2026-02-12,09:00,手术,右半肝切除术,{done_detail},op1,原单核对\n"
+            c1_op = reconcile.check1_conservation({"records/labs/results.csv": postop_lab_csv, "records/events.csv": ev_done})
+            self.assertEqual(c1_op["verdict"], "FAIL", done_detail)
+            self.assertIn("postop_lab_before_surgery", {v["kind"] for v in c1_op["temporal_causality_violations"]})
+        ev_plan_only = (
+            "date,time,event_type,title,details,source,review\n"
+            "2026-02-10,09:00,手术,一期胆道引流及肝楔形切除术,按计划完成，顺利,op0,原单核对\n"
+            "2026-02-20,09:00,手术计划,拟行二期右半肝切除术,计划于营养改善后待行（已预约未实施）,op2,原单核对\n"
+        )
+        self.assertEqual(reconcile.check1_conservation({"records/labs/results.csv": postop_lab_csv, "records/events.csv": ev_plan_only})["verdict"], "PASS")
+
+        # 4) P2 Cross-Hospital Unit Normalization: 10^9/L == 10³/μL == ×10³/μL == 10⁹/L PASS; U/L FAIL
+        for eq_unit in ("10³/μL", "×10³/μL", "10^3/uL", "10⁹/L"):
+            plt_ok = {
+                "records/labs/results.csv": (
+                    "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+                    "2026-02-10,08:00,全血,血常规,血小板,10^9/L,210,125-350,原单核对,s1,r1\n"
+                    f"2026-02-12,08:00,静脉血,血常规,血小板,{eq_unit},210,125-350,原单核对,s2,r2\n"
+                )
+            }
+            res_plt = reconcile.check1_conservation(plt_ok)
+            self.assertEqual((res_plt["verdict"], res_plt["unit_conflicts"]), ("PASS", []), eq_unit)
+        plt_bad = {
+            "records/labs/results.csv": (
+                "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+                "2026-02-10,08:00,全血,血常规,血小板,10^9/L,210,125-350,原单核对,s1,r1\n"
+                "2026-02-12,08:00,全血,血常规,血小板,U/L,210,125-350,原单核对,s2,r2\n"
+            )
+        }
+        res_plt_bad = reconcile.check1_conservation(plt_bad)
+        self.assertEqual(res_plt_bad["verdict"], "FAIL")
+        self.assertEqual(res_plt_bad["unit_conflicts"][0]["kind"], "incompatible_unit_dimension")
+
+        # 5) tol=0.0 Closure: PDF date + ref_range binding, Date-row/ALT-column HTML tables, & split <text> inline SVG
+        slip_sha = hashlib.sha256((ws / "inbox/clinic-slip.txt").read_bytes()).hexdigest()[:16]
+        ref_s = f"inbox/clinic-slip.txt@{slip_sha}"
+        (ws / "records/labs/results.csv").write_text(
+            "date,sample_time,specimen,panel,test,unit,result_as_recorded,ref_range,review,source,locator\n"
+            f"2026-02-10,08:00,血清,肝功,总胆红素,μmol/L,20.0,3.4-20.5,原单核对,{ref_s},row1\n"
+            f"2026-02-10,08:00,血清,肝功,直接胆红素,μmol/L,6.0,0-6.8,原单核对,{ref_s},row2\n"
+            f"2026-02-10,08:00,血清,肝功,间接胆红素,μmol/L,14.0,1.7-13.7,原单核对,{ref_s},row3\n"
+            f"2026-02-10,08:00,血清,肝功,ALT,U/L,31.0,0-40,原单核对,{ref_s},row4\n"
+            f"2026-02-12,08:00,血清,肝功,ALT,U/L,85.0,0-40,原单核对,{ref_s},row5\n",
+            encoding="utf-8",
+        )
+        cli.cmd_prepare(cli.argparse.Namespace(patient_dir=str(ws), dicom_dir="", state_dir="", records_out="", allow_folder_dicom=True, strict_git=False, repo="", profile=None))
+        cm5, fl5 = ward._load_case_files(ws)
+        family.build_zero_layer_papers(fl5, cm5, ws / "reports", age=65.0, sex="F", state_dir=ws / "state")
+        ledger5 = reconcile.build_ground_truth_ledger(fl5, cm5, age=65.0, sex="F", state_dir=ws / "state")
+
+        if shutil.which("pdftotext"):
+            pdf_ok_dt = _make_ascii_pdf(["2026-02-12    ALT    85.0    U/L 0-40"])
+            (ws / "reports/03-card.pdf").write_bytes(pdf_ok_dt)
+            self.assertEqual(reconcile.check6_report_manifests(ws / "reports", expected_commit=cm5, files=fl5, age=65.0, sex="F", state_dir=ws / "state")["verdict"], "PASS")
+            self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+            for bad_pdf_lines in (
+                ["2026-02-12    ALT    31.0    U/L 0-40"],
+                ["Sample Date: 2026-02-12", "ALT    31.0    U/L 0-40"],
+                ["2026-02-12    ALT    85.0    U/L 0-90"],
+                ["Date          ALT (U/L)", "2026-02-12    31.0"],
+                ["ALT    85.0    U/L 0-40"],
+            ):
+                (ws / "reports/03-card.pdf").write_bytes(_make_ascii_pdf(bad_pdf_lines))
+                self.assertEqual(reconcile.check6_report_manifests(ws / "reports", expected_commit=cm5, files=fl5, age=65.0, sex="F", state_dir=ws / "state")["verdict"], "FAIL", bad_pdf_lines)
+                chk_b = checker.run_check(ws, strict_clinical=True)
+                self.assertEqual(chk_b["overall_verdict"], "FAIL", bad_pdf_lines)
+                self.assertEqual(next(c for c in chk_b["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL", bad_pdf_lines)
+            (ws / "reports/03-card.pdf").unlink()
+        for u8_lines in (
+            ["2月12日 ALT 31.0 U/L（参考区间 0–40）"],
+            ["2月12日 ALT 85.0 U/L，区间 0–90"],
+        ):
+            with patch("medcare_engine.reconcile.shutil.which", return_value="/usr/bin/true"), \
+                 patch("medcare_engine.reconcile.subprocess.run", return_value=subprocess.CompletedProcess(["pdftotext"], 0, stdout=("\n".join(u8_lines) + "\n").encode("utf-8"), stderr=b"")):
+                _, e_u8 = reconcile.verify_pdf_deliverable_against_ledger(b"%PDF-1.4\n%%EOF\n", ledger5, strict_deliverable=True)
+            self.assertTrue(e_u8, u8_lines)
+
+        for ok_frag in (
+            '<table><thead><tr><th>日期</th><th>ALT (U/L)</th></tr></thead><tbody><tr><td>2026-02-12</td><td data-mc-claim="lab:alt:2026-02-12" data-mc-src="records/labs/results.csv#row6" data-mc-val="85.0">85.0</td></tr></tbody></table>',
+            '<svg viewBox="0 0 220 48"><g><text x="10" y="24">2026-02-12</text><text x="95" y="24">ALT</text><text x="135" y="24" data-mc-claim="lab:alt:2026-02-12" data-mc-src="records/labs/results.csv#row6" data-mc-val="85.0">85.0 U/L</text></g></svg>',
+        ):
+            v_ok, e_ok = reconcile.verify_html_claims_against_ledger(ok_frag, ledger5, strict_deliverable=True)
+            self.assertEqual(e_ok, [], ok_frag)
+            self.assertEqual(len(v_ok), 1)
+
+        mdt_p = ws / "reports/02-clinician-mdt-review-paper.html"
+        orig_mdt = mdt_p.read_text(encoding="utf-8")
+        for bad_frag in (
+            '<table><thead><tr><th>日期</th><th>ALT (U/L)</th></tr></thead><tbody><tr><td>2026-02-12</td><td>84.9</td></tr></tbody></table>',
+            '<table><tr><th>采样日期</th><th>ALT</th></tr><tr><td>2026-02-12</td><td>31.0</td></tr></table>',
+            '<table><tr><th>日期</th><th>ALT (U/L)</th></tr><tr><td>2026-02-12</td><td data-mc-claim="lab:alt:2026-02-10" data-mc-src="records/labs/results.csv#row5" data-mc-val="31.0">31.0</td></tr></table>',
+            '<svg viewBox="0 0 200 50"><g><text>ALT</text><text>84.9</text></g></svg>',
+            '<svg viewBox="0 0 200 50"><text x="12" y="24">ALT</text><text x="64" y="24">84.9</text><text x="110" y="24">U/L</text></svg>',
+            '<svg viewBox="0 0 200 60"><text x="16" y="18">ALT</text><text x="16" y="42">84.9 U/L</text></svg>',
+            '<svg viewBox="0 0 220 50"><g><text x="10" y="24">2026-02-12</text><text x="95" y="24">ALT</text><text x="135" y="24">31.0 U/L</text></g></svg>',
+        ):
+            _, e_non_strict = reconcile.verify_html_claims_against_ledger(bad_frag, ledger5, strict_deliverable=False)
+            self.assertTrue(e_non_strict, bad_frag)
+            clean_b = reconcile._strip_manifest_block(orig_mdt).replace("</article>", f"{bad_frag}</article>", 1)
+            mdt_p.write_text(clean_b, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                reconcile.stamp_html_report_manifest(mdt_p, report_id="clinician_mdt_02", records_commit=cm5, files=fl5, age=65.0, sex="F", state_dir=ws / "state")
+            chk_h = checker.run_check(ws, strict_clinical=True)
+            self.assertEqual(next(c for c in chk_h["checks"] if c["id"] == "C1_numeric_traceability")["status"], "FAIL", bad_frag)
+        mdt_p.write_text(orig_mdt, encoding="utf-8")
+        self.assertEqual(checker.run_check(ws, strict_clinical=True)["overall_verdict"], "PASS")
+        self.assertEqual(planner.count_open_fds(), fds0)
+
 
 if __name__ == "__main__":
     unittest.main()

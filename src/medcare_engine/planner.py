@@ -654,6 +654,9 @@ def inspect_inbox_and_drafts(
     draft_irreg: list[str] = []
     scanned_pdf_files: set[str] = set()
     scanned_pdf_ocr_files: set[str] = set()
+    scanned_pdf_page_cov: dict[str, float] = {}
+    truncated_drafts: list[str] = []
+    truncated_files: set[str] = set()
 
     if st_fd is not None:
         d_reg, draft_syms, draft_irreg = scan_tree_at_fd(st_fd, "drafts")
@@ -756,6 +759,20 @@ def inspect_inbox_and_drafts(
                             for pg in ocr_pages
                         )
                     )
+                    probed_pgs = intake_local._probe_pdf_total_pages(raw_pdf) or 0
+                    decl_total = int((ocr_sum or {}).get("total_pages") or obj.get("total_pages") or 0)
+                    rend_pgs = int((ocr_sum or {}).get("rendered_pages") or (ocr_sum or {}).get("pages_rendered") or len(ocr_pages or ()))
+                    eff_total = max(probed_pgs, decl_total, rend_pgs)
+                    unproc_pgs = max(
+                        int((ocr_sum or {}).get("unprocessed_pages") or obj.get("unprocessed_pages") or 0),
+                        eff_total - rend_pgs,
+                    )
+                    is_trunc_pdf = bool(
+                        obj.get("truncated") is True
+                        or (ocr_sum is not None and ocr_sum.get("truncated") is True)
+                        or unproc_pgs > 0
+                        or (isinstance(ocr_pages, list) and eff_total > len(ocr_pages))
+                    )
                     if not is_ocr_m:
                         false_extracted_drafts.append(
                             f"{d_rel}: blank/scanned PDF yielded no embedded text under pdftotext yet draft claims non-OCR method {method_str!r}"
@@ -766,6 +783,24 @@ def inspect_inbox_and_drafts(
                             f"{d_rel}: scanned PDF OCR draft lacks verified offline pdftoppm page-level confidence provenance"
                         )
                         pdf_false = True
+                    elif is_trunc_pdf and (
+                        obj.get("truncated") is False
+                        or (ocr_sum is not None and ocr_sum.get("truncated") is False)
+                        or status_val == "EXTRACTED"
+                        or status_val in term_draft_statuses
+                        or rev_status in term_rev_statuses
+                        or obj.get("needs_human_review") is False
+                    ):
+                        false_extracted_drafts.append(
+                            f"{d_rel}: truncated scanned PDF ({rend_pgs}/{eff_total} pages rendered, {max(1, unproc_pgs)} unprocessed) falsely marked complete or human-verified"
+                        )
+                        pdf_false = True
+                    elif is_trunc_pdf:
+                        truncated_files.add(src_rel)
+                        truncated_drafts.append(
+                            f"{d_rel}: inbox/{src_rel} truncated at {rend_pgs}/{eff_total} pages ({max(1, unproc_pgs)} unprocessed page(s) skipped)"
+                        )
+                        scanned_pdf_page_cov[src_rel] = min(rend_pgs / max(eff_total, 1), 0.9999)
                     elif status_val == "EXTRACTED" and rev_status not in term_rev_statuses:
                         false_extracted_drafts.append(
                             f"{d_rel}: scanned PDF OCR draft falsely claims EXTRACTED instead of NEEDS_HUMAN_REVIEW"
@@ -782,6 +817,7 @@ def inspect_inbox_and_drafts(
                         pdf_false = True
                     else:
                         scanned_pdf_ocr_files.add(src_rel)
+                        scanned_pdf_page_cov[src_rel] = 1.0
                 elif not is_ocr_m and not has_pdf:
                     pdf_unverifiable_backend = True
                     unverifiable_pdf_drafts.append(
@@ -799,6 +835,8 @@ def inspect_inbox_and_drafts(
                 status_val not in ("EXTRACTED", *term_draft_statuses)
                 or (bool(rev_status) and rev_status not in term_rev_statuses)
                 or obj.get("needs_human_review") is True
+                or obj.get("truncated") is True
+                or src_rel in truncated_files
                 or obj.get("conflict") is True
                 or obj.get("review_conflict") is True
                 or (flagged_n > 0 and not flags_resolved)
@@ -941,6 +979,7 @@ def inspect_inbox_and_drafts(
             "extracted": len(extracted_unverified),
             "needs_human_review": len(needs_review_list),
             "skipped": len(skipped_items),
+            "truncated": len(truncated_files),
         },
         "verified_by_human_files": sorted(verified_list),
         "extracted_unverified_files": sorted(extracted_unverified),
@@ -949,12 +988,17 @@ def inspect_inbox_and_drafts(
         "false_extracted_drafts": false_extracted_drafts,
         "stale_sha_mismatches": stale_sha_mismatches,
         "unverifiable_pdf_drafts": unverifiable_pdf_drafts,
+        "truncated_drafts": truncated_drafts,
+        "truncated_files": sorted(truncated_files),
         "unextracted": skipped_items,
         "nested_ignored": nested_ignored,
         "scanned_pdf_files": sorted(scanned_pdf_files),
         "scanned_pdf_ocr_files": sorted(scanned_pdf_ocr_files & scanned_pdf_files),
         "scanned_pdf_ocr_coverage": (
-            round(len(scanned_pdf_ocr_files & scanned_pdf_files) / len(scanned_pdf_files), 4)
+            round(
+                sum(scanned_pdf_page_cov.get(f, 0.0) for f in scanned_pdf_files) / len(scanned_pdf_files),
+                4,
+            )
             if scanned_pdf_files
             else None
         ),
@@ -1467,8 +1511,9 @@ def inspect_reports_dual_track(
                         if re.search(r"\d", plain) and "data-mc-claim=" not in full_td:
                             unanchored_issues.append(f"{name}: unanchored numeric cell in strict lab table (requires data-mc-claim): '{plain[:40]}'")
             else:
-                hdr_txt = " ".join(re.findall(r"<th\b[^>]*>([\s\S]*?)</th>", tbody, re.IGNORECASE))
-                hdr_plain = re.sub(r"<[^>]+>", "", hdr_txt)
+                hdr_cells = [re.sub(r"<[^>]+>", "", h).strip() for h in re.findall(r"<th\b[^>]*>([\s\S]*?)</th>", tbody, re.IGNORECASE)]
+                hdr_plain = " ".join(hdr_cells)
+                hdr_analytes = [reconcile._parse_table_header_analyte(hc) for hc in hdr_cells]
                 if any(k in hdr_plain for k in ("检验项目", "检查项目（单位）", "Lab Test", "Analyte")) and re.search(r"<td\b[^>]*>[^<]*\d", tbody):
                     unanchored_issues.append(f"{name}: lab table missing data-mc-lab-table=\"strict\" attribute")
                 for tr_inner in reconcile._TR_RE.findall(tbody):
@@ -1485,6 +1530,17 @@ def inspect_reports_dual_track(
                             full_td = f"<td{td_attrs}>{td_inner}</td>"
                             if re.search(r"\d", plain) and "data-mc-claim=" not in full_td:
                                 unanchored_issues.append(f"{name}: unanchored numeric cell for lab '{c0_label}' outside strict table (requires data-mc-claim): '{plain[:40]}'")
+                    elif hdr_analytes and any(ha is not None and ha["canon"] for ha in hdr_analytes):
+                        for col_i, (td_attrs, td_inner) in enumerate(tds):
+                            ha = hdr_analytes[col_i] if col_i < len(hdr_analytes) else None
+                            if ha is None or not ha["canon"]:
+                                continue
+                            plain = re.sub(r"<[^>]+>", "", td_inner).strip()
+                            if not plain or plain.lower() in unit_tokens:
+                                continue
+                            full_td = f"<td{td_attrs}>{td_inner}</td>"
+                            if re.search(r"\d", plain) and "data-mc-claim=" not in full_td:
+                                unanchored_issues.append(f"{name}: unanchored numeric cell for lab '{ha['raw']}' in date-row table (requires data-mc-claim): '{plain[:40]}'")
 
         ver_claims_file: list[dict] = []
         if ledger is not None:
@@ -1515,7 +1571,7 @@ def inspect_reports_dual_track(
         if ledger is None:
             claim_violations.append(f"{pdf_name}: PDF deliverable present without ground-truth ledger")
         else:
-            _, p_errs = reconcile.verify_pdf_deliverable_against_ledger(raw_pdf_b, ledger, label=pdf_name)
+            _, p_errs = reconcile.verify_pdf_deliverable_against_ledger(raw_pdf_b, ledger, label=pdf_name, strict_deliverable=True)
             claim_violations.extend(p_errs)
 
     paper_subset = {k: v for k, v in html_texts.items() if 'class="paper"' in v or 'class="sheet"' in v}
@@ -2961,7 +3017,8 @@ def generate_plan(
             cov_s = inb["scanned_pdf_ocr_coverage"]
             p1_ev = [
                 f"inbox_files={len(inb['inbox_files'])}, verified_by_human={sc['verified_by_human']}, "
-                f"extracted_unverified={sc['extracted']}, needs_human_review={sc['needs_human_review']}, skipped={sc['skipped']}",
+                f"extracted_unverified={sc['extracted']}, needs_human_review={sc['needs_human_review']}, "
+                f"skipped={sc['skipped']}, truncated={sc['truncated']}",
                 f"backends: pdftotext={inb['backends']['pdftotext']}, pdftoppm={inb['backends']['pdftoppm']}, "
                 f"rapidocr={inb['backends']['rapidocr']}, tesseract={inb['backends']['tesseract']}, "
                 f"scanned_pdf_ocr_coverage={cov_s if cov_s is not None else 'n/a'} ({len(inb['scanned_pdf_ocr_files'])}/{len(inb['scanned_pdf_files'])})",
@@ -2971,6 +3028,7 @@ def generate_plan(
                 + inb["corrupt_drafts"]
                 + inb["stale_sha_mismatches"]
                 + inb["unverifiable_pdf_drafts"]
+                + inb["truncated_drafts"]
                 + inb["inbox_symlinks"]
             ):
                 p1_ev.append(bad)
@@ -2987,10 +3045,17 @@ def generate_plan(
                     "reason": "pdftotext backend unavailable; non-OCR PDF drafts kept unverified",
                 })
 
-            if inb["false_extracted_drafts"] or inb["corrupt_drafts"] or inb["stale_sha_mismatches"] or inb["inbox_symlinks"] or inb["unextracted"]:
+            if (
+                inb["false_extracted_drafts"]
+                or inb["corrupt_drafts"]
+                or inb["stale_sha_mismatches"]
+                or inb["inbox_symlinks"]
+                or inb["unextracted"]
+                or inb["truncated_drafts"]
+            ):
                 p1_st = "OPEN"
                 p1_act = [
-                    "Run `./bin/medcare up <case_dir>` or `./bin/medcare extract-inbox <case_dir>` and inspect `inbox_skipped_files`.",
+                    "Run `./bin/medcare up <case_dir>` or `./bin/medcare extract-inbox <case_dir>` and inspect `inbox_skipped_files` (split or render unprocessed pages for any truncated multi-page scanned PDF).",
                     "For scanned/image-only PDFs or lab photos, install `rapidocr-onnxruntime==1.4.4` or `tesseract-ocr` and verify row strips before merging.",
                 ]
             elif inb["needs_human_review_files"] or inb["extracted_unverified_files"] or inb["unverifiable_pdf_drafts"]:
@@ -3019,6 +3084,7 @@ def generate_plan(
                     "inbox_files_count": len(inb["inbox_files"]),
                     "state_counts": sc,
                     "unextracted_files": [u["file"] for u in inb["unextracted"]],
+                    "truncated_files": inb["truncated_files"],
                     "false_extracted_count": len(inb["false_extracted_drafts"]),
                     "unverifiable_pdf_count": len(inb["unverifiable_pdf_drafts"]),
                     "scanned_pdf_count": len(inb["scanned_pdf_files"]),

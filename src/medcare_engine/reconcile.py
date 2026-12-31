@@ -202,6 +202,15 @@ def build_ground_truth_ledger(
             dt_vars = list(prev_dt.get("variants", [prev_dt])) if prev_dt else []
             dt_vars.append(rec)
             metrics[dt_key_claim] = dict(rec, variants=dt_vars)
+            s_sec_norm, s_bad_norm = _parse_clock_seconds(r["sample_time"])
+            if s_sec_norm is not None and not s_bad_norm:
+                hh_mm = f"{s_sec_norm // 3600:02d}:{(s_sec_norm % 3600) // 60:02d}"
+                if hh_mm != r["sample_time"]:
+                    alt_dt_claim = f"lab:{c}:{r['date']}:{hh_mm}"
+                    prev_alt = metrics.get(alt_dt_claim)
+                    alt_vars = list(prev_alt.get("variants", [prev_alt])) if prev_alt else []
+                    alt_vars.append(rec)
+                    metrics[alt_dt_claim] = dict(rec, variants=alt_vars)
         lat_key = f"lab_latest:{c}"
         prev_lat = metrics.get(lat_key)
         if prev_lat and (prev_lat.get("date"), prev_lat.get("sample_time")) == (r["date"], r["sample_time"]):
@@ -352,11 +361,11 @@ _ASCII_NUM_RE = re.compile(r"[-+]?[0-9]+(?:\.[0-9]+)?")
 _UNIT_SKIP_LOWER = frozenset({
     "—", "-", "未测", "未复测", "u/l", "μmol/l", "umol/l", "mmol/l", "g/l", "mg/l", "mg/dl", "g/dl",
     "ng/ml", "pg/ml", "iu/ml", "u/ml", "%", "s", "mmhg", "mm hg", "cm h2o", "mm h2o", "mg/l feu", "ng/ml feu",
-    "10^9/l", "10⁹/l", "10^12/l", "10¹²/l",
+    "10^9/l", "10⁹/l", "10^12/l", "10¹²/l", "10^3/ul", "10^3/μl", "10³/ul", "10³/μl",
     "ml/min/1.73m²", "ml/min/1.73m2", "ml/min", "g/l / u/l", "g/l / 10⁹/l", "— / mg/l", "u/ml / %", "比值",
 })
 _UNIT_TOKEN_RE = re.compile(
-    r"^(μmol/L|umol/L|mmol/L|mg/dL|g/dL|g/L|mg/L|ng/mL|pg/mL|IU/mL|U/mL|U/L|10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|mL/min|mmHg|%|s|比值)$",
+    r"^(μmol/L|umol/L|mmol/L|mg/dL|g/dL|g/L|mg/L|ng/mL|pg/mL|IU/mL|U/mL|U/L|10\^9/L|10⁹/L|10\^3/[uμµ]L|10³/[uμµ]L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|mL/min|mmHg|%|s|比值)$",
     re.IGNORECASE,
 )
 _INLINE_REF_RE = re.compile(
@@ -382,7 +391,33 @@ def _extract_vis_flag_safe(s: str) -> str:
 
 
 def _norm_ref_str(s: str) -> str:
-    return re.sub(r"\s+", "", (s or "")).replace("–", "-").replace("—", "-").replace("～", "~").replace("＜", "<").replace("＞", ">")
+    return re.sub(r"\s+", "", (s or "")).replace("–", "-").replace("—", "-").replace("−", "-").replace("～", "~").replace("＜", "<").replace("＞", ">")
+
+
+def _ref_ranges_equal(obs_ref: str, exp_ref: str) -> bool:
+    o_norm = _norm_ref_str(obs_ref)
+    e_norm = _norm_ref_str(exp_ref)
+    if not o_norm:
+        return True
+    if not e_norm:
+        return False
+    if o_norm == e_norm or o_norm.replace("~", "-").replace("至", "-") == e_norm.replace("~", "-").replace("至", "-"):
+        return True
+    m_oi = clinical._RANGE_INTERVAL_RE.match((obs_ref or "").strip())
+    m_ei = clinical._RANGE_INTERVAL_RE.match((exp_ref or "").strip())
+    if m_oi and m_ei:
+        lo_o, hi_o = _parse_decimal_strict(m_oi.group(1)), _parse_decimal_strict(m_oi.group(2))
+        lo_e, hi_e = _parse_decimal_strict(m_ei.group(1)), _parse_decimal_strict(m_ei.group(2))
+        return lo_o is not None and hi_o is not None and lo_o == lo_e and hi_o == hi_e
+    m_ob = clinical._RANGE_BOUND_RE.match((obs_ref or "").strip())
+    m_eb = clinical._RANGE_BOUND_RE.match((exp_ref or "").strip())
+    if m_ob and m_eb:
+        op_map = {"≤": "<=", "＜": "<", "≥": ">=", "＞": ">"}
+        op_o = op_map.get(m_ob.group(1), m_ob.group(1))
+        op_e = op_map.get(m_eb.group(1), m_eb.group(1))
+        b_o, b_e = _parse_decimal_strict(m_ob.group(2)), _parse_decimal_strict(m_eb.group(2))
+        return op_o == op_e and b_o is not None and b_o == b_e
+    return False
 
 
 def _extract_explicit_report_role(html_txt: str) -> tuple[str | None, str | None]:
@@ -459,7 +494,7 @@ def _build_prose_claim_regex() -> tuple[re.Pattern, dict[str, str]]:
         r"(?:\s*(?P<flag>[↑↓]))?"
         r"(?:\s*(?P<unit>(?:mg|ng|ug|μg|µg)/(?:mL|dL|L)\s+FEU|mL/min/1\.73m²|mL/min/1\.73m2|mL/min|"
         r"mm\s+Hg|mmHg|(?:cm|mm)\s+H(?:2|₂)O|kPa|μmol/L|umol/L|mmol/L|mg/dL|g/dL|g/L|mg/L|ng/mL|pg/mL|"
-        r"IU/mL|U/mL|U/L|10\^9/L|10⁹/L|10\^12/L|10¹²/L|%|s|比值))?",
+        r"IU/mL|U/mL|U/L|[×x*]?10\^9/L|[×x*]?10⁹/L|[×x*]?10\^3/[uμµ]L|[×x*]?10³/[uμµ]L|10\^12/L|10¹²/L|%|s|比值))?",
         re.IGNORECASE,
     )
     return pat, label_to_key
@@ -1211,7 +1246,50 @@ _TRAILING_UNIT_EXPR_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
-_COL_DATETIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?$")
+_COL_DATETIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}:\d{2}(?::\d{2})?))?$")
+_FLEX_DATE_CELL_RE = re.compile(
+    r"^\s*(?:(?P<y>20\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*[-/.月]\s*(?P<d>\d{1,2})\s*日?|"
+    r"(?P<m2>0?[1-9]|1[0-2])\s*月\s*(?P<d2>0?[1-9]|[12]\d|3[01])\s*日|"
+    r"(?P<m3>0[1-9]|1[0-2])[-/.](?P<d3>0[1-9]|[12]\d|3[01]))"
+    r"(?:\s+(?P<tm>\d{1,2}:\d{2}(?::\d{2})?))?\s*$"
+)
+_SVG_TRANSLATE_RE = re.compile(r"translate\(\s*([-+]?\d+(?:\.\d+)?)(?:[\s,]+([-+]?\d+(?:\.\d+)?))?\s*\)", re.IGNORECASE)
+
+
+def _parse_svg_translate(transform_str: str) -> tuple[float, float]:
+    tx, ty = 0.0, 0.0
+    for m in _SVG_TRANSLATE_RE.finditer(transform_str or ""):
+        tx += float(m.group(1))
+        ty += float(m.group(2) or "0")
+    return tx, ty
+
+
+def _parse_svg_coord(raw_c: str | None) -> float | None:
+    if not raw_c:
+        return None
+    m = re.match(r"^\s*([-+]?\d+(?:\.\d+)?)", raw_c)
+    return float(m.group(1)) if m else None
+
+
+def _resolve_flex_date_cell(raw_s: str, known_years: list[str]) -> tuple[str, str] | None:
+    s = (raw_s or "").strip().replace("：", ":")
+    m = _FLEX_DATE_CELL_RE.match(s)
+    if not m:
+        return None
+    if m.group("y"):
+        yr, mo, dy = int(m.group("y")), int(m.group("m")), int(m.group("d"))
+    else:
+        mo = int(m.group("m2") or m.group("m3"))
+        dy = int(m.group("d2") or m.group("d3"))
+        if len(known_years) == 1:
+            yr = int(known_years[0])
+        else:
+            return f"UNRESOLVED_YEAR-{mo:02d}-{dy:02d}", (m.group("tm") or "")
+    try:
+        d_iso = datetime.date(yr, mo, dy).isoformat()
+    except ValueError:
+        return f"INVALID_DATE-{yr:04d}-{mo:02d}-{dy:02d}", (m.group("tm") or "")
+    return d_iso, (m.group("tm") or "")
 
 
 def _extract_trailing_unit_expr(after_txt: str) -> str:
@@ -1229,7 +1307,7 @@ def _normalize_lab_row_src(src: str) -> str | None:
 
 def _extract_dom_audit_data_with_quotes(
     html_txt: str,
-) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict], list[tuple[str, str]]]:
+) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict], list[tuple[str, str]], list[list[dict]]]:
     from html.parser import HTMLParser
 
     class _DomAuditParser(HTMLParser):
@@ -1240,7 +1318,9 @@ def _extract_dom_audit_data_with_quotes(
             self.tables: list[dict] = []
             self.prose_runs: list[dict] = []
             self.verbatim_quotes: list[tuple[str, str]] = []
+            self.svg_trees: list[list[dict]] = []
             self._cur_prose_frags: list[dict] = []
+            self._next_g_id: int = 1
 
         def _in_skip_tag(self) -> bool:
             return any(n["tag"] in ("script", "style", "head", "title") for n in self.stack)
@@ -1331,12 +1411,54 @@ def _extract_dom_audit_data_with_quotes(
                 amap.get("data-mc-verbatim", "").lower() in ("1", "true", "yes")
                 or (t == "q" and any(n["attrs"].get("data-mc-evidence-role", "").lower() == "hospital_verbatim" for n in self.stack))
             )
+            if t == "tspan" and any(n["tag"] == "text" for n in self.stack):
+                self._emit_block_sep()
             node = {
                 "tag": t, "attrs": eff_amap, "tracked": tracked, "buf": [],
                 "order": order_idx, "inline_styled": inline_styled,
                 "v_quote_buf": [] if is_v_quote else None,
                 "v_quote_src": amap.get("data-mc-src", "") or inh_src,
             }
+            if t == "svg":
+                tx_s, ty_s = _parse_svg_translate(amap.get("transform", ""))
+                node["svg_texts"] = []
+                node["svg_tx"] = tx_s
+                node["svg_ty"] = ty_s
+            elif t == "g":
+                tx_g, ty_g = _parse_svg_translate(amap.get("transform", ""))
+                node["g_id"] = self._next_g_id
+                self._next_g_id += 1
+                node["svg_tx"] = tx_g
+                node["svg_ty"] = ty_g
+            elif t == "text":
+                svg_anc = next((n for n in reversed(self.stack) if "svg_texts" in n), None)
+                if svg_anc is not None:
+                    cum_tx = sum(float(n.get("svg_tx", 0.0)) for n in self.stack)
+                    cum_ty = sum(float(n.get("svg_ty", 0.0)) for n in self.stack)
+                    tx_t, ty_t = _parse_svg_translate(amap.get("transform", ""))
+                    lx = _parse_svg_coord(amap.get("x"))
+                    ly = _parse_svg_coord(amap.get("y"))
+                    has_xy = (lx is not None or ly is not None or bool(amap.get("transform")))
+                    g_path = tuple(int(n["g_id"]) for n in self.stack if "g_id" in n)
+                    node["svg_text_rec"] = {
+                        "buf": [],
+                        "x": cum_tx + tx_t + (lx or 0.0),
+                        "y": cum_ty + ty_t + (ly or 0.0),
+                        "has_xy": has_xy,
+                        "g_path": g_path,
+                        "claim_orders": [order_idx] if amap.get("data-mc-claim") else [],
+                        "in_slice": any("data-mc-slice" in n["attrs"] for n in self.stack) or ("data-mc-slice" in amap),
+                        "in_caption": any(
+                            n["tag"] == "figcaption"
+                            or "fig-cap" in n["attrs"].get("class", "")
+                            or n["attrs"].get("data-mc-role", "").lower() == "caption"
+                            for n in self.stack
+                        ),
+                    }
+                    for anc_c in reversed(self.stack):
+                        if "data-mc-claim" in anc_c["attrs"] and not node["svg_text_rec"]["claim_orders"]:
+                            node["svg_text_rec"]["claim_orders"].append(anc_c["order"])
+                            break
             if tracked:
                 self.items.append((eff_amap, ""))
             if t == "table":
@@ -1344,7 +1466,7 @@ def _extract_dom_audit_data_with_quotes(
             elif t == "tr":
                 for anc in reversed(self.stack):
                     if "tbl" in anc:
-                        row_obj = {"cells": []}
+                        row_obj = {"cells": [], "in_thead": any(n["tag"] == "thead" for n in self.stack)}
                         node["tr"] = row_obj
                         anc["tbl"]["rows"].append(row_obj)
                         break
@@ -1372,6 +1494,10 @@ def _extract_dom_audit_data_with_quotes(
                 for anc in reversed(self.stack):
                     if "cell" in anc:
                         anc["cell"]["child_claims"].append(amap["data-mc-claim"])
+                        break
+                for anc in reversed(self.stack):
+                    if "svg_text_rec" in anc:
+                        anc["svg_text_rec"]["claim_orders"].append(order_idx)
                         break
             if "data-mc-ref" in amap:
                 for anc in reversed(self.stack):
@@ -1406,6 +1532,8 @@ def _extract_dom_audit_data_with_quotes(
                     node["buf"].append(data)
                 if "cell" in node:
                     node["cell"]["buf"].append(data)
+                if "svg_text_rec" in node:
+                    node["svg_text_rec"]["buf"].append(data)
                 if node.get("v_quote_buf") is not None:
                     node["v_quote_buf"].append(data)
             in_strict_tbl = any(
@@ -1452,6 +1580,24 @@ def _extract_dom_audit_data_with_quotes(
                     self.items[popped["order"]] = (popped["attrs"], "".join(popped["buf"]).strip())
                 if "tbl" in popped:
                     self.tables.append(popped["tbl"])
+                if "svg_text_rec" in popped:
+                    st_rec = popped["svg_text_rec"]
+                    st_clean = re.sub(r"\s+", " ", "".join(st_rec["buf"])).strip()
+                    svg_anc = next((n for n in reversed(self.stack) if "svg_texts" in n), None)
+                    if st_clean and svg_anc is not None:
+                        svg_anc["svg_texts"].append({
+                            "text": st_clean,
+                            "x": st_rec["x"],
+                            "y": st_rec["y"],
+                            "has_xy": st_rec["has_xy"],
+                            "g_path": st_rec["g_path"],
+                            "dom_idx": len(svg_anc["svg_texts"]),
+                            "claim_orders": list(st_rec["claim_orders"]),
+                            "in_slice": st_rec["in_slice"],
+                            "in_caption": st_rec["in_caption"],
+                        })
+                if "svg_texts" in popped and popped["svg_texts"]:
+                    self.svg_trees.append(popped["svg_texts"])
                 if popped.get("v_quote_buf") is not None:
                     vq_txt = re.sub(r"\s+", " ", "".join(popped["v_quote_buf"])).strip()
                     if vq_txt:
@@ -1465,15 +1611,17 @@ def _extract_dom_audit_data_with_quotes(
             parser.items[rem_node["order"]] = (rem_node["attrs"], "".join(rem_node["buf"]).strip())
         if "tbl" in rem_node:
             parser.tables.append(rem_node["tbl"])
+        if "svg_texts" in rem_node and rem_node["svg_texts"]:
+            parser.svg_trees.append(rem_node["svg_texts"])
         if rem_node.get("v_quote_buf") is not None:
             vq_txt = re.sub(r"\s+", " ", "".join(rem_node["v_quote_buf"])).strip()
             if vq_txt:
                 parser.verbatim_quotes.append((vq_txt, rem_node.get("v_quote_src", "")))
-    return parser.items, parser.tables, parser.prose_runs, parser.verbatim_quotes
+    return parser.items, parser.tables, parser.prose_runs, parser.verbatim_quotes, parser.svg_trees
 
 
 def _extract_dom_audit_data(html_txt: str) -> tuple[list[tuple[dict[str, str], str]], list[dict], list[dict]]:
-    items, tables, prose_runs, _ = _extract_dom_audit_data_with_quotes(html_txt)
+    items, tables, prose_runs, _, _ = _extract_dom_audit_data_with_quotes(html_txt)
     return items, tables, prose_runs
 
 
@@ -1521,7 +1669,7 @@ def _parse_visible_claim_details_ext(vis_txt: str) -> tuple[Decimal | None, str,
     vis_flag = _extract_vis_flag_safe(tail)
     tail_no_flag = re.sub(r"^(?:[↑↓]+|(?<![A-Za-z/])[HL](?![A-Za-z/]))\s*", "", tail).strip()
     tail_scrub = re.sub(
-        r"(?:10\^9/L|10⁹/L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|cm\s*H(?:2|₂)O|mm\s*H(?:2|₂)O)",
+        r"(?:[×x*]?10\^9/L|[×x*]?10⁹/L|[×x*]?10\^3/[uμµ]L|[×x*]?10³/[uμµ]L|10\^12/L|10¹²/L|mL/min/1\.73m²|mL/min/1\.73m2|cm\s*H(?:2|₂)O|mm\s*H(?:2|₂)O)",
         "",
         tail_no_flag,
         flags=re.IGNORECASE,
@@ -1578,6 +1726,166 @@ def _parse_visible_claim_number(vis_txt: str) -> tuple[float | None, str | None]
     return (float(dec) if dec is not None else None), err
 
 
+def _clock_times_match(t1: str, t2: str) -> bool:
+    if not t1 or not t2:
+        return (t1 or "").strip() == (t2 or "").strip()
+    s1, b1 = _parse_clock_seconds(t1)
+    s2, b2 = _parse_clock_seconds(t2)
+    if s1 is not None and s2 is not None and not b1 and not b2:
+        return s1 == s2
+    return t1.strip() == t2.strip()
+
+
+def _parse_table_header_analyte(hdr_txt: str) -> dict | None:
+    clean = re.sub(r"\s+", " ", (hdr_txt or "")).strip()
+    if not clean or clean.lower() in _UNIT_SKIP_LOWER:
+        return None
+    col_ref = ""
+    m_ref = _INLINE_REF_RE.search(clean)
+    if m_ref:
+        col_ref = _norm_ref_str(m_ref.group(1))
+        clean = (clean[:m_ref.start()] + " " + clean[m_ref.end():]).strip()
+    work, base_canon, paren_canons, par_pairs, par_unks, col_unit = _parse_table_row_label_and_unit(
+        clean, has_unit_col=False
+    )
+    if not base_canon and "/" in work and not clinical.canonical_test(_norm_sup(work)):
+        lhs, _, rhs = work.rpartition("/")
+        lhs_c = clinical.canonical_test(_norm_sup(lhs.strip()))
+        rhs_u = rhs.strip()
+        if lhs_c and (_UNIT_TOKEN_RE.match(rhs_u) or rhs_u.lower() in _UNIT_SKIP_LOWER):
+            work, base_canon, col_unit = lhs.strip(), lhs_c, (col_unit or rhs_u)
+    eff_canon = base_canon or (paren_canons[0] if len(set(paren_canons)) == 1 and not work.strip() else "")
+    if not eff_canon and not base_canon and len(set(paren_canons)) == 1:
+        # e.g. descriptive prefix with unique canonical abbreviation in parens, if work has no digits
+        if not re.search(r"\d", work):
+            eff_canon = paren_canons[0]
+    score_key = ""
+    if not eff_canon:
+        w_norm = _norm_sup(work).strip().lower()
+        hit_k = _ALL_CLAIM_LABEL_MAP.get(w_norm, "")
+        if hit_k.startswith("score:"):
+            score_key = hit_k
+    if not eff_canon and not score_key:
+        return None
+    scrub_num = re.sub(
+        r"(?:ca19-?9|ca-?125|il-?6|igg4|nrs-?2002|hba1c|ckd-?epi(?:\s*2021)?|10\^?\d+|10[⁰¹²³⁴⁵⁶⁷⁸⁹]+|1\.73m[²2])",
+        "",
+        work,
+        flags=re.IGNORECASE,
+    )
+    if re.search(r"\d", scrub_num):
+        return None
+    lbl_key = f"lab:{eff_canon}" if eff_canon else score_key
+    return {
+        "raw": hdr_txt.strip(),
+        "work": work,
+        "canon": eff_canon,
+        "score_key": score_key,
+        "label_key": lbl_key,
+        "unit": col_unit,
+        "ref": col_ref,
+        "paren_canons": paren_canons,
+        "par_pairs": par_pairs,
+        "par_unks": par_unks,
+    }
+
+
+def _verify_lab_candidate_against_ledger(
+    canon: str,
+    d_val: Decimal,
+    labs_by_canon: dict[str, list[dict]],
+    *,
+    unit: str = "",
+    flag: str = "",
+    cmp_op: str = "",
+    ref_range: str = "",
+    bound_date: str = "",
+    bound_time: str = "",
+    require_date_if_multiday: bool = False,
+    allow_peak: bool = False,
+) -> tuple[dict | None, str | None]:
+    c_recs = labs_by_canon.get(canon) or []
+    if not c_recs:
+        return None, f"analyte '{canon}' absent from ledger"
+    norm_cmp = {"＞": ">", "＜": "<", "≥": ">=", "≤": "<=", "~": "≈"}.get(cmp_op or "", cmp_op or "")
+    if allow_peak and not bound_date:
+        max_dec = max(Decimal(str(cr["decimal"])) for cr in c_recs)
+        cands = [cr for cr in c_recs if Decimal(str(cr["decimal"])) == max_dec]
+    elif bound_date:
+        cands = [cr for cr in c_recs if cr.get("date") == bound_date]
+        if not cands:
+            avail = sorted({cr.get("date", "") for cr in c_recs if cr.get("date")})
+            return None, f"date mismatch for '{canon}': no ledger record on '{bound_date}' (available: {avail})"
+        if bound_time:
+            cands = [cr for cr in cands if _clock_times_match(cr.get("sample_time") or "", bound_time)]
+            if not cands:
+                return None, f"sample_time mismatch for '{canon}' on '{bound_date}' at '{bound_time}'"
+        elif len({(cr["decimal"], _norm_ref_str(cr.get("ref_range") or "")) for cr in cands}) > 1:
+            return None, f"ambiguous same-day '{canon}' records on '{bound_date}' without sample_time"
+    else:
+        distinct_dates = {cr.get("date") for cr in c_recs if cr.get("date")}
+        distinct_vals = {(cr["decimal"], _norm_ref_str(cr.get("ref_range") or "")) for cr in c_recs}
+        if require_date_if_multiday and len(distinct_dates) > 1 and len(distinct_vals) > 1:
+            return None, f"unverifiable multi-date '{canon}' claim without bound sampling date across {sorted(distinct_dates)}"
+        cands = c_recs
+
+    u_clean = unit.strip()
+    for cr in cands:
+        if Decimal(str(cr["decimal"])) != d_val:
+            continue
+        if u_clean and u_clean != (cr.get("unit") or "").strip():
+            continue
+        if norm_cmp != (cr.get("comparator") or ""):
+            continue
+        if flag and flag != (cr.get("flag") or ""):
+            continue
+        if ref_range and not _ref_ranges_equal(ref_range, cr.get("ref_range") or ""):
+            continue
+        return cr, None
+    ref0 = cands[0]
+    return None, (
+        f"expected {ref0['decimal']} {ref0.get('unit','')} (date={ref0.get('date','')}, "
+        f"ref={ref0.get('ref_range','')!r}, flag={ref0.get('flag','')!r}, {ref0.get('source','')})"
+    )
+
+
+_PDF_INLINE_DATE_RE = re.compile(
+    r"(?:(?P<y>20\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*[-/.月]\s*(?P<d>\d{1,2})\s*日?|"
+    r"(?<!\d)(?P<m2>0?[1-9]|1[0-2])\s*月\s*(?P<d2>0?[1-9]|[12]\d|3[01])\s*日|"
+    r"(?:^\s*|(?<=\s)|(?<=[（(\[：:]))(?P<m3>0[1-9]|1[0-2])[-/](?P<d3>0[1-9]|[12]\d|3[01])(?=\s|[)）\]，,。；;]|$))"
+    r"(?:\s+(?P<tm>\d{1,2}:\d{2}(?::\d{2})?))?"
+)
+_PDF_TRAILING_REF_RE = re.compile(
+    r"^\s*(?:[,，·|/—\-]+\s*)?(?:[\[(（]?\s*(?:ref(?:erence)?(?:\s*range)?|参考(?:范围|区间|值)?|正常(?:范围|区间|值)?|区间)\s*[:：]?\s*"
+    r"(?P<r1>(?:<=|≤|<|＜|>=|≥|>|＞)\s*[-+]?\d+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?\s*(?:–|—|−|-|~|～|至)\s*[-+]?\d+(?:\.\d+)?)\s*[\])）]?|"
+    r"[\[(（]\s*(?P<r2>(?:<=|≤|<|＜|>=|≥|>|＞)\s*[-+]?\d+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?\s*(?:–|—|−|-|~|～|至)\s*[-+]?\d+(?:\.\d+)?)\s*[\])）]|"
+    r"(?P<r3>(?:<=|≤|<|＜|>=|≥|>|＞)\s*[-+]?\d+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?\s*(?:–|—|−|-|~|～|至)\s*[-+]?\d+(?:\.\d+)?)(?=\s|$|[，,。；;]))",
+    re.IGNORECASE,
+)
+
+
+def _extract_pdf_dates_in_text(txt: str, known_years: list[str]) -> list[tuple[str, str, int, int]]:
+    out: list[tuple[str, str, int, int]] = []
+    norm_c = (txt or "").replace("：", ":")
+    for m in _PDF_INLINE_DATE_RE.finditer(norm_c):
+        if m.group("y"):
+            yr, mo, dy = int(m.group("y")), int(m.group("m")), int(m.group("d"))
+        else:
+            mo = int(m.group("m2") or m.group("m3"))
+            dy = int(m.group("d2") or m.group("d3"))
+            if len(known_years) == 1:
+                yr = int(known_years[0])
+            else:
+                out.append((f"UNRESOLVED_YEAR-{mo:02d}-{dy:02d}", m.group("tm") or "", m.start(), m.end()))
+                continue
+        try:
+            d_iso = datetime.date(yr, mo, dy).isoformat()
+        except ValueError:
+            d_iso = f"INVALID_DATE-{yr:04d}-{mo:02d}-{dy:02d}"
+        out.append((d_iso, m.group("tm") or "", m.start(), m.end()))
+    return out
+
+
 def verify_html_claims_against_ledger(
     html_txt: str,
     ledger: dict,
@@ -1598,7 +1906,20 @@ def verify_html_claims_against_ledger(
     dicom_meta = ledger.get("dicom_series_meta") or {}
     imaging_meas = ledger.get("imaging_measurements") or set()
 
-    anchor_items, tables, prose_runs, verbatim_quotes = _extract_dom_audit_data_with_quotes(html_txt)
+    anchor_items, tables, prose_runs, verbatim_quotes, svg_trees = _extract_dom_audit_data_with_quotes(html_txt)
+    known_years = sorted(
+        {
+            cr["date"][:4]
+            for recs in labs_by_canon.values()
+            for cr in recs
+            if isinstance(cr.get("date"), str) and len(cr["date"]) >= 4 and cr["date"][:4].isdigit()
+        }
+        | {
+            m_yr.group(1)
+            for fc in raw_files.values()
+            for m_yr in re.finditer(r"\b(20\d{2})-\d{2}-\d{2}\b", fc or "")
+        }
+    )
     role_meta, _ = _extract_explicit_report_role(html_txt)
     is_strict_paper = (
         strict_deliverable
@@ -1805,6 +2126,245 @@ def verify_html_claims_against_ledger(
     col_dt_by_order: dict[int, tuple[str, str]] = {}
     cell_src_by_order: dict[int, str] = {}
     table_ctx_by_order: dict[int, dict] = {}
+    svg_ref_by_order: dict[int, str] = {}
+
+    for svg_nodes in svg_trees:
+        classified_svg: list[dict] = []
+        for tn in svg_nodes:
+            raw_t = tn["text"]
+            norm_t = _norm_sup(raw_t)
+            has_self_claim = bool(_PROSE_CLAIM_RE.search(norm_t) or _PHYS_MEAS_RE.search(raw_t))
+            if tn["claim_orders"] and _ALL_CLAIM_LABEL_RE.search(norm_t):
+                has_self_claim = True
+            if has_self_claim:
+                continue
+            dt_hit = _resolve_flex_date_cell(raw_t, known_years)
+            if dt_hit is not None and not dt_hit[0].startswith(("INVALID_", "UNRESOLVED_")):
+                classified_svg.append({**tn, "svg_kind": "date", "date_info": dt_hit})
+                continue
+            hdr_hit = _parse_table_header_analyte(raw_t)
+            if hdr_hit is not None:
+                classified_svg.append({**tn, "svg_kind": "label", "analyte_info": hdr_hit})
+                continue
+            if raw_t.lower() in _UNIT_SKIP_LOWER or _UNIT_TOKEN_RE.match(raw_t) or raw_t in ("mm", "cm", "mL", "ml", "cm3", "HU"):
+                classified_svg.append({**tn, "svg_kind": "unit"})
+                continue
+            m_r_only = _INLINE_REF_RE.fullmatch(raw_t if raw_t[:1] in "([（" else f"({raw_t})")
+            if m_r_only and _parse_decimal_strict(raw_t) is None:
+                classified_svg.append({**tn, "svg_kind": "ref", "ref_str": m_r_only.group(1)})
+                continue
+            v_dec_s, _, _, _, _, v_lead_s, _ = _parse_visible_claim_details_ext(raw_t)
+            if v_dec_s is not None and not v_lead_s:
+                classified_svg.append({**tn, "svg_kind": "value", "v_dec": v_dec_s})
+
+        axis_tick_idxs: set[int] = set()
+        bare_vals = [
+            (i, n) for i, n in enumerate(classified_svg)
+            if n["svg_kind"] == "value" and n["has_xy"] and not n["claim_orders"] and _parse_decimal_strict(n["text"]) is not None
+        ]
+        for coord_k in ("x", "y"):
+            buckets: dict[int, list[tuple[int, dict]]] = {}
+            for i_b, n_b in bare_vals:
+                buckets.setdefault(int(round(n_b[coord_k] / 2.0)), []).append((i_b, n_b))
+            for b_list in buckets.values():
+                if len(b_list) >= 3:
+                    other_k = "y" if coord_k == "x" else "x"
+                    b_sorted = sorted(b_list, key=lambda t: t[1][other_k])
+                    nums_b = [float(t[1]["v_dec"]) for t in b_sorted]
+                    diffs_b = [round(nums_b[j + 1] - nums_b[j], 6) for j in range(len(nums_b) - 1)]
+                    if len(set(diffs_b)) == 1 and diffs_b[0] != 0:
+                        axis_tick_idxs.update(t[0] for t in b_list)
+
+        lbl_idxs = [i for i, n in enumerate(classified_svg) if n["svg_kind"] == "label"]
+        val_idxs = [i for i, n in enumerate(classified_svg) if n["svg_kind"] == "value"]
+        used_lbl: set[int] = set()
+        used_val: set[int] = set()
+        used_aux: set[int] = set()
+        svg_pairs: list[tuple[int, int]] = []
+
+        g_buckets: dict[int, list[int]] = {}
+        for i_n, n in enumerate(classified_svg):
+            if n["g_path"]:
+                g_buckets.setdefault(n["g_path"][-1], []).append(i_n)
+        for gid, g_members in g_buckets.items():
+            g_lbls = [i for i in g_members if classified_svg[i]["svg_kind"] == "label"]
+            g_vals = [i for i in g_members if classified_svg[i]["svg_kind"] == "value"]
+            if len(g_lbls) == 1 and len(g_vals) == 1:
+                svg_pairs.append((g_lbls[0], g_vals[0]))
+                used_lbl.add(g_lbls[0])
+                used_val.add(g_vals[0])
+
+        cand_edges: list[tuple[float, int, int]] = []
+        for li in lbl_idxs:
+            if li in used_lbl:
+                continue
+            ln = classified_svg[li]
+            for vi in val_idxs:
+                if vi in used_val or vi in axis_tick_idxs:
+                    continue
+                vn = classified_svg[vi]
+                same_g = bool(ln["g_path"] and vn["g_path"] and ln["g_path"][-1] == vn["g_path"][-1])
+                g_bonus = 0.25 if same_g else 1.0
+                if ln["has_xy"] and vn["has_xy"]:
+                    dx = vn["x"] - ln["x"]
+                    dy = vn["y"] - ln["y"]
+                    if abs(dy) <= 28.0 and -15.0 <= dx <= 320.0:
+                        cand_edges.append((g_bonus * ((max(0.0, dx) ** 2 + (dy * 2.0) ** 2) ** 0.5), li, vi))
+                    elif abs(dx) <= 110.0 and -4.0 <= dy <= 120.0:
+                        cand_edges.append((g_bonus * (((dx * 1.5) ** 2 + max(0.0, dy) ** 2) ** 0.5), li, vi))
+                else:
+                    ddom = vn["dom_idx"] - ln["dom_idx"]
+                    if 0 < ddom <= 2 and not any(
+                        classified_svg[k]["svg_kind"] in ("label", "value")
+                        and ln["dom_idx"] < classified_svg[k]["dom_idx"] < vn["dom_idx"]
+                        for k in range(len(classified_svg))
+                    ):
+                        cand_edges.append((g_bonus * float(ddom), li, vi))
+        cand_edges.sort(key=lambda t: (t[0], t[1], t[2]))
+        for _, li, vi in cand_edges:
+            if li not in used_lbl and vi not in used_val:
+                svg_pairs.append((li, vi))
+                used_lbl.add(li)
+                used_val.add(vi)
+
+        svg_dates = [n for n in classified_svg if n["svg_kind"] == "date"]
+        single_svg_dt = svg_dates[0]["date_info"] if len(svg_dates) == 1 else None
+
+        for li, vi in svg_pairs:
+            ln = classified_svg[li]
+            vn = classified_svg[vi]
+            ainfo = ln["analyte_info"]
+            u_node = None
+            r_node = None
+            d_info = None
+            for ai, an in enumerate(classified_svg):
+                if ai in used_aux or an["svg_kind"] not in ("unit", "ref", "date"):
+                    continue
+                same_g_aux = bool(vn["g_path"] and an["g_path"] and vn["g_path"][-1] == an["g_path"][-1])
+                adj_dom = 0 < (an["dom_idx"] - vn["dom_idx"]) <= 2
+                near_xy = bool(
+                    vn["has_xy"]
+                    and an["has_xy"]
+                    and (
+                        (abs(an["y"] - vn["y"]) <= 22.0 and -10.0 <= (an["x"] - vn["x"]) <= 160.0)
+                        or (abs(an["x"] - vn["x"]) <= 70.0 and 0.0 <= (an["y"] - vn["y"]) <= 48.0)
+                    )
+                )
+                if an["svg_kind"] == "unit" and u_node is None and (same_g_aux or near_xy or (not vn["has_xy"] and adj_dom)):
+                    u_node = an
+                    used_aux.add(ai)
+                elif an["svg_kind"] == "ref" and r_node is None and (same_g_aux or near_xy or (not vn["has_xy"] and adj_dom)):
+                    r_node = an
+                    used_aux.add(ai)
+                elif an["svg_kind"] == "date" and d_info is None and (
+                    same_g_aux
+                    or (
+                        vn["has_xy"]
+                        and an["has_xy"]
+                        and (abs(an["y"] - vn["y"]) <= 22.0 or abs(an["x"] - vn["x"]) <= 70.0)
+                    )
+                ):
+                    d_info = an["date_info"]
+            if d_info is None and single_svg_dt is not None:
+                d_info = single_svg_dt
+
+            if vn["claim_orders"]:
+                for c_ord in vn["claim_orders"]:
+                    p_entry = prose_ctx_by_order.setdefault(
+                        c_ord,
+                        {
+                            "before_text": ln["text"],
+                            "after_text": "",
+                            "pre_labels": [],
+                            "post_labels": [],
+                            "trailing_par_labels": [],
+                            "explicit_unknown_items": [],
+                            "in_caption": vn["in_caption"],
+                            "in_table_cell": False,
+                        },
+                    )
+                    p_entry["pre_labels"].append((ainfo["work"] or ln["text"], ainfo["label_key"]))
+                    p_entry["explicit_unknown_items"].extend(ainfo["par_unks"])
+                    if u_node is not None and c_ord not in trailing_unit_by_order:
+                        trailing_unit_by_order[c_ord] = u_node["text"]
+                    elif ainfo["unit"] and c_ord not in trailing_unit_by_order:
+                        trailing_unit_by_order[c_ord] = ainfo["unit"]
+                    if r_node is not None:
+                        svg_ref_by_order[c_ord] = r_node["ref_str"]
+                    elif ainfo["ref"]:
+                        svg_ref_by_order[c_ord] = ainfo["ref"]
+                    if d_info is not None and c_ord not in col_dt_by_order:
+                        col_dt_by_order[c_ord] = d_info
+                continue
+
+            if vn["in_slice"]:
+                continue
+            v_dec, v_cmp, v_flag, v_unit, v_ref, _, _ = _parse_visible_claim_details_ext(vn["text"])
+            if v_dec is None:
+                continue
+            eff_u = v_unit or (u_node["text"] if u_node else "") or ainfo["unit"]
+            eff_r = v_ref or (r_node["ref_str"] if r_node else "") or ainfo["ref"]
+            eff_d, eff_t = d_info if d_info is not None else ("", "")
+            disp_svg = f"{ln['text']} {vn['text']}" + (f" {u_node['text']}" if (u_node and not v_unit) else "")
+            if ainfo["canon"]:
+                hit_svg, err_svg = _verify_lab_candidate_against_ledger(
+                    ainfo["canon"],
+                    v_dec,
+                    labs_by_canon,
+                    unit=eff_u,
+                    flag=v_flag,
+                    cmp_op=v_cmp,
+                    ref_range=eff_r,
+                    bound_date=eff_d,
+                    bound_time=eff_t,
+                    require_date_if_multiday=is_strict_paper,
+                )
+                if hit_svg is None:
+                    violations.append(f"SVG split <text> lab value/unit/range/date mismatch '{disp_svg}': {err_svg} (tol=0.0)")
+                elif is_strict_paper or vn["in_caption"]:
+                    violations.append(
+                        f"unanchored clinical numeric claim in inline SVG split <text> (wrap in data-mc-claim): '{disp_svg}'"
+                    )
+            elif ainfo["score_key"]:
+                skey_s = ainfo["score_key"]
+                if skey_s not in metrics:
+                    violations.append(f"unbacked SVG split <text> score claim '{disp_svg}' ({skey_s} absent from ledger)")
+                else:
+                    st_s = metrics[skey_s]
+                    st_tol_s = Decimal(str(st_s.get("max_tol", "0.05")))
+                    st_u_s = st_s.get("unit", "")
+                    if abs(v_dec - Decimal(str(st_s["decimal"]))) > st_tol_s or (eff_u and eff_u != st_u_s):
+                        violations.append(
+                            f"SVG split <text> score mismatch '{disp_svg}' != ledger {st_s['decimal']} {st_u_s} ({skey_s})"
+                        )
+                    elif is_strict_paper or vn["in_caption"]:
+                        violations.append(
+                            f"unanchored score claim in inline SVG split <text> (wrap in data-mc-claim): '{disp_svg}'"
+                        )
+
+        for vi in val_idxs:
+            if vi in used_val or vi in axis_tick_idxs:
+                continue
+            vn = classified_svg[vi]
+            if vn["claim_orders"] or vn["in_slice"] or not (is_strict_paper or vn["in_caption"]):
+                continue
+            for ai, an in enumerate(classified_svg):
+                if ai in used_aux or an["svg_kind"] != "unit" or an["text"] not in ("mm", "cm", "mL", "ml", "cm3", "HU"):
+                    continue
+                same_g_p = bool(vn["g_path"] and an["g_path"] and vn["g_path"][-1] == an["g_path"][-1])
+                near_p = (
+                    (vn["has_xy"] and an["has_xy"] and abs(an["y"] - vn["y"]) <= 20.0 and 0.0 <= (an["x"] - vn["x"]) <= 120.0)
+                    or (not vn["has_xy"] and an["dom_idx"] == vn["dom_idx"] + 1)
+                )
+                if same_g_p or near_p:
+                    u_pm_s = "ml" if an["text"].lower() == "ml" else (an["text"].upper() if an["text"].upper() == "HU" else an["text"].lower())
+                    if (vn["v_dec"].normalize(), u_pm_s) not in imaging_meas:
+                        violations.append(
+                            f"unbacked inline SVG split <text> quantitative measurement '{vn['text']} {an['text']}' not found in ledger"
+                        )
+                    used_aux.add(ai)
+                    break
+
     for tbl in tables:
         is_strict_tbl = tbl["attrs"].get("data-mc-lab-table", "").lower() == "strict"
         label_col: int = 0
@@ -1812,31 +2372,68 @@ def verify_html_claims_against_ledger(
         ref_col: int | None = None
         write_cols: set[int] = set()
         meta_cols: set[int] = set()
+        date_row_cols: set[int] = set()
+        time_row_cols: set[int] = set()
         date_cols: dict[int, tuple[str, str]] = {}
-        for r_obj in tbl["rows"]:
+        analyte_cols: dict[int, dict] = {}
+        header_row_idx: int | None = None
+
+        for r_idx, r_obj in enumerate(tbl["rows"]):
             cells = r_obj["cells"]
-            if cells and all(c["tag"] == "th" for c in cells):
-                for cidx, th_c in enumerate(cells):
-                    th_txt_raw = re.sub(r"\s+", " ", "".join(th_c["buf"])).strip()
+            if not cells:
+                continue
+            cell_txts = [re.sub(r"\s+", " ", "".join(c["buf"])).strip() for c in cells]
+            is_all_th = all(c["tag"] == "th" for c in cells)
+            is_thead_row = bool(r_obj.get("in_thead"))
+            has_col_analytes = len(cells) >= 2 and any(_parse_table_header_analyte(ct) is not None for ct in cell_txts[1:])
+            c0_low = cell_txts[0].lower()
+            is_td_hdr = (
+                r_idx == 0
+                and len(cells) >= 2
+                and (
+                    (cells[0]["tag"] == "th" and has_col_analytes)
+                    or (
+                        any(k in c0_low for k in ("日期", "采样", "时间", "检验项目", "检查项目", "项目", "指标", "date", "time", "analyte", "test"))
+                        and (
+                            has_col_analytes
+                            or any(k in " ".join(cell_txts[1:]).lower() for k in ("结果", "数值", "单位", "参考", "result", "value", "unit", "range"))
+                        )
+                    )
+                )
+            )
+            if is_all_th or is_thead_row or is_td_hdr:
+                header_row_idx = r_idx
+                for cidx, th_txt_raw in enumerate(cell_txts):
                     th_txt = th_txt_raw.lower()
-                    m_cdt = _COL_DATETIME_RE.match(th_txt_raw)
-                    if m_cdt:
-                        date_cols[cidx] = (m_cdt.group(1), m_cdt.group(2) or "")
+                    res_cdt = _resolve_flex_date_cell(th_txt_raw, known_years)
+                    if res_cdt is not None and not res_cdt[0].startswith("INVALID_"):
+                        date_cols[cidx] = res_cdt
+                        continue
                     if th_txt in ("单位", "unit", "units"):
                         unit_col = cidx
                     elif any(k in th_txt for k in ("参考", "区间", "ref", "range")):
                         ref_col = cidx
                     elif any(k in th_txt for k in ("手填", "handwritten")):
                         write_cols.add(cidx)
-                    elif any(k in th_txt for k in ("检验项目", "检查项目", "项目", "指标", "analyte", "lab test", "test")):
+                    elif any(k in th_txt for k in ("检验项目", "检查项目", "项目", "指标", "评估维度", "analyte", "lab test", "test")):
                         label_col = cidx
-                    elif not m_cdt and any(k in th_txt for k in ("采样时间", "检验日期", "检查日期", "日期", "时间", "核验", "来源", "sample time", "date", "review", "source")):
+                    elif any(k in th_txt for k in ("采样日期", "采样时间", "检验日期", "检查日期", "复查日期", "日期", "sample date", "sample time", "date")):
+                        date_row_cols.add(cidx)
                         meta_cols.add(cidx)
+                    elif th_txt in ("时间", "time"):
+                        time_row_cols.add(cidx)
+                        meta_cols.add(cidx)
+                    elif any(k in th_txt for k in ("核验", "来源", "要点", "说明", "备注", "解读", "结论", "操作", "review", "source", "note", "comment", "remark", "action")):
+                        meta_cols.add(cidx)
+                    else:
+                        ahdr = _parse_table_header_analyte(th_txt_raw)
+                        if ahdr is not None:
+                            analyte_cols[cidx] = ahdr
                 break
 
-        for r_obj in tbl["rows"]:
+        for r_idx, r_obj in enumerate(tbl["rows"]):
             cells = r_obj["cells"]
-            if len(cells) < 2 or all(c["tag"] == "th" for c in cells):
+            if len(cells) < 2 or r_idx == header_row_idx or all(c["tag"] == "th" for c in cells):
                 continue
             row_claims: list[str] = []
             for c_item in cells:
@@ -1848,8 +2445,39 @@ def verify_html_claims_against_ledger(
                 if ck in metrics and metrics[ck].get("kind") == "source" and ck.startswith("lab")
             ]
 
+            row_dt: tuple[str, str] | None = None
+            cand_dt_cols = list(sorted(date_row_cols))
+            if not cand_dt_cols and analyte_cols and 0 not in analyte_cols and 0 not in (unit_col, ref_col):
+                cand_dt_cols = [0]
+            for dc_i in cand_dt_cols:
+                if dc_i >= len(cells):
+                    continue
+                dc_txt = re.sub(r"\s+", " ", "".join(cells[dc_i]["buf"])).strip()
+                if not dc_txt or dc_txt in ("—", "-"):
+                    continue
+                res_rdt = _resolve_flex_date_cell(dc_txt, known_years)
+                if res_rdt is not None:
+                    r_d, r_t = res_rdt
+                    if not r_t and time_row_cols:
+                        for tc_i in sorted(time_row_cols):
+                            if tc_i < len(cells):
+                                tc_txt = re.sub(r"\s+", " ", "".join(cells[tc_i]["buf"])).strip()
+                                if _parse_clock_seconds(tc_txt)[0] is not None:
+                                    r_t = tc_txt
+                                    break
+                    row_dt = (r_d, r_t)
+                    break
+                if dc_i in date_row_cols or (analyte_cols and _parse_table_header_analyte(dc_txt) is None):
+                    row_dt = (f"UNPARSEABLE_DATE:{dc_txt[:24]}", "")
+                    break
+
             eff_lbl_col = label_col if label_col < len(cells) else 0
             c0_txt = re.sub(r"\s+", " ", "".join(cells[eff_lbl_col]["buf"])).strip()
+            row_analyte_info = (
+                _parse_table_header_analyte(c0_txt)
+                if (eff_lbl_col not in analyte_cols and eff_lbl_col not in date_row_cols and eff_lbl_col not in time_row_cols)
+                else None
+            )
             unit_cell_txt = (
                 re.sub(r"\s+", " ", "".join(cells[unit_col]["buf"])).strip()
                 if (unit_col is not None and unit_col < len(cells))
@@ -1865,12 +2493,26 @@ def verify_html_claims_against_ledger(
                 cattrs = cell["attrs"]
                 plain = re.sub(r"\s+", " ", "".join(cell["buf"])).strip()
                 c_claim_cnt = len(cell.get("claim_orders") or [])
+                acol_info = analyte_cols.get(cidx)
+                eff_cell_dt = date_cols.get(cidx) or row_dt
                 for a_ord in cell.get("anchor_orders") or []:
-                    if cidx in date_cols:
-                        col_dt_by_order[a_ord] = date_cols[cidx]
+                    if eff_cell_dt is not None:
+                        col_dt_by_order[a_ord] = eff_cell_dt
                     if cattrs.get("data-mc-src"):
                         cell_src_by_order.setdefault(a_ord, cattrs["data-mc-src"])
-                    if cidx != eff_lbl_col:
+                    if acol_info is not None:
+                        table_ctx_by_order[a_ord] = {
+                            "label_txt": acol_info["raw"],
+                            "has_unit_col": unit_col is not None,
+                            "unit_cell_txt": unit_cell_txt,
+                            "has_ref_col": bool(acol_info["ref"]) or (ref_col is not None),
+                            "ref_cell_txt": acol_info["ref"] or ref_cell_txt,
+                            "is_strict_tbl": is_strict_tbl,
+                            "in_date_col": True,
+                            "cell_plain": plain,
+                            "cell_claim_count": c_claim_cnt,
+                        }
+                    elif cidx != eff_lbl_col and cidx not in date_row_cols and cidx not in time_row_cols:
                         table_ctx_by_order[a_ord] = {
                             "label_txt": c0_txt,
                             "has_unit_col": unit_col is not None,
@@ -1882,7 +2524,7 @@ def verify_html_claims_against_ledger(
                             "cell_plain": plain,
                             "cell_claim_count": c_claim_cnt,
                         }
-                if cidx == eff_lbl_col:
+                if cidx in date_row_cols or cidx in time_row_cols or (cidx == eff_lbl_col and acol_info is None):
                     continue
                 c_cls = cattrs.get("class", "")
                 if cidx in write_cols or "col-write" in c_cls or "write-cell" in c_cls:
@@ -1899,18 +2541,60 @@ def verify_html_claims_against_ledger(
                     continue
                 has_claim_anchor = bool(cattrs.get("data-mc-claim") or cell["child_claims"])
                 if not is_strict_tbl:
-                    if (
-                        is_strict_paper
-                        and cidx not in meta_cols
-                        and not _COL_DATETIME_RE.fullmatch(plain)
-                        and re.search(r"\d", plain)
-                        and not has_claim_anchor
-                    ):
-                        ns_canon = _parse_table_row_label_and_unit(c0_txt, has_unit_col=(unit_col is not None))[1]
-                        if ns_canon:
-                            violations.append(
-                                f"unanchored numeric cell for lab '{ns_canon}' in table (missing data-mc-claim, tol=0.0): '{plain[:40]}'"
-                            )
+                    if cidx in meta_cols and acol_info is None:
+                        continue
+                    if acol_info is None and _resolve_flex_date_cell(plain, known_years) is not None:
+                        continue
+                    if re.search(r"\d", plain) and not has_claim_anchor:
+                        tgt_info = acol_info or row_analyte_info
+                        if tgt_info is not None:
+                            t_dec, t_cmp, t_flag, t_unit, t_ref, t_lead, t_err = _parse_visible_claim_details_ext(plain)
+                            if t_dec is None or t_lead:
+                                if acol_info is not None or len(plain) <= 28:
+                                    violations.append(
+                                        f"unverifiable numeric cell '{plain[:40]}' for '{tgt_info['raw'][:28]}' in HTML table ({t_err or 'unexpected prefix'})"
+                                    )
+                                continue
+                            eff_tu = t_unit or tgt_info["unit"] or unit_cell_txt
+                            eff_tr = t_ref or tgt_info["ref"] or ref_cell_txt
+                            b_d, b_t = eff_cell_dt if eff_cell_dt is not None else ("", "")
+                            if tgt_info["canon"]:
+                                hit_t, err_t = _verify_lab_candidate_against_ledger(
+                                    tgt_info["canon"],
+                                    t_dec,
+                                    labs_by_canon,
+                                    unit=eff_tu,
+                                    flag=t_flag,
+                                    cmp_op=t_cmp,
+                                    ref_range=eff_tr,
+                                    bound_date=b_d,
+                                    bound_time=b_t,
+                                    require_date_if_multiday=(is_strict_paper or acol_info is not None),
+                                )
+                                if hit_t is None:
+                                    violations.append(
+                                        f"HTML table lab mismatch for '{tgt_info['canon']}' ('{plain[:36]}'"
+                                        f"{f' on {b_d}' if b_d else ''}): {err_t} (tol=0.0)"
+                                    )
+                                elif is_strict_paper:
+                                    violations.append(
+                                        f"unanchored numeric cell for lab '{tgt_info['canon']}' in table (missing data-mc-claim, tol=0.0): '{plain[:40]}'"
+                                    )
+                            elif tgt_info["score_key"]:
+                                sk_t = tgt_info["score_key"]
+                                if sk_t not in metrics:
+                                    violations.append(f"unbacked HTML table score cell '{plain[:36]}' ({sk_t} absent from ledger)")
+                                else:
+                                    st_t = metrics[sk_t]
+                                    tol_t = Decimal(str(st_t.get("max_tol", "0.05")))
+                                    if abs(t_dec - Decimal(str(st_t["decimal"]))) > tol_t or (eff_tu and eff_tu != st_t.get("unit", "")):
+                                        violations.append(
+                                            f"HTML table score mismatch for '{sk_t}': '{plain[:36]}' != ledger {st_t['decimal']} {st_t.get('unit','')}"
+                                        )
+                                    elif is_strict_paper:
+                                        violations.append(
+                                            f"unanchored score cell for '{sk_t}' in table (missing data-mc-claim): '{plain[:40]}'"
+                                        )
                     continue
                 if re.search(r"\d", plain) and not has_claim_anchor:
                     violations.append(
@@ -2043,12 +2727,12 @@ def verify_html_claims_against_ledger(
             col_d, col_t = col_dt
             col_cands = [
                 ct for ct in cand_truths
-                if ct.get("date") == col_d and (not col_t or ct.get("sample_time") == col_t)
+                if ct.get("date") == col_d and (not col_t or _clock_times_match(ct.get("sample_time") or "", col_t))
             ]
             if not col_cands:
                 violations.append(
                     f"claim '{ckey}' date/time {[(ct.get('date'), ct.get('sample_time')) for ct in cand_truths]} "
-                    f"contradicts table column header '{col_d}{(' ' + col_t) if col_t else ''}'"
+                    f"contradicts table/SVG date '{col_d}{(' ' + col_t) if col_t else ''}'"
                 )
                 continue
             cand_truths = col_cands
@@ -2057,7 +2741,7 @@ def verify_html_claims_against_ledger(
             dt_cands = [
                 ct for ct in cand_truths
                 if (not want_dt or ct.get("date") == want_dt)
-                and (not want_tm or ct.get("sample_time") == want_tm)
+                and (not want_tm or _clock_times_match(ct.get("sample_time") or "", want_tm))
             ]
             if not dt_cands:
                 violations.append(
@@ -2255,7 +2939,7 @@ def verify_html_claims_against_ledger(
                 if is_source_claim and tctx["has_ref_col"]:
                     r_cell = tctx["ref_cell_txt"]
                     if r_cell and r_cell not in ("—", "-"):
-                        if _norm_ref_str(r_cell) != _norm_ref_str(truth.get("ref_range", "")):
+                        if not _ref_ranges_equal(r_cell, truth.get("ref_range", "")):
                             violations.append(
                                 f"reference-range mismatch: HTML shows '{r_cell}' != source '{truth.get('ref_range', '')}' ({truth['source']})"
                             )
@@ -2362,10 +3046,11 @@ def verify_html_claims_against_ledger(
                     m_errs.append(f"claim '{ckey}' data-mc-unit mismatch: {attrs['data-mc-unit']!r} != source {exp_unit!r}")
                 if eff_vis_unit and eff_vis_unit != exp_unit:
                     m_errs.append(f"claim '{ckey}' visible unit mismatch: {eff_vis_unit!r} != source {exp_unit!r}")
-                if "data-mc-ref" in attrs and _norm_ref_str(attrs["data-mc-ref"]) != _norm_ref_str(exp_ref):
+                if "data-mc-ref" in attrs and not _ref_ranges_equal(attrs["data-mc-ref"], exp_ref):
                     m_errs.append(f"claim '{ckey}' data-mc-ref mismatch: {attrs['data-mc-ref']!r} != source {exp_ref!r}")
-                if vis_ref and _norm_ref_str(vis_ref) != _norm_ref_str(exp_ref):
-                    m_errs.append(f"claim '{ckey}' visible reference-range mismatch: {vis_ref!r} != source {exp_ref!r}")
+                eff_vref = vis_ref or svg_ref_by_order.get(item_order, "")
+                if eff_vref and not _ref_ranges_equal(eff_vref, exp_ref):
+                    m_errs.append(f"claim '{ckey}' visible reference-range mismatch: {eff_vref!r} != source {exp_ref!r}")
                 return m_errs
 
             matched_ct = next((ct for ct in val_cands if not _record_meta_errors(ct)), None)
@@ -2431,15 +3116,22 @@ def verify_html_claims_against_ledger(
             cmp_p = (m_pc.group("cmp") or "").strip()
             flag_p = (m_pc.group("flag") or "").strip()
             num_s = m_pc.group("num")
-            after_seg = seg[m_pc.end():m_pc.end() + 24]
+            after_full_h = seg[m_pc.end():]
+            after_seg = after_full_h[:24]
+            u_end_h = 0
             if not unit_p:
-                unit_p = _extract_trailing_unit_expr(after_seg)
+                m_tuh = _TRAILING_UNIT_EXPR_RE.match(after_seg)
+                if m_tuh:
+                    unit_p = re.sub(r"\s+", " ", m_tuh.group("uexpr")).strip()
+                    u_end_h = m_tuh.end()
             if not conn.strip() and not unit_p and not cmp_p and not flag_p:
                 if not conn:
                     continue
             if cmp_p and re.match(r"^\s*(?:分|点|pts?)?\s*(?:提示|建议|需|考虑|属于|定义为|indicates|suggests)", after_seg, re.IGNORECASE):
                 continue
-            if re.match(r"^\s*[-/]\s*\d", after_seg):
+            m_trh = _PDF_TRAILING_REF_RE.match(after_full_h[u_end_h:])
+            prose_ref_h = (m_trh.group("r1") or m_trh.group("r2") or m_trh.group("r3") or "").strip() if m_trh else ""
+            if not unit_p and not prose_ref_h and re.match(r"^\s*[-/]\s*\d", after_seg):
                 continue
             d_pc = _parse_decimal_strict(num_s)
             if d_pc is None:
@@ -2454,18 +3146,18 @@ def verify_html_claims_against_ledger(
                         f"unbacked prose/caption lab claim '{disp_m}' (analyte '{canon}' absent from ledger)"
                     )
                     continue
-                exact_hit = next(
-                    (
-                        cr for cr in c_recs
-                        if Decimal(str(cr["decimal"])) == d_pc
-                        and (not unit_p or unit_p == cr["unit"])
-                        and (not flag_p or flag_p == cr["flag"])
-                    ),
-                    None,
+                before_cl_h = re.split(r"[;；。!！?？\n]", seg[:m_pc.start()])[-1]
+                cl_dts_h = _extract_pdf_dates_in_text(before_cl_h, known_years)
+                is_pk_h = bool(re.search(r"(?:峰值|最高)", before_cl_h + conn))
+                b_d_h, b_t_h = (cl_dts_h[-1][0], cl_dts_h[-1][1]) if (cl_dts_h and not is_pk_h) else ("", "")
+                exact_hit, err_ph = _verify_lab_candidate_against_ledger(
+                    canon, d_pc, labs_by_canon,
+                    unit=unit_p, flag=flag_p, cmp_op=cmp_p, ref_range=prose_ref_h,
+                    bound_date=b_d_h, bound_time=b_t_h, allow_peak=is_pk_h,
                 )
                 if exact_hit is None:
                     violations.append(
-                        f"prose/caption lab value/unit/flag mismatch '{disp_m}' against ground-truth ledger"
+                        f"prose/caption lab value/unit/flag/date mismatch '{disp_m}': {err_ph}"
                     )
                 elif is_strict_paper or in_cap:
                     violations.append(
@@ -2492,11 +3184,19 @@ def verify_html_claims_against_ledger(
     return verified, violations
 
 
+_PDF_ROW_LAB_RE = re.compile(
+    r"^\s*(?:\d{1,3}[\s.、]+)?(?P<test>[A-Za-z\u4e00-\u9fffα-ωΑ-Ω][A-Za-z0-9\u4e00-\u9fffα-ωΑ-Ω()（）/_+\-· ]{0,32}?)"
+    r"(?:\t+|\s{2,})(?P<val>(?:≈|~|>=|<=|≥|≤|>|＞|<|＜)?[-+]?\d+(?:\.\d+)?(?:\s*[↑↓HL])?)"
+    r"(?:(?:\t+|\s+)(?:(?P<arrow>[↑↓HL])\s+)?(?P<rest>[^\r\n]{1,64}))?\s*$"
+)
+
+
 def verify_pdf_deliverable_against_ledger(
     pdf_bytes: bytes,
     ledger: dict,
     *,
     label: str = "report.pdf",
+    strict_deliverable: bool = False,
 ) -> tuple[list[dict], list[str]]:
     """Verify deliverable PDF reports (single-page cards, body prose, tables, captions) with exact tol=0.0 on source values."""
     from . import intake_local
@@ -2525,86 +3225,267 @@ def verify_pdf_deliverable_against_ledger(
     metrics = ledger["metrics"]
     labs_by_canon = ledger.get("labs_by_canon") or {}
     imaging_meas = ledger.get("imaging_measurements") or set()
+    known_years = sorted(
+        {
+            cr["date"][:4]
+            for recs in labs_by_canon.values()
+            for cr in recs
+            if isinstance(cr.get("date"), str) and len(cr["date"]) >= 4 and cr["date"][:4].isdigit()
+        }
+        | {
+            m_yr.group(1)
+            for fc in raw_files.values()
+            for m_yr in re.finditer(r"\b(20\d{2})-\d{2}-\d{2}\b", fc or "")
+        }
+    )
 
     for m_pm in _PHYS_MEAS_RE.finditer(scrubbed):
         d_pm = _parse_decimal_strict(m_pm.group(1))
         u_pm = m_pm.group(2)
         u_norm = "ml" if u_pm.lower() == "ml" else (u_pm.upper() if u_pm.upper() == "HU" else u_pm.lower())
-        if d_pm is not None and (d_pm.normalize(), u_norm) not in imaging_meas:
-            violations.append(f"{label}: unbacked PDF quantitative measurement '{m_pm.group(0)}' not in ledger (tol=0.0)")
-
-    for cand in intake_local.extract_candidate_lab_rows(scrubbed):
-        canon = clinical.canonical_test(cand["test"])
-        if not canon:
-            continue
-        parsed_c = clinical.parse_lab_value(cand["result_as_recorded"], cand["unit"])
-        if parsed_c["value"] is None:
-            continue
-        d_cand = _extract_source_decimal(cand["result_as_recorded"], float(parsed_c["value"]))
-        c_recs = labs_by_canon.get(canon) or []
-        hit = next(
-            (
-                cr for cr in c_recs
-                if Decimal(str(cr["decimal"])) == d_cand
-                and (not cand["unit"] or cand["unit"] == cr["unit"])
-                and (not parsed_c["flag"] or parsed_c["flag"] == cr["flag"])
-            ),
-            None,
-        )
-        if hit is None:
-            violations.append(
-                f"{label}: PDF tabular lab mismatch '{cand['test']} {cand['result_as_recorded']} {cand['unit']}' vs ledger (tol=0.0)"
-            )
-        else:
-            verified.append({"claim": f"lab:{canon}", "kind": "source", "value": float(d_cand), "source": hit["source"]})
-
-    seg_norm = _norm_sup(scrubbed)
-    for m_pc in _PROSE_CLAIM_RE.finditer(seg_norm):
-        conn = (m_pc.group("conn") or "")
-        unit_p = (m_pc.group("unit") or "").strip()
-        cmp_p = (m_pc.group("cmp") or "").strip()
-        flag_p = (m_pc.group("flag") or "").strip()
-        after_seg = scrubbed[m_pc.end():m_pc.end() + 24]
-        if not unit_p:
-            unit_p = _extract_trailing_unit_expr(after_seg)
-        if not conn.strip() and not unit_p and not cmp_p and not flag_p and not conn:
-            continue
-        if cmp_p and re.match(r"^\s*(?:分|点|pts?)?\s*(?:提示|建议|需|考虑|属于|定义为|indicates|suggests)", after_seg, re.IGNORECASE):
-            continue
-        if re.match(r"^\s*[-/]\s*\d", after_seg):
-            continue
-        d_pc = _parse_decimal_strict(m_pc.group("num"))
-        if d_pc is None:
-            continue
-        lbl_key = _PROSE_LABEL_MAP.get(m_pc.group("label").lower(), "")
-        disp_m = (m_pc.group(0) + (" " + unit_p if unit_p and unit_p not in m_pc.group(0) else "")).strip()
-        if lbl_key.startswith("lab:"):
-            canon = lbl_key.split(":", 1)[1]
-            c_recs = labs_by_canon.get(canon) or []
-            hit = next(
-                (
-                    cr for cr in c_recs
-                    if Decimal(str(cr["decimal"])) == d_pc
-                    and (not unit_p or unit_p == cr["unit"])
-                    and (not flag_p or flag_p == cr["flag"])
-                ),
-                None,
-            )
-            if hit is None:
-                violations.append(f"{label}: PDF lab value/unit/flag mismatch '{disp_m}' against ledger (tol=0.0)")
+        if d_pm is not None:
+            if (d_pm.normalize(), u_norm) not in imaging_meas:
+                violations.append(f"{label}: unbacked PDF quantitative measurement '{m_pm.group(0)}' not in ledger (tol=0.0)")
             else:
-                verified.append({"claim": lbl_key, "kind": "source", "value": float(d_pc), "source": hit["source"]})
-        elif lbl_key.startswith("score:"):
-            if lbl_key not in metrics:
-                violations.append(f"{label}: unbacked PDF score claim '{disp_m}' ({lbl_key} absent from ledger)")
+                verified.append({"claim": f"imaging:{u_norm}", "kind": "source", "value": float(d_pm), "source": "imaging"})
+
+    all_doc_dates = {d_i for d_i, _, _, _ in _extract_pdf_dates_in_text(scrubbed, known_years) if not d_i.startswith("INVALID_")}
+    req_multiday = strict_deliverable or len(all_doc_dates) > 1
+
+    active_doc_date = ""
+    active_doc_time = ""
+    active_analyte_cols: list[dict | None] | None = None
+    active_date_cols: list[tuple[str, str] | None] | None = None
+    active_hdr_has_unit_col = False
+    active_hdr_has_ref_col = False
+
+    for raw_ln in scrubbed.splitlines():
+        ln_strip = raw_ln.strip()
+        if not ln_strip:
+            active_analyte_cols = None
+            active_date_cols = None
+            continue
+
+        cols = [c.strip() for c in re.split(r"\t+|\s{2,}", ln_strip) if c.strip()]
+        if len(cols) >= 2:
+            parsed_acols = [_parse_table_header_analyte(c) for c in cols]
+            c0_low_p = cols[0].lower()
+            if (
+                any(k in c0_low_p for k in ("日期", "采样", "时间", "date", "time"))
+                and sum(1 for a in parsed_acols[1:] if a is not None) >= 1
+                and all(a is not None or any(k in cols[idx].lower() for k in ("时间", "备注", "核验", "time", "review", "note")) for idx, a in enumerate(parsed_acols[1:], 1))
+            ):
+                active_analyte_cols = parsed_acols
+                active_date_cols = None
                 continue
-            st_rec = metrics[lbl_key]
-            st_tol = Decimal(str(st_rec.get("max_tol", "0.05")))
-            st_unit = st_rec.get("unit", "")
-            if abs(d_pc - Decimal(str(st_rec["decimal"]))) > st_tol or (unit_p and unit_p != st_unit):
-                violations.append(f"{label}: PDF score mismatch '{disp_m}' != ledger {st_rec['decimal']} {st_unit}")
-            else:
-                verified.append({"claim": lbl_key, "kind": "derived", "value": float(d_pc), "source": st_rec["source"]})
+            parsed_dcols = [_resolve_flex_date_cell(c, known_years) for c in cols]
+            if (
+                any(k in c0_low_p for k in ("检验项目", "检查项目", "项目", "指标", "analyte", "test"))
+                and sum(1 for d in parsed_dcols[1:] if d is not None) >= 1
+            ):
+                active_date_cols = parsed_dcols
+                active_analyte_cols = None
+                active_hdr_has_unit_col = any(c.lower() in ("单位", "unit", "units") for c in cols[1:])
+                active_hdr_has_ref_col = any(any(k in c.lower() for k in ("参考", "区间", "ref", "range")) for c in cols[1:])
+                continue
+
+        if active_analyte_cols is not None and len(cols) >= 2:
+            rdt = _resolve_flex_date_cell(cols[0], known_years)
+            if rdt is not None:
+                if len(cols) != len(active_analyte_cols):
+                    violations.append(f"{label}: PDF date-row table column count mismatch on '{ln_strip[:48]}'")
+                    continue
+                r_d, r_t = rdt
+                for col_idx in range(1, len(cols)):
+                    ainfo_p = active_analyte_cols[col_idx]
+                    c_txt = cols[col_idx]
+                    if ainfo_p is None or c_txt in ("—", "-"):
+                        continue
+                    v_d, v_c, v_f, v_u, v_r, v_ld, v_e = _parse_visible_claim_details_ext(c_txt)
+                    if v_d is None or v_ld:
+                        violations.append(f"{label}: unverifiable PDF table cell '{c_txt}' under '{ainfo_p['raw']}': {v_e or 'unexpected label'}")
+                        continue
+                    eff_u_p = v_u or ainfo_p["unit"]
+                    eff_r_p = v_r or ainfo_p["ref"]
+                    if ainfo_p["canon"]:
+                        hit_p, err_p = _verify_lab_candidate_against_ledger(
+                            ainfo_p["canon"], v_d, labs_by_canon,
+                            unit=eff_u_p, flag=v_f, cmp_op=v_c, ref_range=eff_r_p,
+                            bound_date=r_d, bound_time=r_t, require_date_if_multiday=True,
+                        )
+                        if hit_p is None:
+                            violations.append(f"{label}: PDF date-row lab mismatch '{ainfo_p['raw']}={c_txt}' on {r_d}: {err_p} (tol=0.0)")
+                        else:
+                            verified.append({"claim": f"lab:{ainfo_p['canon']}", "kind": "source", "value": float(v_d), "source": hit_p["source"]})
+                continue
+            active_analyte_cols = None
+
+        if active_date_cols is not None and len(cols) >= 2:
+            r_ainfo = _parse_table_header_analyte(cols[0])
+            if r_ainfo is not None and r_ainfo["canon"]:
+                if len(cols) != len(active_date_cols):
+                    violations.append(f"{label}: PDF item-row table column count mismatch on '{ln_strip[:48]}'")
+                    continue
+                row_u_p = r_ainfo["unit"]
+                row_r_p = r_ainfo["ref"]
+                for col_idx in range(1, len(cols)):
+                    if active_date_cols[col_idx] is None:
+                        c_aux = cols[col_idx]
+                        if active_hdr_has_unit_col and (_UNIT_TOKEN_RE.match(c_aux) or c_aux.lower() in _UNIT_SKIP_LOWER):
+                            row_u_p = row_u_p or c_aux
+                        elif active_hdr_has_ref_col and intake_local._REF_TOKEN_RE.fullmatch(c_aux.replace(" ", "")):
+                            row_r_p = row_r_p or c_aux
+                for col_idx in range(1, len(cols)):
+                    cdt = active_date_cols[col_idx]
+                    if cdt is None or cols[col_idx] in ("—", "-"):
+                        continue
+                    v_d, v_c, v_f, v_u, v_r, v_ld, v_e = _parse_visible_claim_details_ext(cols[col_idx])
+                    if v_d is None or v_ld:
+                        violations.append(f"{label}: unverifiable PDF table cell '{cols[col_idx]}' for '{r_ainfo['raw']}'")
+                        continue
+                    hit_p, err_p = _verify_lab_candidate_against_ledger(
+                        r_ainfo["canon"], v_d, labs_by_canon,
+                        unit=v_u or row_u_p, flag=v_f, cmp_op=v_c, ref_range=v_r or row_r_p,
+                        bound_date=cdt[0], bound_time=cdt[1], require_date_if_multiday=True,
+                    )
+                    if hit_p is None:
+                        violations.append(f"{label}: PDF table lab mismatch '{r_ainfo['raw']}={cols[col_idx]}' on {cdt[0]}: {err_p} (tol=0.0)")
+                    else:
+                        verified.append({"claim": f"lab:{r_ainfo['canon']}", "kind": "source", "value": float(v_d), "source": hit_p["source"]})
+                continue
+            active_date_cols = None
+
+        ln_dates = _extract_pdf_dates_in_text(ln_strip, known_years)
+        line_date = ln_dates[0][0] if len(ln_dates) == 1 else ""
+        line_time = ln_dates[0][1] if len(ln_dates) == 1 else ""
+        work_ln = ln_strip
+        if len(ln_dates) == 1 and ln_dates[0][2] == 0:
+            work_ln = ln_strip[ln_dates[0][3]:].strip(" \t|,-—:：")
+
+        m_rl = _PDF_ROW_LAB_RE.match(work_ln)
+        row_handled = False
+        if m_rl:
+            t_raw = m_rl.group("test").strip()
+            t_dts = _extract_pdf_dates_in_text(t_raw, known_years)
+            if t_dts and not line_date:
+                line_date, line_time = t_dts[0][0], t_dts[0][1]
+                t_raw = (t_raw[:t_dts[0][2]] + " " + t_raw[t_dts[0][3]:]).strip(" ()（）[],，:：")
+            t_info = _parse_table_header_analyte(t_raw)
+            if t_info is not None and t_info["canon"] and not any(sk in t_raw for sk in ("日期", "时间", "姓名", "年龄", "床号", "标本")):
+                val_s = m_rl.group("val").strip()
+                arr_s = (m_rl.group("arrow") or "").strip()
+                if arr_s and arr_s not in val_s:
+                    val_s += arr_s
+                rest_s = (m_rl.group("rest") or "").strip()
+                ref_m = intake_local._REF_TOKEN_RE.search(rest_s)
+                cand_ref = ref_m.group(1).replace(" ", "") if ref_m else t_info["ref"]
+                rem_u = ((rest_s[:ref_m.start()] + " " + rest_s[ref_m.end():]).strip() if ref_m else rest_s)
+                rem_u = re.sub(r"\b(?:ref(?:erence)?|参考(?:范围|区间|值)?|正常(?:范围|区间)?|区间)\b", "", rem_u, flags=re.IGNORECASE)
+                rem_u = re.sub(r"\s+", " ", rem_u).strip(" ()（）[]|,:;，：；")
+                cand_unit = rem_u if len(rem_u) <= 24 else ""
+                if not cand_unit:
+                    cand_unit = t_info["unit"]
+                parsed_c = clinical.parse_lab_value(val_s, cand_unit)
+                if parsed_c["value"] is not None and (cand_unit or cand_ref):
+                    d_cand = _extract_source_decimal(val_s, float(parsed_c["value"]))
+                    eff_d = line_date or active_doc_date
+                    eff_t = line_time if line_date else active_doc_time
+                    if len(ln_dates) > 1:
+                        violations.append(f"{label}: ambiguous multiple dates on PDF lab row '{ln_strip[:48]}'")
+                    else:
+                        hit_r, err_r = _verify_lab_candidate_against_ledger(
+                            t_info["canon"], d_cand, labs_by_canon,
+                            unit=cand_unit, flag=parsed_c["flag"], cmp_op=parsed_c["comparator"],
+                            ref_range=cand_ref, bound_date=eff_d, bound_time=eff_t,
+                            require_date_if_multiday=req_multiday,
+                        )
+                        if hit_r is None:
+                            violations.append(
+                                f"{label}: PDF tabular lab mismatch '{t_raw} {val_s} {cand_unit}{(' ' + cand_ref) if cand_ref else ''}'"
+                                f"{f' on {eff_d}' if eff_d else ''}: {err_r} (tol=0.0)"
+                            )
+                        else:
+                            verified.append({"claim": f"lab:{t_info['canon']}", "kind": "source", "value": float(d_cand), "source": hit_r["source"]})
+                    row_handled = True
+
+        if not row_handled:
+            seg_norm = _norm_sup(ln_strip)
+            had_prose_claim = False
+            for m_pc in _PROSE_CLAIM_RE.finditer(seg_norm):
+                conn = (m_pc.group("conn") or "")
+                unit_p = (m_pc.group("unit") or "").strip()
+                cmp_p = (m_pc.group("cmp") or "").strip()
+                flag_p = (m_pc.group("flag") or "").strip()
+                after_full = ln_strip[m_pc.end():]
+                after_seg = after_full[:32]
+                u_extra_end = 0
+                if not unit_p:
+                    m_tu = _TRAILING_UNIT_EXPR_RE.match(after_seg)
+                    if m_tu:
+                        unit_p = re.sub(r"\s+", " ", m_tu.group("uexpr")).strip()
+                        u_extra_end = m_tu.end()
+                if not conn.strip() and not unit_p and not cmp_p and not flag_p and not conn:
+                    continue
+                if cmp_p and re.match(r"^\s*(?:分|点|pts?)?\s*(?:提示|建议|需|考虑|属于|定义为|indicates|suggests)", after_seg, re.IGNORECASE):
+                    continue
+                after_unit_slice = after_full[u_extra_end:]
+                m_tref = _PDF_TRAILING_REF_RE.match(after_unit_slice)
+                prose_ref = (m_tref.group("r1") or m_tref.group("r2") or m_tref.group("r3") or "").strip() if m_tref else ""
+                if not unit_p and not prose_ref and re.match(r"^\s*[-/]\s*\d", after_seg):
+                    continue
+                d_pc = _parse_decimal_strict(m_pc.group("num"))
+                if d_pc is None:
+                    continue
+                had_prose_claim = True
+                lbl_key = _PROSE_LABEL_MAP.get(m_pc.group("label").lower(), "")
+                disp_m = (
+                    m_pc.group(0)
+                    + (" " + unit_p if unit_p and unit_p not in m_pc.group(0) else "")
+                    + (f" [{prose_ref}]" if prose_ref else "")
+                ).strip()
+                if lbl_key.startswith("lab:"):
+                    canon = lbl_key.split(":", 1)[1]
+                    before_cl = re.split(r"[;；。!！?？]", ln_strip[:m_pc.start()])[-1]
+                    cl_dts = _extract_pdf_dates_in_text(before_cl, known_years)
+                    is_peak_q = bool(re.search(r"(?:峰值|最高)", before_cl + conn))
+                    if cl_dts:
+                        eff_pd, eff_pt = cl_dts[-1][0], cl_dts[-1][1]
+                    elif len(ln_dates) == 1 and not is_peak_q:
+                        eff_pd, eff_pt = ln_dates[0][0], ln_dates[0][1]
+                    elif not is_peak_q:
+                        eff_pd, eff_pt = active_doc_date, active_doc_time
+                    else:
+                        eff_pd, eff_pt = "", ""
+                    hit_pc, err_pc = _verify_lab_candidate_against_ledger(
+                        canon, d_pc, labs_by_canon,
+                        unit=unit_p, flag=flag_p, cmp_op=cmp_p, ref_range=prose_ref,
+                        bound_date=eff_pd, bound_time=eff_pt,
+                        require_date_if_multiday=(req_multiday and not is_peak_q),
+                        allow_peak=is_peak_q,
+                    )
+                    if hit_pc is None:
+                        violations.append(f"{label}: PDF lab mismatch '{disp_m}'{f' on {eff_pd}' if eff_pd else ''}: {err_pc} (tol=0.0)")
+                    else:
+                        verified.append({"claim": lbl_key, "kind": "source", "value": float(d_pc), "source": hit_pc["source"]})
+                elif lbl_key.startswith("score:"):
+                    if lbl_key not in metrics:
+                        violations.append(f"{label}: unbacked PDF score claim '{disp_m}' ({lbl_key} absent from ledger)")
+                        continue
+                    st_rec = metrics[lbl_key]
+                    st_tol = Decimal(str(st_rec.get("max_tol", "0.05")))
+                    st_unit = st_rec.get("unit", "")
+                    if abs(d_pc - Decimal(str(st_rec["decimal"]))) > st_tol or (unit_p and unit_p != st_unit):
+                        violations.append(f"{label}: PDF score mismatch '{disp_m}' != ledger {st_rec['decimal']} {st_unit}")
+                    else:
+                        verified.append({"claim": lbl_key, "kind": "derived", "value": float(d_pc), "source": st_rec["source"]})
+
+            if len(ln_dates) == 1 and not had_prose_claim:
+                active_doc_date, active_doc_time = ln_dates[0][0], ln_dates[0][1]
+            elif len(ln_dates) > 1 and not had_prose_claim:
+                active_doc_date, active_doc_time = "", ""
+
+    if strict_deliverable and not verified and not violations and (labs_by_canon or imaging_meas):
+        violations.append(f"{label}: PDF deliverable contains zero verifiable ground-truth clinical claims")
     return verified, violations
 
 
@@ -2736,6 +3617,7 @@ _GENERAL_UNIT_DIM_SCALE: dict[str, tuple[str, float]] = {
     "ng/l": ("mass_conc", 1e-9),
     "mol/l": ("molar_conc", 1000.0),
     "mmol/l": ("molar_conc", 1.0),
+    "meq/l": ("molar_conc", 1.0),
     "umol/l": ("molar_conc", 0.001),
     "nmol/l": ("molar_conc", 1e-6),
     "pmol/l": ("molar_conc", 1e-9),
@@ -2749,8 +3631,11 @@ _GENERAL_UNIT_DIM_SCALE: dict[str, tuple[str, float]] = {
     "miu/ml": ("activity_conc", 1.0),
     "uiu/ml": ("activity_conc", 0.001),
     "10^12/l": ("num_conc", 1000.0),
+    "10^6/ul": ("num_conc", 1000.0),
+    "10^6/mm3": ("num_conc", 1000.0),
     "10^9/l": ("num_conc", 1.0),
     "10^3/ul": ("num_conc", 1.0),
+    "10^3/mm3": ("num_conc", 1.0),
     "10^6/l": ("num_conc", 0.001),
     "/ul": ("num_conc", 0.001),
     "/mm3": ("num_conc", 0.001),
@@ -2765,7 +3650,34 @@ _SURGICAL_EVENT_RE = re.compile(
     r"(?:手术|根治|切除|吻合|剖腹|开腹|腹腔镜|移植|\b(?:surgery|surgical|operation|resection|whipple|pancreatectomy|hepatectomy|gastrectomy|colectomy)\b)",
     re.IGNORECASE,
 )
-_PLANNED_EVENT_RE = re.compile(r"(?:计划|预计|拟行|拟于|待行|\b(?:planned|scheduled|proposed|tentative)\b)", re.IGNORECASE)
+_SURGERY_COMPLETED_STATUS = frozenset({
+    "completed", "done", "performed", "executed", "finished", "occurred",
+    "已完成", "已实施", "已行", "已做", "已手术", "完成", "术后",
+})
+_SURGERY_UNEXECUTED_STATUS = frozenset({
+    "planned", "scheduled", "pending", "proposed", "tentative", "cancelled", "canceled", "postponed", "deferred",
+    "未实施", "未行", "计划", "计划中", "待行", "待定", "拟行", "预约", "已取消", "暂缓", "推迟",
+})
+_SURGERY_CANCELLED_RE = re.compile(
+    r"(?:因故取消|手术取消|已取消|暂缓(?:手术)?|推迟(?:手术)?|延期(?:手术)?|未行(?:手术)?|未实施(?:手术)?|拒绝手术|放弃手术|"
+    r"\b(?:cancell?ed|postponed|deferred|aborted\s+before\s+incision|not\s+performed|declined)\b)",
+    re.IGNORECASE,
+)
+_SURGERY_COMPLETED_RE = re.compile(
+    r"(?:已完成|顺利完成|按(?:原)?计划完成|按(?:原)?计划(?:实施|行)|成功完成|手术完成|已实施|已行|手术顺利|术程顺利|过程顺利|"
+    r"术毕|关腹|安返(?:病房|ICU|恢复室)|转入ICU|麻醉满意|术中见|术中出血|实际出血|(?<![不未])顺利|"
+    r"\b(?:completed|performed|executed|underwent|accomplished|uneventful|tolerated\s+well|transferred\s+to\s+(?:pacu|icu|ward)|estimated\s+blood\s+loss)\b)",
+    re.IGNORECASE,
+)
+_SURGERY_UNEXECUTED_PLAN_RE = re.compile(
+    r"(?:拟行|拟于|拟定|拟择期|待行|待期|待排期|待安排|择期拟|计划于|计划行|计划在|计划明日|计划下周|预约(?:于|行)?|已预约|预计于|预计行|"
+    r"\b(?:plan(?:ned)?\s+(?:for|to\s+undergo|on)|scheduled\s+(?:for|on|to\s+undergo)|to\s+be\s+(?:performed|scheduled)|proposed|tentative|pending\s+surgery|awaiting\s+surgery|booked\s+for)\b)",
+    re.IGNORECASE,
+)
+_SURGERY_UNEXECUTED_HEAD_RE = re.compile(
+    r"^\s*(?:拟|待|计划|预约|预计|\b(?:planned|scheduled|proposed|tentative|pending)\b)",
+    re.IGNORECASE,
+)
 _POSTOP_MARKER_RE = re.compile(
     r"(?:术后|胰肠|胆肠|胃肠吻合|\b(?:post[-_ ]?op(?:erative)?|pod\s*\d*)\b)",
     re.IGNORECASE,
@@ -2773,16 +3685,39 @@ _POSTOP_MARKER_RE = re.compile(
 _POD_DAY_RE = re.compile(r"(?:术后\s*第?\s*(\d+)\s*[天日]|\bpod\s*(\d+)\b)", re.IGNORECASE)
 
 
+def _is_unexecuted_planned_surgery(er: dict) -> bool:
+    st_raw = (er.get("status") or er.get("state") or er.get("event_status") or "").strip().lower()
+    if st_raw:
+        if st_raw in _SURGERY_COMPLETED_STATUS:
+            return False
+        if st_raw in _SURGERY_UNEXECUTED_STATUS:
+            return True
+    tm_e = (er.get("time") or "").strip()
+    et_e = (er.get("event_type") or "").strip()
+    ti_e = (er.get("title") or "").strip()
+    de_e = (er.get("details") or "").strip()
+    has_completion = bool(_SURGERY_COMPLETED_RE.search(f"{ti_e} {de_e}"))
+    if _SURGERY_CANCELLED_RE.search(f"{et_e} {ti_e} {de_e}") and not has_completion:
+        return True
+    if has_completion:
+        return False
+    if (
+        _SURGERY_UNEXECUTED_PLAN_RE.search(f"{tm_e} {et_e} {ti_e} {de_e}")
+        or _SURGERY_UNEXECUTED_HEAD_RE.search(et_e)
+        or _SURGERY_UNEXECUTED_HEAD_RE.search(ti_e)
+        or tm_e.lower() in ("待定", "拟定", "待排期", "tbd", "pending", "planned", "scheduled")
+    ):
+        return True
+    return False
+
+
 def _norm_unit_lookup(raw_u: str) -> str:
-    s = re.sub(r"\s+", "", (raw_u or "").strip().lower()).replace("／", "/")
-    s = s.replace("µ", "u").replace("μ", "u").replace("⁹", "^9").replace("¹²", "^12").replace("²", "2").replace("³", "3")
-    s = re.sub(r"^[×x*]?(?=10\^)", "", s)
-    return s
+    return clinical.normalize_unit_token(raw_u)
 
 
 def _parse_clock_seconds(tm_raw: str) -> tuple[int | None, bool]:
-    s = (tm_raw or "").strip()
-    if not s or _PLANNED_EVENT_RE.search(s):
+    s = (tm_raw or "").strip().replace("：", ":")
+    if not s or s.lower() in ("待定", "拟定", "待排期", "tbd", "pending", "planned", "scheduled"):
         return None, False
     head = re.split(r"[-~～至]", s, maxsplit=1)[0].strip()
     m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", head)
@@ -2824,7 +3759,8 @@ def audit_cross_hospital_unit_conflicts(rows: list[dict]) -> list[dict]:
             continue
         tkey = r["canonical"] or clinical._norm_key(r["test"])
         if tkey:
-            by_track.setdefault((r["specimen"], tkey), []).append(r)
+            spec_k = "血液" if clinical.is_systemic_blood_specimen(r["specimen"]) else r["specimen"]
+            by_track.setdefault((spec_k, tkey), []).append(r)
 
     for (spec, tkey), pts in sorted(by_track.items()):
         canon = pts[0].get("canonical") or ""
@@ -2924,7 +3860,7 @@ def audit_temporal_causality(files: dict, rows: list[dict]) -> list[dict]:
             if e_bad:
                 issues.append({"kind": "invalid_event_time", "record": rec_e, "message": f"{rec_e}: invalid clock time {tm_e!r}"})
             blob_e = f"{et_e} {ti_e}"
-            if _SURGICAL_EVENT_RE.search(blob_e) and not _PLANNED_EVENT_RE.search(f"{tm_e} {et_e} {ti_e} {de_e}"):
+            if _SURGICAL_EVENT_RE.search(blob_e) and not _is_unexecuted_planned_surgery(er):
                 surg_events.append((dt_e, e_sec, rec_e))
 
     surg_events.sort(key=lambda x: (x[0], x[1] if x[1] is not None else 0))
@@ -2973,7 +3909,9 @@ def audit_temporal_causality(files: dict, rows: list[dict]) -> list[dict]:
         if index_surg is not None:
             sg_date, sg_sec, sg_rec = index_surg
             ctx_txt = f"{r.get('panel','')} {r.get('test','')} {r.get('specimen','')} {r.get('locator','')} {r.get('review','')}"
-            if _POSTOP_MARKER_RE.search(ctx_txt) and not _PLANNED_EVENT_RE.search(ctx_txt):
+            has_explicit_postop = bool(re.search(r"(?:术后|\bpost[-_ ]?op(?:erative)?\b|\bpod\s*\d+\b)", ctx_txt, re.IGNORECASE))
+            is_preop_note = bool(re.search(r"(?:术前|拟行|待行|\bpre[-_ ]?op(?:erative)?\b)", ctx_txt, re.IGNORECASE))
+            if _POSTOP_MARKER_RE.search(ctx_txt) and (has_explicit_postop or not is_preop_note):
                 if s_date < sg_date or (s_date == sg_date and s_sec is not None and sg_sec is not None and s_sec < sg_sec):
                     issues.append({
                         "kind": "postop_lab_before_surgery",
@@ -3061,8 +3999,10 @@ def check1_conservation(
 
     by_batch: dict[tuple[str, str], dict[str, dict]] = {}
     for r in rows:
-        if r["specimen"] == "血液" and r["canonical"] and r["value"] is not None and r["status"] == "exact":
-            by_batch.setdefault((r["date"], r["sample_time"]), {})[r["canonical"]] = r
+        if clinical.is_systemic_blood_specimen(r["specimen"]) and r["canonical"] and r["value"] is not None and r["status"] == "exact":
+            s_sec_b, s_bad_b = _parse_clock_seconds(r["sample_time"])
+            tm_b = f"{s_sec_b // 3600:02d}:{(s_sec_b % 3600) // 60:02d}" if (s_sec_b is not None and not s_bad_b) else r["sample_time"]
+            by_batch.setdefault((r["date"], tm_b), {})[r["canonical"]] = r
 
     for (dt, tm), b in sorted(by_batch.items()):
         # 1. TBIL == DBIL + IBIL
@@ -3096,12 +4036,12 @@ def check1_conservation(
 
         # 3. WBC == 5-part differential absolute sum
         if all(k in b for k in ("wbc", "neut", "lymph", "mono", "eos", "baso")):
-            if all("10" in b[k]["primary_unit"] for k in ("wbc", "neut", "lymph", "mono", "eos", "baso")):
+            if all(b[k].get("harmonized_unit") == "10^9/L" and b[k].get("harmonized_value") is not None for k in ("wbc", "neut", "lymph", "mono", "eos", "baso")):
                 identities_checked += 1
-                diff_sum = sum(b[k]["value"] for k in ("neut", "lymph", "mono", "eos", "baso"))
-                resid_wbc = abs(b["wbc"]["value"] - diff_sum)
+                diff_sum = sum(float(b[k]["harmonized_value"]) for k in ("neut", "lymph", "mono", "eos", "baso"))
+                resid_wbc = abs(float(b["wbc"]["harmonized_value"]) - diff_sum)
                 if resid_wbc > 0.30:
-                    violations.append(f"{dt} {tm} WBC 5-diff sum mismatch: WBC={b['wbc']['value']} vs sum={diff_sum:.2f}")
+                    violations.append(f"{dt} {tm} WBC 5-diff sum mismatch: WBC={b['wbc']['harmonized_value']} vs sum={diff_sum:.2f}")
 
     # 4. Drain cumulative non-summation check
     vitals = clinical._read_optional_csv(files, "records/vitals_io.csv")
@@ -4007,7 +4947,7 @@ def check6_report_manifests(
         if ledger is None:
             violations.append(f"{rel_pdf}: cannot verify PDF deliverable tol=0.0 claims without patient ground-truth ledger")
         else:
-            p_ver, p_errs = verify_pdf_deliverable_against_ledger(pp.read_bytes(), ledger, label=rel_pdf)
+            p_ver, p_errs = verify_pdf_deliverable_against_ledger(pp.read_bytes(), ledger, label=rel_pdf, strict_deliverable=True)
             violations.extend(p_errs)
             total_claims_verified += len(p_ver)
     for hp in html_files:

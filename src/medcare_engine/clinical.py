@@ -100,12 +100,30 @@ _LEADING_NUM_RE = re.compile(
 _RANGE_INTERVAL_RE = re.compile(r"^\s*([-+]?\d+(?:\.\d+)?)\s*(?:–|—|-|~|～|至)\s*([-+]?\d+(?:\.\d+)?)\s*$")
 _RANGE_BOUND_RE = re.compile(r"^\s*(<=|≤|<|＜|>=|≥|>|＞)\s*([-+]?\d+(?:\.\d+)?)\s*$")
 
-_UNIT_CONVERSIONS = {
-    "tbil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 17.104}),
-    "dbil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 17.104}),
-    "ibil": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 17.104}),
-    "cr": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 88.42}),
-    "ua": ("μmol/L", {"umol/l": 1.0, "μmol/l": 1.0, "µmol/l": 1.0, "mg/dl": 59.48}),
+_SUPERSCRIPT_DIGIT_MAP = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+_FULLWIDTH_UNIT_MAP = str.maketrans(
+    "／×✕✖⋅·＊＋－０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ",
+    "/xxxxxx+-0123456789abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+)
+
+
+def normalize_unit_token(unit: str) -> str:
+    s = re.sub(r"\s+", "", (unit or "").strip()).translate(_FULLWIDTH_UNIT_MAP).lower()
+    s = s.replace("µ", "u").replace("μ", "u")
+    s = re.sub(r"10([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)", lambda m: "10^" + m.group(1).translate(_SUPERSCRIPT_DIGIT_MAP), s)
+    s = s.translate(_SUPERSCRIPT_DIGIT_MAP)
+    s = re.sub(r"(mm|cm)\^3\b", r"\g<1>3", s)
+    s = re.sub(r"m\^2\b", "m2", s)
+    s = re.sub(r"^(?:1)?x(?=10\^)", "", s)
+    return s
+
+
+_RAW_UNIT_CONVERSIONS = {
+    "tbil": ("μmol/L", {"umol/l": 1.0, "mg/dl": 17.104}),
+    "dbil": ("μmol/L", {"umol/l": 1.0, "mg/dl": 17.104}),
+    "ibil": ("μmol/L", {"umol/l": 1.0, "mg/dl": 17.104}),
+    "cr": ("μmol/L", {"umol/l": 1.0, "mg/dl": 88.42}),
+    "ua": ("μmol/L", {"umol/l": 1.0, "mg/dl": 59.48}),
     "glu": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 18.016}),
     "bun": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 2.801}),
     "lac": ("mmol/L", {"mmol/l": 1.0, "mg/dl": 1.0 / 9.008}),
@@ -127,7 +145,7 @@ _UNIT_CONVERSIONS = {
     "glb": ("g/L", {"g/l": 1.0, "g/dl": 10.0}),
     "pa": ("g/L", {"g/l": 1.0, "mg/l": 0.001, "mg/dl": 0.01}),
     "fib": ("g/L", {"g/l": 1.0, "mg/dl": 0.01}),
-    "ddimer": ("mg/L", {"mg/l": 1.0, "mg/lfeu": 1.0, "ug/ml": 1.0, "μg/ml": 1.0, "µg/ml": 1.0, "ug/l": 0.001, "μg/l": 0.001, "ng/ml": 0.001, "ng/mlfeu": 0.001}),
+    "ddimer": ("mg/L", {"mg/l": 1.0, "mg/lfeu": 1.0, "ug/ml": 1.0, "ug/l": 0.001, "ng/ml": 0.001, "ng/mlfeu": 0.001}),
     "alt": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
     "ast": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
     "alp": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
@@ -138,13 +156,18 @@ _UNIT_CONVERSIONS = {
     "amy": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
     "drain_amy": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
     "lip": ("U/L", {"u/l": 1.0, "iu/l": 1.0, "ku/l": 1000.0, "u/ml": 1000.0}),
-    "wbc": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
-    "plt": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
-    "neut": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
-    "lymph": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
-    "mono": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
-    "eos": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
-    "baso": ("10^9/L", {"10^9/l": 1.0, "10⁹/l": 1.0, "x10^9/l": 1.0, "×10^9/l": 1.0, "10^3/ul": 1.0, "10^3/μl": 1.0, "/ul": 0.001, "/μl": 0.001, "/mm3": 0.001}),
+    "rbc": ("10^12/L", {"10^12/l": 1.0, "10^6/ul": 1.0, "10^6/mm3": 1.0, "/ul": 1e-6, "/mm3": 1e-6}),
+    "wbc": ("10^9/L", {"10^9/l": 1.0, "10^3/ul": 1.0, "10^3/mm3": 1.0, "10^6/l": 0.001, "/ul": 0.001, "/mm3": 0.001}),
+    "plt": ("10^9/L", {"10^9/l": 1.0, "10^3/ul": 1.0, "10^3/mm3": 1.0, "10^6/l": 0.001, "/ul": 0.001, "/mm3": 0.001}),
+    "neut": ("10^9/L", {"10^9/l": 1.0, "10^3/ul": 1.0, "10^3/mm3": 1.0, "10^6/l": 0.001, "/ul": 0.001, "/mm3": 0.001}),
+    "lymph": ("10^9/L", {"10^9/l": 1.0, "10^3/ul": 1.0, "10^3/mm3": 1.0, "10^6/l": 0.001, "/ul": 0.001, "/mm3": 0.001}),
+    "mono": ("10^9/L", {"10^9/l": 1.0, "10^3/ul": 1.0, "10^3/mm3": 1.0, "10^6/l": 0.001, "/ul": 0.001, "/mm3": 0.001}),
+    "eos": ("10^9/L", {"10^9/l": 1.0, "10^3/ul": 1.0, "10^3/mm3": 1.0, "10^6/l": 0.001, "/ul": 0.001, "/mm3": 0.001}),
+    "baso": ("10^9/L", {"10^9/l": 1.0, "10^3/ul": 1.0, "10^3/mm3": 1.0, "10^6/l": 0.001, "/ul": 0.001, "/mm3": 0.001}),
+}
+_UNIT_CONVERSIONS = {
+    _c: (_bu, {normalize_unit_token(_uk): _uv for _uk, _uv in _utbl.items()})
+    for _c, (_bu, _utbl) in _RAW_UNIT_CONVERSIONS.items()
 }
 
 _PLAUSIBLE_BOUNDS = {
@@ -167,8 +190,7 @@ def unit_conversion_factor(canonical: str, unit: str) -> float | None:
     if canonical not in _UNIT_CONVERSIONS:
         return None
     _, table = _UNIT_CONVERSIONS[canonical]
-    u_clean = re.sub(r"\s+", "", (unit or "").lower()).replace("／", "/")
-    return table.get(u_clean)
+    return table.get(normalize_unit_token(unit))
 
 
 def harmonize_unit_value(canonical: str, val: float | None, unit: str) -> tuple[float | None, str]:
@@ -300,6 +322,120 @@ def eval_against_range(val: float | None, ref: dict) -> dict:
     return {"out_of_range": out, "x_uln": x_uln, "x_lln": x_lln}
 
 
+_NON_BLOOD_FLUID_TOKENS = (
+    "引流", "腹水", "胸水", "积液", "尿", "脑脊液", "胆汁", "胰液", "胃液", "肠液",
+    "关节", "滑液", "囊液", "脓", "痰", "粪", "便", "分泌物", "拭子", "穿刺", "灌洗",
+    "透析", "羊水", "唾液", "汗", "组织", "活检",
+    "drain", "ascit", "pleural", "periton", "pericard", "urin", "csf", "cerebrospinal",
+    "bile", "biliary", "pancreatic", "gastric", "stool", "feces", "fecal", "sputum",
+    "pus", "abscess", "cyst", "effusion", "fluid", "lavage", "dialys", "synovial", "swab", "biopsy", "tissue",
+)
+_SYSTEMIC_BLOOD_EXACT = frozenset({
+    "血", "血液", "全血", "静脉血", "动脉血", "血清", "血浆", "外周血", "末梢血", "毛细血管血", "指尖血",
+    "抗凝血", "抗凝全血", "静脉全血", "动脉全血", "静脉血清", "静脉血浆", "动脉血浆", "空腹血", "随机血",
+    "blood", "whole blood", "venous blood", "arterial blood", "serum", "plasma",
+    "blood serum", "blood plasma", "venous serum", "venous plasma", "arterial plasma",
+    "peripheral blood", "capillary blood", "fasting blood", "wb",
+})
+_SYSTEMIC_BLOOD_RE = re.compile(
+    r"^(?:(?:edta(?:[- ]?k[23])?|肝素(?:钠|锂)?|枸橼酸(?:钠)?|柠檬酸钠|草酸钾|氟化钠)\s*)?"
+    r"(?:抗凝\s*)?(?:全血|静脉血|动脉血|外周血|末梢血|血液|血清|血浆|"
+    r"(?:edta|heparin(?:ized)?|citrate(?:d)?|sodium\s+citrate|lithium\s+heparin)\s+(?:whole\s+)?(?:blood|plasma|serum))$",
+    re.IGNORECASE,
+)
+
+
+def specimen_comparable_group(specimen: str) -> str:
+    raw = (specimen or "").strip()
+    if not raw:
+        return "other:empty"
+    low = re.sub(r"\s+", " ", raw.lower())
+    compact = re.sub(r"[\s_\-()（）\[\]【】·/]+", "", low)
+    if any(tok in compact for tok in _NON_BLOOD_FLUID_TOKENS):
+        return f"non_blood:{compact}"
+    stripped = re.sub(r"[（(\[][^）)\]]*[）)\]]", "", low)
+    stripped = re.sub(r"[\s_\-·/]+", " ", stripped).strip()
+    stripped_zh = stripped.replace(" ", "")
+    if (
+        low in _SYSTEMIC_BLOOD_EXACT
+        or stripped in _SYSTEMIC_BLOOD_EXACT
+        or stripped_zh in _SYSTEMIC_BLOOD_EXACT
+        or bool(_SYSTEMIC_BLOOD_RE.match(stripped))
+        or bool(_SYSTEMIC_BLOOD_RE.match(stripped_zh))
+    ):
+        return "systemic_blood"
+    return f"other:{compact}"
+
+
+def is_systemic_blood_specimen(specimen: str) -> bool:
+    return specimen_comparable_group(specimen) == "systemic_blood"
+
+
+def _parse_date_flexible(date_s: str) -> datetime.date | None:
+    s = (date_s or "").strip()
+    if not s:
+        return None
+    m = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\D|$)", s)
+    if m:
+        try:
+            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_row_datetime(date_s: str, time_s: str) -> tuple[datetime.datetime | None, bool]:
+    d_obj = _parse_date_flexible(date_s)
+    t_clean = (time_s or "").strip().replace("：", ":")
+    if t_clean:
+        m_iso = re.fullmatch(
+            r"(?:(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[\sT]+)?(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?",
+            t_clean,
+            re.IGNORECASE,
+        )
+        if not m_iso:
+            return None, False
+        if m_iso.group(1):
+            try:
+                t_date = datetime.date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+            except ValueError:
+                return None, False
+            if d_obj is not None and t_date != d_obj:
+                return None, False
+            d_obj = t_date
+        if d_obj is None:
+            return None, False
+        hh, mm, ss = int(m_iso.group(4)), int(m_iso.group(5)), int(m_iso.group(6) or "0")
+        ampm = (m_iso.group(7) or "").lower()
+        if ampm:
+            if not (1 <= hh <= 12):
+                return None, False
+            hh = (0 if hh == 12 else hh) + (12 if ampm == "pm" else 0)
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None, False
+        return datetime.datetime(d_obj.year, d_obj.month, d_obj.day, hh, mm, ss), True
+    if d_obj is None:
+        return None, False
+    return datetime.datetime(d_obj.year, d_obj.month, d_obj.day, 0, 0, 0), False
+
+
+def _row_chronology_key(row: dict) -> tuple:
+    dt_obj, has_tm = _parse_row_datetime(row.get("date", ""), row.get("sample_time", ""))
+    if dt_obj is not None:
+        return (0, dt_obj, 1 if has_tm else 0, row.get("dt_key", ""), row.get("record", ""))
+    return (1, datetime.datetime.max, 0, row.get("dt_key", ""), row.get("record", ""))
+
+
+def _dt_str_sort_key(dt_str: str) -> tuple:
+    parts = (dt_str or "").strip().split(None, 1)
+    d_p = parts[0] if parts else ""
+    t_p = parts[1] if len(parts) > 1 else ""
+    dt_obj, has_tm = _parse_row_datetime(d_p, t_p)
+    if dt_obj is not None:
+        return (0, dt_obj, 1 if has_tm else 0, dt_str)
+    return (1, datetime.datetime.max, 0, dt_str)
+
+
 def _infer_specimen(row: dict) -> str:
     sp = (row.get("specimen") or "").strip()
     if sp:
@@ -382,7 +518,7 @@ def load_all_labs(files: dict) -> list[dict]:
                 locator=locator,
                 record=f"{path}#row{i}",
             ))
-    rows.sort(key=lambda x: (x["dt_key"], x["record"]))
+    rows.sort(key=_row_chronology_key)
     return rows
 
 
@@ -391,7 +527,9 @@ def check_lab_plausibility_and_duplicates(rows: list[dict]) -> dict:
     duplicates = []
     outliers = []
     for r in rows:
-        sig = (r["date"], r["sample_time"], r["specimen"], r["canonical"] or r["test"])
+        dt_obj, has_tm = _parse_row_datetime(r["date"], r["sample_time"])
+        tm_sig = dt_obj.strftime("%H:%M:%S") if (dt_obj is not None and has_tm) else r["sample_time"]
+        sig = (r["date"], tm_sig, r["specimen"], r["canonical"] or r["test"])
         if sig in seen:
             prev = seen[sig]
             duplicates.append(dict(
@@ -401,8 +539,8 @@ def check_lab_plausibility_and_duplicates(rows: list[dict]) -> dict:
             ))
         else:
             seen[sig] = r
-        if r["specimen"] == "血液" and r["value"] is not None and r["canonical"]:
-            u_low = r["primary_unit"].lower().replace("μ", "u")
+        if is_systemic_blood_specimen(r["specimen"]) and r["value"] is not None and r["canonical"]:
+            u_low = normalize_unit_token(r["primary_unit"])
             bounds = _PLAUSIBLE_BOUNDS.get((r["canonical"], u_low)) or _PLAUSIBLE_BOUNDS.get((r["canonical"], r["primary_unit"].lower()))
             if bounds and not (bounds[0] <= r["value"] <= bounds[1]):
                 outliers.append(dict(
@@ -414,27 +552,16 @@ def check_lab_plausibility_and_duplicates(rows: list[dict]) -> dict:
 
 
 def _days_between(d1: str, d2: str) -> float | None:
-    try:
-        t1 = datetime.date.fromisoformat(d1[:10])
-        t2 = datetime.date.fromisoformat(d2[:10])
-        return float((t2 - t1).days)
-    except ValueError:
-        return None
+    t1 = _parse_date_flexible(d1)
+    t2 = _parse_date_flexible(d2)
+    return float((t2 - t1).days) if (t1 is not None and t2 is not None) else None
 
 
 def _parse_row_dt_hours(date_s: str, time_s: str) -> float | None:
-    try:
-        d_obj = datetime.date.fromisoformat((date_s or "")[:10])
-    except ValueError:
+    dt_obj, _ = _parse_row_datetime(date_s, time_s)
+    if dt_obj is None:
         return None
-    base_sec = float((d_obj - datetime.date(1970, 1, 1)).days * 86400)
-    t_clean = (time_s or "").strip()
-    m_tm = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?", t_clean)
-    if m_tm:
-        hh, mm, ss = int(m_tm.group(1)), int(m_tm.group(2)), int(m_tm.group(3) or "0")
-        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
-            base_sec += hh * 3600 + mm * 60 + ss
-    return base_sec / 3600.0
+    return (dt_obj - datetime.datetime(1970, 1, 1)).total_seconds() / 3600.0
 
 
 _DELTA_ACK_TOKENS = ("跳变已核", "急变已核", "复测已核", "复测确认", "delta_verified", "delta_checked")
@@ -442,26 +569,29 @@ _DELTA_ACK_TOKENS = ("跳变已核", "急变已核", "复测已核", "复测确�
 
 def evaluate_clinical_delta_checks(rows: list[dict], *, max_hours: float = 72.0) -> list[dict]:
     """Deterministic short-interval critical delta-check annotator for transcription-error vs acute-shift review (non-diagnostic)."""
-    by_track: dict[tuple[str, str], list[dict]] = {}
-    for r in rows:
-        if r.get("specimen") == "血液" and r.get("canonical") and r.get("value") is not None and r.get("status") in ("exact", "approx"):
-            by_track.setdefault((r["specimen"], r["canonical"]), []).append(r)
+    by_track: dict[tuple[str, str], list[tuple[int, dict]]] = {}
+    for idx_r, r in enumerate(rows):
+        spec_grp = specimen_comparable_group(r.get("specimen", ""))
+        if spec_grp == "systemic_blood" and r.get("canonical") and r.get("value") is not None and r.get("status") in ("exact", "approx"):
+            by_track.setdefault((spec_grp, r["canonical"]), []).append((idx_r, r))
 
     alerts: list[dict] = []
-    for (spec, canon), pts in sorted(by_track.items()):
-        if canon not in ("hb", "k", "cr", "tbil", "plt", "inr", "na") or len(pts) < 2:
+    for (spec_grp, canon), indexed_pts in sorted(by_track.items()):
+        if canon not in ("hb", "k", "cr", "tbil", "plt", "inr", "na") or len(indexed_pts) < 2:
             continue
-        for prev, curr in zip(pts, pts[1:]):
-            h1 = _parse_row_dt_hours(prev["date"], prev["sample_time"])
-            h2 = _parse_row_dt_hours(curr["date"], curr["sample_time"])
-            if h1 is None or h2 is None:
-                continue
+        timed_pts: list[tuple[float, int, str, dict]] = []
+        for idx_r, r in indexed_pts:
+            h_val = _parse_row_dt_hours(r.get("date", ""), r.get("sample_time", ""))
+            if h_val is not None:
+                timed_pts.append((h_val, idx_r, r.get("record", ""), r))
+        timed_pts.sort(key=lambda t: (t[0], t[1], t[2]))
+        for (h1, _, _, prev), (h2, _, _, curr) in zip(timed_pts, timed_pts[1:]):
             dt_hours = h2 - h1
             if dt_hours < 0.0 or dt_hours > max_hours:
                 continue
             if prev.get("harmonized_value") is not None and curr.get("harmonized_value") is not None and prev.get("harmonized_unit") == curr.get("harmonized_unit"):
                 v1, v2, eff_u = float(prev["harmonized_value"]), float(curr["harmonized_value"]), curr["harmonized_unit"]
-            elif (prev.get("primary_unit") or "").lower() == (curr.get("primary_unit") or "").lower():
+            elif normalize_unit_token(prev.get("primary_unit") or "") == normalize_unit_token(curr.get("primary_unit") or ""):
                 v1, v2, eff_u = float(prev["value"]), float(curr["value"]), curr["primary_unit"] or curr["unit"]
             else:
                 continue
@@ -488,11 +618,14 @@ def evaluate_clinical_delta_checks(rows: list[dict], *, max_hours: float = 72.0)
             rev_low = (curr.get("review") or "").lower()
             ack = any(tok in rev_low for tok in _DELTA_ACK_TOKENS)
             pct = round((v2 - v1) / v1 * 100.0, 1) if v1 != 0 else None
+            p_sp, c_sp = prev.get("specimen") or "血液", curr.get("specimen") or "血液"
+            disp_spec = c_sp if p_sp == c_sp else f"{p_sp}->{c_sp}"
             alerts.append({
                 "rule": rule,
                 "canonical": canon,
                 "test": curr["test"],
-                "specimen": spec,
+                "specimen": disp_spec,
+                "specimen_group": spec_grp,
                 "from_dt": prev["dt_key"],
                 "to_dt": curr["dt_key"],
                 "interval_hours": round(dt_hours, 2),
@@ -549,7 +682,7 @@ def labs_overview(files: dict, commit: str, panel: str = "", query: str = "", da
             order.append(key)
         tracks[key].append(r)
 
-    timepoints = sorted({r["dt_key"] for r in filtered})
+    timepoints = sorted({r["dt_key"] for r in filtered}, key=_dt_str_sort_key)
     series_out = []
     latest_abnormals = []
     unverified = []
@@ -690,8 +823,8 @@ def _read_optional_csv(files: dict, path: str) -> list[dict]:
 def evaluate_drug_lab_safety(meds: list[dict], all_rows: list[dict], calculators: dict) -> list[dict]:
     alerts = []
     latest_lab_date = max((r["date"] for r in all_rows if r["date"]), default="")
-    k_rows = [r for r in all_rows if r["specimen"] == "血液" and r["canonical"] == "k"]
-    co2_rows = [r for r in all_rows if r["specimen"] == "血液" and r["canonical"] == "co2" and r["value"] is not None]
+    k_rows = [r for r in all_rows if is_systemic_blood_specimen(r["specimen"]) and r["canonical"] == "k"]
+    co2_rows = [r for r in all_rows if is_systemic_blood_specimen(r["specimen"]) and r["canonical"] == "co2" and r["value"] is not None]
     ket_rows = [r for r in all_rows if r["canonical"] == "ket"]
     pivka_rows = [r for r in all_rows if r["canonical"] == "pivka"]
     inr_rows = [r for r in all_rows if r["canonical"] == "inr" and r["value"] is not None]
@@ -775,7 +908,7 @@ def compute_event_anchored_dynamics(all_rows: list[dict], events: list[dict], in
     anchor_date = intervention_date.strip()
     anchor_title = "Specified milestone"
     anchor_ref = None
-    blood = [r for r in all_rows if r["specimen"] == "血液" and r["canonical"] and r["value"] is not None and r["status"] in ("exact", "approx")]
+    blood = [r for r in all_rows if is_systemic_blood_specimen(r["specimen"]) and r["canonical"] and r["value"] is not None and r["status"] in ("exact", "approx")]
     lab_dates = sorted({r["date"] for r in blood if r["date"]})
     if not anchor_date and events and len(lab_dates) >= 2:
         min_d, max_d = lab_dates[0], lab_dates[-1]
@@ -1067,7 +1200,7 @@ def evaluate_postop_drain_surveillance(
             latest=daily_traj[-1] if daily_traj else None,
         ))
 
-    blood_amy = [r for r in all_rows if r["specimen"] == "血液" and r["canonical"] == "amy" and r["value"] is not None]
+    blood_amy = [r for r in all_rows if is_systemic_blood_specimen(r["specimen"]) and r["canonical"] == "amy" and r["value"] is not None]
     serum_amy_uln = next((r["ref_bounds"]["high"] for r in reversed(blood_amy) if r["ref_bounds"].get("high")), None)
     latest_serum_amy = blood_amy[-1] if blood_amy else None
 
@@ -1103,7 +1236,7 @@ def evaluate_postop_drain_surveillance(
                 citations=[da["record"]] + ([latest_serum_amy["record"]] if latest_serum_amy else []),
             ))
 
-    blood_tbil = [r for r in all_rows if r["specimen"] == "血液" and r["canonical"] == "tbil" and _to_umol_bilirubin(r) is not None]
+    blood_tbil = [r for r in all_rows if is_systemic_blood_specimen(r["specimen"]) and r["canonical"] == "tbil" and _to_umol_bilirubin(r) is not None]
     drain_bil_rows = [r for r in all_rows if ("引流" in r["specimen"] or r["canonical"] == "drain_tbil") and r["canonical"] in ("tbil", "dbil", "drain_tbil") and r["value"] is not None]
     for db_r in drain_bil_rows:
         if any(k in db_r["specimen"].lower() for k in ("ptcd", "t管", "鼻胆", "enbd")):
@@ -1138,7 +1271,7 @@ def evaluate_postop_drain_surveillance(
                 citations=[dtg["record"]],
             ))
 
-    hb_rows = [r for r in all_rows if r["specimen"] == "血液" and r["canonical"] == "hb" and r["value"] is not None and r["status"] in ("exact", "approx")]
+    hb_rows = [r for r in all_rows if is_systemic_blood_specimen(r["specimen"]) and r["canonical"] == "hb" and r["value"] is not None and r["status"] in ("exact", "approx")]
     if len(hb_rows) >= 2:
         prev_hb, last_hb = hb_rows[-2], hb_rows[-1]
         d_hb = round(last_hb["value"] - prev_hb["value"], 1)
@@ -1169,7 +1302,7 @@ def evaluate_postop_drain_surveillance(
 def clinical_overview(files: dict, commit: str, age: float | None = None, sex: str = "", weight_kg: float | None = None, height_cm: float | None = None, as_of: str = "", intervention_date: str = "") -> dict:
     ov = labs_overview(files, commit, date_to=as_of)
     all_rows = [r for r in load_all_labs(files) if not as_of or r["date"] <= as_of]
-    blood_rows = [r for r in all_rows if r["specimen"] == "血液"]
+    blood_rows = [r for r in all_rows if is_systemic_blood_specimen(r["specimen"])]
 
     by_date_canon: dict[str, dict[str, dict]] = {}
     latest_by_canon: dict[str, dict] = {}
