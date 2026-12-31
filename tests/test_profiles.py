@@ -1021,56 +1021,59 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             prof_rec.write_bytes(saved_prof_rec)
 
             # Unreadable-but-searchable profiles/<slug> (O_RDONLY -> EACCES, O_PATH succeeds) MUST still catch POSIX ACL and symlink records.json before sudo
-            opath_py = bin_shim / "opath_subdir_python"
-            opath_py.write_text(
-                f"#!{sys.executable}\n"
-                "import errno, os, sys\n"
-                "_orig_open = os.open\n"
-                "_orig_listxattr = os.listxattr\n"
-                "o_path = getattr(os, 'O_PATH', 0)\n"
-                "def _wrap_open(path, flags, *a, **k):\n"
-                "    if path == 'case-alpha' and not (o_path and (flags & o_path)):\n"
-                "        raise PermissionError(errno.EACCES, 'simulated unreadable subdir')\n"
-                "    return _orig_open(path, flags, *a, **k)\n"
-                "os.open = _wrap_open\n"
-                "if os.environ.get('MEDCARE_TEST_INJECT_OPATH_ACL') == '1':\n"
-                "    def _wrap_xattr(target):\n"
-                "        if isinstance(target, str) and target.startswith('/proc/self/fd/'):\n"
-                "            fd = int(target.rsplit('/', 1)[1])\n"
-                f"            if os.fstat(fd).st_ino == {os.stat(dest_dir / 'profiles' / 'case-alpha').st_ino!r}:\n"
-                "                return ['system.posix_acl_access']\n"
-                "        return _orig_listxattr(target)\n"
-                "    os.listxattr = _wrap_xattr\n"
-                "args = sys.argv[1:]\n"
-                "while args and args[0] == '-B': args = args[1:]\n"
-                "if args and args[0] == '-c':\n"
-                "    code = args[1]\n"
-                "    sys.argv = ['-c'] + args[2:]\n"
-                "    exec(compile(code, '<opath_py>', 'exec'), {'__name__': '__main__'})\n"
-                "else:\n"
-                "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
-                encoding="utf-8",
-            )
-            opath_py.chmod(0o755)
-            r_opath_acl = subprocess.run(
-                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                env={**env_prof_pre, "MEDCARE_PYTHON": str(opath_py), "MEDCARE_TEST_INJECT_OPATH_ACL": "1"},
-                capture_output=True, text=True,
-            )
-            self.assertEqual(r_opath_acl.returncode, 2, r_opath_acl.stdout + r_opath_acl.stderr)
-            self.assertFalse(sudo_log.exists(), "preflight must reject POSIX ACL on unreadable profiles/<slug> via O_PATH before sudo")
+            if hasattr(os, "O_PATH") and hasattr(os, "listxattr"):
+                opath_py = bin_shim / "opath_subdir_python"
+                opath_py.write_text(
+                    f"#!{sys.executable}\n"
+                    "import errno, os, sys\n"
+                    "_orig_open = os.open\n"
+                    "_orig_listxattr = os.listxattr\n"
+                    "o_path = getattr(os, 'O_PATH', 0)\n"
+                    "def _wrap_open(path, flags, *a, **k):\n"
+                    "    if path == 'case-alpha' and not (o_path and (flags & o_path)):\n"
+                    "        raise PermissionError(errno.EACCES, 'simulated unreadable subdir')\n"
+                    "    return _orig_open(path, flags, *a, **k)\n"
+                    "os.open = _wrap_open\n"
+                    "if os.environ.get('MEDCARE_TEST_INJECT_OPATH_ACL') == '1':\n"
+                    "    def _wrap_xattr(target):\n"
+                    "        if isinstance(target, str) and target.startswith('/proc/self/fd/'):\n"
+                    "            fd = int(target.rsplit('/', 1)[1])\n"
+                    f"            if os.fstat(fd).st_ino == {os.stat(dest_dir / 'profiles' / 'case-alpha').st_ino!r}:\n"
+                    "                return ['system.posix_acl_access']\n"
+                    "        return _orig_listxattr(target)\n"
+                    "    os.listxattr = _wrap_xattr\n"
+                    "args = sys.argv[1:]\n"
+                    "while args and args[0] == '-B': args = args[1:]\n"
+                    "if args and args[0] == '-c':\n"
+                    "    code = args[1]\n"
+                    "    sys.argv = ['-c'] + args[2:]\n"
+                    "    exec(compile(code, '<opath_py>', 'exec'), {'__name__': '__main__'})\n"
+                    "else:\n"
+                    "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
+                    encoding="utf-8",
+                )
+                opath_py.chmod(0o755)
+                r_opath_acl = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env={**env_prof_pre, "MEDCARE_PYTHON": str(opath_py), "MEDCARE_TEST_INJECT_OPATH_ACL": "1"},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_opath_acl.returncode, 2, r_opath_acl.stdout + r_opath_acl.stderr)
+                self.assertIn("POSIX ACL", r_opath_acl.stderr)
+                self.assertFalse(sudo_log.exists(), "preflight must reject POSIX ACL on unreadable profiles/<slug> via O_PATH before sudo")
 
-            prof_rec.unlink()
-            prof_rec.symlink_to(self.base / "escaped_prof_rec_opath.json")
-            r_opath_sym = subprocess.run(
-                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                env={**env_prof_pre, "MEDCARE_PYTHON": str(opath_py)},
-                capture_output=True, text=True,
-            )
-            self.assertEqual(r_opath_sym.returncode, 2, r_opath_sym.stdout + r_opath_sym.stderr)
-            self.assertFalse(sudo_log.exists(), "preflight must reject symlink records.json under unreadable profiles/<slug> via O_PATH before sudo")
-            prof_rec.unlink()
-            prof_rec.write_bytes(saved_prof_rec)
+                prof_rec.unlink()
+                prof_rec.symlink_to(self.base / "escaped_prof_rec_opath.json")
+                r_opath_sym = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env={**env_prof_pre, "MEDCARE_PYTHON": str(opath_py)},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_opath_sym.returncode, 2, r_opath_sym.stdout + r_opath_sym.stderr)
+                self.assertIn("symlink or non-regular target file", r_opath_sym.stderr)
+                self.assertFalse(sudo_log.exists(), "preflight must reject symlink records.json under unreadable profiles/<slug> via O_PATH before sudo")
+                prof_rec.unlink()
+                prof_rec.write_bytes(saved_prof_rec)
 
             prof_dir = dest_dir / "profiles" / "case-alpha"
             prof_backup = dest_dir / "profiles" / ".case-alpha.bak"
@@ -1103,33 +1106,35 @@ class MultiProfileAndTriageTests(unittest.TestCase):
             os.chmod(vm_cfg, 0o0640)
 
         # POSIX ACL enumeration failures (ENOENT/EACCES/EPERM/EBADF) MUST fail closed with exit 2 and zero sudo
-        acl_err_py = bin_shim / "acl_err_python"
-        acl_err_py.write_text(
-            f"#!{sys.executable}\n"
-            "import errno, os, sys\n"
-            "err = getattr(errno, os.environ['MEDCARE_TEST_XATTR_ERR'])\n"
-            "def _fail_xattr(target):\n"
-            "    raise OSError(err, os.strerror(err))\n"
-            "os.listxattr = _fail_xattr\n"
-            "args = sys.argv[1:]\n"
-            "while args and args[0] == '-B': args = args[1:]\n"
-            "if args and args[0] == '-c':\n"
-            "    code = args[1]\n"
-            "    sys.argv = ['-c'] + args[2:]\n"
-            "    exec(compile(code, '<acl_err_py>', 'exec'), {'__name__': '__main__'})\n"
-            "else:\n"
-            "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
-            encoding="utf-8",
-        )
-        acl_err_py.chmod(0o755)
-        for err_name in ("ENOENT", "EACCES", "EPERM", "EBADF"):
-            r_acl_err = subprocess.run(
-                ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
-                env={**env_ref, "MEDCARE_PYTHON": str(acl_err_py), "MEDCARE_TEST_XATTR_ERR": err_name},
-                capture_output=True, text=True,
+        if hasattr(os, "listxattr"):
+            acl_err_py = bin_shim / "acl_err_python"
+            acl_err_py.write_text(
+                f"#!{sys.executable}\n"
+                "import errno, os, sys\n"
+                "err = getattr(errno, os.environ['MEDCARE_TEST_XATTR_ERR'])\n"
+                "def _fail_xattr(target):\n"
+                "    raise OSError(err, os.strerror(err))\n"
+                "os.listxattr = _fail_xattr\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0] == '-B': args = args[1:]\n"
+                "if args and args[0] == '-c':\n"
+                "    code = args[1]\n"
+                "    sys.argv = ['-c'] + args[2:]\n"
+                "    exec(compile(code, '<acl_err_py>', 'exec'), {'__name__': '__main__'})\n"
+                "else:\n"
+                "    os.execv(sys.executable, [sys.executable] + sys.argv[1:])\n",
+                encoding="utf-8",
             )
-            self.assertEqual(r_acl_err.returncode, 2, f"{err_name}: {r_acl_err.stdout}{r_acl_err.stderr}")
-            self.assertFalse(sudo_log.exists(), f"{err_name} must fail closed before sudo")
+            acl_err_py.chmod(0o755)
+            for err_name in ("ENOENT", "EACCES", "EPERM", "EBADF"):
+                r_acl_err = subprocess.run(
+                    ["bash", str(ENGINE_ROOT / "scripts/refresh.sh"), str(repo), "org/synth"],
+                    env={**env_ref, "MEDCARE_PYTHON": str(acl_err_py), "MEDCARE_TEST_XATTR_ERR": err_name},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_acl_err.returncode, 2, f"{err_name}: {r_acl_err.stdout}{r_acl_err.stderr}")
+                self.assertIn("failed checking extended attributes", r_acl_err.stderr)
+                self.assertFalse(sudo_log.exists(), f"{err_name} must fail closed before sudo")
 
         # 5. Privileged fallback MUST require real root euid=0, reject unknown service user without writes, and enforce root:svc_gid on new content
         (repo / "records/timeline.md").write_text("# Fresh Commit For Privileged Fallback\n", encoding="utf-8")
