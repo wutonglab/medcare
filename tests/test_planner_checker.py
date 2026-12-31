@@ -2437,6 +2437,8 @@ class PlannerCheckerLoopTests(unittest.TestCase):
             def _runner(cmd, *a, **kw):
                 if cmd and cmd[0] == "pdftotext":
                     return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+                if cmd and cmd[0] == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"Pages:          {n_render_cap}\n".encode("utf-8"), stderr=b"")
                 if cmd and cmd[0] == "pdftoppm":
                     cap = int(cmd[cmd.index("-l") + 1]) if "-l" in cmd else n_render_cap
                     for idx_p in range(1, min(n_render_cap, cap) + 1):
@@ -2489,6 +2491,8 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         # 41-page scanned PDF (> 40-page cap): explicit truncation metadata, skipped=1, coverage < 1.0, C3 blocks completeness
         pdf_41p = _make_scanned_pdf([f"Page {i} ALT    31.0    U/L 0-40" for i in range(1, 42)])
         sha_41p = hashlib.sha256(pdf_41p).hexdigest()
+        with patch("medcare_engine.intake_local.shutil.which", return_value=None):
+            self.assertEqual(cli.intake_local._probe_pdf_total_pages(pdf_41p), 41)
         scan_path.write_bytes(pdf_41p)
         with patch("medcare_engine.intake_local.shutil.which", side_effect=lambda b: "/usr/bin/true" if b in ("pdftotext", "pdftoppm", "pdfinfo") else None), \
              patch("medcare_engine.intake_local._load_rapidocr", return_value=_synth_rapid), \

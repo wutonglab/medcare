@@ -331,8 +331,11 @@ def _probe_pdf_total_pages(raw_pdf: bytes) -> int | None:
     if not raw_pdf or not raw_pdf.lstrip().startswith(b"%PDF-"):
         return None
     if shutil.which("pdfinfo"):
-        out = subprocess.run(["pdfinfo", "-"], input=raw_pdf, check=False, capture_output=True, timeout=20)
-        if out.returncode == 0:
+        try:
+            out = subprocess.run(["pdfinfo", "-"], input=raw_pdf, check=False, capture_output=True, timeout=20)
+        except OSError:
+            out = None
+        if out is not None and out.returncode == 0:
             m_pg = re.search(r"^\s*Pages:\s*(\d+)\s*$", out.stdout.decode("utf-8", errors="replace"), re.MULTILINE | re.IGNORECASE)
             if m_pg and int(m_pg.group(1)) > 0:
                 return int(m_pg.group(1))
