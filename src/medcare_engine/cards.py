@@ -6,10 +6,12 @@ import contextlib
 import errno
 import hashlib
 import html
+import io
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import stat
 import struct
@@ -236,20 +238,7 @@ _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
 _CARD_ARTIFACT_RE = re.compile(r"^card-\d{2}-[a-z0-9-]+\.(?:html|png)$")
 _SENT_SPLIT_RE = re.compile(r"([。！？!?；;\n]+)")
 
-_CARD_HARD_OVERREACH_RES = (
-    re.compile(
-        r"(?:不用|不必|无需|无须|不需要|没必要|免于|免得|别|不要)\s*"
-        r"(?:(?:再|重新|重复)\s*(?:拍|照|扫|查|做|检查|检测|检验|抽血|化验|开单|开具|复查)|"
-        r"(?:重拍|重查|重扫|重做(?:检查|化验|核磁|CT)?|拍片|做检查|开检查|复查(?:了|片子|影像|核磁|CT)?))",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:不用|不必|无需|无须|不需要|没必要|别|不要|不)\s*"
-        r"(?:再\s*|重新\s*|重复\s*)?"
-        r"(?:拍|照|做|查|扫|开(?:具)?)\s*[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{0,12}?"
-        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|增强|造影|内镜|胃镜|肠镜|PET|活检|穿刺|片子|影像)",
-        re.IGNORECASE,
-    ),
+_CARD_ALWAYS_FORBIDDEN_RES = (
     re.compile(
         r"(?:(?:只|仅)\s*(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:先\s*)?(?:开|拍|查|做)|"
         r"(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:只|仅|就)\s*(?:先\s*)?(?:开|拍|查|做))",
@@ -262,17 +251,32 @@ _CARD_HARD_OVERREACH_RES = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:no\s+need\s+to\s+(?:repeat|retake|redo|re-?scan|re-?test|re-?check)|"
-        r"already\s+(?:scanned|imaged|tested)[^.?!;]*\bno\s+need|"
-        r"(?:do\s+not|don't|never|skip)\s+(?:repeat(?:ing)?|retak(?:e|ing)|redo(?:ing)?)\s*"
-        r"(?:the\s+|any\s+|prior\s+)?(?:mri|ct|x-?ray|ultrasound|scan|imaging|tests?|exams?)|"
-        r"ask\s+(?:the\s+|your\s+)?(?:doctor|physician|clinician)\s+to\s+only\s+order|"
+        r"\b(?:ask\s+(?:the\s+|your\s+)?(?:doctor|physician|clinician)\s+to\s+only\s+order|"
         r"(?:mandatory|must-?order|must-?check)\s+(?:exam|test|scan|lab)s?)\b",
         re.IGNORECASE,
     ),
 )
 
-_CARD_EXCLUSIVE_SCOPE_RES = (
+_CARD_CLAUSE_HUMILITY_RES = (
+    re.compile(
+        r"(?:不用|不必|无需|无须|不需要|没必要|免于|免得|不考虑|暂不考虑|不打算|不安排|不予|别|不要)\s*"
+        r"(?:(?:再|重新|重复)\s*(?:拍|照|扫|查|做|检查|检测|检验|抽血|化验|开单|开具|复查|复扫)|"
+        r"(?:复扫|重拍|重查|重扫|重做(?:检查|化验|核磁|CT)?|拍片|做检查|开检查|复查(?:了|片子|影像|核磁|CT)?))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:(?:不用|不必|无需|无须|不需要|没必要|不考虑|暂不考虑|不打算|不安排)\s*"
+        r"(?:再\s*|重新\s*|重复\s*)?(?:拍|照|做|查|扫|开(?:具)?|复查|复扫)?|"
+        r"(?:别|不要|不)\s*(?:再\s*|重新\s*|重复\s*)?(?:拍|照|做|查|扫|开(?:具)?|复查|复扫))\s*"
+        r"[A-Za-z0-9\u4e00-\u9fff（）()\s/-]{0,12}?"
+        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|增强|造影|内镜|胃镜|肠镜|PET|活检|穿刺|片子|影像|复扫)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:旧片|原片|外院(?:旧)?片(?:子)?|既往(?:片子|影像|核磁|CT|光盘)|老家(?:片子|影像|核磁|CT))"
+        r"[^，。！？；\n]{0,14}?(?:已经|已|完全|足够|很|挺|都)?(?:够用|够看|足够|达标|合格|清晰可用)",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"(?:只(?:需|要|用|管)?|仅(?:需|要)?)\s*(?:先\s*|再\s*)?"
         r"(?:拍|照|扫|查|开(?:具|单)?|加开|复查|做(?!记录|整理|汇总|参考|备忘|客观))",
@@ -283,18 +287,36 @@ _CARD_EXCLUSIVE_SCOPE_RES = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\bonly\s+(?:order|take|shoot|perform|request|do|need)\s+"
+        r"(?:(?:本次(?:复诊|门诊|就诊)?|今日|今天|上午|下午|到院后)?\s*"
+        r"(?:先去?|再去?|直接|安排|计划|准备|建议|应当|应该|去做|去拍|去查|先做|先拍|先查|再做|再拍|再查|加做|加拍|加查|加开|完善|开具|开单)|"
+        r"(?:请|让|叫)(?:接诊|主诊|门诊)?(?:医生|医师|主任|大夫)(?:先|直接|帮我|帮忙|给)?(?:开具?|加开|安排|拍|查|做))\s*"
+        r"[A-Za-z0-9\u4e00-\u9fff（）()、/+\s-]{0,16}?"
+        r"(?:核磁|磁共振|MRI|MR\b|CT\b|X\s*[光线]|DR\b|平片|胸片|B\s*超|彩超|超声|造影|增强|MRCP|PET|内镜|胃镜|肠镜|活检|穿刺|血常规|肝肾功|肝功|肾功|生化|肿瘤标志物|凝血|复扫|拍片|检查单)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:no\s+need\s+to\s+(?:repeat|retake|redo|re-?scan|re-?test|re-?check)|"
+        r"already\s+(?:scanned|imaged|tested)[^.?!;]*\bno\s+need|"
+        r"(?:prior|old|previous|outside)\s+(?:scan|scans|mri|ct|films?|imaging)\s+(?:is|are)\s+(?:already\s+)?(?:sufficient|enough|adequate)|"
+        r"(?:do\s+not|don't|never|skip|not\s+consider(?:ing)?)\s+"
+        r"(?:repeat(?:ing)?|retak(?:e|ing)|redo(?:ing)?|re-?scan(?:ning)?)\s*"
+        r"(?:the\s+|any\s+|prior\s+|mri|ct|x-?ray|ultrasound|scan|imaging|tests?|exams?)?|"
+        r"(?:only|just)\s+(?:order|take|shoot|perform|request|do|need)\s+"
         r"(?:a\s+|an\s+|the\s+|standing\s+|these\s+|one\s+|two\s+|\d+\s+)?"
-        r"(?:x-?ray|mri|ct|ultrasound|scan|tests?|exams?|labs?|items?)\b",
+        r"(?:x-?ray|mri|ct|ultrasound|scan|tests?|exams?|labs?|items?)|"
+        r"(?:schedule|order|perform)\s+(?:a\s+|an\s+|the\s+|standing\s+)?"
+        r"(?:mri|ct|x-?ray|ultrasound|cbc|liver\s+panel|blood\s+panel))\b",
         re.IGNORECASE,
     ),
 )
 
-_ZH_POLARITY_INQUIRY_RE = re.compile(r"(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该)")
+_ZH_POLARITY_INQUIRY_RE = re.compile(
+    r"(?<!不)(?:是否|能否|可否|要不要|需不需要|该不该|够不够|可不可以|能不能|行不行|哪些|哪几项|什么检查)"
+)
 _ZH_DOCTOR_INQUIRY_CTX_RE = re.compile(
-    r"(?:请问|请教|咨询|询问|向[^，。！？\n]{0,10}(?:医生|医师|主任|大夫)|"
-    r"请[^，。！？\n]{0,10}(?:医生|医师|主任|大夫)[^，。！？\n]{0,8}(?:判断|评估|决定|确认|核验|看)|"
-    r"由[^，。！？\n]{0,10}(?:医生|医师|主任|大夫)(?:判断|评估|决定|确认))"
+    r"(?:请问|请教|咨询|询问|向[^，。！？\n]{0,12}(?:医生|医师|主任|大夫)|"
+    r"请[^，。！？\n]{0,12}(?:医生|医师|主任|大夫)[^，。！？\n]{0,10}(?:判断|评估|决定|确认|核验|看|定夺)|"
+    r"由[^，。！？\n]{0,12}(?:医生|医师|主任|大夫)[^，。！？\n]{0,8}(?:判断|评估|决定|确认))"
 )
 _EN_DOCTOR_INQUIRY_CTX_RE = re.compile(
     r"\b(?:ask|consult|check\s+with|confirm\s+with|verify\s+with|doctor|physician|clinician|attending)\b",
@@ -352,19 +374,13 @@ def _iter_sentences(text: str) -> list[str]:
 
 
 def _is_physician_inquiry_clause(clause: str, sentence: str) -> bool:
-    sent_is_q = bool(re.search(r"[？?]\s*$", sentence))
-    if _ZH_POLARITY_INQUIRY_RE.search(clause) and (sent_is_q or _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence)):
-        return True
-    if re.search(r"(?:吗|呢)\s*[？?]\s*$", clause) and _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence):
-        return True
-    if re.search(r"\b(?:whether|if)\b", clause, re.IGNORECASE) and (
-        sent_is_q or _EN_DOCTOR_INQUIRY_CTX_RE.search(sentence)
+    if _ZH_DOCTOR_INQUIRY_CTX_RE.search(sentence) and (
+        _ZH_POLARITY_INQUIRY_RE.search(clause) or bool(re.search(r"(?:吗|呢)\s*[？?]\s*$", clause))
     ):
         return True
-    if re.search(r"\?\s*$", clause) and re.search(
-        r"^\s*(?:please\s+)?(?:ask|consult|check\s+with|(?:can|should|may)\s+we\s+ask)\b",
-        sentence,
-        re.IGNORECASE,
+    if _EN_DOCTOR_INQUIRY_CTX_RE.search(sentence) and (
+        bool(re.search(r"\b(?:whether|if|which|what)\b", clause, re.IGNORECASE))
+        or bool(re.search(r"\?\s*$", clause))
     ):
         return True
     return False
@@ -378,23 +394,23 @@ def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> 
     nfkc = unicodedata.normalize("NFKC", plain)
 
     for sent in _iter_sentences(nfkc):
-        for rx_hard in _CARD_HARD_OVERREACH_RES:
+        for rx_hard in _CARD_ALWAYS_FORBIDDEN_RES:
             m_h = rx_hard.search(sent)
             if m_h:
                 raise ClinicalCardOverreachError(
-                    f"clinical humility violation in {field_label}: subjective exam/imaging directive {m_h.group(0)!r} "
+                    f"clinical humility violation in {field_label}: prescriptive exam directive {m_h.group(0)!r} "
                     "is forbidden (bring objective prior records and let the attending physician decide)"
                 )
         for sub in re.split(r"[，,]+", sent):
             cl = sub.strip()
             if not cl:
                 continue
-            for rx_exc in _CARD_EXCLUSIVE_SCOPE_RES:
-                m_e = rx_exc.search(cl)
-                if m_e and not _is_physician_inquiry_clause(cl, sent):
+            for rx_cl in _CARD_CLAUSE_HUMILITY_RES:
+                m_c = rx_cl.search(cl)
+                if m_c and not _is_physician_inquiry_clause(cl, sent):
                     raise ClinicalCardOverreachError(
-                        f"clinical humility violation in {field_label}: exclusive exam directive {m_e.group(0)!r} "
-                        "outside a physician-delegated question is forbidden"
+                        f"clinical humility violation in {field_label}: subjective exam/imaging directive {m_c.group(0)!r} "
+                        "outside a physician-delegated inquiry is forbidden"
                     )
 
     overreach = checker.find_clinical_overreach(nfkc, field_label)
@@ -402,15 +418,19 @@ def validate_card_clinical_humility(text: str, *, field_label: str = "card") -> 
         raise ClinicalCardOverreachError(f"clinical safety violation in {field_label}: {overreach[0]}")
 
 
-def _validate_consultation_item_structure(kind: str, item: dict[str, Any], label: str) -> None:
-    if kind not in ("exams", "script"):
+def _validate_consultation_text_structure(kind: str, text: str, label: str) -> None:
+    if kind not in ("exams", "script") or not text or not text.strip():
         return
-    combined = f"{item['action']} {item['body']} {' '.join(item['highlights'])}".strip()
-    if not _CONSULTATION_FRAMING_RE.search(combined):
+    if not _CONSULTATION_FRAMING_RE.search(text):
         raise ClinicalCardOverreachError(
-            f"clinical humility violation in {label}: '{kind}' card items must present objective prior records "
-            "or ask an open-ended question for the attending physician rather than listing bare exam orders"
+            f"clinical humility violation in {label}: '{kind}' card text must reference objective prior records "
+            "or frame an open-ended question/delegation for the attending physician"
         )
+
+
+def _validate_consultation_item_structure(kind: str, item: dict[str, Any], label: str) -> None:
+    combined = f"{item['action']} {item['body']} {' '.join(item['highlights'])}".strip()
+    _validate_consultation_text_structure(kind, combined, label)
 
 
 def _verify_visible_html_humility(html_str: str, label: str) -> None:
@@ -517,6 +537,39 @@ def verify_png_bytes(data: bytes) -> tuple[int, int]:
     if interlace == 0 and len(inflated) != expected_raw:
         raise ValueError(f"PNG scanline length mismatch ({len(inflated)} != {expected_raw})")
     return width, height
+
+
+def decode_and_verify_rendered_png(
+    png_bytes: bytes,
+    *,
+    expected_width: int,
+    expected_height: int,
+    min_height: int = 640,
+) -> tuple[int, int]:
+    """Decode full PNG pixel stream via Pillow and verify exact @2x dimensions."""
+    verify_png_bytes(png_bytes)
+    try:
+        from PIL import Image
+    except ImportError as exc:
+        raise RendererUnavailableError(
+            "Pillow (PIL.Image) is required for full rendered PNG pixel verification"
+        ) from exc
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            im.load()
+            fmt = im.format
+            dec_w, dec_h = im.size
+    except Exception as exc:
+        raise ValueError(f"Pillow full PNG decode failed: {exc}") from exc
+    if fmt != "PNG":
+        raise ValueError(f"decoded image format {fmt!r} != 'PNG'")
+    if dec_w != expected_width:
+        raise ValueError(f"rendered PNG width {dec_w}px != expected {expected_width}px")
+    if dec_h < min_height:
+        raise ValueError(f"rendered PNG height {dec_h}px < minimum {min_height}px")
+    if abs(dec_h - expected_height) > 8:
+        raise ValueError(f"rendered PNG height {dec_h}px deviates from expected {expected_height}px")
+    return dec_w, dec_h
 
 
 def _candidate_name_tokens(patient_display: str, extra_blocked: Sequence[str] = ()) -> list[str]:
@@ -1376,6 +1429,7 @@ def _render_card_png_in_stage(
     html_bytes: bytes,
     *,
     width: int = 1080,
+    scale: int = 2,
     probe_height: int = 3200,
 ) -> tuple[int, bytes]:
     from . import cli as _cli
@@ -1420,7 +1474,7 @@ def _render_card_png_in_stage(
             "--height",
             str(tight_h),
             "--scale",
-            "2",
+            str(scale),
             "--lint",
             "--json",
         ],
@@ -1431,22 +1485,153 @@ def _render_card_png_in_stage(
     if ren_proc.returncode != 0:
         detail = (ren_proc.stdout or ren_proc.stderr or f"rc={ren_proc.returncode}").strip()
         raise RuntimeError(f"image-studio render failed for {html_rel}: {detail[:400]}")
-    if ren_proc.stdout.strip():
-        try:
-            ren_json = json.loads(ren_proc.stdout)
-            if isinstance(ren_json, dict):
-                if ren_json.get("ok") is False or ren_json.get("passed") is False:
-                    raise RuntimeError(f"image-studio reported render/lint failure for {html_rel}")
-                if isinstance(ren_json.get("lint"), dict) and ren_json["lint"].get("passed") is False:
-                    raise RuntimeError(f"image-studio DOM lint failed for {html_rel}")
-        except json.JSONDecodeError:
-            pass
+    if not ren_proc.stdout.strip():
+        raise RuntimeError(f"image-studio returned empty JSON output (missing final DOM lint evidence) for {html_rel}")
+    try:
+        ren_json = json.loads(ren_proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"image-studio returned malformed JSON output for {html_rel}: {exc}") from exc
+    if not isinstance(ren_json, dict) or ren_json.get("ok") is not True:
+        raise RuntimeError(f"image-studio did not confirm ok=true for {html_rel}")
+    final_lint = ren_json.get("lint")
+    if (
+        not isinstance(final_lint, dict)
+        or final_lint.get("passed") is not True
+        or int(final_lint.get("error_count", 0)) != 0
+        or bool(final_lint.get("errors"))
+    ):
+        raise RuntimeError(f"image-studio missing positive final DOM lint PASS evidence for {html_rel}")
 
     png_bytes = _cli._read_rel_at_fd(stage_fd, stage_dir, png_rel, max_bytes=32_000_000)
     if not png_bytes:
         raise RuntimeError(f"image-studio produced no PNG output for {html_rel}")
-    verify_png_bytes(png_bytes)
+    decode_and_verify_rendered_png(
+        png_bytes,
+        expected_width=width * scale,
+        expected_height=tight_h * scale,
+        min_height=320 * scale,
+    )
     return tight_h, png_bytes
+
+
+def _validate_no_output_overlap(
+    spec_path: str | Path,
+    out_dir: str | Path,
+    export_prompts: str | Path | None,
+) -> Path | None:
+    if not export_prompts:
+        return None
+    prompt_dst = planner.validate_output_path_nofollow(export_prompts)
+    if prompt_dst.exists() and prompt_dst.is_dir():
+        raise ValueError(f"--export-prompts cannot point to a directory: {prompt_dst}")
+    spec_p = Path(spec_path).expanduser()
+    spec_abs = (Path.cwd() / spec_p if not spec_p.is_absolute() else spec_p).resolve(strict=False)
+    out_p = Path(out_dir).expanduser()
+    out_abs = (Path.cwd() / out_p if not out_p.is_absolute() else out_p).resolve(strict=False)
+    if prompt_dst == spec_abs:
+        raise ValueError(f"--export-prompts overlaps input spec file: {prompt_dst}")
+    if prompt_dst == out_abs or prompt_dst.is_relative_to(out_abs) or out_abs.is_relative_to(prompt_dst):
+        raise ValueError(
+            f"--export-prompts ({prompt_dst}) must not overlap card output directory or its files ({out_abs})"
+        )
+    return prompt_dst
+
+
+def _commit_staged_file(src_fd: int, dst_fd: int, filename: str) -> None:
+    os.replace(filename, filename, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+
+
+def _cleanup_temp_subdir_at_fd(parent_fd: int, sub_fd: int | None, sub_name: str) -> None:
+    if sub_fd is not None:
+        try:
+            dup_fd = os.dup(sub_fd)
+            try:
+                os.lseek(dup_fd, 0, os.SEEK_SET)
+                with os.scandir(dup_fd) as it:
+                    rem = [e.name for e in it]
+                for rname in rem:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(rname, dir_fd=sub_fd)
+            finally:
+                os.close(dup_fd)
+        finally:
+            os.close(sub_fd)
+    with contextlib.suppress(FileNotFoundError, OSError):
+        os.rmdir(sub_name, dir_fd=parent_fd)
+
+
+def _publish_card_bundle_transactional(
+    out_fd: int,
+    out_canon: Path,
+    bundle_files: dict[str, bytes],
+) -> None:
+    from . import cli as _cli
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    tok = f"{os.getpid()}.{secrets.token_hex(6)}"
+    stage_name = f".stage.{tok}"
+    backup_name = f".backup.{tok}"
+    stage_fd: int | None = None
+    backup_fd: int | None = None
+
+    os.mkdir(stage_name, 0o700, dir_fd=out_fd)
+    try:
+        stage_fd = os.open(stage_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=out_fd)
+        os.fchmod(stage_fd, 0o700)
+        stage_label = out_canon / stage_name
+        for fname, payload in sorted(bundle_files.items()):
+            _cli._atomic_write_at_fd(stage_fd, stage_label, fname, payload, mode=0o600, dir_mode=0o700)
+            st_f = os.stat(fname, dir_fd=stage_fd, follow_symlinks=False)
+            if not stat.S_ISREG(st_f.st_mode) or (st_f.st_mode & 0o777) != 0o600 or st_f.st_size != len(payload):
+                raise RuntimeError(f"staged file verification failed for {fname}")
+        os.fsync(stage_fd)
+
+        scan_fd = os.dup(out_fd)
+        try:
+            os.lseek(scan_fd, 0, os.SEEK_SET)
+            with os.scandir(scan_fd) as it:
+                old_names = sorted(
+                    ent.name
+                    for ent in it
+                    if ent.name not in (stage_name, backup_name) and not ent.name.startswith(".")
+                )
+        finally:
+            os.close(scan_fd)
+
+        os.mkdir(backup_name, 0o700, dir_fd=out_fd)
+        backup_fd = os.open(backup_name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=out_fd)
+        os.fchmod(backup_fd, 0o700)
+
+        ordered_new = [k for k in sorted(bundle_files) if k != "manifest.json"]
+        if "manifest.json" in bundle_files:
+            ordered_new.append("manifest.json")
+
+        moved_to_backup: list[str] = []
+        committed_new: list[str] = []
+        try:
+            for oname in old_names:
+                os.replace(oname, oname, src_dir_fd=out_fd, dst_dir_fd=backup_fd)
+                moved_to_backup.append(oname)
+            for nname in ordered_new:
+                _commit_staged_file(stage_fd, out_fd, nname)
+                committed_new.append(nname)
+            os.fsync(out_fd)
+        except BaseException:
+            for nname in committed_new:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(nname, dir_fd=out_fd)
+            for oname in moved_to_backup:
+                with contextlib.suppress(FileNotFoundError):
+                    os.replace(oname, oname, src_dir_fd=backup_fd, dst_dir_fd=out_fd)
+            with contextlib.suppress(OSError):
+                os.fsync(out_fd)
+            raise
+    finally:
+        _cleanup_temp_subdir_at_fd(out_fd, stage_fd, stage_name)
+        _cleanup_temp_subdir_at_fd(out_fd, backup_fd, backup_name)
+        with contextlib.suppress(OSError):
+            os.fsync(out_fd)
 
 
 def build_cards(
@@ -1492,8 +1677,7 @@ def build_cards(
     if not isinstance(raw_cards, list) or not raw_cards:
         raise ValueError("card spec requires a non-empty 'cards' array")
 
-    if export_prompts:
-        planner.validate_output_path_nofollow(export_prompts)
+    prompt_dst = _validate_no_output_overlap(spec_path, out_dir, export_prompts)
 
     spec_p = Path(spec_path).expanduser()
     if not spec_p.is_absolute():
@@ -1537,16 +1721,20 @@ def build_cards(
         validate_card_clinical_humility(card_summary, field_label=f"{card_id}.summary")
         validate_card_clinical_humility(card_badge, field_label=f"{card_id}.badge")
         validate_card_clinical_humility(card_footer, field_label=f"{card_id}.footer")
+        _validate_consultation_text_structure(kind, card_sub, f"{card_id}.subtitle")
+        _validate_consultation_text_structure(kind, card_summary, f"{card_id}.summary")
 
         for cname in ("callout", "tip"):
             cv = rc.get(cname)
             if isinstance(cv, dict):
-                validate_card_clinical_humility(str(cv.get("label") or ""), field_label=f"{card_id}.{cname}.label")
-                validate_card_clinical_humility(
-                    str(cv.get("text") or cv.get("body") or ""), field_label=f"{card_id}.{cname}.text"
-                )
+                c_lbl_s = str(cv.get("label") or "")
+                c_txt_s = str(cv.get("text") or cv.get("body") or "")
+                validate_card_clinical_humility(c_lbl_s, field_label=f"{card_id}.{cname}.label")
+                validate_card_clinical_humility(c_txt_s, field_label=f"{card_id}.{cname}.text")
+                _validate_consultation_text_structure(kind, c_txt_s, f"{card_id}.{cname}.text")
             elif isinstance(cv, str):
                 validate_card_clinical_humility(cv, field_label=f"{card_id}.{cname}")
+                _validate_consultation_text_structure(kind, cv, f"{card_id}.{cname}")
 
         for j, it in enumerate(items, 1):
             validate_card_clinical_humility(it["action"], field_label=f"{card_id}.items[{j}].action")
@@ -1660,7 +1848,14 @@ def build_cards(
                 "message": render_note,
             })
 
-        if studio_cmd is None and not studio_configured and not degraded_fallback:
+        if degraded_fallback:
+            render_status = "fallback_svg_html"
+            if studio_cmd is not None:
+                render_note = (
+                    "configured illustration asset missing/degraded; kept consistent fallback_svg_html bundle "
+                    "instead of partial PNG rendering"
+                )
+        elif studio_cmd is None and not studio_configured:
             render_status = "html_only"
             render_note = (
                 "no --image-studio CLI or MEDCARE_IMAGE_STUDIO_CLI configured; "
@@ -1712,13 +1907,17 @@ def build_cards(
     gallery_bytes = gallery_html.encode("utf-8")
 
     with _private_out_dir_nofollow(out_dir) as (out_canon, out_fd):
-        expected_names = {"index.html", "manifest.json"}
+        if prompt_dst is not None:
+            if prompt_dst == out_canon or prompt_dst.is_relative_to(out_canon) or out_canon.is_relative_to(prompt_dst):
+                raise ValueError(
+                    f"--export-prompts ({prompt_dst}) must not overlap card output directory ({out_canon})"
+                )
+        bundle_files: dict[str, bytes] = {"index.html": gallery_bytes}
         manifest_cards: list[dict[str, Any]] = []
         png_files: list[str] = []
 
         for c in compiled_cards:
-            _cli._atomic_write_at_fd(out_fd, out_canon, c["html_file"], c["html_bytes"], mode=0o600, dir_mode=0o700)
-            expected_names.add(c["html_file"])
+            bundle_files[c["html_file"]] = c["html_bytes"]
             mc: dict[str, Any] = {
                 "card_id": c["card_id"],
                 "kind": c["kind"],
@@ -1730,30 +1929,12 @@ def build_cards(
                 "html_sha256": c["html_sha256"],
             }
             if render_status == "rendered_png" and c.get("png_bytes") and c.get("png_sha256"):
-                _cli._atomic_write_at_fd(out_fd, out_canon, c["png_file"], c["png_bytes"], mode=0o600, dir_mode=0o700)
-                expected_names.add(c["png_file"])
+                bundle_files[c["png_file"]] = c["png_bytes"]
                 mc["png_file"] = c["png_file"]
                 mc["png_sha256"] = c["png_sha256"]
                 mc["tight_height_px"] = c["tight_height_px"]
                 png_files.append(str(out_canon / c["png_file"]))
             manifest_cards.append(mc)
-
-        clean_fd = os.dup(out_fd)
-        try:
-            os.lseek(clean_fd, 0, os.SEEK_SET)
-            with os.scandir(clean_fd) as it:
-                stale = [
-                    ent.name
-                    for ent in it
-                    if ent.name not in expected_names and _CARD_ARTIFACT_RE.match(ent.name)
-                ]
-            for sname in stale:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(sname, dir_fd=out_fd)
-        finally:
-            os.close(clean_fd)
-
-        _cli._atomic_write_at_fd(out_fd, out_canon, "index.html", gallery_bytes, mode=0o600, dir_mode=0o700)
 
         manifest = {
             "schema": CARDS_SCHEMA,
@@ -1768,7 +1949,7 @@ def build_cards(
             "cards_count": len(manifest_cards),
             "html_files": [str(out_canon / c["html_file"]) for c in compiled_cards],
             "png_files": png_files,
-            "prompts_exported": str(Path(export_prompts).expanduser().resolve(strict=False)) if export_prompts else None,
+            "prompts_exported": str(prompt_dst) if prompt_dst is not None else None,
             "clinical_humility_verified": True,
             "mandatory_disclaimer": MANDATORY_CLINICAL_DISCLAIMER,
             "exam_choice_guard": {
@@ -1779,21 +1960,36 @@ def build_cards(
             "warnings": warnings,
             "cards": manifest_cards,
         }
-        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        _cli._atomic_write_at_fd(out_fd, out_canon, "manifest.json", manifest_bytes, mode=0o600, dir_mode=0o700)
-        os.fsync(out_fd)
-        manifest["manifest_path"] = str(out_canon / "manifest.json")
+        bundle_files["manifest.json"] = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
-    if export_prompts:
-        planner.write_json_output_nofollow(
-            export_prompts,
-            {
-                "schema": PROMPTS_SCHEMA,
-                "zero_phi_verified": True,
-                "isolation_policy": "allowlist_scene_presets_only",
-                "prompts": prompt_entries,
-            },
-        )
+        old_prompt_bytes: bytes | None = None
+        prompt_existed = False
+        if prompt_dst is not None and prompt_dst.exists():
+            prompt_existed = True
+            old_prompt_bytes, _ = planner.read_abs_file_nofollow(prompt_dst, max_bytes=4_000_000)
+
+        if prompt_dst is not None:
+            planner.write_json_output_nofollow(
+                prompt_dst,
+                {
+                    "schema": PROMPTS_SCHEMA,
+                    "zero_phi_verified": True,
+                    "isolation_policy": "allowlist_scene_presets_only",
+                    "prompts": prompt_entries,
+                },
+            )
+        try:
+            _publish_card_bundle_transactional(out_fd, out_canon, bundle_files)
+        except BaseException:
+            if prompt_dst is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    if prompt_existed and old_prompt_bytes is not None:
+                        from . import packs as _packs
+                        _packs._atomic_write_file_nofollow(prompt_dst, old_prompt_bytes, mode=0o600)
+                    elif not prompt_existed:
+                        prompt_dst.unlink(missing_ok=True)
+            raise
+        manifest["manifest_path"] = str(out_canon / "manifest.json")
 
     return manifest
 

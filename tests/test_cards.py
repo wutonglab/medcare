@@ -11,15 +11,18 @@ import unittest
 import zlib
 from pathlib import Path
 
-from medcare_engine import cards, cli, reconcile
+from unittest import mock
+
+from medcare_engine import cards, cli, planner, reconcile
 
 
-def _minimal_png_bytes() -> bytes:
+def _minimal_png_bytes(width: int = 1, height: int = 1) -> bytes:
     def _chunk(tag: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    idat = zlib.compress(b"\x00\xf0\xf7\xf4")
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + (b"\xf0\xf7\xf4" * width)
+    idat = zlib.compress(row * height, level=1)
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
@@ -73,7 +76,8 @@ def _sample_deck_spec(
                 "title": "面诊请教医生的三个问题",
                 "items": [
                     "第一问：请问医生目前是否只需做一项检查？",
-                    "第二问：外院带来的旧片清晰度与序列是否够用，请医生判断是否需要重拍核磁？",
+                    "第二问：请问接诊医生，是否可以不拍核磁？",
+                    "第三问：外院带来的旧片清晰度与序列是否够用，请医生判断是否需要重拍核磁？",
                 ],
             },
             {"kind": "exams", "title": "既有资料核对与检查请示", "items": exams},
@@ -226,13 +230,17 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         humble_lines = [
             "带齐外院影像光盘与化验单，请接诊医生看片判断清晰度与序列是否达标",
             "请问医生目前是否只需做一项检查？",
-            "请医生判断是否需要重拍核磁？",
+            "请问接诊医生，是否可以不拍核磁？",
+            "请医生判断旧片是否够用、是否需要重拍核磁？",
             "Ask the physician whether we only need one baseline exam today?",
+            "Please ask the attending doctor whether we can skip repeating the MRI?",
         ]
         for hl in humble_lines:
             cards.validate_card_clinical_humility(hl)
 
         forbidden_lines = [
+            "旧片已经够用，本次复诊不考虑复扫。",
+            "外院旧片足够清晰，不用再拍。",
             "老家拍过不用再拍",
             "外院查过没必要再查",
             "已有报告不用重复检查",
@@ -244,11 +252,15 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "先只拍站立位X光即可",
             "只需拍一张普通平片",
             "只拍站立位X光，请问医生几点出结果？",
+            "本次复诊先做血常规和肝功，下午再拍腹部CT。",
+            "今天门诊安排做增强核磁共振。",
+            "请医生开具上腹部增强CT与肝功。",
             "必查1：肝肾功能全套",
             "门诊必开这两项化验",
             "进诊室必须开单做增强核磁",
             "只请医生先开这2项检查",
             "请医生只开基础血常规",
+            "Prior MRI is already sufficient, do not rescan today.",
             "No need to repeat MRI at this visit",
             "Only order standing X-ray today",
             "明日起立即停用阿司匹林",
@@ -258,7 +270,9 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "旧片已经够用，本次复诊不考虑复扫。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "老家拍过不用再拍"),
+            lambda d: d["cards"][2].__setitem__("items", [{"action": "今日安排", "body": "本次复诊先做血常规，下午再拍CT。"}]),
             lambda d: d.__setitem__("patient_display", "示例甲（不用重拍核磁）"),
             lambda d: d["cards"][2].__setitem__("items", [{"action": "项目一", "body": "3.0T上腹部平扫加增强磁共振"}]),
         ):
@@ -269,31 +283,16 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             rc, stdout, _ = self._run_cli(["build-cards", str(bp), "--out", str(self.base / "bh-out"), "--json"])
             self.assertEqual(rc, 1, stdout)
 
-    def test_private_staging_png_validation_and_graceful_svg_degradation_without_contradictions(self):
+    def test_private_staging_png_validation_degradation_and_transactional_rollback(self):
         with self.assertRaises(ValueError):
             cards.verify_png_bytes(b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(cards.verify_png_bytes(_minimal_png_bytes()), (1, 1))
-
-        miss_spec = self.base / "missing-illus.json"
-        miss_doc = _sample_deck_spec(illustration="not-generated-yet.png")
-        miss_doc["cards"] = miss_doc["cards"][:1]
-        miss_spec.write_text(json.dumps(miss_doc, ensure_ascii=False), encoding="utf-8")
-        miss_out = self.base / "miss-out"
-        rc_m, stdout_m, _ = self._run_cli([
-            "build-cards", str(miss_spec), "--out", str(miss_out),
-            "--render-png", "--image-studio", str(self.base / "missing-studio.py"), "--json",
-        ])
-        self.assertEqual(rc_m, 0)
-        res_m = json.loads(stdout_m)
-        self.assertEqual(res_m["status"], "DEGRADED")
-        self.assertEqual(res_m["render_status"], "fallback_svg_html")
-        warn_codes = {w["code"] for w in res_m["warnings"]}
-        self.assertIn("ILLUSTRATION_FALLBACK_SVG", warn_codes)
-        self.assertIn("RENDERER_UNAVAILABLE_FALLBACK", warn_codes)
-        self.assertIn("<svg ", (miss_out / "card-01-clinic-route.html").read_text(encoding="utf-8"))
+        with self.assertRaises(ValueError):
+            cards.decode_and_verify_rendered_png(_minimal_png_bytes(1, 1), expected_width=2160, expected_height=2256)
+        valid_2x = _minimal_png_bytes(2160, 2256)
+        self.assertEqual(cards.decode_and_verify_rendered_png(valid_2x, expected_width=2160, expected_height=2256), (2160, 2256))
 
         illus_png = self.base / "icon.png"
-        illus_png.write_bytes(_minimal_png_bytes())
+        illus_png.write_bytes(_minimal_png_bytes(64, 64))
         spec_path = self.base / "render-spec.json"
         spec_doc = _sample_deck_spec(illustration="icon.png")
         spec_doc["cards"] = spec_doc["cards"][:1]
@@ -304,11 +303,13 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         try:
             log_file = self.base / "calls.jsonl"
             mock_cli = self.base / "mock_image_studio.py"
-            png_hex = _minimal_png_bytes().hex()
+            png_2x_file = self.base / "fixture_2x.png"
+            png_2x_file.write_bytes(valid_2x)
+            png_1x1_hex = _minimal_png_bytes(1, 1).hex()
             mock_cli.write_text(
                 textwrap.dedent(f"""\
                 #!/usr/bin/env python3
-                import json, os, pathlib, sys
+                import json, os, pathlib, shutil, sys
                 out_arg = sys.argv[sys.argv.index("--out") + 1] if "--out" in sys.argv else ""
                 st_mode = (pathlib.Path(out_arg).parent.stat().st_mode & 0o777) if out_arg else 0
                 with open({str(log_file)!r}, "a", encoding="utf-8") as fp:
@@ -319,13 +320,36 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                     mode = os.environ.get("MOCK_RENDER_MODE", "valid")
                     if mode == "crash":
                         sys.exit(1)
-                    payload = b"\\x89PNG\\r\\n\\x1a\\n" if mode == "truncated" else bytes.fromhex({png_hex!r})
-                    pathlib.Path(out_arg).write_bytes(payload)
-                    print(json.dumps({{"ok": True, "render": {{"out": out_arg}}}}))
+                    if mode == "truncated":
+                        pathlib.Path(out_arg).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n")
+                    elif mode == "tiny_1x1":
+                        pathlib.Path(out_arg).write_bytes(bytes.fromhex({png_1x1_hex!r}))
+                    else:
+                        shutil.copyfile({str(png_2x_file)!r}, out_arg)
+                    rep = {{"ok": True, "render": {{"out": out_arg}}}}
+                    if mode != "no_lint":
+                        rep["lint"] = {{"passed": True, "error_count": 0, "errors": []}}
+                    print(json.dumps(rep))
                 """),
                 encoding="utf-8",
             )
             mock_cli.chmod(0o755)
+
+            miss_spec = self.base / "missing-illus.json"
+            miss_doc = _sample_deck_spec(illustration="not-generated-yet.png")
+            miss_doc["cards"] = miss_doc["cards"][:1]
+            miss_spec.write_text(json.dumps(miss_doc, ensure_ascii=False), encoding="utf-8")
+            miss_out = self.base / "miss-out"
+            rc_m, stdout_m, _ = self._run_cli([
+                "build-cards", str(miss_spec), "--out", str(miss_out),
+                "--render-png", "--image-studio", str(mock_cli), "--json",
+            ])
+            self.assertEqual(rc_m, 0)
+            res_m = json.loads(stdout_m)
+            self.assertEqual(res_m["status"], "DEGRADED")
+            self.assertEqual(res_m["render_status"], "fallback_svg_html")
+            self.assertEqual(res_m["png_files"], [])
+            self.assertIn("ILLUSTRATION_FALLBACK_SVG", {w["code"] for w in res_m["warnings"]})
 
             png_out = self.base / "png-out"
             rc_p, stdout_p, stderr_p = self._run_cli([
@@ -334,17 +358,45 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             ])
             self.assertEqual(rc_p, 0, stderr_p)
             res_p = json.loads(stdout_p)
+            self.assertEqual(res_p["status"], "OK")
             self.assertEqual(res_p["render_status"], "rendered_png")
             self.assertEqual(res_p["cards"][0]["tight_height_px"], 1128)
             self.assertEqual((png_out / "card-01-clinic-route.png").stat().st_mode & 0o777, 0o600)
 
             calls = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(calls[1]["stage_mode"], 0o700)
-            self.assertNotEqual(Path(calls[1]["argv"][calls[1]["argv"].index("--out") + 1]).parent, png_out)
+            self.assertEqual(calls[-1]["stage_mode"], 0o700)
+            self.assertNotEqual(Path(calls[-1]["argv"][calls[-1]["argv"].index("--out") + 1]).parent, png_out)
 
-            spec_doc["cards"][0]["title"] = "到院先核对既有资料"
+            snap_v1 = {p.name: p.read_bytes() for p in sorted(png_out.iterdir())}
+            for bad_export in (png_out / "manifest.json", png_out / "index.html", png_out):
+                rc_ov, out_ov, _ = self._run_cli([
+                    "build-cards", str(spec_path), "--out", str(png_out),
+                    "--export-prompts", str(bad_export), "--json",
+                ])
+                self.assertEqual(rc_ov, 1, out_ov)
+            self.assertEqual({p.name: p.read_bytes() for p in sorted(png_out.iterdir())}, snap_v1)
+
+            spec_doc["cards"][0]["title"] = "第二版更新标题"
             spec_path.write_text(json.dumps(spec_doc, ensure_ascii=False), encoding="utf-8")
-            for bad_mode in ("truncated", "crash"):
+            real_commit = cards._commit_staged_file
+
+            def _fail_on_manifest(src_fd: int, dst_fd: int, filename: str) -> None:
+                if filename == "manifest.json":
+                    raise OSError("simulated disk write failure on manifest.json")
+                real_commit(src_fd, dst_fd, filename)
+
+            fds_before = planner.count_open_fds()
+            os.environ["MOCK_RENDER_MODE"] = "crash"
+            with mock.patch.object(cards, "_commit_staged_file", side_effect=_fail_on_manifest):
+                rc_rb, _, _ = self._run_cli([
+                    "build-cards", str(spec_path), "--out", str(png_out),
+                    "--render-png", "--image-studio", str(mock_cli), "--json",
+                ])
+            self.assertEqual(rc_rb, 1)
+            self.assertEqual(planner.count_open_fds(), fds_before)
+            self.assertEqual({p.name: p.read_bytes() for p in sorted(png_out.iterdir())}, snap_v1)
+
+            for bad_mode in ("no_lint", "tiny_1x1", "truncated", "crash"):
                 os.environ["MOCK_RENDER_MODE"] = bad_mode
                 rc_f, stdout_f, _ = self._run_cli([
                     "build-cards", str(spec_path), "--out", str(png_out),
