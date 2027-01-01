@@ -6,6 +6,7 @@ and session ID—never falling back to shared default ports.
 """
 from __future__ import annotations
 
+import subprocess
 from . import cdp, download, session as sess_mod
 
 PLUGIN_TOOLS = frozenset({
@@ -94,16 +95,41 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
         session: str = "default",
     ) -> dict:
         """[Browser Plugin] Capture allowlisted XHR/Fetch portal endpoints and declarative JSON schemas (zero raw URL/values) on the bound session."""
-        _, _, _, _, eff_cdp = _resolve_bound_mcp_endpoints(session, cfg, cdp_url=cdp_url)
-        return cdp.cdp_capture(
-            eff_cdp,
-            url=url or None,
-            duration=duration,
-            allow_hosts=allow_hosts,
-            deny_hosts=deny_hosts,
-            allow_segments=allow_segments,
-            allow_keys=allow_keys,
-        )
+        binding_exc: Exception | None = None
+        eff_cdp = ""
+        try:
+            _, _, _, _, eff_cdp = _resolve_bound_mcp_endpoints(session, cfg, cdp_url=cdp_url)
+        except PermissionError:
+            binding_exc = PermissionError(cdp.CAPTURE_CLOSED_ERROR_MESSAGES["capture_binding_refused"])
+        except ValueError:
+            binding_exc = ValueError(cdp.CAPTURE_CLOSED_ERROR_MESSAGES["capture_invalid_endpoint"])
+        except (TimeoutError, subprocess.TimeoutExpired):
+            binding_exc = TimeoutError(cdp.CAPTURE_CLOSED_ERROR_MESSAGES["capture_timeout"])
+        except Exception:
+            binding_exc = PermissionError(cdp.CAPTURE_CLOSED_ERROR_MESSAGES["capture_binding_refused"])
+        if binding_exc is not None:
+            raise binding_exc from None
+
+        capture_exc: Exception | None = None
+        try:
+            return cdp.cdp_capture(
+                eff_cdp,
+                url=url or None,
+                duration=duration,
+                allow_hosts=allow_hosts,
+                deny_hosts=deny_hosts,
+                allow_segments=allow_segments,
+                allow_keys=allow_keys,
+            )
+        except (PermissionError, ValueError, TimeoutError, ConnectionError, RuntimeError) as exc:
+            msg = str(exc)
+            if msg in cdp.CAPTURE_CLOSED_ERROR_MESSAGES.values():
+                capture_exc = type(exc)(msg)
+            else:
+                capture_exc = RuntimeError(cdp.CAPTURE_CLOSED_ERROR_MESSAGES["capture_navigation_failed"])
+        except Exception:
+            capture_exc = RuntimeError(cdp.CAPTURE_CLOSED_ERROR_MESSAGES["capture_navigation_failed"])
+        raise capture_exc from None
 
     @mcp.tool(structured_output=False)
     def browser_portal_download(

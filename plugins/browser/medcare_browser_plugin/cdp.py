@@ -1160,6 +1160,8 @@ def infer_json_schema(
 
 
 CAPTURE_CLOSED_ERROR_MESSAGES = {
+    "capture_binding_refused": "cdp_capture failed [capture_binding_refused]: session or CDP endpoint binding refused",
+    "capture_invalid_endpoint": "cdp_capture failed [capture_invalid_endpoint]: invalid session identifier or CDP endpoint URL",
     "capture_policy_denied": "cdp_capture failed [capture_policy_denied]: target blocked by URL, host, or SSRF policy",
     "capture_invalid_argument": "cdp_capture failed [capture_invalid_argument]: invalid capture parameter or malformed URL",
     "capture_timeout": "cdp_capture failed [capture_timeout]: capture or navigation timed out",
@@ -1180,6 +1182,7 @@ def cdp_capture(
     allow_private_network: bool = False,
     timeout: float = 15.0,
 ) -> dict:
+    mapped_exc: Exception | None = None
     try:
         base_cdp, _, _ = validate_cdp_endpoint(cdp_url)
         eff_duration = max(0.05, min(float(duration), 120.0))
@@ -1199,15 +1202,16 @@ def cdp_capture(
             timeout=timeout,
         )
     except PermissionError:
-        raise PermissionError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_policy_denied"]) from None
+        mapped_exc = PermissionError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_policy_denied"])
     except ValueError:
-        raise ValueError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_invalid_argument"]) from None
+        mapped_exc = ValueError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_invalid_argument"])
     except TimeoutError:
-        raise TimeoutError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_timeout"]) from None
+        mapped_exc = TimeoutError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_timeout"])
     except (ConnectionError, OSError):
-        raise ConnectionError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_transport_error"]) from None
+        mapped_exc = ConnectionError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_transport_error"])
     except Exception:
-        raise RuntimeError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_navigation_failed"]) from None
+        mapped_exc = RuntimeError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_navigation_failed"])
+    raise mapped_exc from None
 
 
 def _cdp_capture_inner(

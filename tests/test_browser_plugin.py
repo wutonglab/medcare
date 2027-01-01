@@ -488,9 +488,17 @@ class BrowserPluginTests(unittest.TestCase):
             with patch.dict(os.environ, {"MEDCARE_PATIENT_DIR": str(ws), "MEDCARE_HOME": str(ws / "state"), "MEDCARE_PLUGINS": "browser"}):
                 srv = server.build_mcp_server()
                 probe_fn = srv._tool_manager._tools["browser_session_probe"].fn
+                cap_fn = srv._tool_manager._tools["browser_cdp_capture"].fn
                 dl_fn = srv._tool_manager._tools["browser_portal_download"].fn
                 with self.assertRaises(PermissionError):
                     probe_fn()
+                with self.assertRaises(PermissionError) as cm_cap:
+                    cap_fn(cdp_url="http://intranet:19441")
+                self.assertIn("capture_binding_refused", str(cm_cap.exception))
+                self.assertIsNone(cm_cap.exception.__cause__)
+                self.assertIsNone(cm_cap.exception.__context__)
+                self.assertNotIn("intranet", str(cm_cap.exception))
+                self.assertNotIn(str(ws), str(cm_cap.exception))
                 with self.assertRaises(PermissionError):
                     dl_fn(target_url="https://portal.example.org/f.dcm")
 
@@ -765,6 +773,96 @@ class BrowserPluginTests(unittest.TestCase):
                 cap_unmasked = cdp.cdp_capture(cdp_srv.base_url, duration=0.1)
                 self.assertEqual(cap_unmasked["page_origin"], "<origin>")
                 self.assertEqual(cap_unmasked["endpoints"][0]["method"], "OTHER")
+
+                with tempfile.TemporaryDirectory() as tmp_mcp, tempfile.TemporaryFile(mode="w+", encoding="utf-8") as mcp_err:
+                    case_mcp = Path(tmp_mcp) / "case-mcp-cap"
+                    cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_mcp), agent="none", agent_dir="", server_name="medcare"))
+                    plugin_loader.set_workspace_plugin(case_mcp / "state", "browser", True)
+                    lay_m = session.resolve_case_layout(case_mcp, create=True)
+                    bprof_m = lay_m["state_dir"] / "browser-profile/default"
+                    bsess_m = lay_m["state_dir"] / "browser-sessions/default"
+                    bprof_m.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    bsess_m.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    cname_m = session.container_name_for(lay_m["case_id"], "default")
+                    bound_port_s = str(cdp_srv.port)
+                    (bsess_m / "session.json").write_text(json.dumps({
+                        "session": "default", "container_name": cname_m, "case_sha256": lay_m["case_sha256"],
+                        "case_dir": str(lay_m["profile_dir"]), "profile": lay_m["profile"], "profile_dir": str(bprof_m),
+                        "cdp_bind": "127.0.0.1", "cdp_port": cdp_srv.port, "cdp_url": cdp_srv.base_url,
+                        "rdp_bind": "127.0.0.1", "rdp_port": rdp_srv.port, "rdp_endpoint": f"127.0.0.1:{rdp_srv.port}",
+                    }), encoding="utf-8")
+                    os.chmod(bsess_m / "session.json", 0o600)
+                    inspect_json = json.dumps([{
+                        "State": {"Running": True},
+                        "Config": {"Labels": {
+                            "medcare.plugin": "browser", "medcare.case_id": lay_m["case_id"],
+                            "medcare.case_sha256": lay_m["case_sha256"],
+                            "medcare.profile_sha256": hashlib.sha256(str(bprof_m).encode()).hexdigest(),
+                            "medcare.session": "default", "medcare.cdp_port": bound_port_s, "medcare.rdp_port": str(rdp_srv.port),
+                        }},
+                        "Mounts": [
+                            {"Destination": "/data/profile", "Source": str(bprof_m)},
+                            {"Destination": "/data/inbox", "Source": str(lay_m["inbox_dir"])},
+                            {"Destination": "/data/raw", "Source": str(lay_m["raw_dir"])},
+                        ],
+                        "NetworkSettings": {"Ports": {
+                            "9223/tcp": [{"HostIp": "127.0.0.1", "HostPort": bound_port_s}],
+                            "3389/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(rdp_srv.port)}],
+                        }},
+                    }])
+                    fake_bin = Path(tmp_mcp) / "bin"
+                    fake_bin.mkdir(mode=0o700)
+                    (fake_bin / "docker").write_text(
+                        f"#!/bin/sh\nif [ \"$1\" = \"inspect\" ] && [ \"$2\" = \"{cname_m}\" ]; then printf '%s\\n' '{inspect_json}'; exit 0; fi\nexit 1\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(fake_bin / "docker", 0o700)
+                    cdp_srv.tabs["tab-main"]["url"] = "about:blank"
+                    try:
+                        from mcp import ClientSession, StdioServerParameters
+                        from mcp.client.stdio import stdio_client
+
+                        async def _run_stdio_capture_checks() -> None:
+                            params = StdioServerParameters(
+                                command=sys.executable,
+                                args=["-m", "medcare_engine.server"],
+                                env={
+                                    "PYTHONPATH": str((ENGINE_ROOT / "src").resolve()),
+                                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                                    "MEDCARE_PATIENT_DIR": str(case_mcp),
+                                    "MEDCARE_HOME": str(case_mcp / "state"),
+                                    "MEDCARE_PLUGINS": "browser",
+                                },
+                            )
+                            mismatched_cdp_samples = (
+                                ("http://intranet:19441", "capture_binding_refused", ("intranet", "19441", "127.0.0.1", bound_port_s, cname_m)),
+                                ("http://198.51.100.77:8443", "capture_binding_refused", ("198.51.100.77", "8443", "127.0.0.1", bound_port_s, cname_m)),
+                                ("http://[::1]:19443", "capture_binding_refused", ("[::1]", "::1", "19443", "127.0.0.1", bound_port_s, cname_m)),
+                                ("http://undeclared.invalid:19444", "capture_binding_refused", ("undeclared.invalid", "19444", "127.0.0.1", bound_port_s, cname_m)),
+                                ("http://intranet:19441/x?secret_token=xyz999#fragVal", "capture_invalid_endpoint", ("intranet", "19441", "secret_token", "xyz999", "fragVal", "127.0.0.1", bound_port_s)),
+                                ("http://198.51.100.77:8443/p?secret_token=xyz999#fragVal", "capture_invalid_endpoint", ("198.51.100.77", "8443", "secret_token", "xyz999", "fragVal", "127.0.0.1", bound_port_s)),
+                                ("http://[::1]:19443/p?secret_token=xyz999#fragVal", "capture_invalid_endpoint", ("[::1]", "::1", "19443", "secret_token", "xyz999", "fragVal", "127.0.0.1", bound_port_s)),
+                                ("https://undeclared.invalid/p?secret_token=xyz999#fragVal", "capture_invalid_endpoint", ("undeclared.invalid", "secret_token", "xyz999", "fragVal", "127.0.0.1", bound_port_s)),
+                            )
+                            async with stdio_client(params, errlog=mcp_err) as streams, ClientSession(*streams) as mcp_sess:
+                                await mcp_sess.initialize()
+                                for bad_cdp, exp_code, forbidden in mismatched_cdp_samples:
+                                    out = await mcp_sess.call_tool("browser_cdp_capture", {"cdp_url": bad_cdp, "duration": 0.05})
+                                    self.assertTrue(out.isError, f"expected MCP refusal for {bad_cdp}")
+                                    wire_json = out.model_dump_json()
+                                    self.assertIn(exp_code, wire_json)
+                                    for tok in forbidden:
+                                        self.assertNotIn(tok, wire_json)
+                                ok_out = await mcp_sess.call_tool("browser_cdp_capture", {"cdp_url": cdp_srv.base_url, "duration": 0.05})
+                                self.assertFalse(ok_out.isError, ok_out.model_dump_json())
+
+                        asyncio.run(_run_stdio_capture_checks())
+                        mcp_err.seek(0)
+                        stderr_txt = mcp_err.read()
+                        for tok in ("intranet", "198.51.100.77", "[::1]", "undeclared.invalid", "secret_token", "xyz999", "fragVal", bound_port_s, cname_m):
+                            self.assertNotIn(tok, stderr_txt)
+                    finally:
+                        cdp_srv.tabs["tab-main"]["url"] = "https://portal.example.org/studies?rawToken=DO_NOT_LEAK_PAGE_QUERY#fragSecret"
 
                 with tempfile.TemporaryDirectory() as tmp:
                     case_dir = Path(tmp) / "case-dl"
