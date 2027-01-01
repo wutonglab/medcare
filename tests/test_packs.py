@@ -2378,6 +2378,33 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             rec_top_cpu = self._cli_json(["pack", "recommend", str(top_ws), "--hardware", "cpu", "--specialty", "hepatobiliary"])
             self.assertEqual(_by_slot(rec_top_cpu["pipeline_slot_plan"])["S4"]["selected_mode"], "cpu_fallback")
 
+        # Persisted pack-level allow_noncommercial=false (with commercial_only=false): executing the recommended
+        # Enable command MUST preserve allow_noncommercial=false so PANORAMA stays ineligible across recommend/install/run!
+        pk_nc_ws = self.base / "persisted_pk_nc_false_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(pk_nc_ws), orca_bot_dir="", server_name="medcare"))
+        packs.enable_pack(pk_nc_ws, "hepatobiliary-gpu", allow_noncommercial=False, commercial_only=False)
+        rec_before = self._cli_json(["pack", "recommend", str(pk_nc_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+        hb_before = next(p for p in rec_before["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+        self.assertEqual(_by_slot(rec_before["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+        self.assertFalse(next(m for m in hb_before["scaled_models"] if m["model_id"] == "MIC-DKFZ/nnUNet_panorama")["license_eligible"])
+        en_tokens = shlex.split(hb_before["enable_command"])
+        self.assertEqual(en_tokens[:2], ["./bin/medcare", "pack"])
+        en_after_res = self._cli_json(en_tokens[1:])
+        self.assertFalse(en_after_res["pack_config"]["noncommercial_permitted"])
+        self.assertIs(en_after_res["pack_config"]["allow_noncommercial"], False)
+        rec_after = self._cli_json(["pack", "recommend", str(pk_nc_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+        hb_after = next(p for p in rec_after["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+        self.assertEqual(_by_slot(rec_after["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+        self.assertFalse(next(m for m in hb_after["scaled_models"] if m["model_id"] == "MIC-DKFZ/nnUNet_panorama")["license_eligible"])
+        inst_pan_after = self._cli_json(["pack", "install", str(pk_nc_ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run"])
+        self.assertFalse(inst_pan_after["license_checks"]["gates_satisfied"])
+        with self.assertRaises(PermissionError):
+            self._cli_json(["pack", "run", str(pk_nc_ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run"])
+        # Explicit --allow-noncommercial on `pack enable` cleanly lifts the pack-level restriction when requested
+        self._cli_json(["pack", "enable", str(pk_nc_ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+        rec_lifted = self._cli_json(["pack", "recommend", str(pk_nc_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+        self.assertEqual(_by_slot(rec_lifted["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_panorama"])
+
         p_16_perm = _by_slot(packs.build_pipeline_slot_plan(hardware="gpu-16g", commercial_only=True, accept_gated_terms=False, allow_lgpl_subprocess=False))
         self.assertEqual([o["model_ids"][0] for o in p_16_perm["S6"]["selected_options"]], ["wasserth/TotalSegmentator:vertebrae_body"])
         self.assertEqual(p_16_perm["S10"]["selected_option"]["model_ids"], ["microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"])

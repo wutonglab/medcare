@@ -2344,17 +2344,21 @@ def enable_pack(
             sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
             raw_b = _read_rel_regular_bytes(state_dir, PACKS_STATE_FILENAME)
             if raw_b is not None:
-                enabled, _, cfgs, top_overrides = _validate_packs_state_full(
+                enabled, eff_cfgs, cfgs, top_overrides = _validate_packs_state_full(
                     json.loads(raw_b.decode("utf-8")), sf, eff_prof, check_profile=True
                 )
             else:
-                enabled, cfgs, top_overrides = ["core-cpu"], {}, {}
-            ws_top_co = top_overrides.get("commercial_only") is True
-            ws_top_nc_off = ws_top_co or (top_overrides.get("allow_noncommercial") is False)
-            ws_top_gt_off = top_overrides.get("accept_gated_terms") is False
-            final_co = eff_commercial_only or ws_top_co
-            final_nc = False if ws_top_nc_off else eff_allow_nc
-            final_gt = False if ws_top_gt_off else eff_accept_gt
+                enabled, eff_cfgs, cfgs, top_overrides = ["core-cpu"], {}, {}, {}
+            prev_raw_pcfg = cfgs.get(pk["id"]) or {}
+            ws_st_view = dict(top_overrides, pack_configs=eff_cfgs)
+            final_nc, final_gt, final_co, final_policy = _effective_state_pack_policy(
+                pol_info,
+                allow_noncommercial=allow_noncommercial,
+                accept_gated_terms=accept_gated_terms,
+                ws_state=ws_st_view,
+                pack_configs=eff_cfgs,
+                pack_id=pk["id"],
+            )
             final_elig, final_blk_req, final_blk_opt = _eligible_pack_models(
                 pk, allow_noncommercial=final_nc, accept_gated_terms=final_gt
             )
@@ -2363,13 +2367,14 @@ def enable_pack(
                 raise ValueError(
                     f"pack {pk['id']!r} required models ({blk_ids}) blocked by workspace-level license policy in {sf}"
                 )
-            final_policy = (
-                "commercial_only"
-                if final_co
-                else ("explicit_restricted" if (not final_nc or not final_gt) else "personal_noncommercial_default")
-            )
             if pk["id"] not in enabled:
                 enabled.append(pk["id"])
+            exp_nc = (
+                pol_info["explicit_allow_nc"] or (prev_raw_pcfg.get("explicit_allow_noncommercial") is True)
+            ) and bool(final_nc)
+            exp_gt = (
+                pol_info["explicit_accept_gt"] or (prev_raw_pcfg.get("explicit_accept_gated_terms") is True)
+            ) and bool(final_gt)
             entry_cfg: dict = {
                 "enabled_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "tier": pk["tier"],
@@ -2378,17 +2383,17 @@ def enable_pack(
                 "commercial_only": final_co,
                 "noncommercial_permitted": bool(final_nc),
                 "gated_terms_permitted": bool(final_gt),
-                "explicit_allow_noncommercial": pol_info["explicit_allow_nc"] and bool(final_nc),
-                "explicit_accept_gated_terms": pol_info["explicit_accept_gt"] and bool(final_gt),
+                "explicit_allow_noncommercial": exp_nc,
+                "explicit_accept_gated_terms": exp_gt,
                 "excluded_models": [m["model_id"] for m in final_blk_opt],
             }
             if not final_nc:
                 entry_cfg["allow_noncommercial"] = False
-            elif pol_info["explicit_allow_nc"]:
+            elif exp_nc:
                 entry_cfg["allow_noncommercial"] = True
             if not final_gt:
                 entry_cfg["accept_gated_terms"] = False
-            elif pol_info["explicit_accept_gt"]:
+            elif exp_gt:
                 entry_cfg["accept_gated_terms"] = True
             if valid_mroot is not None:
                 entry_cfg["model_root"] = valid_mroot
