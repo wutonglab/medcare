@@ -127,13 +127,13 @@ bash scripts/setup.sh && ./bin/medcare demo
 | `dental-cbct-gpu` | GPU | `gpu-16g`..`gpu-32g` | `attribution_required` | 口腔颌面三维 CBCT |
 | `general-multimodal-gpu` | GPU | `gpu-16g` / `uma-128g` | `gated_terms_required`* | MedSAM 2D/3D、CLIP、MedGemma |
 
-**零捆绑权重、哈希清单核验范围与许可证门禁：** 本仓**不分发任何第三方模型权重**，全部 `24` 款上游模型的 SPDX 许可证与论文引用见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。`medcare pack enable <case_dir> <pack_id>` 仅写 `state/packs.json`（显式传入 `--model-root <dir>` 时以 `O_NOFOLLOW` 预检 `medcare_models_manifest.json` 或 `LEDGER.json`）。GPU Worker 运行时在共享根 `MEDCARE_MODEL_ROOT` 下强制要求 `medcare_models_manifest.json`，并对 `#1 TotalSegmentator`、`#2 PANORAMA`、`#3 PANTHER`（及 MONAI `.pt` 回退）始终强制校验 SHA-256；对本地安全格式候选 `#4 MONAI DiNTS`（`JSON+safetensors`）与 `#7 Qwen2.5-VL-3B` 在清单存在时校验已登记条目；**`#5 Merlin` 与 `#6 TorchXRayVision` 直调上游加载器、无本仓清单校验**（`#9–#24` 在经 `pack install`/`pack run --model-root` 纳管执行时核验清单）。含非商用科研权重的包（`hepatobiliary-gpu`、`spine-mri-gpu`、`general-multimodal-gpu`）须传入 `--allow-noncommercial`（在线动作 `#2`/`#7` 另由 Worker 核验 `MEDCARE_ALLOW_NONCOMMERCIAL=1`），门控模型须传入 `--accept-gated-terms`：
+**零捆绑权重、哈希清单核验范围与许可证策略：** 本仓**不分发任何第三方模型权重**，全部 `24` 款上游模型的 SPDX 许可证与论文引用见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。`medcare pack enable <case_dir> <pack_id>` 仅写 `state/packs.json`（显式传入 `--model-root <dir>` 时以 `O_NOFOLLOW` 预检 `medcare_models_manifest.json` 或 `LEDGER.json`）。GPU Worker 运行时在共享根 `MEDCARE_MODEL_ROOT` 下强制要求 `medcare_models_manifest.json`，并对 `#1 TotalSegmentator`、`#2 PANORAMA`、`#3 PANTHER`（及 MONAI `.pt` 回退）始终强制校验 SHA-256；对本地安全格式候选 `#4 MONAI DiNTS`（`JSON+safetensors`）与 `#7 Qwen2.5-VL-3B` 在清单存在时校验已登记条目；**`#5 Merlin` 与 `#6 TorchXRayVision` 直调上游加载器、无本仓清单校验**（`#9–#24` 在经 `pack install`/`pack run --model-root` 纳管执行时核验清单）。面向个人/家庭场景默认启用 `personal_noncommercial_default`（跨 `recommend`、`install`、`enable`、`run` 与 GPU Worker 开箱直选硬件匹配的临床模型，同时完整保留上游 SPDX 元数据及 `LicenseRef-Google-HAI-DEF` 等约束条款；保留 `--allow-noncommercial` 与 `--accept-gated-terms` 向后兼容，传入 `--commercial-only` 或设 `MEDCARE_COMMERCIAL_ONLY=1` / `MEDCARE_ALLOW_NONCOMMERCIAL=0` 时严格拦截 `non_commercial_research_only` 模型并回退商用/署名或纯 CPU 替代项）：
 
 ```bash
 ./bin/medcare pack recommend ~/medcare-cases/family-01
 ./bin/medcare pack list --tier all
 ./bin/medcare pack enable ~/medcare-cases/family-01 voice-clinic-cpu
-./bin/medcare pack enable ~/medcare-cases/family-01 hepatobiliary-gpu --allow-noncommercial   # 门控包另加 --accept-gated-terms
+./bin/medcare pack enable ~/medcare-cases/family-01 hepatobiliary-gpu   # 可选：--model-root <dir> | --commercial-only
 ```
 
 ---
