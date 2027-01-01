@@ -21,6 +21,7 @@ BUILTIN_SKILLS = (
     "medcare-pack-ops",
     "clinical-review",
     "medical-report-typesetting",
+    "hospital-portal-intake",
 )
 _TS_TITLE = "TotalSeg" + "mentator"
 _SOUL_PATIENT_RE = re.compile(r"当前患者数据目录\*\*：`([^`\r\n]+)`")
