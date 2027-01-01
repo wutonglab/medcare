@@ -93,7 +93,7 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare check-layout ~/medcare-cases/family-01/cards --zero-layer
 ```
 
-`medcare up` 离线提取 `inbox/` 草稿（`pdftotext` 仅读取 PDF 内嵌文本层、不对扫描件执行 OCR；扫描版 PDF 自动走有界本地 `pdftoppm`/`sips` + `RapidOCR`/`Tesseract` 分页光栅化 OCR 并标 `needs_human_review`，缺失后端的文件单独列于 `inbox_skipped`、与 MCP `READY` 解耦），索引原始 16-bit DICOM，合并写入工作区 MCP 配置，在锁定 `root_fd` 下以单文件 `O_NOFOLLOW` 安装全部 **5 个内置 Agent Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`），并执行 `probe`（校验 36 或 42 项工具注册、核心读取/首帧调用，以及在启用 GPU 插件时仅探测 `gpu_status`、不触发 `#1–#8` 模型推理）。
+`medcare up` 离线提取 `inbox/` 草稿（`pdftotext` 仅读取 PDF 内嵌文本层、不对扫描件执行 OCR；扫描版 PDF 须具备 Poppler `pdftoppm` 配合本地 `RapidOCR`/`Tesseract` 执行有界分页光栅化 OCR 并标 `needs_human_review`，缺少 `pdftoppm` 或 OCR 后端时将被跳过并单独列于 `inbox_skipped`、与 MCP `READY` 解耦），索引原始 16-bit DICOM，合并写入工作区 MCP 配置，在锁定 `root_fd` 下以单文件 `O_NOFOLLOW` 安装全部 **5 个内置 Agent Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`），并执行 `probe`（校验 36 或 42 项工具注册、核心读取/首帧调用，以及在启用 GPU 插件时仅探测 `gpu_status`、不触发 `#1–#8` 模型推理）。
 
 ---
 

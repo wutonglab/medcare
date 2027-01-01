@@ -93,7 +93,7 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare check-layout ~/medcare-cases/family-01/cards --zero-layer
 ```
 
-`medcare up` extracts `inbox/` drafts offline (`pdftotext` reads embedded PDF text layers only and does not OCR scanned PDF pages; scanned PDFs fall back to bounded offline `pdftoppm`/`sips` + `RapidOCR`/`Tesseract` page OCR flagged `needs_human_review`, with missing backends surfaced in `inbox_skipped` separately from MCP `READY`), indexes raw 16-bit DICOMs, merges workspace MCP config, installs all **5 built-in Agent Skills** (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) via per-file `O_NOFOLLOW` under a pinned `root_fd`, and runs `probe` (verifying 36- or 42-tool registration, representative core read/frame calls, and `gpu_status` only when the GPU plugin is enabled—without running `#1–#8` GPU model inference).
+`medcare up` extracts `inbox/` drafts offline (`pdftotext` reads embedded PDF text layers only and does not OCR scanned PDF pages; scanned PDFs require Poppler `pdftoppm` + local `RapidOCR`/`Tesseract` for bounded offline page OCR flagged `needs_human_review`, and without `pdftoppm` or an OCR backend they are skipped and surfaced in `inbox_skipped` separately from MCP `READY`), indexes raw 16-bit DICOMs, merges workspace MCP config, installs all **5 built-in Agent Skills** (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`) via per-file `O_NOFOLLOW` under a pinned `root_fd`, and runs `probe` (verifying 36- or 42-tool registration, representative core read/frame calls, and `gpu_status` only when the GPU plugin is enabled—without running `#1–#8` GPU model inference).
 
 ---
 
