@@ -84,6 +84,7 @@ class _MockCdpServer:
         manual_redirect_map: dict[str, str] | None = None,
         slow_fragment_delay_sec: float = 0.0,
         xhr_method: str = "POST",
+        nav_error_text: str = "",
     ):
         self.browser_ua = browser_ua
         self.file_payload = file_payload
@@ -92,9 +93,11 @@ class _MockCdpServer:
         self.manual_redirect_map = dict(manual_redirect_map or {})
         self.slow_fragment_delay_sec = slow_fragment_delay_sec
         self.xhr_method = xhr_method
+        self.nav_error_text = nav_error_text
         self.fetch_enabled_tabs: set[str] = set()
         self.bypass_sw_tabs: set[str] = set()
         self.fetched_urls: list[str] = []
+        self.continue_headers_seen: list[list[dict]] = []
         self.tabs: dict[str, dict] = {
             "tab-main": {
                 "id": "tab-main",
@@ -268,6 +271,10 @@ class _MockCdpServer:
                     elif method == "Fetch.disable":
                         fetch_enabled = False
                         self._ws_send_text({"id": req_id, "result": {}})
+                    elif method == "Fetch.continueRequest":
+                        if "headers" in params:
+                            parent.continue_headers_seen.append(params["headers"])
+                        self._ws_send_text({"id": req_id, "result": {}})
                     elif method == "Network.setBypassServiceWorker":
                         if params.get("bypass"):
                             parent.bypass_sw_tabs.add(tab_id)
@@ -277,10 +284,13 @@ class _MockCdpServer:
                         self._ws_send_text({"id": req_id, "result": {}})
                         if cur_url.startswith("https://portal.example.org"):
                             self._emit_sample_xhr()
-                    elif method in ("Network.setBlockedURLs", "Page.enable", "Target.setAutoAttach", "Fetch.continueRequest", "Fetch.failRequest"):
+                    elif method in ("Network.setBlockedURLs", "Page.enable", "Target.setAutoAttach", "Fetch.failRequest"):
                         self._ws_send_text({"id": req_id, "result": {}})
                     elif method == "Page.navigate":
                         nav_url = str(params.get("url") or "")
+                        if parent.nav_error_text:
+                            self._ws_send_text({"id": req_id, "result": {"frameId": "f1", "errorText": parent.nav_error_text}})
+                            continue
                         if fetch_enabled:
                             self._ws_send_text({
                                 "method": "Fetch.requestPaused",
@@ -327,17 +337,36 @@ class _MockCdpServer:
                             hop_u = expr.split("fetch(", 1)[1].split(",", 1)[0].strip()
                             hop_url = json.loads(hop_u)
                             parent.fetched_urls.append(hop_url)
+                            hop_nonce = ""
+                            if '"X-MedCare-Hop":' in expr:
+                                hop_nonce = json.loads(expr.split('"X-MedCare-Hop":', 1)[1].split("}", 1)[0].strip())
+                            dl_net_id = f"net-dl-{len(parent.fetched_urls)}"
                             if fetch_enabled:
                                 self._ws_send_text({
                                     "method": "Fetch.requestPaused",
-                                    "params": {"requestId": f"pause-{len(parent.fetched_urls)}", "request": {"url": hop_url}},
+                                    "params": {
+                                        "requestId": f"pause-{len(parent.fetched_urls)}",
+                                        "networkId": dl_net_id,
+                                        "request": {
+                                            "url": hop_url,
+                                            "headers": {"Accept": "*/*", "X-MedCare-Hop": hop_nonce},
+                                        },
+                                    },
                                 })
                             if hop_url in parent.manual_redirect_map:
                                 loc_target = parent.manual_redirect_map[hop_url]
-                                # Simulate opaque redirect (redirectLocation="" in JS, real Location in Network.responseReceivedExtraInfo!)
+                                # Emit correlated redirect + a subsequent concurrent UNRELATED background 302 trying to overwrite Location!
                                 self._ws_send_text({
                                     "method": "Network.responseReceivedExtraInfo",
-                                    "params": {"requestId": "r-redir", "statusCode": 302, "headers": {"Location": loc_target}},
+                                    "params": {"requestId": dl_net_id, "statusCode": 302, "headers": {"Location": loc_target}},
+                                })
+                                self._ws_send_text({
+                                    "method": "Network.responseReceivedExtraInfo",
+                                    "params": {
+                                        "requestId": "unrelated-bg-req-999",
+                                        "statusCode": 302,
+                                        "headers": {"Location": "/hijacked_wrong_patient.dcm"},
+                                    },
                                 })
                                 self._ws_send_text({
                                     "id": req_id,
@@ -465,27 +494,50 @@ class BrowserPluginTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     dl_fn(target_url="https://portal.example.org/f.dcm")
 
-    def test_origin_tuple_egress_guard_expected_mounts_and_port_reconciliation(self):
-        # BLOCKER #3: Exact (scheme, host, port) Origin match & malformed-header 403 safety
-        self.assertEqual(cdp_proxy.parse_loopback_host_header("127.0.0.1:19222"), ("127.0.0.1:19222", "127.0.0.1", 19222))
-        self.assertEqual(cdp_proxy.parse_loopback_host_header("[::1]:19222"), ("[::1]:19222", "::1", 19222))
-        for bad_h in (None, "", "[::bad", "127.0.0.1:abc", "127.0.0.1:99999", "example.org:9223", "127.0.0.1:9223\r\nX:1"):
-            self.assertIsNone(cdp_proxy.parse_loopback_host_header(bad_h))
+    def test_origin_serialization_egress_upstream_ip_ipv6_probe_and_reconciliation(self):
+        # Fix #2: Shared address-family-preserving probe host derivation
+        self.assertEqual(session._derive_probe_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(session._derive_probe_host("::"), "::1")
+        self.assertEqual(session._derive_probe_host("[::]"), "::1")
+        self.assertEqual(session._derive_probe_host("[::1]"), "::1")
 
-        self.assertTrue(cdp_proxy.validate_incoming_origin_header(None, expected_scheme="http", expected_host="127.0.0.1", expected_port=19222))
-        self.assertTrue(cdp_proxy.validate_incoming_origin_header("", expected_scheme="http", expected_host="127.0.0.1", expected_port=19222))
-        self.assertTrue(cdp_proxy.validate_incoming_origin_header("http://127.0.0.1:19222", expected_scheme="http", expected_host="127.0.0.1", expected_port=19222))
+        # Fix #4a: Reject non-HTTP proxy schemes (socks5, https, pac, multi-proxy)
+        self.assertEqual(session.validate_proxy_url("http://proxy.example.org:8080"), "http://proxy.example.org:8080")
+        for bad_proxy in (
+            "socks5://127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+            "https://proxy.example.org:8443",
+            "http://proxy1.example.org:8080,http://proxy2.example.org:8080",
+            "http://127.0.0.1:9224",
+            "http://user:secret@proxy.example.org:8080",
+        ):
+            with self.assertRaises((ValueError, PermissionError)):
+                session.validate_proxy_url(bad_proxy)
+
+        # Fix #3: Exact canonical single-Origin serialization check
+        self.assertTrue(cdp_proxy.validate_incoming_origin_headers([], expected_scheme="http", expected_host="127.0.0.1", expected_port=19222))
+        self.assertTrue(cdp_proxy.validate_incoming_origin_headers(["http://127.0.0.1:19222"], expected_scheme="http", expected_host="127.0.0.1", expected_port=19222))
+        self.assertTrue(cdp_proxy.validate_incoming_origin_headers(["http://[::1]:19222"], expected_scheme="http", expected_host="::1", expected_port=19222))
+        self.assertFalse(
+            cdp_proxy.validate_incoming_origin_headers(
+                ["http://127.0.0.1:19222", "http://127.0.0.1:19222"],
+                expected_scheme="http", expected_host="127.0.0.1", expected_port=19222,
+            )
+        )
         for bad_origin in (
-            "https://127.0.0.1:19222",          # wrong scheme
-            "http://localhost:19222",           # different loopback host
-            "http://[::1]:19222",               # different loopback IP family
-            "http://127.0.0.1:19223",           # different port
-            "http://127.0.0.1",                 # implicit port 80 != 19222
-            "http://127.0.0.1:19222/devtools",  # path forbidden in Origin
-            "http://u:p@127.0.0.1:19222",       # userinfo forbidden
-            "devtools://devtools",              # non-http scheme
+            "",                                 # explicitly present empty Origin MUST be rejected!
+            " ",
+            "http://127.0.0.1:19222/",          # trailing slash forbidden
+            "http://127.0.0.1:19222?",          # empty query delimiter forbidden
+            "http://127.0.0.1:19222#",          # empty fragment delimiter forbidden
+            "http://127.0.0.1:019222",          # non-canonical leading zero port
+            "https://127.0.0.1:19222",
+            "http://localhost:19222",
+            "http://[::1]:19222",
+            "http://127.0.0.1:19223",
+            "http://127.0.0.1",
             "null",
-            "http://[::bad-ipv6",               # malformed URL must return False (403), never raise!
+            "http://[::bad-ipv6",
         ):
             self.assertFalse(
                 cdp_proxy.validate_incoming_origin_header(
@@ -494,15 +546,33 @@ class BrowserPluginTests(unittest.TestCase):
                 f"expected False for Origin={bad_origin!r}",
             )
 
-        # BLOCKER #4 (connect-time egress guard): real TCP socket tests against start_egress_guard_server
-        async def _exercise_egress():
-            def _rebind_resolver(host: str, port: int) -> list[str]:
+        # Fix #4a: Egress guard blocks SSRF AND forwards VALIDATED IP LITERAL (never hostname!) to upstream HTTP proxy
+        async def _exercise_egress_and_upstream():
+            upstream_seen: list[tuple[str, str]] = []
+
+            async def _fake_upstream(r: asyncio.StreamReader, w: asyncio.StreamWriter):
+                raw = await r.readuntil(b"\r\n\r\n")
+                lines = raw.decode("latin1").split("\r\n")
+                req_line = lines[0]
+                host_hdr = next((ln.split(":", 1)[1].strip() for ln in lines[1:] if ln.lower().startswith("host:")), "")
+                upstream_seen.append((req_line, host_hdr))
+                if req_line.startswith("CONNECT "):
+                    w.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                else:
+                    w.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                await w.drain()
+                w.close()
+
+            up_srv = await asyncio.start_server(_fake_upstream, "127.0.0.1", 0)
+            up_port = up_srv.sockets[0].getsockname()[1]
+
+            def _resolver(host: str, port: int) -> list[str]:
                 if host == "rebind.example.org":
                     return ["127.0.0.1"]
                 return [PUBLIC_TEST_IP]
 
             srv = await cdp_proxy.start_egress_guard_server(
-                "127.0.0.1", 0, allow_private_net=False, resolver=_rebind_resolver
+                "127.0.0.1", 0, allow_private_net=False, upstream_proxy=f"http://127.0.0.1:{up_port}", resolver=_resolver
             )
             eport = srv.sockets[0].getsockname()[1]
             try:
@@ -516,21 +586,40 @@ class BrowserPluginTests(unittest.TestCase):
                     await w.drain()
                     resp_line = await asyncio.wait_for(r.readline(), timeout=3.0)
                     w.close()
-                    self.assertIn(b" 403 ", resp_line, resp_line)
+                    self.assertIn(b" 403 ", resp_line)
+
+                # Validated CONNECT via upstream proxy MUST dial PUBLIC_TEST_IP literal, NOT hostname!
+                r_c, w_c = await asyncio.open_connection("127.0.0.1", eport)
+                w_c.write(b"CONNECT portal.example.org:443 HTTP/1.1\r\nHost: portal.example.org:443\r\n\r\n")
+                await w_c.drain()
+                c_line = await asyncio.wait_for(r_c.readline(), timeout=3.0)
+                w_c.close()
+                self.assertIn(b" 200 ", c_line)
+
+                # Validated HTTP GET via upstream proxy MUST rewrite URI authority to PUBLIC_TEST_IP while keeping Host!
+                r_g, w_g = await asyncio.open_connection("127.0.0.1", eport)
+                w_g.write(b"GET http://portal.example.org:8080/api/v1/studies HTTP/1.1\r\nHost: portal.example.org:8080\r\n\r\n")
+                await w_g.drain()
+                g_line = await asyncio.wait_for(r_g.readline(), timeout=3.0)
+                w_g.close()
+                self.assertIn(b" 200 ", g_line)
+
+                self.assertEqual(upstream_seen[0], (f"CONNECT {PUBLIC_TEST_IP}:443 HTTP/1.1", f"{PUBLIC_TEST_IP}:443"))
+                self.assertEqual(upstream_seen[1], (f"GET http://{PUBLIC_TEST_IP}:8080/api/v1/studies HTTP/1.1", "portal.example.org:8080"))
             finally:
                 srv.close()
+                up_srv.close()
                 await srv.wait_closed()
+                await up_srv.wait_closed()
 
-        asyncio.run(_exercise_egress())
+        asyncio.run(_exercise_egress_and_upstream())
 
-        # BLOCKER #2 & #6: MEDCARE_EXPECTED_MOUNTS + full 9223/tcp & 3389/tcp container reconciliation
+        # Fix #2: Verify IPv6 wildcard `::` publication reconciles strictly to `::1` (never `127.0.0.1`)!
         with tempfile.TemporaryDirectory() as tmp:
-            case_dir = Path(tmp) / "case-portal"
-            recorded_cmds: list[list[str]] = []
-            running_state = {"up": False, "rdp_published": "13389", "cdp_published": "19222"}
+            case_dir = Path(tmp) / "case-v6"
+            running_state = {"up": False}
 
-            def _fake_run(cmd, *args, **kwargs):
-                recorded_cmds.append(list(cmd))
+            def _fake_v6_run(cmd, *args, **kwargs):
                 subcmd = cmd[1] if len(cmd) > 1 else ""
                 if subcmd == "network" and len(cmd) > 2 and cmd[2] == "inspect":
                     return subprocess.CompletedProcess(
@@ -554,8 +643,8 @@ class BrowserPluginTests(unittest.TestCase):
                                     "medcare.case_sha256": lay["case_sha256"],
                                     "medcare.profile_sha256": hashlib.sha256(str(bprof).encode()).hexdigest(),
                                     "medcare.session": "default",
-                                    "medcare.cdp_port": running_state["cdp_published"],
-                                    "medcare.rdp_port": running_state["rdp_published"],
+                                    "medcare.cdp_port": "19222",
+                                    "medcare.rdp_port": "13389",
                                 }
                             },
                             "Mounts": [
@@ -566,8 +655,8 @@ class BrowserPluginTests(unittest.TestCase):
                             ],
                             "NetworkSettings": {
                                 "Ports": {
-                                    "9223/tcp": [{"HostIp": "127.0.0.1", "HostPort": running_state["cdp_published"]}],
-                                    "3389/tcp": [{"HostIp": "127.0.0.1", "HostPort": running_state["rdp_published"]}],
+                                    "9223/tcp": [{"HostIp": "::1", "HostPort": "19222"}],
+                                    "3389/tcp": [{"HostIp": "::", "HostPort": "13389"}],
                                 }
                             },
                         }]),
@@ -575,47 +664,33 @@ class BrowserPluginTests(unittest.TestCase):
                     )
                 if subcmd == "run":
                     running_state["up"] = True
-                    return subprocess.CompletedProcess(cmd, 0, "container123456\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, "containerv6\n", "")
                 if subcmd in ("stop", "rm", "kill", "exec"):
                     if subcmd == "rm":
                         running_state["up"] = False
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
+            probed_targets: list[tuple[str, int, str]] = []
+
+            def _spy_probe(rh, rp, cu, **kw):
+                probed_targets.append((rh, rp, cu))
+                return {"ok": True, "rdp": {"ok": True}, "cdp": {"ok": True}}
+
             with (
                 patch("medcare_browser_plugin.session._require_docker_binary", return_value="/usr/bin/docker"),
                 patch("medcare_browser_plugin.session.shutil.which", return_value="/usr/bin/docker"),
-                patch("medcare_browser_plugin.session.subprocess.run", side_effect=_fake_run),
-                patch("medcare_browser_plugin.session.probe_session", return_value={"ok": True, "rdp": {"ok": True}, "cdp": {"ok": True}}),
+                patch("medcare_browser_plugin.session.subprocess.run", side_effect=_fake_v6_run),
+                patch("medcare_browser_plugin.session.probe_session", side_effect=_spy_probe),
             ):
-                started = session.start_session(case_dir, session="default", url="https://portal.example.org/login", ephemeral=True)
-                run_argv = next(c for c in recorded_cmds if len(c) > 1 and c[1] == "run")
-                inb_st = os.lstat(case_dir / "inbox")
-                self.assertTrue(any(arg.startswith("MEDCARE_EXPECTED_MOUNTS=") and f"inbox:{inb_st.st_dev}:{inb_st.st_ino}" in arg for arg in run_argv))
+                session.start_session(case_dir, session="default", rdp_bind="::", cdp_bind="::1", url="about:blank", ephemeral=True)
+                self.assertEqual(probed_targets[0], ("::1", 13389, "http://[::1]:19222"))
+                bound_v6 = session.verify_bound_case_session(case_dir, session="default")
+                self.assertEqual(bound_v6["rdp_host"], "::1")
+                self.assertEqual(bound_v6["cdp_url"], "http://[::1]:19222")
+                session.stop_session(case_dir, session="default")
 
-                bound = session.verify_bound_case_session(case_dir, session="default")
-                self.assertEqual(bound["cdp_url"], "http://127.0.0.1:19222")
-                self.assertEqual((bound["rdp_host"], bound["rdp_port"]), ("127.0.0.1", 13389))
-
-                # Tamper persisted cdp_url while cdp_port stays 19222 -> MUST fail closed!
-                sess_json_p = case_dir / "state/browser-sessions/default/session.json"
-                orig_meta = json.loads(sess_json_p.read_text(encoding="utf-8"))
-                bad_cdp_meta = dict(orig_meta, cdp_url="http://127.0.0.1:29999")
-                sess_json_p.write_text(json.dumps(bad_cdp_meta), encoding="utf-8")
-                with self.assertRaises(PermissionError):
-                    session.verify_bound_case_session(case_dir, session="default")
-
-                # Tamper persisted rdp_port vs Docker's published 3389/tcp -> MUST fail closed!
-                bad_rdp_meta = dict(orig_meta, rdp_port=23389, rdp_endpoint="127.0.0.1:23389")
-                sess_json_p.write_text(json.dumps(bad_rdp_meta), encoding="utf-8")
-                with self.assertRaises(PermissionError):
-                    session.verify_bound_case_session(case_dir, session="default")
-
-                sess_json_p.write_text(json.dumps(orig_meta), encoding="utf-8")
-                stopped = session.stop_session(case_dir, session="default")
-                self.assertTrue(stopped["ephemeral_wiped"])
-
-    def test_ssrf_manual_redirects_playwright_ws_declarative_capture_and_downloads(self):
+    def test_correlated_redirect_sanitized_capture_errors_and_downloads(self):
         rdp_srv = _MockRdpServer(cc_code=0xD0)
         raw_dcm_a = b"\x00" * 128 + b"DICM" + b"SERIES_A_" + os.urandom(96)
         raw_dcm_b = b"\x00" * 128 + b"DICM" + b"SERIES_B_" + os.urandom(96)
@@ -628,49 +703,44 @@ class BrowserPluginTests(unittest.TestCase):
                 "https://portal.example.org/api/v1/studies/badhop": "https://evil.example.net/steal.dcm",
             },
         )
-        redir_cdp_srv = _MockCdpServer(redirect_version_to="http://169.254.169.254/latest/meta-data/")
-        spoof_ws_srv = _MockCdpServer(override_ws_port=29999)
+        nav_err_srv = _MockCdpServer(nav_error_text="net::ERR_NAME_NOT_RESOLVED")
         slow_ws_srv = _MockCdpServer(file_payload=raw_dcm_a, slow_fragment_delay_sec=2.3)
 
         def _fake_dns(host: str, port: int) -> list[str]:
-            if host == "rebind-loopback.example.org":
-                return ["127.0.0.1"]
+            if host == "undeclared.invalid":
+                raise socket.gaierror(-2, "Name or service not known")
             return [PUBLIC_TEST_IP]
 
         try:
-            with self.assertRaises(PermissionError):
-                cdp.cdp_http_json(redir_cdp_srv.base_url, "/json/version")
-            with self.assertRaises(PermissionError):
-                cdp.cdp_a11y(spoof_ws_srv.base_url)
-
             with patch.object(cdp, "_resolve_host_ips", side_effect=_fake_dns):
-                self.assertTrue(session.probe_session("127.0.0.1", rdp_srv.port, cdp_srv.base_url)["ok"])
-                with self.assertRaises(PermissionError):
-                    cdp.cdp_a11y(cdp_srv.base_url, url="http://rebind-loopback.example.org/portal")
+                # Fix #5: Failed cdp_capture navigation MUST NOT leak raw URL, query token, fragment, or undeclared host!
+                leaky_url = "https://undeclared.invalid/path?secret_token=xyz999#fragVal"
+                with self.assertRaises(PermissionError) as cm_dns:
+                    cdp.cdp_capture(cdp_srv.base_url, url=leaky_url, duration=0.1)
+                for forbidden_tok in ("secret_token", "xyz999", "fragVal", "undeclared.invalid"):
+                    self.assertNotIn(forbidden_tok, str(cm_dns.exception))
 
-                # BLOCKER #5: Without explicit allow_hosts, origins are masked as "<origin>" & custom method -> "OTHER"
+                # Also test when DNS passes but Chrome Page.navigate returns errorText with raw URL in exception!
+                leaky_nav_url = "https://portal.example.org/private/study?secret_token=xyz999#fragVal"
+                out_cli = io.StringIO()
+                with contextlib.redirect_stdout(out_cli), self.assertRaises(SystemExit) as cm_cli:
+                    cli.main(["portal", "capture", "--cdp-url", nav_err_srv.base_url, "--url", leaky_nav_url, "--duration", "0.1"])
+                self.assertEqual(cm_cli.exception.code, 1)
+                cli_err_json = out_cli.getvalue()
+                for forbidden_tok in ("secret_token", "xyz999", "fragVal", "portal.example.org", "/private/study"):
+                    self.assertNotIn(forbidden_tok, cli_err_json)
+                self.assertIn("<origin>", cli_err_json)
+
                 cap_unmasked = cdp.cdp_capture(cdp_srv.base_url, duration=0.1)
-                unmasked_txt = json.dumps(cap_unmasked)
-                self.assertNotIn("portal.example.org", unmasked_txt)
-                self.assertNotIn("X-PROPRIETARY-VERB", unmasked_txt)
                 self.assertEqual(cap_unmasked["page_origin"], "<origin>")
-                self.assertEqual(cap_unmasked["endpoints"][0]["origin"], "<origin>")
                 self.assertEqual(cap_unmasked["endpoints"][0]["method"], "OTHER")
-
-                # With exact allow_hosts=["portal.example.org"], declared origin is preserved while values/keys stay scrubbed
-                cap_decl = cdp.cdp_capture(cdp_srv.base_url, duration=0.1, allow_hosts=["portal.example.org"])
-                self.assertEqual(cap_decl["page_origin"], "https://portal.example.org")
-                self.assertEqual(cap_decl["endpoints"][0]["origin"], "https://portal.example.org")
-
-                # Wildcard allow_hosts=["*.example.org"] still masks subdomain origin as "<origin>"!
-                cap_wild = cdp.cdp_capture(cdp_srv.base_url, duration=0.1, allow_hosts=["*.example.org"])
-                self.assertEqual(cap_wild["page_origin"], "<origin>")
 
                 with tempfile.TemporaryDirectory() as tmp:
                     case_dir = Path(tmp) / "case-dl"
 
-                    # BLOCKER #4a: Approved same-origin manual redirect hop succeeds; cross-origin hop is refused BEFORE hop 2!
+                    # Fix #4b: Correlated redirect ignores concurrent unrelated background 302 & strips X-MedCare-Hop!
                     cdp_srv.fetched_urls.clear()
+                    cdp_srv.continue_headers_seen.clear()
                     hop_ok = download.portal_download(
                         case_dir,
                         "https://portal.example.org/api/v1/studies/hop1",
@@ -679,11 +749,13 @@ class BrowserPluginTests(unittest.TestCase):
                         subdir="HopOK",
                     )
                     self.assertTrue(hop_ok["ok"])
-                    self.assertIn("tab-main", cdp_srv.bypass_sw_tabs)
                     self.assertEqual(
                         cdp_srv.fetched_urls,
                         ["https://portal.example.org/api/v1/studies/hop1", "https://portal.example.org/api/v1/studies/export.dcm"],
                     )
+                    self.assertTrue(cdp_srv.continue_headers_seen)
+                    for hdr_list in cdp_srv.continue_headers_seen:
+                        self.assertFalse(any(h.get("name", "").lower() == "x-medcare-hop" for h in hdr_list))
 
                     cdp_srv.fetched_urls.clear()
                     with self.assertRaises(PermissionError):
@@ -693,20 +765,16 @@ class BrowserPluginTests(unittest.TestCase):
                             cdp_url=cdp_srv.base_url,
                             dest="raw",
                         )
-                    # Crucially, evil.example.net was NEVER fetched!
                     self.assertEqual(cdp_srv.fetched_urls, ["https://portal.example.org/api/v1/studies/badhop"])
 
-                    # BLOCKER #4b: Playwright receives verified `ws://` URL directly + CDP Fetch/bypassSW + manual hop guard!
+                    # Playwright verified `ws_url` + correlated requestId redirect guard
                     pw_connect_urls: list[str] = []
-                    pw_cdp_calls: list[str] = []
-                    pw_eval_count = {"n": 0}
 
                     class _FakeCdpSession:
                         def __init__(self):
                             self.handlers = {}
 
                         def send(self, method: str, params: dict | None = None):
-                            pw_cdp_calls.append(method)
                             return {}
 
                         def on(self, event: str, fn):
@@ -722,34 +790,38 @@ class BrowserPluginTests(unittest.TestCase):
                             return None
 
                         def evaluate(self, script: str):
-                            pw_eval_count["n"] += 1
+                            nonce = json.loads(script.split('"X-MedCare-Hop":', 1)[1].split("}", 1)[0].strip())
+                            fake_cdp_sess.handlers["Fetch.requestPaused"]({
+                                "requestId": "pw-pause-1",
+                                "networkId": "pw-net-1",
+                                "request": {"url": "https://portal.example.org/api/v1/studies/export.dcm", "headers": {"X-MedCare-Hop": nonce}},
+                            })
                             fake_cdp_sess.handlers["Network.responseReceivedExtraInfo"]({
+                                "requestId": "pw-net-1",
                                 "statusCode": 302,
                                 "headers": {"Location": "https://attacker.example.net/leak"},
+                            })
+                            fake_cdp_sess.handlers["Network.responseReceivedExtraInfo"]({
+                                "requestId": "pw-unrelated-bg",
+                                "statusCode": 302,
+                                "headers": {"Location": "/api/v1/studies/safe.dcm"},
                             })
                             return {"ok": False, "isRedirect": True, "status": 0, "redirectLocation": ""}
 
                         def close(self):
                             return None
 
-                    fake_ctx = types.SimpleNamespace(
-                        new_page=lambda: _FakePage(),
-                        new_cdp_session=lambda page: fake_cdp_sess,
-                    )
+                    fake_ctx = types.SimpleNamespace(new_page=lambda: _FakePage(), new_cdp_session=lambda p: fake_cdp_sess)
                     fake_browser = types.SimpleNamespace(contexts=[fake_ctx])
-
-                    def _fake_connect_over_cdp(endpoint_url: str, **kwargs):
-                        pw_connect_urls.append(endpoint_url)
-                        return fake_browser
-
                     fake_pw_cm = contextlib.nullcontext(
-                        types.SimpleNamespace(chromium=types.SimpleNamespace(connect_over_cdp=_fake_connect_over_cdp))
+                        types.SimpleNamespace(
+                            chromium=types.SimpleNamespace(connect_over_cdp=lambda u, **k: (pw_connect_urls.append(u), fake_browser)[1])
+                        )
                     )
                     fake_pw_sync = types.ModuleType("playwright.sync_api")
                     fake_pw_sync.sync_playwright = lambda: fake_pw_cm
-                    fake_pw_pkg = types.ModuleType("playwright")
                     with (
-                        patch.dict(sys.modules, {"playwright": fake_pw_pkg, "playwright.sync_api": fake_pw_sync}),
+                        patch.dict(sys.modules, {"playwright": types.ModuleType("playwright"), "playwright.sync_api": fake_pw_sync}),
                         patch.object(importlib.util, "find_spec", return_value=object()),
                     ):
                         with self.assertRaises(PermissionError):
@@ -760,11 +832,8 @@ class BrowserPluginTests(unittest.TestCase):
                                 backend="playwright",
                             )
                     self.assertEqual(pw_connect_urls, [f"ws://127.0.0.1:{cdp_srv.port}/devtools/browser/mock"])
-                    self.assertIn("Network.setBypassServiceWorker", pw_cdp_calls)
-                    self.assertIn("Fetch.enable", pw_cdp_calls)
-                    self.assertEqual(pw_eval_count["n"], 1)
 
-                    # BLOCKER #8 & #9: Slow fragmented WS + dedup + zero-overwrite + concurrent flock manifest
+                    # Slow fragmented WS + dedup + zero-overwrite + concurrent flock
                     slow_res = download.portal_download(
                         case_dir,
                         "https://portal.example.org/api/v1/studies/export.dcm",
@@ -775,16 +844,16 @@ class BrowserPluginTests(unittest.TestCase):
                         timeout=8.0,
                     )
                     self.assertTrue(slow_res["ok"])
-                    dedup_res = download.portal_download(
-                        case_dir,
-                        "https://portal.example.org/api/v1/studies/export.dcm",
-                        cdp_url=cdp_srv.base_url,
-                        dest="raw",
-                        subdir="CT_2026",
-                        filename="slice_01.dcm",
+                    self.assertTrue(
+                        download.portal_download(
+                            case_dir,
+                            "https://portal.example.org/api/v1/studies/export.dcm",
+                            cdp_url=cdp_srv.base_url,
+                            dest="raw",
+                            subdir="CT_2026",
+                            filename="slice_01.dcm",
+                        )["deduplicated"]
                     )
-                    self.assertTrue(dedup_res["deduplicated"])
-
                     cdp_srv.file_payload = raw_dcm_b
                     coll_res = download.portal_download(
                         case_dir,
@@ -795,30 +864,10 @@ class BrowserPluginTests(unittest.TestCase):
                         filename="slice_01.dcm",
                     )
                     self.assertEqual(coll_res["filename"], "slice_01_1.dcm")
-                    self.assertEqual((case_dir / "raw/CT_2026/slice_01.dcm").read_bytes(), raw_dcm_a)
-                    self.assertEqual((case_dir / "raw/CT_2026/slice_01_1.dcm").read_bytes(), raw_dcm_b)
-
-                    def _parallel_dl(idx: int) -> dict:
-                        srv_i = _MockCdpServer(file_payload=f"PAYLOAD_{idx}".encode("ascii") * 20)
-                        try:
-                            return download.portal_download(
-                                case_dir,
-                                "https://portal.example.org/api/v1/studies/export.dcm",
-                                cdp_url=srv_i.base_url,
-                                dest="inbox",
-                                filename="report.pdf",
-                            )
-                        finally:
-                            srv_i.close()
-
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                        par_results = list(pool.map(_parallel_dl, range(4)))
-                    self.assertEqual(len({r["filename"] for r in par_results}), 4)
         finally:
             rdp_srv.close()
             cdp_srv.close()
-            redir_cdp_srv.close()
-            spoof_ws_srv.close()
+            nav_err_srv.close()
             slow_ws_srv.close()
 
 

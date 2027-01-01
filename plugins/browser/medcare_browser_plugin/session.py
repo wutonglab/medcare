@@ -55,7 +55,7 @@ def validate_port(port: int, label: str = "port") -> int:
 
 
 def validate_cdp_bind(bind_addr: str, *, allow_nonloopback_cdp: bool = False) -> str:
-    raw = (bind_addr or "").strip()
+    raw = (bind_addr or "").strip().strip("[]")
     try:
         ip = ipaddress.ip_address(raw)
     except ValueError as exc:
@@ -72,7 +72,7 @@ def validate_cdp_bind(bind_addr: str, *, allow_nonloopback_cdp: bool = False) ->
 
 
 def validate_rdp_bind(bind_addr: str) -> str:
-    raw = (bind_addr or "").strip()
+    raw = (bind_addr or "").strip().strip("[]")
     try:
         ip = ipaddress.ip_address(raw)
     except ValueError as exc:
@@ -82,26 +82,54 @@ def validate_rdp_bind(bind_addr: str) -> str:
     return str(ip)
 
 
+def _format_host_port(host_ip: str, port: int) -> str:
+    clean = (host_ip or "").strip().strip("[]")
+    fmt_host = f"[{clean}]" if ":" in clean else clean
+    return f"{fmt_host}:{int(port)}"
+
+
+def _derive_probe_host(bind_ip: str) -> str:
+    """Derive probe target preserving exact IPv4 vs IPv6 address family (`0.0.0.0`->`127.0.0.1`, `::`->`::1`)."""
+    raw = (bind_ip or "").strip().strip("[]")
+    if not raw or raw == "0.0.0.0":
+        return "127.0.0.1"
+    ip = ipaddress.ip_address(raw)
+    if ip.is_unspecified:
+        return "::1" if ip.version == 6 else "127.0.0.1"
+    return str(ip)
+
+
 def format_cdp_url_from_bind(cdp_bind: str, cdp_port: int) -> str:
-    fmt_host = f"[{cdp_bind}]" if ":" in cdp_bind and not cdp_bind.startswith("[") else cdp_bind
-    return f"http://{fmt_host}:{int(cdp_port)}"
+    return f"http://{_format_host_port(cdp_bind, cdp_port)}"
 
 
 def validate_proxy_url(proxy: str) -> str:
     raw = (proxy or "").strip()
     if not raw:
         return ""
-    if any(ord(c) <= 32 or ord(c) == 127 for c in raw):
-        raise ValueError("proxy URL must not contain whitespace or control characters")
+    if any(ord(c) <= 32 or ord(c) == 127 for c in raw) or "," in raw or ";" in raw:
+        raise ValueError("proxy URL must be a single proxy without whitespace, commas, or control characters")
     import urllib.parse
     sp = urllib.parse.urlsplit(raw)
-    if sp.scheme not in ("http", "https", "socks5", "socks5h"):
-        raise ValueError(f"unsupported proxy scheme {sp.scheme!r}; use http, https, socks5, or socks5h")
+    if sp.scheme != "http":
+        raise ValueError(
+            f"unsupported proxy scheme {sp.scheme!r}; only 'http://host:port' is supported so connection-time IP filtering remains enforced"
+        )
     if sp.username or sp.password or "@" in sp.netloc:
         raise PermissionError("proxy URL must not embed credentials on command line")
-    if not sp.hostname or not sp.port:
+    if (sp.path and sp.path != "/") or sp.query or sp.fragment:
+        raise ValueError("proxy URL must not include path, query, or fragment")
+    if not sp.hostname or not sp.port or not (1 <= int(sp.port) <= 65535):
         raise ValueError("proxy URL must specify host:port")
-    return raw
+    p_host = sp.hostname.strip().lower().rstrip(".")
+    if p_host in cdp.METADATA_HOSTNAMES or p_host.endswith(".internal"):
+        raise PermissionError(f"proxy host {p_host!r} blocked by SSRF policy")
+    p_ip = cdp._parse_ip_any_form(p_host)
+    if p_ip is not None and cdp._is_unconditionally_forbidden_ip(p_ip):
+        raise PermissionError(f"proxy IP {p_host!r} blocked by SSRF policy")
+    if cdp._is_loopback_host(p_host) and int(sp.port) in (3389, 5900, 9222, 9223, 9224):
+        raise PermissionError(f"proxy port {sp.port} conflicts with reserved browser container ports")
+    return f"http://{_format_host_port(p_host, int(sp.port))}"
 
 
 def _effective_browser_ugid() -> tuple[int, int]:
@@ -846,8 +874,8 @@ def build_docker_run_argv(
         "--cpus", str(cpus),
         "--memory", memory,
         "--cap-add", "SYS_ADMIN",
-        "-p", f"{rdp_bind}:{rdp_port}:3389",
-        "-p", f"{cdp_bind}:{cdp_port}:9223",
+        "-p", f"{_format_host_port(rdp_bind, rdp_port)}:3389",
+        "-p", f"{_format_host_port(cdp_bind, cdp_port)}:9223",
         "-v", f"{profile_dir}:/data/profile:rw",
         "-v", f"{inbox_dir}:/data/inbox:rw",
         "-v", f"{raw_dir}:/data/raw:rw",
@@ -1001,7 +1029,7 @@ def start_session(
             subprocess.run([docker, "rm", cname], capture_output=True, timeout=10, check=False)
             raise
 
-        rdp_probe_host = "127.0.0.1" if eff_rdp_bind in ("0.0.0.0", "::") else eff_rdp_bind
+        rdp_probe_host = _derive_probe_host(eff_rdp_bind)
         deadline = time.monotonic() + max(1.0, ready_timeout)
         last_probe: dict = {}
         ready = False
@@ -1044,7 +1072,7 @@ def start_session(
             "profile_dir": str(pinned["browser_profile_dir"]),
             "rdp_bind": eff_rdp_bind,
             "rdp_port": rdp_port,
-            "rdp_endpoint": f"{eff_rdp_bind}:{rdp_port}",
+            "rdp_endpoint": _format_host_port(eff_rdp_bind, rdp_port),
             "rdp_password_file": str(pinned["pass_file"]),
             "cdp_bind": eff_cdp_bind,
             "cdp_port": cdp_port,
@@ -1111,10 +1139,10 @@ def _reconcile_inspected_ports(cname: str, ins: dict, meta: dict) -> tuple[str, 
         raise PermissionError(f"container {cname} has conflicting 3389/tcp host ports: {sorted(rdp_pairs)}")
     if meta_rdp_bind not in ("0.0.0.0", "::") and rdp_pairs != {(meta_rdp_bind, meta_rdp_port)}:
         raise PermissionError(f"container {cname} has unexpected extra 3389/tcp host IP bindings: {sorted(rdp_pairs)}")
-    if meta.get("rdp_endpoint") and str(meta["rdp_endpoint"]) != f"{meta_rdp_bind}:{meta_rdp_port}":
+    if meta.get("rdp_endpoint") and str(meta["rdp_endpoint"]) != _format_host_port(meta_rdp_bind, meta_rdp_port):
         raise PermissionError(f"persisted rdp_endpoint {meta.get('rdp_endpoint')!r} disagrees with 3389/tcp binding")
 
-    derived_rdp_host = "127.0.0.1" if meta_rdp_bind in ("0.0.0.0", "::") else meta_rdp_bind
+    derived_rdp_host = _derive_probe_host(meta_rdp_bind)
     derived_rdp_port = meta_rdp_port
     return derived_rdp_host, derived_rdp_port, derived_cdp_url
 
@@ -1205,7 +1233,7 @@ def verify_bound_case_session(
             )
     if expected_rdp_port and int(expected_rdp_port) != derived_rdp_port:
         raise PermissionError(f"requested rdp_port {expected_rdp_port} != active case bound rdp_port {derived_rdp_port}")
-    if expected_rdp_host and expected_rdp_host.strip() != derived_rdp_host:
+    if expected_rdp_host and expected_rdp_host.strip().strip("[]") != derived_rdp_host:
         raise PermissionError(f"requested rdp_host {expected_rdp_host!r} != active case bound rdp_host {derived_rdp_host!r}")
 
     return {

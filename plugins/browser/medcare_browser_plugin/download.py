@@ -5,8 +5,9 @@ Security invariants:
     and attaches a real CDP session (`context.new_cdp_session(page)`) with
     `Network.setBypassServiceWorker(bypass=True)` + `Fetch.enable` pre-request interception
   - Both CDP and Playwright backends execute `fetch(..., {mode: "same-origin", redirect: "manual"})`
-    inside a bounded explicit hop-by-hop redirect loop where EVERY hop URL is pre-validated against
-    scheme, `same_origin`, `allow_hosts`/`deny_hosts`, and DNS/IP SSRF policy BEFORE issuing the hop
+    tagged with a per-hop cryptographic nonce (`X-MedCare-Hop`), correlating `Fetch.requestPaused`
+    (`networkId`/`requestId`) to the EXACT download request (stripping `X-MedCare-Hop` before forwarding
+    upstream) so concurrent background `302` responses on the page can NEVER hijack `Location`
   - Kernel-atomic zero-overwrite file placement (`os.link` + SHA-256 content deduplication or
     `_1`, `_2`, ... collision-free naming) inside `O_NOFOLLOW` case `inbox/` or `raw/`
   - `fcntl.flock`-serialized `0600` SHA-256 manifest updates
@@ -29,6 +30,7 @@ AGENT_BROWSER_LINUX_X64_SHA256 = "02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b
 CHUNK_RAW_BYTES = 3 * 1024 * 1024  # 3 MiB raw -> 4 MiB base64 per RPC slice
 MAX_REDIRECT_HOPS = 5
 MANIFEST_LOCK_FILENAME = ".manifest.lock"
+HOP_HEADER_NAME = "X-MedCare-Hop"
 
 
 def validate_dest_and_subdir(dest: str, subdir: str = "") -> tuple[str, list[str]]:
@@ -154,6 +156,32 @@ def _extract_location_header(headers: Any) -> str:
             if isinstance(item, dict) and str(item.get("name") or "").lower() == "location" and item.get("value"):
                 return str(item["value"]).splitlines()[0].strip()
     return ""
+
+
+def _match_and_strip_hop_header(req_headers: Any, expected_nonce: str) -> list[dict[str, str]] | None:
+    """If `req_headers` carries `X-MedCare-Hop == expected_nonce`, return stripped header list for `Fetch.continueRequest`."""
+    if not expected_nonce or not isinstance(req_headers, dict):
+        return None
+    matched = False
+    cleaned: list[dict[str, str]] = []
+    for k, v in req_headers.items():
+        ks = str(k)
+        vs = "" if v is None else str(v)
+        if ks.lower() == HOP_HEADER_NAME.lower():
+            if vs.strip() == expected_nonce:
+                matched = True
+            continue
+        cleaned.append({"name": ks, "value": vs})
+    return cleaned if matched else None
+
+
+def _headers_have_hop_nonce(req_headers: Any, expected_nonce: str) -> bool:
+    if not expected_nonce or not isinstance(req_headers, dict):
+        return False
+    for k, v in req_headers.items():
+        if str(k).lower() == HOP_HEADER_NAME.lower() and str(v or "").strip() == expected_nonce:
+            return True
+    return False
 
 
 def _commit_stream_to_case(
@@ -346,14 +374,22 @@ def _find_or_open_same_origin_tab(
     return created, str(created["id"])
 
 
-def _build_manual_hop_fetch_js(hop_url: str, *, max_bytes: int, inline_cap: int, slot_key: str) -> str:
+def _build_manual_hop_fetch_js(
+    hop_url: str,
+    *,
+    hop_nonce: str,
+    max_bytes: int,
+    inline_cap: int,
+    slot_key: str,
+) -> str:
     return f"""
     (async () => {{
       const resp = await fetch({json.dumps(hop_url)}, {{
         method: "GET",
         mode: "same-origin",
         credentials: "include",
-        redirect: "manual"
+        redirect: "manual",
+        headers: {{ {json.dumps(HOP_HEADER_NAME)}: {json.dumps(hop_nonce)} }}
       }});
       if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {{
         return {{
@@ -456,26 +492,51 @@ def download_via_cdp(
         timeout=timeout,
     )
     blocked_urls: list[str] = []
-    redirect_state: dict[str, str] = {}
+    hop_state: dict[str, Any] = {"nonce": "", "net_ids": set(), "location": ""}
     ws_ref: cdp.CdpWebSocket | None = None
     guard_hook = None
+
+    def _on_paused_allowed(params: dict) -> list[dict[str, str]] | None:
+        nonce = str(hop_state["nonce"])
+        req_hdrs = (params.get("request") or {}).get("headers")
+        cleaned = _match_and_strip_hop_header(req_hdrs, nonce)
+        if cleaned is not None:
+            nid = str(params.get("networkId") or "")
+            rid = str(params.get("requestId") or "")
+            if nid:
+                hop_state["net_ids"].add(nid)
+            if rid:
+                hop_state["net_ids"].add(rid)
+        return cleaned
 
     def _on_redirect_evt(evt: dict) -> None:
         m = evt.get("method")
         params = evt.get("params") or {}
-        if m == "Network.responseReceivedExtraInfo":
+        if m == "Network.requestWillBeSent":
+            req_hdrs = (params.get("request") or {}).get("headers")
+            if _headers_have_hop_nonce(req_hdrs, str(hop_state["nonce"])):
+                rid = str(params.get("requestId") or "")
+                if rid:
+                    hop_state["net_ids"].add(rid)
+        elif m == "Network.responseReceivedExtraInfo":
+            rid = str(params.get("requestId") or "")
+            if not rid or rid not in hop_state["net_ids"]:
+                return
             sc = int(params.get("statusCode") or 0)
             if 300 <= sc < 400:
                 loc = _extract_location_header(params.get("headers"))
                 if loc:
-                    redirect_state["location"] = loc
+                    hop_state["location"] = loc
         elif m == "Network.responseReceived":
+            rid = str(params.get("requestId") or "")
+            if not rid or rid not in hop_state["net_ids"]:
+                return
             resp = params.get("response") or {}
             sc = int(resp.get("status") or 0)
             if 300 <= sc < 400:
                 loc = _extract_location_header(resp.get("headers"))
                 if loc:
-                    redirect_state["location"] = loc
+                    hop_state["location"] = loc
 
     try:
         ws_ref = cdp.CdpWebSocket(str(target_tab["webSocketDebuggerUrl"]), timeout=timeout)
@@ -488,6 +549,7 @@ def download_via_cdp(
             blocked_urls_out=blocked_urls,
             same_origin=target_origin,
             allow_private_network=allow_private_network,
+            on_paused_allowed=_on_paused_allowed,
         )
         if created_tab_id is not None:
             cdp._navigate_and_verify_final_url(
@@ -513,8 +575,18 @@ def download_via_cdp(
                 resolve_dns=True,
                 allow_private_network=allow_private_network,
             )
-            redirect_state.clear()
-            hop_js = _build_manual_hop_fetch_js(cur_url, max_bytes=max_bytes, inline_cap=CHUNK_RAW_BYTES, slot_key=slot_key)
+            hop_nonce = secrets.token_hex(12)
+            hop_state["nonce"] = hop_nonce
+            hop_state["net_ids"] = set()
+            hop_state["location"] = ""
+
+            hop_js = _build_manual_hop_fetch_js(
+                cur_url,
+                hop_nonce=hop_nonce,
+                max_bytes=max_bytes,
+                inline_cap=CHUNK_RAW_BYTES,
+                slot_key=slot_key,
+            )
             eval_out = ws_ref.call(
                 "Runtime.evaluate",
                 {"expression": hop_js, "awaitPromise": True, "returnByValue": True},
@@ -531,11 +603,11 @@ def download_via_cdp(
             if cand_meta.get("isRedirect"):
                 if hop >= MAX_REDIRECT_HOPS:
                     raise RuntimeError(f"portal download exceeded max_redirects ({MAX_REDIRECT_HOPS})")
-                if not cand_meta.get("redirectLocation") and not redirect_state.get("location"):
+                if not cand_meta.get("redirectLocation") and not hop_state["location"]:
                     ws_ref.pump_events(0.05)
-                loc = str(cand_meta.get("redirectLocation") or redirect_state.get("location") or "").strip()
+                loc = str(cand_meta.get("redirectLocation") or hop_state["location"] or "").strip()
                 if not loc:
-                    raise PermissionError("portal returned redirect without Location header (fail-closed)")
+                    raise PermissionError("portal returned redirect without correlated Location header (fail-closed)")
                 cur_url = urllib.parse.urljoin(cur_url, loc)
                 continue
 
@@ -674,10 +746,9 @@ def download_via_playwright(
     def _run_sync_pw() -> tuple[bytes, str, str, str]:
         from playwright.sync_api import sync_playwright
         blocked_hops: list[str] = []
-        redirect_state: dict[str, str] = {}
+        hop_state: dict[str, Any] = {"nonce": "", "net_ids": set(), "location": ""}
 
         with sync_playwright() as pw:
-            # Pass the verified `ws://` endpoint (`pinned_ws`) directly—never rediscover over HTTP!
             browser = pw.chromium.connect_over_cdp(pinned_ws, timeout=int(timeout * 1000))
             if not browser.contexts:
                 raise RuntimeError("connected Chrome session has no active browser context")
@@ -700,9 +771,17 @@ def download_via_playwright(
                     },
                 )
 
+                def _on_req_will_send(params: dict) -> None:
+                    req_hdrs = (params.get("request") or {}).get("headers")
+                    if _headers_have_hop_nonce(req_hdrs, str(hop_state["nonce"])):
+                        rid = str(params.get("requestId") or "")
+                        if rid:
+                            hop_state["net_ids"].add(rid)
+
                 def _on_paused(params: dict) -> None:
                     req_id = params.get("requestId")
-                    r_url = str((params.get("request") or {}).get("url") or "")
+                    req_obj = params.get("request") or {}
+                    r_url = str(req_obj.get("url") or "")
                     if not req_id:
                         return
                     if r_url == "" or r_url.startswith("about:blank"):
@@ -722,23 +801,38 @@ def download_via_playwright(
                         blocked_hops.append(r_url)
                         cdp_sess.send("Fetch.failRequest", {"requestId": req_id, "errorReason": "BlockedByClient"})
                     else:
-                        cdp_sess.send("Fetch.continueRequest", {"requestId": req_id})
+                        cleaned = _match_and_strip_hop_header(req_obj.get("headers"), str(hop_state["nonce"]))
+                        cont_args: dict[str, Any] = {"requestId": req_id}
+                        if cleaned is not None:
+                            nid = str(params.get("networkId") or "")
+                            if nid:
+                                hop_state["net_ids"].add(nid)
+                            hop_state["net_ids"].add(str(req_id))
+                            cont_args["headers"] = cleaned
+                        cdp_sess.send("Fetch.continueRequest", cont_args)
 
                 def _on_extra_resp(params: dict) -> None:
+                    rid = str(params.get("requestId") or "")
+                    if not rid or rid not in hop_state["net_ids"]:
+                        return
                     sc = int(params.get("statusCode") or 0)
                     if 300 <= sc < 400:
                         loc = _extract_location_header(params.get("headers"))
                         if loc:
-                            redirect_state["location"] = loc
+                            hop_state["location"] = loc
 
                 def _on_resp(params: dict) -> None:
+                    rid = str(params.get("requestId") or "")
+                    if not rid or rid not in hop_state["net_ids"]:
+                        return
                     resp = params.get("response") or {}
                     sc = int(resp.get("status") or 0)
                     if 300 <= sc < 400:
                         loc = _extract_location_header(resp.get("headers"))
                         if loc:
-                            redirect_state["location"] = loc
+                            hop_state["location"] = loc
 
+                cdp_sess.on("Network.requestWillBeSent", _on_req_will_send)
                 cdp_sess.on("Fetch.requestPaused", _on_paused)
                 cdp_sess.on("Network.responseReceivedExtraInfo", _on_extra_resp)
                 cdp_sess.on("Network.responseReceived", _on_resp)
@@ -760,8 +854,18 @@ def download_via_playwright(
                         resolve_dns=True,
                         allow_private_network=allow_private_network,
                     )
-                    redirect_state.clear()
-                    hop_js = _build_manual_hop_fetch_js(cur_url, max_bytes=max_bytes, inline_cap=max_bytes, slot_key=slot_key)
+                    hop_nonce = secrets.token_hex(12)
+                    hop_state["nonce"] = hop_nonce
+                    hop_state["net_ids"] = set()
+                    hop_state["location"] = ""
+
+                    hop_js = _build_manual_hop_fetch_js(
+                        cur_url,
+                        hop_nonce=hop_nonce,
+                        max_bytes=max_bytes,
+                        inline_cap=max_bytes,
+                        slot_key=slot_key,
+                    )
                     res_obj = page.evaluate(f"() => {hop_js}")
                     if blocked_hops:
                         raise PermissionError(f"Playwright CDP Fetch guard blocked {blocked_hops[0]}")
@@ -770,9 +874,9 @@ def download_via_playwright(
                     if res_obj.get("isRedirect"):
                         if hop >= MAX_REDIRECT_HOPS:
                             raise RuntimeError(f"Playwright download exceeded max_redirects ({MAX_REDIRECT_HOPS})")
-                        loc = str(res_obj.get("redirectLocation") or redirect_state.get("location") or "").strip()
+                        loc = str(res_obj.get("redirectLocation") or hop_state["location"] or "").strip()
                         if not loc:
-                            raise PermissionError("Playwright portal returned redirect without Location header (fail-closed)")
+                            raise PermissionError("Playwright portal returned redirect without correlated Location header (fail-closed)")
                         cur_url = urllib.parse.urljoin(cur_url, loc)
                         continue
                     meta = res_obj

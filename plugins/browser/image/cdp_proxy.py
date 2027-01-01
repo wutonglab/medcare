@@ -6,19 +6,20 @@ Security boundaries:
   1. CDP Reverse Proxy (0.0.0.0:9223 -> 127.0.0.1:9222):
      - Strict `try/except` parsing on `Host` and `Origin` (malformed headers ALWAYS return HTTP 403)
      - Allows ONLY loopback `Host` (`127.0.0.1`, `localhost`, `[::1]`)
-     - Requires non-empty `Origin` to match the proxy's EXACT `(scheme="http", host, port)` tuple
+     - Inspects `getall("Origin", [])`: allows absent `Origin` (`len == 0`), rejects multiple `Origin`
+       headers (`len > 1`), rejects empty `Origin: ""`, and requires exact canonical RFC 6454 serialization
+       `http://<host>:<port>` matching the validated `Host`
      - Restricts routes to `/json` and `/devtools` (`GET` / `PUT` only)
   2. Connection-Time Egress Guard Proxy (127.0.0.1:9224):
-     - Chrome launches with `--proxy-server=http://127.0.0.1:9224 --proxy-bypass-list=<-loopback>`
-     - Resolves target DNS ONCE per outbound connection, validates EVERY resolved IP against SSRF policy
-       (blocking loopback, link-local, cloud metadata `169.254.0.0/16`, `0.0.0.0/8`, private/reserved ranges
-       unless `--allow-private-net` is explicitly enabled), and dials the validated IP directly—eliminating
-       DNS-rebinding TOCTOU between pre-checks and Chromium connections.
+     - Chrome ALWAYS launches with `--proxy-server=http://127.0.0.1:9224 --proxy-bypass-list=<-loopback>`
+     - Resolves target DNS ONCE per outbound connection, validates EVERY resolved IP against SSRF policy,
+       and dials (or upstream-HTTP-proxies to) the VALIDATED IP LITERAL directly—eliminating DNS rebinding
+       across both direct and upstream `http://` proxy modes.
 """
 from __future__ import annotations
 
 import argparse, asyncio, contextlib, ipaddress, os, re, signal, socket, urllib.parse
-from typing import Callable
+from typing import Callable, Sequence
 
 MAX_WS_MSG_BYTES = 64 * 1024 * 1024
 MAX_PROXY_HDR_BYTES = 65536
@@ -77,6 +78,55 @@ def validate_incoming_host_header(raw_host: str | None, *, default_port: int = 9
     return parsed[0] if parsed is not None else None
 
 
+def validate_incoming_origin_headers(
+    origin_headers: Sequence[str] | None,
+    *,
+    expected_scheme: str = "http",
+    expected_host: str = "127.0.0.1",
+    expected_port: int = 9223,
+) -> bool:
+    """Allow absent Origin (`len == 0`); otherwise require a SINGLE header matching exact RFC 6454 serialization."""
+    try:
+        if origin_headers is None or len(origin_headers) == 0:
+            return True
+        if len(origin_headers) != 1:
+            return False
+        raw = origin_headers[0]
+        if not isinstance(raw, str) or not raw:
+            return False
+        if raw != raw.strip() or any(ord(c) <= 32 or ord(c) == 127 for c in raw):
+            return False
+        if raw.lower() == "null":
+            return False
+
+        scheme_low = expected_scheme.strip().lower()
+        default_scheme_port = 443 if scheme_low == "https" else 80
+        clean_host = expected_host.strip().strip("[]").lower()
+        fmt_host = f"[{clean_host}]" if ":" in clean_host else clean_host
+        exp_port = int(expected_port)
+        if not (1 <= exp_port <= 65535):
+            return False
+        expected_serialized = (
+            f"{scheme_low}://{fmt_host}"
+            if exp_port == default_scheme_port
+            else f"{scheme_low}://{fmt_host}:{exp_port}"
+        )
+
+        sp = urllib.parse.urlsplit(raw)
+        if sp.username is not None or sp.password is not None:
+            return False
+        if sp.path != "" or sp.query != "" or sp.fragment != "":
+            return False
+        if sp.scheme.lower() != scheme_low or (sp.hostname or "").lower() != clean_host:
+            return False
+        parsed_port = sp.port if sp.port is not None else default_scheme_port
+        if int(parsed_port) != exp_port:
+            return False
+        return raw.lower() == expected_serialized
+    except Exception:
+        return False
+
+
 def validate_incoming_origin_header(
     raw_origin: str | None,
     *,
@@ -84,29 +134,13 @@ def validate_incoming_origin_header(
     expected_host: str = "127.0.0.1",
     expected_port: int = 9223,
 ) -> bool:
-    """Allow empty/absent Origin; otherwise require EXACT `(scheme, host, port)` match against proxy origin."""
-    if raw_origin is None or raw_origin == "":
-        return True
-    try:
-        if any(ord(c) <= 32 or ord(c) == 127 for c in raw_origin):
-            return False
-        orig = raw_origin.strip()
-        if not orig or orig.lower() == "null":
-            return False
-        sp = urllib.parse.urlsplit(orig)
-        if sp.username or sp.password or sp.path or sp.query or sp.fragment:
-            return False
-        scheme = sp.scheme.lower()
-        if scheme != expected_scheme.lower():
-            return False
-        host = (sp.hostname or "").lower()
-        if not host or host != expected_host.lower():
-            return False
-        default_scheme_port = 443 if scheme == "https" else 80
-        port = sp.port if sp.port is not None else default_scheme_port
-        return int(port) == int(expected_port)
-    except Exception:
-        return False
+    headers = [] if raw_origin is None else [raw_origin]
+    return validate_incoming_origin_headers(
+        headers,
+        expected_scheme=expected_scheme,
+        expected_host=expected_host,
+        expected_port=expected_port,
+    )
 
 
 def _unwrap_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -131,6 +165,15 @@ def _parse_ip_any(raw_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
     return None
 
 
+def _is_unconditionally_forbidden_ip(ip_in: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    ip = _unwrap_ip(ip_in)
+    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in ipaddress.ip_network("0.0.0.0/8") or any(ip in net for net in METADATA_IPV4_NETS)
+    return any(ip in net for net in METADATA_IPV6_NETS)
+
+
 def _is_forbidden_egress_ip(
     ip_in: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
@@ -138,14 +181,8 @@ def _is_forbidden_egress_ip(
     allow_private_net: bool,
 ) -> bool:
     ip = _unwrap_ip(ip_in)
-    if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+    if _is_unconditionally_forbidden_ip(ip):
         return True
-    if isinstance(ip, ipaddress.IPv4Address):
-        if ip in ipaddress.ip_network("0.0.0.0/8") or any(ip in net for net in METADATA_IPV4_NETS):
-            return True
-    else:
-        if any(ip in net for net in METADATA_IPV6_NETS):
-            return True
     if ip.is_loopback and port in FORBIDDEN_LOCAL_PORTS:
         return True
     if not allow_private_net and not ip.is_global:
@@ -201,6 +238,45 @@ async def resolve_and_validate_egress_target(
         validated.append(str(_unwrap_ip(cand_ip)))
 
     return validated[0], int(port)
+
+
+async def _resolve_validated_upstream_proxy(
+    upstream_proxy: str,
+    *,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> tuple[str, int]:
+    sp = urllib.parse.urlsplit(upstream_proxy.strip())
+    if sp.scheme != "http" or not sp.hostname or not sp.port or sp.username or sp.password:
+        raise PermissionError("unsupported upstream proxy URL; only http://host:port without credentials is allowed")
+    if (sp.path and sp.path != "/") or sp.query or sp.fragment:
+        raise PermissionError("upstream proxy URL must not contain path, query, or fragment")
+    u_host = sp.hostname.strip().strip("[]").lower().rstrip(".")
+    u_port = int(sp.port)
+    if not (1 <= u_port <= 65535):
+        raise PermissionError("invalid upstream proxy port")
+    if u_host in METADATA_HOSTNAMES or u_host.endswith(".internal"):
+        raise PermissionError("upstream proxy metadata host forbidden")
+
+    lit = _parse_ip_any(u_host)
+    if lit is not None:
+        u_ip = _unwrap_ip(lit)
+        if _is_unconditionally_forbidden_ip(u_ip) or (u_ip.is_loopback and u_port in FORBIDDEN_LOCAL_PORTS):
+            raise PermissionError("upstream proxy IP/port forbidden")
+        return str(u_ip), u_port
+
+    if resolver is not None:
+        addrs = resolver(u_host, u_port)
+    else:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(u_host, u_port, type=socket.SOCK_STREAM)
+        addrs = [str(info[4][0]) for info in infos]
+    if not addrs:
+        raise PermissionError("upstream proxy hostname did not resolve")
+    for addr_s in addrs:
+        cand = _parse_ip_any(addr_s)
+        if cand is None or _is_unconditionally_forbidden_ip(cand) or (_unwrap_ip(cand).is_loopback and u_port in FORBIDDEN_LOCAL_PORTS):
+            raise PermissionError("upstream proxy resolved to forbidden IP/port")
+    return str(_unwrap_ip(_parse_ip_any(addrs[0]))), u_port  # type: ignore[arg-type]
 
 
 async def _pipe_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -278,12 +354,17 @@ async def _handle_egress_client(
                 await client_w.drain()
                 return
 
+            fmt_dial_authority = f"[{dial_ip}]:{dial_port}" if ":" in dial_ip else f"{dial_ip}:{dial_port}"
             if upstream_proxy:
-                up_sp = urllib.parse.urlsplit(upstream_proxy)
-                up_r, up_w = await asyncio.wait_for(
-                    asyncio.open_connection(up_sp.hostname, up_sp.port or 8080), timeout=15.0
-                )
-                up_w.write(f"CONNECT {target_uri} HTTP/1.1\r\nHost: {target_uri}\r\n\r\n".encode("latin1"))
+                try:
+                    up_ip, up_port = await _resolve_validated_upstream_proxy(upstream_proxy, resolver=resolver)
+                except (PermissionError, ValueError, OSError):
+                    client_w.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await client_w.drain()
+                    return
+                up_r, up_w = await asyncio.wait_for(asyncio.open_connection(up_ip, up_port), timeout=15.0)
+                # Forward ONLY the validated numeric IP literal so upstream proxy CANNOT re-resolve DNS!
+                up_w.write(f"CONNECT {fmt_dial_authority} HTTP/1.1\r\nHost: {fmt_dial_authority}\r\n\r\n".encode("latin1"))
                 await up_w.drain()
                 up_resp = bytearray()
                 while b"\r\n\r\n" not in up_resp:
@@ -337,24 +418,30 @@ async def _handle_egress_client(
             filtered_hdrs.insert(0, f"Host: {fmt_h}:{t_port}" if t_port != 80 else f"Host: {fmt_h}")
         filtered_hdrs.append("Connection: close")
 
+        rel_path = sp.path or "/"
+        if sp.query:
+            rel_path = f"{rel_path}?{sp.query}"
+
         if upstream_proxy:
-            up_sp = urllib.parse.urlsplit(upstream_proxy)
-            up_r, up_w = await asyncio.wait_for(
-                asyncio.open_connection(up_sp.hostname, up_sp.port or 8080), timeout=15.0
-            )
-            out_req_line = f"{method} {target_uri} HTTP/1.1"
+            try:
+                up_ip, up_port = await _resolve_validated_upstream_proxy(upstream_proxy, resolver=resolver)
+            except (PermissionError, ValueError, OSError):
+                client_w.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await client_w.drain()
+                return
+            up_r, up_w = await asyncio.wait_for(asyncio.open_connection(up_ip, up_port), timeout=15.0)
+            fmt_dial_h = f"[{dial_ip}]" if ":" in dial_ip else dial_ip
+            # Rewrite absolute request-URI authority to the validated IP literal while preserving original Host header!
+            out_req_line = f"{method} http://{fmt_dial_h}:{dial_port}{rel_path} HTTP/1.1"
         else:
             up_r, up_w = await asyncio.wait_for(asyncio.open_connection(dial_ip, dial_port), timeout=15.0)
-            rel_path = sp.path or "/"
-            if sp.query:
-                rel_path = f"{rel_path}?{sp.query}"
             out_req_line = f"{method} {rel_path} HTTP/1.1"
 
         wire_hdr = (out_req_line + "\r\n" + "\r\n".join(filtered_hdrs) + "\r\n\r\n").encode("latin1")
         up_w.write(wire_hdr + leftover)
         await up_w.drain()
         await asyncio.gather(_pipe_stream(client_r, up_w), _pipe_stream(up_r, client_w))
-    except ( asyncio.TimeoutError, OSError ):
+    except (asyncio.TimeoutError, OSError):
         with contextlib.suppress(Exception):
             client_w.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await client_w.drain()
@@ -448,13 +535,16 @@ def create_app(target_host: str, target_port: int, listen_port: int):
         return ws_server
 
     async def _handle(req: web.Request) -> web.StreamResponse:
-        parsed_host = parse_loopback_host_header(req.headers.get("Host"), default_port=listen_port)
+        host_vals = req.headers.getall("Host", [])
+        if len(host_vals) != 1:
+            return web.Response(status=403, text="Forbidden: missing or duplicate Host header\n")
+        parsed_host = parse_loopback_host_header(host_vals[0], default_port=listen_port)
         if parsed_host is None:
             return web.Response(status=403, text="Forbidden: invalid or non-loopback Host header\n")
         public_host, canon_host, eff_port = parsed_host
 
-        if not validate_incoming_origin_header(
-            req.headers.get("Origin"),
+        if not validate_incoming_origin_headers(
+            req.headers.getall("Origin", []),
             expected_scheme="http",
             expected_host=canon_host,
             expected_port=eff_port,

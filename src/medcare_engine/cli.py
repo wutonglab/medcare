@@ -1023,7 +1023,7 @@ def main(argv=None):
     pt_st.add_argument("--cdp-bind", default="127.0.0.1", help="Host IP for CDP port (default 127.0.0.1; 0.0.0.0 forbidden)")
     pt_st.add_argument("--cdp-port", type=int, default=19222, help="Host TCP port for CDP (1024..65535)")
     pt_st.add_argument("--ephemeral", action="store_true", help="Destroy profile, cookies, and RDP password on stop")
-    pt_st.add_argument("--proxy", default="", help="Optional outbound HTTP/SOCKS5 proxy URL (without credentials)")
+    pt_st.add_argument("--proxy", default="", help="Optional outbound http://host:port proxy URL (without credentials)")
     pt_st.add_argument("--image", default="medcare/browser-session:latest", help="Container image tag")
     pt_st.add_argument("--cpus", type=float, default=2.0, help="Container CPU limit")
     pt_st.add_argument("--memory", default="4g", help="Container memory limit (e.g. 4g)")

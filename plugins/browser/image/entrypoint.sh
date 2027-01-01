@@ -29,6 +29,11 @@ if ! [[ "${HOST_UID}" =~ ^[1-9][0-9]{0,8}$ ]] || ! [[ "${HOST_GID}" =~ ^[1-9][0-
     exit 2
 fi
 
+if [[ -n "${BROWSER_PROXY}" ]] && ! [[ "${BROWSER_PROXY}" =~ ^http://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):[1-9][0-9]{0,4}/?$ ]]; then
+    echo "medcare-browser: unsupported BROWSER_PROXY (only http://host:port without credentials is allowed)" >&2
+    exit 2
+fi
+
 if [[ ! -f "${RDP_PASS_FILE}" ]] || [[ -L "${RDP_PASS_FILE}" ]] || [[ ! -s "${RDP_PASS_FILE}" ]]; then
     echo "medcare-browser: missing or invalid mounted RDP_PASS_FILE (${RDP_PASS_FILE})" >&2
     exit 2
@@ -320,8 +325,8 @@ PROXY_ARGS=(
     "--egress-host" "127.0.0.1"
     "--egress-port" "9224"
 )
-if [[ -n "${BROWSER_PROXY}" && "${BROWSER_PROXY}" == http://* ]]; then
-    PROXY_ARGS+=("--upstream-proxy" "${BROWSER_PROXY}")
+if [[ -n "${BROWSER_PROXY}" ]]; then
+    PROXY_ARGS+=("--upstream-proxy" "${BROWSER_PROXY%/}")
 fi
 if [[ "${MEDCARE_ALLOW_PRIVATE_NET}" == "1" ]]; then
     PROXY_ARGS+=("--allow-private-net")
@@ -401,14 +406,10 @@ CHROME_ARGS=(
     "--disable-sync"
     "--window-position=0,0"
     "--proxy-bypass-list=<-loopback>"
+    "--proxy-server=http://127.0.0.1:9224"
 )
 if [[ -n "${CHROME_SCALE_FACTOR}" ]]; then
     CHROME_ARGS+=("--force-device-scale-factor=${CHROME_SCALE_FACTOR}")
-fi
-if [[ -n "${BROWSER_PROXY}" && "${BROWSER_PROXY}" != http://* ]]; then
-    CHROME_ARGS+=("--proxy-server=${BROWSER_PROXY}")
-else
-    CHROME_ARGS+=("--proxy-server=http://127.0.0.1:9224")
 fi
 if [[ "${MEDCARE_CHROME_NO_SANDBOX}" == "1" ]]; then
     CHROME_ARGS+=("--no-sandbox")
