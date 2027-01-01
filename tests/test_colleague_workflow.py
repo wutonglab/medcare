@@ -28,7 +28,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
                 self.assertTrue((botdir / "skills" / sname / "SKILL.md").is_file())
                 self.assertTrue((botdir / ".devin/skills" / sname / "SKILL.md").is_file())
             self.assertTrue((botdir / ".devin/mcp_config.local.json").is_file())
-            self.assertEqual(len(init_res["orca_bot_files"]), 12)
+            self.assertEqual(len(init_res["orca_bot_files"]), 14)
 
             # 1a. Verify zero-PHI synthetic `medcare demo` and single-command `medcare up` Golden Path
             demo_res = cli.cmd_demo(cli.argparse.Namespace(target_dir=""))
@@ -39,7 +39,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
             up_init = cli.cmd_up(cli.argparse.Namespace(patient_dir=str(up_dir), agent="claude", agent_dir="", server_name="medcare"))
             self.assertEqual(up_init["status"], "READY")
             self.assertTrue((up_dir / ".mcp.json").is_file())
-            self.assertEqual(len(up_init["skills_installed"]), 5)
+            self.assertEqual(len(up_init["skills_installed"]), 6)
 
             # 1b. Verify HTML layout & typesetting static audit gate catches SVG defects and passes clean A4 sheets
             bad_html = base / "bad.html"
@@ -269,7 +269,7 @@ class ColleagueWorkflowTests(unittest.TestCase):
                 if agent == "codex":
                     self.assertFalse((cdir / ".agents/skills").exists())
                     self.assertIn("medcare", tomllib.loads(mcp_path.read_text(encoding="utf-8"))["mcp_servers"])
-                self.assertEqual(len(res["skills_installed"]), 5 * len(skill_roots))
+                self.assertEqual(len(res["skills_installed"]), 6 * len(skill_roots))
                 for sroot in skill_roots:
                     for sname in cli.BUILTIN_SKILLS:
                         sf = cdir / sroot / sname / "SKILL.md"

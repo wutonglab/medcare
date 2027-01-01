@@ -1971,7 +1971,7 @@ def run_check(
             "Reconstruct all pack gates from `packs_catalog.json`, enable with explicit `--allow-noncommercial`/`--accept-gated-terms`, and verify remote GPU workers via `reconcile check4`.",
         )
 
-        q8 = "Are CLI, pyproject.toml, and plugin versions aligned, all 5 built-in Skills byte-for-byte synced, and workspace/agent-dir configs hygienic?"
+        q8 = "Are CLI, pyproject.toml, and plugin versions aligned, all 6 built-in Skills byte-for-byte synced, and workspace/agent-dir configs hygienic?"
         clean = planner.inspect_cleanroom_readiness(ws_path, ws_fd, agent_dir=agent_dir)
         c8_issues = list(clean["issues"])
         if repo_audit:

@@ -34,7 +34,7 @@ When a user hands you the `medcare` repository and asks you to deploy it, verify
 4. Re-run `./bin/medcare up ~/medcare-cases/case-01 --agent devin`:
    - Recursively extracts `inbox/` into `state/drafts/` offline (`pdftotext` extracts embedded PDF text layers only and does not OCR scanned PDF pages; scanned/empty PDFs or files missing `poppler-utils`/`rapidocr-onnxruntime`/`tesseract-ocr` are surfaced in `inbox_skipped` / `inbox_skipped_files`);
    - Automatically detects `DICOMDIR` vs plain `.dcm` folders (grouping loose `raw/*.dcm` files into `raw/imported_study/`) to build de-identified `state/catalog.json`;
-   - Merges MCP config (`.codex/config.toml` for Codex; `orca-bot/` scaffold for Orca), installs all 5 Skills via per-file `O_NOFOLLOW` replacement, publishes `state/records.json`, and runs `probe` across MCP registration + representative calls.
+   - Merges MCP config (`.codex/config.toml` for Codex; `orca-bot/` scaffold for Orca), installs all 6 Skills via per-file `O_NOFOLLOW` replacement, publishes `state/records.json`, and runs `probe` across MCP registration + representative calls.
 
 ## Step 3 — Optional Production VM Isolation & Optional GPU Plugin
 - **No GPU available?** Stop here — all **36 VM-Core MCP tools** run 100% on CPU (`8–16 GiB RAM`).

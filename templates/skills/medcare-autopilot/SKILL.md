@@ -22,7 +22,7 @@ Run `./bin/medcare plan <case_dir> --json --output <case_dir>/state/plan.json` (
 
 ## Stage 1 — Strict Single-Patient Isolated Workspace (`medcare up` / `medcare ward`)
 1. **Never** place patient data inside the `medcare` engine repository. Create each patient workspace outside the repo (or under a `0700` `medcare ward` sandbox verified by `./bin/medcare ward check-isolation <ward_dir>`).
-2. Run `./bin/medcare up <case_dir> --agent <devin|cursor|claude|codex|orca>` to scaffold `0700` `inbox/`, `raw/`, and `state/`, merge MCP config (`.codex/config.toml` for Codex; `orca-bot/` scaffold for Orca, refusing cross-case rebinding), install all 5 built-in Skills via per-file `O_NOFOLLOW` replacement under a pinned `root_fd`, and probe MCP registration + representative calls.
+2. Run `./bin/medcare up <case_dir> --agent <devin|cursor|claude|codex|orca>` to scaffold `0700` `inbox/`, `raw/`, and `state/`, merge MCP config (`.codex/config.toml` for Codex; `orca-bot/` scaffold for Orca, refusing cross-case rebinding), install all 6 built-in Skills via per-file `O_NOFOLLOW` replacement under a pinned `root_fd`, and probe MCP registration + representative calls.
 
 ## Stage 2 — Offline Intake & `check1` Conservation Audit (`inbox/` + `reconcile check1`)
 1. Place hospital PDFs, lab photos, or notes into `<case_dir>/inbox/` (including nested subfolders) and DICOM CDs (`DICOMDIR`) or `.dcm` folders into `<case_dir>/raw/<Study>/`, then re-run `./bin/medcare up <case_dir> --agent <cli>`. **Always inspect `intake_status`, `inbox_skipped`, and `inbox_skipped_files` separately from MCP `status: "READY"`** so scanned/image-only PDFs (no embedded text layer) or files missing `pdftotext`/OCR backends are never silently missed.

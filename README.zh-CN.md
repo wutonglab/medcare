@@ -47,7 +47,7 @@ flowchart LR
 
 ## 三层递进宗旨 —— 三份稳定演进的常备报告
 
-每当新的化验单、处方、门诊记录或 DICOM 影像进入 `~/medcare-cases/<case>/`（既可在就诊前经 `medcare up` 一次性归集生成，也可在多年随访中经 `medcare intake-commit` / `add-labs` 配合 `render-reports` / `build-papers` / `build-cards` 及 5 个内置 Agent Skill 异步增量刷新），MedCare 围绕固定模板持续维护三层交付物：
+每当新的化验单、处方、门诊记录或 DICOM 影像进入 `~/medcare-cases/<case>/`（既可在就诊前经 `medcare up` 一次性归集生成，也可在多年随访中经 `medcare intake-commit` / `add-labs` 配合 `render-reports` / `build-papers` / `build-cards` 及 6 个内置 Agent Skill 异步增量刷新），MedCare 围绕固定模板持续维护三层交付物：
 
 - **第一层 —— 正确认知数据，极大降低误解（尊重知情权）** -> *《患者及家属通俗沟通单》（`01-family-outpatient-guide.html`）*
   以本地确定性临床公式与 `tol=0.0` 原值精确核对的化验对比表（`build-papers` + `verify-all`）为底座，提供沉稳、一致、合乎医学常识的白话沟通单，大幅降低公网碎片问答带来的误读风险。
@@ -93,7 +93,7 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare check-layout ~/medcare-cases/family-01/cards --zero-layer
 ```
 
-`medcare up` 离线提取 `inbox/` 草稿（`pdftotext` 仅读取 PDF 内嵌文本层、不对扫描件执行 OCR；扫描版 PDF 须具备 Poppler `pdftoppm` 配合本地 `RapidOCR`/`Tesseract` 执行有界分页光栅化 OCR 并标 `needs_human_review`，缺少 `pdftoppm` 或 OCR 后端时将被跳过并单独列于 `inbox_skipped`、与 MCP `READY` 解耦），索引原始 16-bit DICOM，合并写入工作区 MCP 配置，在锁定 `root_fd` 下以单文件 `O_NOFOLLOW` 安装全部 **5 个内置 Agent Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`），并执行 `probe`（校验 36 或 42 项工具注册、核心读取/首帧调用，以及在启用 GPU 插件时仅探测 `gpu_status`、不触发 `#1–#8` 模型推理）。
+`medcare up` 离线提取 `inbox/` 草稿（`pdftotext` 仅读取 PDF 内嵌文本层、不对扫描件执行 OCR；扫描版 PDF 须具备 Poppler `pdftoppm` 配合本地 `RapidOCR`/`Tesseract` 执行有界分页光栅化 OCR 并标 `needs_human_review`，缺少 `pdftoppm` 或 OCR 后端时将被跳过并单独列于 `inbox_skipped`、与 MCP `READY` 解耦），索引原始 16-bit DICOM，合并写入工作区 MCP 配置，在锁定 `root_fd` 下以单文件 `O_NOFOLLOW` 安装全部 **6 个内置 Agent Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`、`hospital-portal-intake`），并执行 `probe`（校验 36 或 42 项工具注册、核心读取/首帧调用，以及在启用 GPU 插件时仅探测 `gpu_status`、不触发 `#1–#8` 模型推理）。
 
 ---
 

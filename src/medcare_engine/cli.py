@@ -12,6 +12,7 @@ BUILTIN_SKILLS = (
     "medcare-pack-ops",
     "clinical-review",
     "medical-report-typesetting",
+    "hospital-portal-intake",
 )
 AGENT_SKILL_SUBDIRS = {
     "devin": (".devin/skills",),
@@ -721,7 +722,7 @@ def _group_loose_dicoms_and_detect_folder_mode_at_fd(prof_fd: int, prof_dir: Pat
 
 
 def cmd_up(args):
-    """One-command Golden Path: init -> wire Agent MCP & 5 Skills -> offline inbox extract -> index raw DICOMs -> probe (single pinned root_fd)."""
+    """One-command Golden Path: init -> wire Agent MCP & 6 Skills -> offline inbox extract -> index raw DICOMs -> probe (single pinned root_fd)."""
     mcp_written = None
     skills_written = []
     with _pinned_dir_nofollow(args.patient_dir, mode=0o700, forbid_inside_engine=True) as (pdir, pdir_fd):
@@ -897,6 +898,21 @@ def cmd_demo(args):
             ctx.cleanup()
 
 
+def _load_browser_plugin():
+    import importlib
+    avail = plugin_loader.discover_plugins()
+    info = avail.get("browser")
+    if not info:
+        raise RuntimeError(
+            f"Optional browser plugin ('plugins/browser') not found under {plugin_loader.plugins_root()}. "
+            "Ensure plugins/browser/plugin.json and medcare_browser_plugin are installed."
+        )
+    p_dir = str(Path(info["path"]).resolve())
+    if p_dir not in sys.path:
+        sys.path.insert(0, p_dir)
+    return importlib.import_module(str(info["package"]))
+
+
 def main(argv=None):
     os.umask(0o077)
     p = argparse.ArgumentParser(prog="medcare", description="MedCare: reusable clinical record & quantitative DICOM MCP toolkit")
@@ -930,7 +946,7 @@ def main(argv=None):
     s_check.add_argument("--json", action="store_true", help="Emit machine-readable medcare.checker.v1 JSON output")
     s_check.add_argument("--report-out", default="", help="Optional file path outside engine repo to atomically write checker JSON report (0600)")
 
-    s_up = sub.add_parser("up", help="One-command Golden Path: init workspace, install 5 Agent Skills, extract inbox, index raw DICOMs, wire MCP & probe")
+    s_up = sub.add_parser("up", help="One-command Golden Path: init workspace, install 6 Agent Skills, extract inbox, index raw DICOMs, wire MCP & probe")
     s_up.add_argument("patient_dir")
     s_up.add_argument("--agent", choices=["orca", "devin", "claude", "cursor", "codex", "none"], default="devin")
     s_up.add_argument("--agent-dir", default="", help="Optional Agent workspace directory to write MCP config into")
@@ -987,10 +1003,70 @@ def main(argv=None):
     p_en.add_argument("--gpu-known-hosts", default="", help="Optional known_hosts file path for GPU worker")
     p_en.add_argument("--gpu-port", default="", help="Optional SSH port for GPU worker")
     p_en.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
-    p_dis = plg_sub.add_parser("disable", help="Disable a plugin and return workspace to pure VM-Core mode")
-    p_dis.add_argument("patient_dir")
-    p_dis.add_argument("name")
-    p_dis.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    s_dis_plg = plg_sub.add_parser("disable", help="Disable a plugin and return workspace to pure VM-Core mode")
+    s_dis_plg.add_argument("patient_dir")
+    s_dis_plg.add_argument("name")
+    s_dis_plg.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+
+    s_ptl = sub.add_parser("portal", help="Isolated headed-Chrome + Microsoft RDP + localhost CDP hospital portal intake (plugins/browser)")
+    ptl_sub = s_ptl.add_subparsers(dest="portal_action", required=True)
+    pt_bld = ptl_sub.add_parser("build", help="Build isolated headed-Chrome + xrdp container image")
+    pt_bld.add_argument("--image", default="medcare/browser-session:latest", help="Target container image tag")
+    pt_bld.add_argument("--build-arg", action="append", default=[], help="Optional KEY=VALUE Docker build argument (repeatable)")
+    pt_bld.add_argument("--no-cache", action="store_true", help="Disable Docker layer cache")
+    pt_st = ptl_sub.add_parser("start", help="Start isolated per-case headed browser + RDP + localhost CDP container")
+    pt_st.add_argument("case_dir", help="Patient case workspace directory outside engine repo")
+    pt_st.add_argument("--url", default="https://portal.example.org", help="Initial hospital portal URL")
+    pt_st.add_argument("--session", default="default", help="Session identifier (^[a-z0-9][a-z0-9_-]{0,31}$)")
+    pt_st.add_argument("--rdp-bind", default="127.0.0.1", help="Host IP for RDP port (default 127.0.0.1)")
+    pt_st.add_argument("--rdp-port", type=int, default=13389, help="Host TCP port for RDP (1024..65535)")
+    pt_st.add_argument("--cdp-bind", default="127.0.0.1", help="Host IP for CDP port (default 127.0.0.1; 0.0.0.0 forbidden)")
+    pt_st.add_argument("--cdp-port", type=int, default=19222, help="Host TCP port for CDP (1024..65535)")
+    pt_st.add_argument("--ephemeral", action="store_true", help="Destroy profile, cookies, and RDP password on stop")
+    pt_st.add_argument("--proxy", default="", help="Optional outbound HTTP/SOCKS5 proxy URL (without credentials)")
+    pt_st.add_argument("--image", default="medcare/browser-session:latest", help="Container image tag")
+    pt_st.add_argument("--cpus", type=float, default=2.0, help="Container CPU limit")
+    pt_st.add_argument("--memory", default="4g", help="Container memory limit (e.g. 4g)")
+    pt_st.add_argument("--reuse-password", action="store_true", help="Reuse existing 0600 rdp-password file if valid")
+    pt_st.add_argument("--recreate", action="store_true", help="Gracefully stop and recreate if session container already exists")
+    pt_st.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pt_ss = ptl_sub.add_parser("status", help="List managed browser containers and session metadata")
+    pt_ss.add_argument("--case", default="", help="Optional patient case workspace directory")
+    pt_ss.add_argument("--session", default="", help="Optional session identifier filter")
+    pt_ss.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pt_pr = ptl_sub.add_parser("probe", help="Zero-write protocol healthcheck (MS-RDPBCGR X.224 + headed Chrome CDP)")
+    pt_pr.add_argument("--rdp-host", default="127.0.0.1")
+    pt_pr.add_argument("--rdp-port", type=int, default=13389)
+    pt_pr.add_argument("--cdp-url", default="http://127.0.0.1:19222")
+    pt_ax = ptl_sub.add_parser("a11y", help="Extract compact accessibility tree (@e1, role, name, value) over CDP")
+    pt_ax.add_argument("--cdp-url", required=True, help="Local CDP base URL, e.g. http://127.0.0.1:19222")
+    pt_ax.add_argument("--url", default="", help="Optional URL to inspect in an isolated auto-closed tab")
+    pt_ax.add_argument("--interactive-only", dest="interactive_only", action="store_true", default=True, help="Return interactive controls only (default)")
+    pt_ax.add_argument("--all-nodes", dest="interactive_only", action="store_false", help="Include non-interactive semantic text nodes")
+    pt_ax.add_argument("--allow-host", action="append", default=[], help="Allowlist hostname rule (repeatable)")
+    pt_ax.add_argument("--deny-host", action="append", default=[], help="Denylist hostname rule (repeatable)")
+    pt_cp = ptl_sub.add_parser("capture", help="Capture allowlisted XHR/Fetch endpoints & scrubbed JSON schemas over CDP")
+    pt_cp.add_argument("--cdp-url", required=True, help="Local CDP base URL, e.g. http://127.0.0.1:19222")
+    pt_cp.add_argument("--url", default="", help="Optional URL to open in an isolated auto-closed tab")
+    pt_cp.add_argument("--duration", type=float, default=10.0, help="Capture window in seconds")
+    pt_cp.add_argument("--allow-host", action="append", default=[], help="Allowlist hostname rule (repeatable)")
+    pt_cp.add_argument("--deny-host", action="append", default=[], help="Denylist hostname rule (repeatable)")
+    pt_dl = ptl_sub.add_parser("download", help="Authenticated same-origin CDP/Playwright portal download with SHA-256 verification")
+    pt_dl.add_argument("case_dir", help="Patient case workspace directory outside engine repo")
+    pt_dl.add_argument("--cdp-url", required=True, help="Local CDP base URL, e.g. http://127.0.0.1:19222")
+    pt_dl.add_argument("--target-url", required=True, help="Authorized portal file or API download URL")
+    pt_dl.add_argument("--dest", choices=["inbox", "raw"], default="inbox", help="Target case folder (inbox or raw)")
+    pt_dl.add_argument("--subdir", default="", help="Optional safe subdirectory inside inbox/ or raw/")
+    pt_dl.add_argument("--filename", default="", help="Optional explicit safe filename")
+    pt_dl.add_argument("--backend", choices=["auto", "cdp", "playwright"], default="auto", help="Download transport backend")
+    pt_dl.add_argument("--allow-host", action="append", default=[], help="Allowlist hostname rule (repeatable)")
+    pt_dl.add_argument("--deny-host", action="append", default=[], help="Denylist hostname rule (repeatable)")
+    pt_dl.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    pt_sp = ptl_sub.add_parser("stop", help="Gracefully flush Chrome SQLite cookies and stop browser session container")
+    pt_sp.add_argument("case_dir", help="Patient case workspace directory outside engine repo")
+    pt_sp.add_argument("--session", default="default", help="Session identifier")
+    pt_sp.add_argument("--ephemeral", action="store_true", help="Wipe session profile and rdp-password file after stop")
+    pt_sp.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
     s_pck = sub.add_parser("pack", help="Discover, recommend, and enable CPU-first & optional GPU specialty model packs")
     pck_sub = s_pck.add_subparsers(dest="pack_action", required=True)
@@ -1361,6 +1437,80 @@ def main(argv=None):
             st_dir = profiles.default_state_dir(repo_dir, eff_prof, pdir)
             st = plugin_loader.set_workspace_plugin(st_dir, args.name, False)
             res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"]}
+    elif args.cmd == "portal":
+        try:
+            bplug = _load_browser_plugin()
+            if args.portal_action == "build":
+                b_args = {}
+                for raw_ba in args.build_arg:
+                    if "=" not in raw_ba:
+                        raise ValueError(f"invalid --build-arg {raw_ba!r}; expected KEY=VALUE")
+                    k, v = raw_ba.split("=", 1)
+                    b_args[k.strip()] = v
+                res = bplug.sess_mod.build_image(image=args.image, build_args=b_args or None, no_cache=args.no_cache)
+            elif args.portal_action == "start":
+                res = bplug.sess_mod.start_session(
+                    args.case_dir,
+                    session=args.session,
+                    url=args.url,
+                    rdp_bind=args.rdp_bind,
+                    rdp_port=args.rdp_port,
+                    cdp_bind=args.cdp_bind,
+                    cdp_port=args.cdp_port,
+                    ephemeral=args.ephemeral,
+                    proxy=args.proxy,
+                    image=args.image,
+                    cpus=args.cpus,
+                    memory=args.memory,
+                    reuse_password=args.reuse_password,
+                    recreate=args.recreate,
+                    profile=args.profile,
+                )
+            elif args.portal_action == "status":
+                res = bplug.sess_mod.status_sessions(
+                    args.case or None, session=args.session or None, profile=args.profile
+                )
+            elif args.portal_action == "probe":
+                res = bplug.sess_mod.probe_session(args.rdp_host, args.rdp_port, args.cdp_url)
+                if not res.get("ok"):
+                    print(json.dumps(res, ensure_ascii=False, indent=2))
+                    sys.exit(1)
+            elif args.portal_action == "a11y":
+                res = bplug.cdp.cdp_a11y(
+                    args.cdp_url,
+                    url=args.url or None,
+                    interactive_only=args.interactive_only,
+                    allow_hosts=args.allow_host or None,
+                    deny_hosts=args.deny_host or None,
+                )
+            elif args.portal_action == "capture":
+                res = bplug.cdp.cdp_capture(
+                    args.cdp_url,
+                    url=args.url or None,
+                    duration=args.duration,
+                    allow_hosts=args.allow_host or None,
+                    deny_hosts=args.deny_host or None,
+                )
+            elif args.portal_action == "download":
+                res = bplug.download.portal_download(
+                    args.case_dir,
+                    args.target_url,
+                    cdp_url=args.cdp_url,
+                    dest=args.dest,
+                    subdir=args.subdir,
+                    filename=args.filename,
+                    backend=args.backend,
+                    allow_hosts=args.allow_host or None,
+                    deny_hosts=args.deny_host or None,
+                    profile=args.profile,
+                )
+            else:
+                res = bplug.sess_mod.stop_session(
+                    args.case_dir, session=args.session, ephemeral=args.ephemeral, profile=args.profile
+                )
+        except (ValueError, PermissionError, FileNotFoundError, RuntimeError, ConnectionError, TimeoutError, OSError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            sys.exit(1)
     elif args.cmd == "pack":
         if getattr(args, "commercial_only", False) and getattr(args, "allow_noncommercial", False):
             p.error("conflicting flags: --commercial-only cannot be combined with --allow-noncommercial")
