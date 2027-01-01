@@ -2085,6 +2085,106 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     packs.run_pack(ws, nc_pack, model=nc_model, input_path=str(nc_in), allow_noncommercial=True)
 
+    def test_pipeline_slots_zero_orphan_bijection_and_hardware_tier_scaling(self):
+        cat = packs.load_catalog()
+        ext_entries = [m["model_id"] for pk in cat["packs"] for m in pk["models"] if m["model_id"] != packs.BUILTIN_CORE_MODEL_ID]
+        distinct_bases = {packs.model_base_id(m) for m in ext_entries} | {packs.BUILTIN_RAPIDOCR_MODEL_ID}
+        self.assertEqual(len(ext_entries), 25)
+        self.assertEqual(len(distinct_bases), 24)
+
+        slots = cat["pipeline_slots"]
+        self.assertEqual([s["slot_id"] for s in slots], [f"S{i}" for i in range(1, 13)])
+        self.assertEqual(
+            [s["stage"] for s in slots],
+            ["intake"] * 2 + ["imaging"] * 6 + ["screening"] * 2 + ["evidence_reasoning"] * 2,
+        )
+        mapped = [mid for s in slots for opt in s["options"] for mid in opt["model_ids"]]
+        self.assertEqual(len(mapped), len(set(mapped)))
+        self.assertEqual(set(mapped), set(ext_entries))
+        self.assertIn(packs.BUILTIN_RAPIDOCR_MODEL_ID, slots[0]["cpu_fallback"]["model_ids"])
+        for s in slots:
+            self.assertEqual(s["cpu_fallback"]["vram_req_gib"], 0.0)
+            self.assertEqual(s["cpu_fallback"]["pack_id"], "core-cpu")
+
+        # Tampered orphan check fails catalog validation closed
+        bad_raw = json.loads((ENGINE_ROOT / "src/medcare_engine/packs_catalog.json").read_text(encoding="utf-8"))
+        bad_raw["pipeline_slots"][-1]["options"].pop()
+        with self.assertRaisesRegex(ValueError, "orphans"):
+            packs.validate_catalog_data(bad_raw)
+
+        # Discrete nvidia-smi auto-detection cleanly distinguishes gpu-32g and gpu-64g
+        for mib_b, exp_t in ((b"RTX 5090, 32768\n", "gpu-32g"), (b"H100, 81920\n", "gpu-64g")):
+            with patch("medcare_engine.packs._read_host_ram_gib", return_value=128.0), \
+                 patch("pathlib.Path.exists", autospec=True, side_effect=lambda p: True if str(p) == "/dev/nvidiactl" else os.path.exists(p)), \
+                 patch("shutil.which", return_value="/usr/bin/nvidia-smi"), \
+                 patch("subprocess.check_output", return_value=mib_b):
+                self.assertEqual(packs.detect_hardware_tier()["detected_tier"], exp_t)
+
+        def _by_slot(plan: dict) -> dict[str, dict]:
+            out = {s["slot_id"]: s for s in plan["slots"]}
+            for s in plan["slots"]:
+                if s["selection_policy"] == "single_best":
+                    self.assertLessEqual(len(s["selected_options"]), 1)
+                    self.assertLessEqual(sum(1 for o in s["available_options"] if o["selected"]), 1)
+                else:
+                    sr_seen = [o["sub_role"] for o in s["selected_options"]]
+                    self.assertEqual(len(sr_seen), len(set(sr_seen)))
+                    for sr in s["sub_roles"]:
+                        self.assertLessEqual(sum(1 for o in sr["available_options"] if o["selected"]), 1)
+            return out
+
+        # 1. Pure CPU tier: CPU-only ASR (SenseVoiceSmall, single winner) + coupled MedCPT dual-tower; remaining 10 slots on cpu_fallback
+        p_cpu = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "cpu"])["pipeline_slot_plan"])
+        self.assertEqual(p_cpu["S1"]["selected_mode"], "cpu_fallback")
+        self.assertEqual(p_cpu["S2"]["selected_option"]["model_ids"], ["FunAudioLLM/SenseVoiceSmall"])
+        self.assertEqual(p_cpu["S11"]["selected_option"]["model_ids"], ["ncbi/MedCPT-Query-Encoder", "ncbi/MedCPT-Article-Encoder"])
+        for fb_sid in ("S1", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S12"):
+            self.assertEqual(p_cpu[fb_sid]["selected_mode"], "cpu_fallback")
+            self.assertIsNone(p_cpu[fb_sid]["selected_option"])
+
+        # 2. gpu-16g commercial default vs permissive-only (no LGPL subprocess) vs research+gated opt-in
+        p_16_com = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-16g"])["pipeline_slot_plan"])
+        self.assertEqual(p_16_com["S1"]["selected_mode"], "cpu_fallback")
+        self.assertEqual(p_16_com["S2"]["selected_option"]["model_ids"], ["mobiuslabsgmbh/faster-whisper-large-v3-turbo"])
+        self.assertEqual(p_16_com["S3"]["selected_option"]["execution_preset"], "fast")
+        self.assertEqual(p_16_com["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+        self.assertEqual(p_16_com["S5"]["selected_option"]["model_ids"], ["MIC-DKFZ/PANTHER_Task1_T1CE_MRI"])
+        self.assertEqual([o["model_ids"][0] for o in p_16_com["S6"]["selected_options"]], ["neuropoly/totalspineseg"])
+        self.assertEqual(p_16_com["S7"]["selected_option"]["model_ids"], ["gaudot/SlicerDentalSegmentator"])
+        self.assertEqual(p_16_com["S8"]["selected_option"]["model_ids"], ["bowang-lab/MedSAM"])
+        self.assertEqual([o["model_ids"][0] for o in p_16_com["S9"]["selected_options"]], ["stanfordmimi/Merlin", "mlmed/torchxrayvision"])
+        self.assertEqual(p_16_com["S10"]["selected_option"]["model_ids"], ["microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"])
+        self.assertEqual(p_16_com["S11"]["selected_option"]["model_ids"], ["BAAI/bge-m3"])
+        self.assertEqual(p_16_com["S12"]["selected_mode"], "cpu_fallback")
+
+        p_16_perm = _by_slot(packs.build_pipeline_slot_plan(hardware="gpu-16g", allow_lgpl_subprocess=False))
+        self.assertEqual([o["model_ids"][0] for o in p_16_perm["S6"]["selected_options"]], ["wasserth/TotalSegmentator:vertebrae_body"])
+
+        p_16_full = _by_slot(self._cli_json([
+            "pack", "recommend", "--hardware", "gpu-16g", "--allow-noncommercial", "--accept-gated-terms",
+        ])["pipeline_slot_plan"])
+        self.assertEqual(p_16_full["S1"]["selected_option"]["model_ids"], ["Qwen/Qwen2.5-VL-3B-Instruct"])
+        self.assertEqual(p_16_full["S4"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_panorama"])
+        self.assertEqual([o["model_ids"][0] for o in p_16_full["S6"]["selected_options"]], ["neuropoly/totalspineseg", "spinetools/SpineNet"])
+        self.assertEqual(p_16_full["S8"]["selected_option"]["model_ids"], ["wanglab/MedSAM2"])
+        self.assertEqual(p_16_full["S10"]["selected_option"]["model_ids"], ["google/medsiglip-448"])
+        self.assertEqual(p_16_full["S12"]["selected_option"]["model_ids"], ["google/medgemma-1.5-4b-it"])
+
+        # 3. Tier scaling across gpu-24g -> gpu-32g -> gpu-64g / uma-128g
+        p_24 = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-24g", "--accept-gated-terms"])["pipeline_slot_plan"])
+        self.assertEqual(p_24["S3"]["selected_option"]["execution_preset"], "full")
+        self.assertEqual(p_24["S7"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_toothfairy2"])
+        self.assertEqual(p_24["S12"]["selected_option"]["model_ids"], ["google/medgemma-1.5-4b-it"])
+
+        p_32 = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-32g", "--accept-gated-terms"])["pipeline_slot_plan"])
+        self.assertEqual(p_32["S7"]["selected_option"]["model_ids"], ["wasserth/TotalSegmentator:teeth+craniofacial_structures"])
+        self.assertEqual(p_32["S12"]["selected_option"]["model_ids"], ["google/medgemma-1.5-4b-it"])
+
+        for hi_tier in ("gpu-64g", "uma-128g"):
+            p_hi = _by_slot(self._cli_json(["pack", "recommend", "--hardware", hi_tier, "--accept-gated-terms"])["pipeline_slot_plan"])
+            self.assertEqual(p_hi["S7"]["selected_option"]["model_ids"], ["wasserth/TotalSegmentator:teeth+craniofacial_structures"])
+            self.assertEqual(p_hi["S12"]["selected_option"]["model_ids"], ["google/medgemma-27b-it"])
+
 
 if __name__ == "__main__":
     unittest.main()

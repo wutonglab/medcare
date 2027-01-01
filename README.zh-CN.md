@@ -20,7 +20,7 @@ MedCare 立足三大工程与科研准则：
 ### 端到端四步工作流（连接临床一线与 AI 工程团队）
 1. **数字病历与云胶片/光盘统一归集**：将医院电子/扫描版 PDF 报告（`pdftotext` 仅提取内嵌文本层、不对扫描件做 OCR，扫描件自动走本地 `pdftoppm`/`sips` + `RapidOCR`/`Tesseract` 分页光栅化并标 `needs_human_review`）、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
 2. **Agent 驱动纯 CPU 零门槛建库与问题规划**：`medcare up` 离线解析草稿、构建去标识 16-bit 三维空间索引，零 GPU 启用 **36 项确定性核心工具（`core-cpu`）**；`medcare plan` 自动巡检 `P1`–`P8` 状态。
-3. **`medcare pack` 专科与算力按需登记**：`medcare pack recommend` 检测病例模态与硬件档位（`cpu | gpu-16g | gpu-24g | uma-128g`）输出硬件适配建议（不绕过许可证门禁、不自动加载权重）；`medcare pack enable` 写入 `state/packs.json` 状态（可选 `--model-root` 哈希清单预检，非商用包强制 `--allow-noncommercial`）。
+3. **`medcare pack` 专科与算力按需登记**：`medcare pack recommend` 检测病例模态与硬件档位（`auto | cpu | gpu-16g | gpu-24g | gpu-32g | gpu-64g | uma-128g`）输出模型包建议与 12 槽位硬件自适应管线方案 `pipeline_slot_plan`（不绕过许可证门禁、不自动加载权重）；`medcare pack enable` 写入 `state/packs.json` 状态（可选 `--model-root` 哈希清单预检，非商用包强制 `--allow-noncommercial`）。
 4. **三轨交付与明确审计边界**：输出经 `check1..check6`（`tol=0.0` 精确验账）核验的**《临床医生 MDT 参考简报》**与**《患者及家属门诊沟通单》**（`verify-all`，连同工作区入库/MCP/模型包由 `medcare check` `C0`–`C9` 审计）；同时支持独立生成 **`0700`/`0600` 私有手机看诊/照护卡**（`medcare build-cards` -> `cards/`，由编译器自带的确定性启发式正则初筛 `clinical_humility_heuristic_check` + 强制人工/医师临床签核边界 `requires_human_clinical_signoff: true`、固定枚举 `scene_preset` 外发提示词白名单、默认 `<= 2` 项请示防过载及 `medcare check-layout --zero-layer` 独立把关；当前 `medcare check` 不审计 `cards/` 目录）。
 
 ![MedCare v2.0 三层解耦拓扑与 7 包按需架构图](docs/assets/medcare-architecture-zh.png)
@@ -92,6 +92,14 @@ bash scripts/setup.sh && ./bin/medcare demo
 | `general-multimodal-gpu` | GPU | `6.0` / `10.0` / `58.5 GiB` | `gated_terms_required`* | 交互分割 `MedSAM` + `BiomedCLIP` + 可选科研权重 *`MedSAM2` + 可选受控条款 `MedSigLIP-448` / `MedGemma`（`4B` / `27B`） |
 
 *目录对账与门禁契约：`packs_catalog.json` 共 `26` 条目录项，扣除内置 `core-cpu` 工具底座并将 `TotalSegmentator` 三包分任务合并去重得 `23` 款目录模型，加内置 `RapidOCR` 合计 **`24` 款独立模型**（`#1–#8` 已接入 `worker.py` 在线 MCP 与 `medcare up`；`#9–#24` 登记工作区状态后经外部独立 CLI/脚本 + `import-nifti`/`inbox/` 回流，在线 `box_guided_2d` 实为纯 CPU `OpenCV GrabCut`）。`medcare pack enable` 仅写入病例状态 `state/packs.json`、不自动下载或挂载权重，`--model-root <dir>` 为可选项（传入时 CLI 预检要求无软链目录内含非全局可写的 `medcare_models_manifest.json` 或 `LEDGER.json`，仅含 `SHA256SUMS` 会被拒绝）；启用含非商用项的 3 个包（`hepatobiliary-gpu`、`spine-mri-gpu`、`general-multimodal-gpu`）必传 `--allow-noncommercial`，GPU Worker 以 `MEDCARE_ALLOW_NONCOMMERCIAL=1` 强制拦截在线动作 `nnunet_panorama`（#2）与 `vlm_dual_ocr`（#7），外部脚本（`#10 SpineNet`、`#14 MedSAM2`）由调用方封装守门。*
+
+### 十二槽位能力归并与硬件自适应管线（`pipeline_slots` · 同类项零重复并发）
+
+`medcare pack recommend [--hardware auto|cpu|gpu-16g|gpu-24g|gpu-32g|gpu-64g|uma-128g]` 将全部 `24` 款外部模型按临床四阶段归并为 **12 个互不重叠的能力槽位（`S1`–`S12`）**，每个槽位均保底纯 CPU `core-cpu` 确定性回退，且同一任务（或 `S6`/`S9` 正交子角色）**最多仅选定 1 个**最优匹配模型，杜绝同类竞争模型重复加载：
+- **阶段一 `intake`（入库归集）**：**`S1` 离线化验/报告 OCR**（`cpu_fallback`：`RapidOCR` PP-OCRv4 + `check1` 生化守恒；GPU 科研双路核对：`Qwen2.5-VL-3B`）· **`S2` 离线门诊/查房语音转写**（`cpu_fallback` 纯文本归集；CPU：`faster-whisper-small` MIT 或 `SenseVoiceSmall`；`gpu-16g+`：`faster-whisper-large-v3-turbo`）。
+- **阶段二 `imaging`（定量三维影像）**：**`S3` 全身 3D CT/MR 解剖与肝段/血管底座**（`cpu_fallback`：16-bit `HU/ADC/PDFF` + `SimpleITK` 三维配准；GPU：`TotalSegmentator` `gpu-16g` 走 `fast`、`gpu-24g+` 走 `full`）· **`S4` 增强 CT 胰腺肿瘤与导管/血管分割**（`cpu_fallback`：多期 HU 与血管接触几何；GPU 商用：`MONAI DiNTS` `6.8G`；GPU 科研全类：`PANORAMA` 6 类 `12.5G`）· **`S5` 增强 MRI 胰腺肿瘤分割**（`cpu_fallback`：`ADC/PDFF/R2*` 与动态曲线；GPU：`PANTHER` Task 1 `7.5G`）· **`S6` 全脊柱 3D 分割与退变分级**（`cpu_fallback`：矢/轴位几何与椎管测量；`segmentation` 子角色：`TotalSegmentator:vertebrae_body` `4.0G` Apache-2.0 或 `TotalSpineSeg` `3.5G` LGPL 子进程；`grading` 子角色：`SpineNet` `2.2G` 科研分级）· **`S7` 口腔 3D CBCT 分割**（可选专科；`cpu_fallback`：CBCT MPR/CPR；按档位递进 `gpu-16g` `DentalSegmentator` `4.2G` → `gpu-24g` `ToothFairy2` `8.5G` → `gpu-32g+` `TotalSegmentator:teeth+craniofacial` `10.5G`）· **`S8` 通用交互病灶分割**（`cpu_fallback`：`OpenCV GrabCut` 2D 框选；GPU 商用 2D：`MedSAM` `2.4G`；GPU 科研 3D 传播：`MedSAM2` `3.6G`）。
+- **阶段三 `screening`（二审与分诊）**：**`S9` 胸腹 3D CT 二审与 2D 胸片筛查**（`cpu_fallback`：确定性专科核查表；3D CT 子角色：`Stanford Merlin` `5.2G`；2D 胸片子角色：`TorchXRayVision` `1.3G`）· **`S10` 2D 医学影像零样本模态/切面分诊**（可选；`cpu_fallback`：确定性 DICOM Tag 路由；GPU 轻量：`BiomedCLIP` `1.9G` MIT；GPU 高清：`MedSigLIP-448` `4.2G` 门控）。
+- **阶段四 `evidence_reasoning`（循证与推理初筛）**：**`S11` 离线临床指南与文献 RAG**（`cpu_fallback` 结构化检索；CPU 英文双塔耦合项：`MedCPT` Query+Article `0.9G` RAM；`gpu-16g+` 中英双语：`BAAI/bge-m3` `2.8G` MIT）· **`S12` 离线多模态临床推理初筛**（`cpu_fallback`：确定性临床公式 + 四路证据分离；`gpu-16g..gpu-32g` 门控：`MedGemma 1.5 4B` `9.8G`；`gpu-64g` / `uma-128g` 门控：`MedGemma 27B` `58.5G`）。
 
 ---
 

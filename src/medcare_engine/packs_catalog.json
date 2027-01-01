@@ -833,5 +833,685 @@
         }
       ]
     }
+  ],
+  "pipeline_slots": [
+    {
+      "slot_id": "S1",
+      "stage": "intake",
+      "title": "Offline Lab/Report OCR",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s1-cpu-rapidocr",
+        "label": "RapidOCR PP-OCRv4 + check1 biochemical conservation",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "RapidAI/RapidOCR",
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 1.1,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s1-qwen25-vl-3b-dual-ocr",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "Dual-channel RapidOCR + Qwen2.5-VL-3B consensus lab slip reader",
+          "pack_id": "hepatobiliary-gpu",
+          "model_ids": [
+            "Qwen/Qwen2.5-VL-3B-Instruct"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 10.2,
+          "vram_req_gib": 10.2,
+          "uma_req_gib": 11.8,
+          "spdx_license": "LicenseRef-Qwen-Research",
+          "license_classification": "non_commercial_research_only"
+        }
+      ]
+    },
+    {
+      "slot_id": "S2",
+      "stage": "intake",
+      "title": "Offline Clinic/Ward-Round ASR",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s2-cpu-transcript-intake",
+        "label": "Pure-CPU plain-text outpatient/ward-round note intake (0 external weights)",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 0.5,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s2-faster-whisper-small",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "CPU INT8/FP16 faster-whisper-small multilingual clinical ASR",
+          "pack_id": "voice-clinic-cpu",
+          "model_ids": [
+            "Systran/faster-whisper-small"
+          ],
+          "min_hardware_tier": "cpu",
+          "ram_req_gib": 1.0,
+          "vram_req_gib": 0.0,
+          "uma_req_gib": 1.2,
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok"
+        },
+        {
+          "option_id": "s2-sensevoice-small",
+          "sub_role": "primary",
+          "rank": 2,
+          "label": "CPU SenseVoiceSmall ZH/EN/YUE/JA/KO clinic & ward-round ASR",
+          "pack_id": "voice-clinic-cpu",
+          "model_ids": [
+            "FunAudioLLM/SenseVoiceSmall"
+          ],
+          "min_hardware_tier": "cpu",
+          "ram_req_gib": 1.5,
+          "vram_req_gib": 0.0,
+          "uma_req_gib": 1.8,
+          "spdx_license": "LicenseRef-FunASR-Model-1.1",
+          "license_classification": "attribution_required"
+        },
+        {
+          "option_id": "s2-faster-whisper-large-v3-turbo",
+          "sub_role": "primary",
+          "rank": 3,
+          "label": "GPU faster-whisper-large-v3-turbo high-accuracy accented clinical ASR",
+          "pack_id": "voice-clinic-cpu",
+          "model_ids": [
+            "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 2.4,
+          "vram_req_gib": 2.4,
+          "uma_req_gib": 2.4,
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok"
+        }
+      ]
+    },
+    {
+      "slot_id": "S3",
+      "stage": "imaging",
+      "title": "Whole-Body 3D CT/MR Anatomy & Liver/Vessel/Vertebrae Base",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s3-cpu-16bit-sitk",
+        "label": "36-tool pure-CPU 16-bit HU/ADC/PDFF physics + SimpleITK 3D registration",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 2.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s3-totalseg-v218",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "TotalSegmentator v2.18.0 117-class CT / 50-class MR / Couinaud liver & vessels (fast/full)",
+          "pack_id": "hepatobiliary-gpu",
+          "model_ids": [
+            "wasserth/TotalSegmentator"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 10.5,
+          "vram_req_gib": 10.5,
+          "uma_req_gib": 14.5,
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok",
+          "tier_presets": {
+            "gpu-16g": "fast",
+            "default": "full"
+          }
+        }
+      ]
+    },
+    {
+      "slot_id": "S4",
+      "stage": "imaging",
+      "title": "Contrast CT Pancreas Tumor + Duct/Vessel Segmentation",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s4-cpu-multiphase-hu-vessel",
+        "label": "Pure-CPU multiphase HU quantification & 360-deg vessel contact geometry",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 2.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s4-monai-pancreas-dints",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "MONAI DiNTS 3D CT pancreatic parenchyma & tumor segmentation",
+          "pack_id": "hepatobiliary-gpu",
+          "model_ids": [
+            "MONAI/pancreas_ct_dints_segmentation"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 6.8,
+          "vram_req_gib": 6.8,
+          "uma_req_gib": 10.5,
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok"
+        },
+        {
+          "option_id": "s4-nnunet-panorama",
+          "sub_role": "primary",
+          "rank": 2,
+          "label": "PANORAMA ResEncUNet-L 6-class CT PDAC lesion, ducts & peripancreatic vessels",
+          "pack_id": "hepatobiliary-gpu",
+          "model_ids": [
+            "MIC-DKFZ/nnUNet_panorama"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 12.5,
+          "vram_req_gib": 12.5,
+          "uma_req_gib": 16.5,
+          "spdx_license": "CC-BY-NC-SA-4.0",
+          "license_classification": "non_commercial_research_only"
+        }
+      ]
+    },
+    {
+      "slot_id": "S5",
+      "stage": "imaging",
+      "title": "Contrast MRI Pancreas Tumor Segmentation",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s5-cpu-mri-adc-pdff-curve",
+        "label": "Pure-CPU MRI ADC/PDFF/R2* quantification & dynamic enhancement curve",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 2.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s5-panther-task1-mri",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "PANTHER Task 1 T1CE MRI pancreatic tumor ResEncUNet-L segmentation",
+          "pack_id": "hepatobiliary-gpu",
+          "model_ids": [
+            "MIC-DKFZ/PANTHER_Task1_T1CE_MRI"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 7.5,
+          "vram_req_gib": 7.5,
+          "uma_req_gib": 9.5,
+          "spdx_license": "CC-BY-4.0",
+          "license_classification": "attribution_required"
+        }
+      ]
+    },
+    {
+      "slot_id": "S6",
+      "stage": "imaging",
+      "title": "Full-Spine 3D Segmentation & Degeneration Grading",
+      "optional": false,
+      "selection_policy": "dual_sub_role",
+      "sub_roles": [
+        {
+          "sub_role": "segmentation",
+          "title": "3D Spine Multi-Structure Segmentation",
+          "cpu_fallback_label": "Pure-CPU sagittal/axial vertebral alignment & MPR geometry"
+        },
+        {
+          "sub_role": "grading",
+          "title": "Sagittal T2 Degeneration & Stenosis Grading",
+          "cpu_fallback_label": "Pure-CPU spinal canal diameter & disc-height measurement"
+        }
+      ],
+      "cpu_fallback": {
+        "option_id": "s6-cpu-spine-geometry",
+        "label": "Pure-CPU sagittal/axial spine geometry & canal measurement",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 2.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s6-totalseg-vertebrae-body",
+          "sub_role": "segmentation",
+          "rank": 1,
+          "label": "TotalSegmentator:vertebrae_body commercial Apache-2.0 spine segmentation",
+          "pack_id": "spine-mri-gpu",
+          "model_ids": [
+            "wasserth/TotalSegmentator:vertebrae_body"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 4.0,
+          "vram_req_gib": 4.0,
+          "uma_req_gib": 4.0,
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok"
+        },
+        {
+          "option_id": "s6-totalspineseg",
+          "sub_role": "segmentation",
+          "rank": 2,
+          "label": "TotalSpineSeg full vertebrae, discs, spinal cord & canal CLI segmentation",
+          "pack_id": "spine-mri-gpu",
+          "model_ids": [
+            "neuropoly/totalspineseg"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 3.5,
+          "vram_req_gib": 3.5,
+          "uma_req_gib": 3.5,
+          "spdx_license": "LGPL-3.0-only",
+          "license_classification": "lgpl_subprocess"
+        },
+        {
+          "option_id": "s6-spinenet-grading",
+          "sub_role": "grading",
+          "rank": 1,
+          "label": "SpineNet v2.1.5 sagittal T2 Pfirrmann, stenosis, listhesis & Modic grading",
+          "pack_id": "spine-mri-gpu",
+          "model_ids": [
+            "spinetools/SpineNet"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 2.2,
+          "vram_req_gib": 2.2,
+          "uma_req_gib": 2.2,
+          "spdx_license": "LicenseRef-SpineNet-Non-Commercial",
+          "license_classification": "non_commercial_research_only"
+        }
+      ]
+    },
+    {
+      "slot_id": "S7",
+      "stage": "imaging",
+      "title": "Dental 3D CBCT Segmentation",
+      "optional": true,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s7-cpu-cbct-mpr-cpr",
+        "label": "Pure-CPU dental CBCT panoramic MPR/CPR & mandibular canal tracing",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 2.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s7-dental-segmentator",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "DentalSegmentator maxilla, mandible, dentition & mandibular canal (IAN)",
+          "pack_id": "dental-cbct-gpu",
+          "model_ids": [
+            "gaudot/SlicerDentalSegmentator"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 4.2,
+          "vram_req_gib": 4.2,
+          "uma_req_gib": 4.2,
+          "spdx_license": "Apache-2.0 AND CC-BY-4.0",
+          "license_classification": "attribution_required"
+        },
+        {
+          "option_id": "s7-toothfairy2",
+          "sub_role": "primary",
+          "rank": 2,
+          "label": "ToothFairy2 42-class CBCT FDI teeth, IAN, sinus, implants, crowns & bridges",
+          "pack_id": "dental-cbct-gpu",
+          "model_ids": [
+            "MIC-DKFZ/nnUNet_toothfairy2"
+          ],
+          "min_hardware_tier": "gpu-24g",
+          "ram_req_gib": 8.5,
+          "vram_req_gib": 8.5,
+          "uma_req_gib": 8.5,
+          "spdx_license": "CC-BY-SA-4.0",
+          "license_classification": "attribution_required"
+        },
+        {
+          "option_id": "s7-totalseg-teeth-craniofacial",
+          "sub_role": "primary",
+          "rank": 3,
+          "label": "TotalSegmentator:teeth+craniofacial_structures 77-class FDI teeth, pulp/restorations & skull",
+          "pack_id": "dental-cbct-gpu",
+          "model_ids": [
+            "wasserth/TotalSegmentator:teeth+craniofacial_structures"
+          ],
+          "min_hardware_tier": "gpu-32g",
+          "ram_req_gib": 11.5,
+          "vram_req_gib": 10.5,
+          "uma_req_gib": 11.5,
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok"
+        }
+      ]
+    },
+    {
+      "slot_id": "S8",
+      "stage": "imaging",
+      "title": "Universal Interactive Lesion Segmentation",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s8-cpu-opencv-grabcut",
+        "label": "Pure-CPU OpenCV GrabCut 2D bounding-box segmentation",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 1.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s8-medsam-2d",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "MedSAM commercial 2D promptable bounding-box medical segmentation",
+          "pack_id": "general-multimodal-gpu",
+          "model_ids": [
+            "bowang-lab/MedSAM"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 2.4,
+          "vram_req_gib": 2.4,
+          "uma_req_gib": 2.4,
+          "spdx_license": "Apache-2.0 AND CC-BY-4.0",
+          "license_classification": "attribution_required"
+        },
+        {
+          "option_id": "s8-medsam2-3d",
+          "sub_role": "primary",
+          "rank": 2,
+          "label": "MedSAM2 interactive 3D memory-attention lesion volume propagation",
+          "pack_id": "general-multimodal-gpu",
+          "model_ids": [
+            "wanglab/MedSAM2"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 3.6,
+          "vram_req_gib": 3.6,
+          "uma_req_gib": 3.6,
+          "spdx_license": "Apache-2.0 AND LicenseRef-MedSAM2-Research-Education-Only",
+          "license_classification": "non_commercial_research_only"
+        }
+      ]
+    },
+    {
+      "slot_id": "S9",
+      "stage": "screening",
+      "title": "3D Thoracoabdominal CT Second-Reader & 2D Chest X-Ray Screening",
+      "optional": false,
+      "selection_policy": "dual_sub_role",
+      "sub_roles": [
+        {
+          "sub_role": "ct_3d_second_reader",
+          "title": "Whole-Volume 3D Thoracoabdominal CT Second-Reader",
+          "cpu_fallback_label": "Pure-CPU deterministic 3D CT specialty review checklist"
+        },
+        {
+          "sub_role": "cxr_2d_screening",
+          "title": "2D Chest Radiograph (DX/CR) 18-Pathology Screening",
+          "cpu_fallback_label": "Pure-CPU deterministic 2D chest/abdomen radiograph review tool"
+        }
+      ],
+      "cpu_fallback": {
+        "option_id": "s9-cpu-specialty-checklist",
+        "label": "Deterministic pure-CPU 3D CT & 2D CXR specialty review checklist",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 1.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s9-merlin-3d-ct",
+          "sub_role": "ct_3d_second_reader",
+          "rank": 1,
+          "label": "Stanford Merlin whole-volume 3D abdominal/thoracoabdominal CT second-reader VLM",
+          "pack_id": "hepatobiliary-gpu",
+          "model_ids": [
+            "stanfordmimi/Merlin"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 5.2,
+          "vram_req_gib": 5.2,
+          "uma_req_gib": 7.0,
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok"
+        },
+        {
+          "option_id": "s9-torchxrayvision-cxr",
+          "sub_role": "cxr_2d_screening",
+          "rank": 1,
+          "label": "TorchXRayVision DenseNet121 18-pathology 2D chest radiograph screening",
+          "pack_id": "hepatobiliary-gpu",
+          "model_ids": [
+            "mlmed/torchxrayvision"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 1.3,
+          "vram_req_gib": 1.3,
+          "uma_req_gib": 2.0,
+          "spdx_license": "Apache-2.0",
+          "license_classification": "commercial_ok"
+        }
+      ]
+    },
+    {
+      "slot_id": "S10",
+      "stage": "screening",
+      "title": "2D Medical Zero-Shot Modality/Plane Triage",
+      "optional": true,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s10-cpu-dicom-tag-routing",
+        "label": "Deterministic DICOM Tag (Modality/ImageOrientationPatient/SeriesDescription) routing",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 0.5,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s10-biomedclip-224",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "BiomedCLIP 224px lightweight zero-shot medical plane/modality triage",
+          "pack_id": "general-multimodal-gpu",
+          "model_ids": [
+            "microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 1.9,
+          "vram_req_gib": 1.9,
+          "uma_req_gib": 1.9,
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok"
+        },
+        {
+          "option_id": "s10-medsiglip-448",
+          "sub_role": "primary",
+          "rank": 2,
+          "label": "MedSigLIP-448 high-resolution 448px zero-shot medical vision-language triage",
+          "pack_id": "general-multimodal-gpu",
+          "model_ids": [
+            "google/medsiglip-448"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 4.2,
+          "vram_req_gib": 4.2,
+          "uma_req_gib": 4.2,
+          "spdx_license": "LicenseRef-Google-HAI-DEF",
+          "license_classification": "gated_terms_required"
+        }
+      ]
+    },
+    {
+      "slot_id": "S11",
+      "stage": "evidence_reasoning",
+      "title": "Offline Clinical Guideline & Literature RAG",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s11-cpu-deterministic-rag",
+        "label": "Deterministic PubMed E-utilities, ClinicalTrials.gov & OpenFDA structured lookup",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 0.5,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s11-medcpt-dual-tower",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "MedCPT Query+Article coupled dual-tower English PubMed semantic retriever",
+          "pack_id": "research-rag-cpu",
+          "model_ids": [
+            "ncbi/MedCPT-Query-Encoder",
+            "ncbi/MedCPT-Article-Encoder"
+          ],
+          "min_hardware_tier": "cpu",
+          "ram_req_gib": 0.9,
+          "vram_req_gib": 0.0,
+          "uma_req_gib": 1.2,
+          "spdx_license": "CC0-1.0",
+          "license_classification": "commercial_ok"
+        },
+        {
+          "option_id": "s11-bge-m3-bilingual",
+          "sub_role": "primary",
+          "rank": 2,
+          "label": "BAAI/bge-m3 bilingual Chinese+English clinical guideline & literature retriever",
+          "pack_id": "research-rag-cpu",
+          "model_ids": [
+            "BAAI/bge-m3"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 2.8,
+          "vram_req_gib": 2.8,
+          "uma_req_gib": 2.8,
+          "spdx_license": "MIT",
+          "license_classification": "commercial_ok"
+        }
+      ]
+    },
+    {
+      "slot_id": "S12",
+      "stage": "evidence_reasoning",
+      "title": "Offline Multimodal Clinical Reasoning Pre-Screen",
+      "optional": false,
+      "selection_policy": "single_best",
+      "cpu_fallback": {
+        "option_id": "s12-cpu-deterministic-clinical",
+        "label": "36-tool pure-CPU deterministic clinical calculators + strict 4-way evidence separation",
+        "pack_id": "core-cpu",
+        "model_ids": [
+          "wutonglab/medcare-core-36-tools"
+        ],
+        "spdx_license": "Apache-2.0",
+        "license_classification": "commercial_ok",
+        "ram_req_gib": 2.0,
+        "vram_req_gib": 0.0,
+        "uma_req_gib": 0.0
+      },
+      "options": [
+        {
+          "option_id": "s12-medgemma-1.5-4b",
+          "sub_role": "primary",
+          "rank": 1,
+          "label": "MedGemma 1.5 4B compact offline multimodal clinical reasoning pre-screen (16-32G GPU)",
+          "pack_id": "general-multimodal-gpu",
+          "model_ids": [
+            "google/medgemma-1.5-4b-it"
+          ],
+          "min_hardware_tier": "gpu-16g",
+          "ram_req_gib": 9.8,
+          "vram_req_gib": 9.8,
+          "uma_req_gib": 9.8,
+          "spdx_license": "LicenseRef-Google-HAI-DEF",
+          "license_classification": "gated_terms_required"
+        },
+        {
+          "option_id": "s12-medgemma-27b",
+          "sub_role": "primary",
+          "rank": 2,
+          "label": "MedGemma 27B full offline multimodal EHR + imaging reasoning pre-screen (64G+ GPU / UMA-128G)",
+          "pack_id": "general-multimodal-gpu",
+          "model_ids": [
+            "google/medgemma-27b-it"
+          ],
+          "min_hardware_tier": "gpu-64g",
+          "ram_req_gib": 58.5,
+          "vram_req_gib": 58.5,
+          "uma_req_gib": 58.5,
+          "spdx_license": "LicenseRef-Google-HAI-DEF",
+          "license_classification": "gated_terms_required"
+        }
+      ]
+    }
   ]
 }
