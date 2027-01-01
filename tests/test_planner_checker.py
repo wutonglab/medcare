@@ -475,6 +475,19 @@ class PlannerCheckerLoopTests(unittest.TestCase):
             c6_co = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C6_license_and_capability_honesty")
             self.assertEqual(c6_co["status"], "FAIL")
             self.assertTrue(any("commercial_only/allow_noncommercial=false" in e for e in c6_co["evidence"]))
+
+        # Top-level commercial_only=true / allow_noncommercial=false overrides pre-existing personal pack_configs in C6 & persists across enable/disable
+        for top_patch in ({"commercial_only": True}, {"allow_noncommercial": False}):
+            pf_doc = json.loads(orig_pf)
+            pf_doc["pack_configs"]["hepatobiliary-gpu"]["commercial_only"] = False
+            pf_doc["pack_configs"]["hepatobiliary-gpu"]["allow_noncommercial"] = True
+            pf_doc.update(top_patch)
+            pf_path.write_text(json.dumps(pf_doc), encoding="utf-8")
+            packs.enable_pack(ws, "voice-clinic-cpu")
+            packs.disable_pack(ws, "voice-clinic-cpu")
+            c6_top = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C6_license_and_capability_honesty")
+            self.assertEqual(c6_top["status"], "FAIL")
+            self.assertTrue(any("commercial_only/allow_noncommercial=false" in e for e in c6_top["evidence"]))
         pf_path.write_text(orig_pf, encoding="utf-8")
         valid_nc_rcpt.unlink()
 

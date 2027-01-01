@@ -1017,7 +1017,7 @@ def main(argv=None):
     pk_en.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     pk_en.add_argument("--allow-noncommercial", action="store_true", help="Backward-compatible flag acknowledging non-commercial research/personal terms (default)")
     pk_en.add_argument("--accept-gated-terms", action="store_true", help="Backward-compatible flag confirming upstream gated-terms acceptance (default)")
-    pk_en.add_argument("--commercial-only", action="store_true", help="Enforce commercial-only mode and block packs containing non-commercial models")
+    pk_en.add_argument("--commercial-only", action="store_true", help="Enforce commercial-only mode (enables commercial/attribution models while excluding non-commercial models)")
     pk_en.add_argument("--model-root", default="", help="Optional shared read-only model root directory (e.g. /mnt/models/medcare)")
     pk_en.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pk_di = pck_sub.add_parser("disable", help="Disable an optional model pack for a patient workspace")
@@ -1365,7 +1365,8 @@ def main(argv=None):
         if getattr(args, "commercial_only", False) and getattr(args, "allow_noncommercial", False):
             p.error("conflicting flags: --commercial-only cannot be combined with --allow-noncommercial")
         cli_co = bool(getattr(args, "commercial_only", False))
-        cli_allow_nc = not cli_co
+        cli_explicit_nc = True if getattr(args, "allow_noncommercial", False) else None
+        cli_explicit_gt = True if getattr(args, "accept_gated_terms", False) else None
         if args.pack_action == "list":
             data = packs.list_packs(tier=args.tier, case_dir=args.case_dir or None, profile=args.profile)
             fmt_fn = packs.format_pack_list
@@ -1378,8 +1379,8 @@ def main(argv=None):
                 profile=args.profile,
                 hardware=args.hardware,
                 specialty=args.specialty or None,
-                allow_noncommercial=cli_allow_nc,
-                accept_gated_terms=True,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
                 commercial_only=cli_co,
             )
             fmt_fn = packs.format_recommendations
@@ -1388,8 +1389,8 @@ def main(argv=None):
                 args.case_dir,
                 args.pack_id,
                 profile=args.profile,
-                allow_noncommercial=cli_allow_nc,
-                accept_gated_terms=True,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
                 commercial_only=cli_co,
                 model_root=args.model_root or None,
             )
@@ -1410,8 +1411,8 @@ def main(argv=None):
                 from_upstream=args.from_upstream,
                 include_optional=args.include_optional,
                 model_filter=args.model or None,
-                allow_noncommercial=cli_allow_nc,
-                accept_gated_terms=True,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
                 commercial_only=cli_co,
                 enable=args.enable,
                 dry_run=args.dry_run,
@@ -1429,8 +1430,8 @@ def main(argv=None):
                 model_root=args.model_root or None,
                 task=args.task or None,
                 dry_run=args.dry_run,
-                allow_noncommercial=cli_allow_nc,
-                accept_gated_terms=True,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
                 commercial_only=cli_co,
             )
             fmt_fn = packs.format_pack_run

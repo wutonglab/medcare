@@ -1039,6 +1039,8 @@ def _verify_pack_receipt_against_catalog(
         errs.append(f"state/{srel}: receipt forged noncommercial_required={lg.get('noncommercial_required')!r} for non-commercial model {mid!r}")
     if cat_model_gt and lg.get("gated_terms_required") is not True:
         errs.append(f"state/{srel}: receipt forged gated_terms_required={lg.get('gated_terms_required')!r} for gated-terms model {mid!r}")
+    if lg.get("upstream_terms_verified") is True:
+        errs.append(f"state/{srel}: receipt forged upstream_terms_verified=True (local runtime cannot verify upstream portal acceptance)")
 
     if robj.get("status") == "SUCCEEDED":
         if pid not in enabled_packs:
@@ -1047,7 +1049,30 @@ def _verify_pack_receipt_against_catalog(
         ws_commercial_only = (
             ws_pcfg.get("commercial_only") is True
             or ws_pcfg.get("allow_noncommercial") is False
+            or ws_pcfg.get("noncommercial_permitted") is False
         )
+        ws_gt_forbidden = (
+            ws_pcfg.get("accept_gated_terms") is False
+            or ws_pcfg.get("gated_terms_permitted") is False
+        )
+        ws_has_explicit_nc = (
+            not ws_commercial_only
+            and (
+                ws_pcfg.get("explicit_allow_noncommercial") is True
+                or (ws_pcfg.get("allow_noncommercial") is True and ws_pcfg.get("explicit_allow_noncommercial") is not False)
+            )
+        )
+        ws_has_explicit_gt = (
+            not ws_gt_forbidden
+            and (
+                ws_pcfg.get("explicit_accept_gated_terms") is True
+                or (ws_pcfg.get("accept_gated_terms") is True and ws_pcfg.get("explicit_accept_gated_terms") is not False)
+            )
+        )
+        if lg.get("workspace_noncommercial_opt_in") is True and not ws_has_explicit_nc:
+            errs.append(f"state/{srel}: receipt forged workspace_noncommercial_opt_in=True without explicit workspace opt-in")
+        if lg.get("workspace_gated_terms_opt_in") is True and not ws_has_explicit_gt:
+            errs.append(f"state/{srel}: receipt forged workspace_gated_terms_opt_in=True without explicit workspace opt-in")
         if cat_model_nc:
             if ws_commercial_only:
                 errs.append(
@@ -1055,14 +1080,16 @@ def _verify_pack_receipt_against_catalog(
                 )
             if (
                 lg.get("commercial_only") is True
-                or lg.get("cli_allow_noncommercial") is False
+                or lg.get("effective_license_policy") == "commercial_only"
+                or lg.get("policy_mode") == "commercial_only"
+                or lg.get("noncommercial_permitted") is False
                 or lg.get("local_noncommercial_permitted") is False
             ):
                 errs.append(
                     f"state/{srel}: SUCCEEDED receipt for non-commercial model {mid!r} contradicts commercial-only receipt gate"
                 )
         if cat_model_gt:
-            if ws_pcfg.get("accept_gated_terms") is False or lg.get("cli_accept_gated_terms") is False:
+            if ws_gt_forbidden or lg.get("gated_terms_permitted") is False:
                 errs.append(
                     f"state/{srel}: SUCCEEDED receipt for gated model {mid!r} violates accept_gated_terms=false policy"
                 )
