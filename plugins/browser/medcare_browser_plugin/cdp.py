@@ -1159,33 +1159,13 @@ def infer_json_schema(
     return {"type": "string"}
 
 
-_URL_IN_ERR_RE = re.compile(r"(?:https?|wss?|file|ftp|chrome(?:-error)?|devtools|about|data|javascript):[^\s'\"<>)\]]*", re.IGNORECASE)
-_QUERY_OR_FRAG_IN_ERR_RE = re.compile(r"[?#][^\s'\"<>)\]]*")
-_DOMAIN_IN_ERR_RE = re.compile(r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\b")
-
-
-def _sanitize_capture_error_message(msg: str, *, allow_hosts: Sequence[str] | None = None) -> str:
-    """Scrub raw URLs, query parameters, fragments, and undeclared hostnames from capture errors."""
-    exact_declared: set[str] = set()
-    with contextlib.suppress(Exception):
-        exact_declared = {h for h in _normalize_host_list(allow_hosts) if not h.startswith("*.")}
-
-    def _repl_url(m: re.Match[str]) -> str:
-        raw_u = m.group(0)
-        if raw_u.lower().startswith(("http://", "https://")):
-            return _mask_origin_unless_declared(raw_u, list(exact_declared))
-        return "<redacted_url>"
-
-    s = _URL_IN_ERR_RE.sub(_repl_url, msg or "CDP capture error")
-    s = _QUERY_OR_FRAG_IN_ERR_RE.sub("", s)
-
-    def _repl_domain(m: re.Match[str]) -> str:
-        tok = m.group(0)
-        if tok.lower() in exact_declared:
-            return tok.lower()
-        return "<host>"
-
-    return _DOMAIN_IN_ERR_RE.sub(_repl_domain, s)
+CAPTURE_CLOSED_ERROR_MESSAGES = {
+    "capture_policy_denied": "cdp_capture failed [capture_policy_denied]: target blocked by URL, host, or SSRF policy",
+    "capture_invalid_argument": "cdp_capture failed [capture_invalid_argument]: invalid capture parameter or malformed URL",
+    "capture_timeout": "cdp_capture failed [capture_timeout]: capture or navigation timed out",
+    "capture_transport_error": "cdp_capture failed [capture_transport_error]: CDP control-plane connection failed",
+    "capture_navigation_failed": "cdp_capture failed [capture_navigation_failed]: page navigation or capture execution failed",
+}
 
 
 def cdp_capture(
@@ -1200,13 +1180,12 @@ def cdp_capture(
     allow_private_network: bool = False,
     timeout: float = 15.0,
 ) -> dict:
-    base_cdp, _, _ = validate_cdp_endpoint(cdp_url)
-    eff_duration = max(0.05, min(float(duration), 120.0))
-    declared_segs = _parse_declared_segments(allow_segments)
-    declared_keys = _parse_declared_keys(allow_keys)
-    allowed_key_vocab = BUILTIN_STATIC_KEYS | declared_keys
-
     try:
+        base_cdp, _, _ = validate_cdp_endpoint(cdp_url)
+        eff_duration = max(0.05, min(float(duration), 120.0))
+        declared_segs = _parse_declared_segments(allow_segments)
+        declared_keys = _parse_declared_keys(allow_keys)
+        allowed_key_vocab = BUILTIN_STATIC_KEYS | declared_keys
         return _cdp_capture_inner(
             base_cdp,
             url=url,
@@ -1219,9 +1198,16 @@ def cdp_capture(
             allow_private_network=allow_private_network,
             timeout=timeout,
         )
-    except (PermissionError, ValueError, RuntimeError, ConnectionError, TimeoutError, OSError) as exc:
-        clean_msg = _sanitize_capture_error_message(str(exc), allow_hosts=allow_hosts)
-        raise type(exc)(clean_msg) from None
+    except PermissionError:
+        raise PermissionError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_policy_denied"]) from None
+    except ValueError:
+        raise ValueError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_invalid_argument"]) from None
+    except TimeoutError:
+        raise TimeoutError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_timeout"]) from None
+    except (ConnectionError, OSError):
+        raise ConnectionError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_transport_error"]) from None
+    except Exception:
+        raise RuntimeError(CAPTURE_CLOSED_ERROR_MESSAGES["capture_navigation_failed"]) from None
 
 
 def _cdp_capture_inner(

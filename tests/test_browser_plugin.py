@@ -1,4 +1,4 @@
-import asyncio, base64, concurrent.futures, contextlib, hashlib, http.server, importlib.util, io, json, os, socket, socketserver, struct, subprocess, sys, tempfile, threading, time, types, unittest
+import asyncio, base64, concurrent.futures, contextlib, hashlib, http.server, importlib.util, io, json, os, socket, socketserver, struct, subprocess, sys, tempfile, threading, time, traceback, types, unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -514,10 +514,21 @@ class BrowserPluginTests(unittest.TestCase):
             with self.assertRaises((ValueError, PermissionError)):
                 session.validate_proxy_url(bad_proxy)
 
-        # Fix #3: Exact canonical single-Origin serialization check
+        # Fix #3: Exact case-sensitive RFC 6454 §6.2 single-Origin serialization check
         self.assertTrue(cdp_proxy.validate_incoming_origin_headers([], expected_scheme="http", expected_host="127.0.0.1", expected_port=19222))
         self.assertTrue(cdp_proxy.validate_incoming_origin_headers(["http://127.0.0.1:19222"], expected_scheme="http", expected_host="127.0.0.1", expected_port=19222))
+        self.assertTrue(cdp_proxy.validate_incoming_origin_headers(["http://localhost:19222"], expected_scheme="http", expected_host="localhost", expected_port=19222))
         self.assertTrue(cdp_proxy.validate_incoming_origin_headers(["http://[::1]:19222"], expected_scheme="http", expected_host="::1", expected_port=19222))
+        self.assertFalse(
+            cdp_proxy.validate_incoming_origin_header(
+                "http://LOCALHOST:19222", expected_scheme="http", expected_host="localhost", expected_port=19222
+            )
+        )
+        self.assertFalse(
+            cdp_proxy.validate_incoming_origin_header(
+                "HTTP://[::1]:19222", expected_scheme="http", expected_host="::1", expected_port=19222
+            )
+        )
         self.assertFalse(
             cdp_proxy.validate_incoming_origin_headers(
                 ["http://127.0.0.1:19222", "http://127.0.0.1:19222"],
@@ -527,6 +538,7 @@ class BrowserPluginTests(unittest.TestCase):
         for bad_origin in (
             "",                                 # explicitly present empty Origin MUST be rejected!
             " ",
+            "HTTP://127.0.0.1:19222",           # non-canonical uppercase scheme MUST return 403!
             "http://127.0.0.1:19222/",          # trailing slash forbidden
             "http://127.0.0.1:19222?",          # empty query delimiter forbidden
             "http://127.0.0.1:19222#",          # empty fragment delimiter forbidden
@@ -713,23 +725,42 @@ class BrowserPluginTests(unittest.TestCase):
 
         try:
             with patch.object(cdp, "_resolve_host_ips", side_effect=_fake_dns):
-                # Fix #5: Failed cdp_capture navigation MUST NOT leak raw URL, query token, fragment, or undeclared host!
-                leaky_url = "https://undeclared.invalid/path?secret_token=xyz999#fragVal"
-                with self.assertRaises(PermissionError) as cm_dns:
-                    cdp.cdp_capture(cdp_srv.base_url, url=leaky_url, duration=0.1)
-                for forbidden_tok in ("secret_token", "xyz999", "fragVal", "undeclared.invalid"):
-                    self.assertNotIn(forbidden_tok, str(cm_dns.exception))
+                # Fix #5: Closed-set fixed capture errors + `from None` across single-label, IPv4, IPv6, and domain samples!
+                capture_fail_samples = (
+                    ("http://intranet/x?secret_token=xyz999#fragVal", ("intranet", "secret_token", "xyz999", "fragVal")),
+                    ("http://198.51.100.77:8443/p?secret_token=xyz999#fragVal", ("198.51.100.77", "8443", "secret_token", "xyz999", "fragVal")),
+                    ("http://[::1]:1/path?secret_token=xyz999#fragVal", ("[::1]", "::1", "secret_token", "xyz999", "fragVal")),
+                    ("https://undeclared.invalid/path?secret_token=xyz999#fragVal", ("undeclared.invalid", "secret_token", "xyz999", "fragVal")),
+                )
+                for sample_url, forbidden_toks in capture_fail_samples:
+                    # 1) Policy denial path: check str(exc), traceback.format_exc(), and CLI JSON
+                    try:
+                        cdp.cdp_capture(cdp_srv.base_url, url=sample_url, allow_hosts=["portal.example.org"], duration=0.1)
+                        self.fail(f"expected PermissionError for {sample_url}")
+                    except PermissionError as exc_pol:
+                        tb_pol = traceback.format_exc()
+                        self.assertIn("capture_policy_denied", str(exc_pol))
+                        for tok in forbidden_toks:
+                            self.assertNotIn(tok, str(exc_pol))
+                            self.assertNotIn(tok, tb_pol)
 
-                # Also test when DNS passes but Chrome Page.navigate returns errorText with raw URL in exception!
-                leaky_nav_url = "https://portal.example.org/private/study?secret_token=xyz999#fragVal"
-                out_cli = io.StringIO()
-                with contextlib.redirect_stdout(out_cli), self.assertRaises(SystemExit) as cm_cli:
-                    cli.main(["portal", "capture", "--cdp-url", nav_err_srv.base_url, "--url", leaky_nav_url, "--duration", "0.1"])
-                self.assertEqual(cm_cli.exception.code, 1)
-                cli_err_json = out_cli.getvalue()
-                for forbidden_tok in ("secret_token", "xyz999", "fragVal", "portal.example.org", "/private/study"):
-                    self.assertNotIn(forbidden_tok, cli_err_json)
-                self.assertIn("<origin>", cli_err_json)
+                    # 2) Chrome Page.navigate errorText path (including IPv6 brackets!): check str(exc), traceback, and CLI JSON
+                    try:
+                        cdp.cdp_capture(nav_err_srv.base_url, url=sample_url, allow_private_network=True, duration=0.1)
+                        self.fail(f"expected failure for {sample_url}")
+                    except (PermissionError, RuntimeError) as exc_nav:
+                        tb_nav = traceback.format_exc()
+                        for tok in forbidden_toks:
+                            self.assertNotIn(tok, str(exc_nav))
+                            self.assertNotIn(tok, tb_nav)
+
+                    out_cli = io.StringIO()
+                    with contextlib.redirect_stdout(out_cli), self.assertRaises(SystemExit) as cm_cli:
+                        cli.main(["portal", "capture", "--cdp-url", nav_err_srv.base_url, "--url", sample_url, "--duration", "0.1"])
+                    self.assertEqual(cm_cli.exception.code, 1)
+                    cli_err_json = out_cli.getvalue()
+                    for tok in forbidden_toks:
+                        self.assertNotIn(tok, cli_err_json)
 
                 cap_unmasked = cdp.cdp_capture(cdp_srv.base_url, duration=0.1)
                 self.assertEqual(cap_unmasked["page_origin"], "<origin>")

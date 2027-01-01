@@ -85,7 +85,7 @@ def validate_incoming_origin_headers(
     expected_host: str = "127.0.0.1",
     expected_port: int = 9223,
 ) -> bool:
-    """Allow absent Origin (`len == 0`); otherwise require a SINGLE header matching exact RFC 6454 serialization."""
+    """Allow absent Origin (`len == 0`); otherwise require a SINGLE header matching exact case-sensitive RFC 6454 §6.2 serialization."""
     try:
         if origin_headers is None or len(origin_headers) == 0:
             return True
@@ -96,12 +96,12 @@ def validate_incoming_origin_headers(
             return False
         if raw != raw.strip() or any(ord(c) <= 32 or ord(c) == 127 for c in raw):
             return False
-        if raw.lower() == "null":
-            return False
 
         scheme_low = expected_scheme.strip().lower()
         default_scheme_port = 443 if scheme_low == "https" else 80
         clean_host = expected_host.strip().strip("[]").lower()
+        if ":" in clean_host:
+            clean_host = str(ipaddress.ip_address(clean_host))
         fmt_host = f"[{clean_host}]" if ":" in clean_host else clean_host
         exp_port = int(expected_port)
         if not (1 <= exp_port <= 65535):
@@ -111,18 +111,7 @@ def validate_incoming_origin_headers(
             if exp_port == default_scheme_port
             else f"{scheme_low}://{fmt_host}:{exp_port}"
         )
-
-        sp = urllib.parse.urlsplit(raw)
-        if sp.username is not None or sp.password is not None:
-            return False
-        if sp.path != "" or sp.query != "" or sp.fragment != "":
-            return False
-        if sp.scheme.lower() != scheme_low or (sp.hostname or "").lower() != clean_host:
-            return False
-        parsed_port = sp.port if sp.port is not None else default_scheme_port
-        if int(parsed_port) != exp_port:
-            return False
-        return raw.lower() == expected_serialized
+        return raw == expected_serialized
     except Exception:
         return False
 
