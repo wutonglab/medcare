@@ -3,11 +3,12 @@
 Security invariants:
   - Control-plane HTTP (`http.client`) NEVER follows 3xx redirects and pins `webSocketDebuggerUrl`
     strictly to the original control-plane `(scheme, host, port)`
-  - Pre-request & pre-redirect DNS/IP SSRF enforcement blocks non-global (loopback, RFC1918,
-    CGNAT, link-local, cloud metadata) and CDP control ports before any packet leaves
+  - Pre-request & pre-redirect DNS/IP SSRF enforcement + `Network.setBypassServiceWorker(bypass=True)`
+    blocks non-global (loopback, RFC1918, CGNAT, link-local, cloud metadata) and CDP control ports
   - Non-destructive WebSocket frame parser honors full caller deadlines across `socket.timeout` slices
-  - `cdp_capture` omits raw `page_url` and enforces a strict declarative segment/key allowlist
-    (undeclared segments -> `{param}`, undeclared keys -> `<field>`, zero raw values)
+  - `cdp_capture` omits raw `page_url`, restricts HTTP methods to a fixed vocabulary, masks undeclared
+    `origin` / `page_origin` as `"<origin>"` unless explicitly declared in `allow_hosts`, and enforces
+    a strict declarative segment/key allowlist (undeclared segments -> `{param}`, keys -> `<field>`)
 """
 from __future__ import annotations
 
@@ -17,6 +18,10 @@ from typing import Any, Callable, Sequence
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_FRAME_BYTES = 32 * 1024 * 1024
 MAX_CDP_HTTP_BYTES = 4 * 1024 * 1024
+
+ALLOWED_HTTP_METHODS = frozenset({
+    "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS",
+})
 
 INTERACTIVE_AX_ROLES = frozenset({
     "button", "link", "textbox", "searchbox", "combobox", "checkbox", "radio",
@@ -89,7 +94,7 @@ METADATA_IPV6_NETS = (
     ipaddress.ip_network("fe80::/10"),
     ipaddress.ip_network("fd00:ec2::254/128"),
 )
-CDP_INTERNAL_PORTS = frozenset({9222, 9223})
+CDP_INTERNAL_PORTS = frozenset({9222, 9223, 9224})
 
 
 def _unwrap_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
@@ -128,7 +133,9 @@ def _is_unconditionally_forbidden_ip(ip_in: ipaddress.IPv4Address | ipaddress.IP
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
         return True
     if isinstance(ip, ipaddress.IPv4Address):
-        return any(ip in net for net in METADATA_IPV4_NETS)
+        if ip in ipaddress.ip_network("0.0.0.0/8") or any(ip in net for net in METADATA_IPV4_NETS):
+            return True
+        return False
     return any(ip in net for net in METADATA_IPV6_NETS)
 
 
@@ -239,6 +246,25 @@ def canonical_origin(url_or_split: str | urllib.parse.SplitResult) -> str:
     port = sp.port or default_port
     fmt_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
     return f"{scheme}://{fmt_host}" if port == default_port else f"{scheme}://{fmt_host}:{port}"
+
+
+def _mask_origin_unless_declared(raw_url_or_origin: str, allow_hosts: Sequence[str] | None) -> str:
+    """Emit canonical origin ONLY when its exact hostname is explicitly declared in `allow_hosts`; else `<origin>`."""
+    if not raw_url_or_origin or not raw_url_or_origin.startswith(("http://", "https://")):
+        return ""
+    sp = urllib.parse.urlsplit(raw_url_or_origin)
+    host = (sp.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ""
+    exact_declared = {h for h in _normalize_host_list(allow_hosts) if not h.startswith("*.")}
+    if host in exact_declared:
+        return canonical_origin(sp)
+    return "<origin>"
+
+
+def _normalize_safe_method(raw_method: Any) -> str:
+    m = str(raw_method or "").strip().upper()
+    return m if m in ALLOWED_HTTP_METHODS else "OTHER"
 
 
 def validate_navigation_url(
@@ -710,6 +736,7 @@ def _install_request_guard(
     allow_private_network: bool = False,
 ) -> Callable[[dict], None]:
     ws.call("Network.enable")
+    ws.call("Network.setBypassServiceWorker", {"bypass": True})
     ws.call(
         "Network.setBlockedURLs",
         {
@@ -734,6 +761,8 @@ def _install_request_guard(
         if m == "Target.attachedToTarget":
             child_sid = str(params.get("sessionId") or "")
             if child_sid:
+                ws.send_nowait("Network.enable", {}, session_id=child_sid)
+                ws.send_nowait("Network.setBypassServiceWorker", {"bypass": True}, session_id=child_sid)
                 ws.send_nowait("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}, session_id=child_sid)
                 if params.get("waitingForDebugger"):
                     ws.send_nowait("Runtime.runIfWaitingForDebugger", {}, session_id=child_sid)
@@ -986,12 +1015,12 @@ def cdp_a11y(
             if ws_ref is not None:
                 ws_ref.close()
 
-    page_origin = canonical_origin(final_url) if final_url.startswith(("http://", "https://")) else ""
+    has_http_page = final_url.startswith(("http://", "https://"))
     return {
         "ok": True,
         "cdp_url": base_cdp,
-        "page_origin": page_origin,
-        "page_path_template": normalize_path_template(urllib.parse.urlsplit(final_url).path) if page_origin else "",
+        "page_origin": canonical_origin(final_url) if has_http_page else "",
+        "page_path_template": normalize_path_template(urllib.parse.urlsplit(final_url).path) if has_http_page else "",
         "isolated_tab": bool(url),
         "interactive_only": bool(interactive_only),
         "node_count": len(items),
@@ -1215,8 +1244,9 @@ def cdp_capture(
                 except Exception:
                     req_json_keys = []
             req_records[req_id] = {
-                "method": str(req.get("method") or "GET").upper(),
-                "origin": canonical_origin(sp),
+                "_raw_origin": canonical_origin(sp),
+                "method": _normalize_safe_method(req.get("method")),
+                "origin": _mask_origin_unless_declared(r_url, allow_hosts),
                 "path_template": normalize_path_template(sp.path, allow_segments=declared_segs),
                 "query_keys": q_keys,
                 "query_key_count": len(set(raw_q_keys)),
@@ -1324,7 +1354,8 @@ def cdp_capture(
 
     dedup: dict[tuple[str, str, str], dict] = {}
     for rec in req_records.values():
-        key = (rec["method"], rec["origin"], rec["path_template"])
+        raw_orig = str(rec.pop("_raw_origin", rec["origin"]))
+        key = (rec["method"], raw_orig, rec["path_template"])
         existing = dedup.get(key)
         if existing is None:
             dedup[key] = rec
@@ -1341,10 +1372,11 @@ def cdp_capture(
             if existing["status"] is None and rec["status"] is not None:
                 existing["status"] = rec["status"]
 
-    page_origin = canonical_origin(final_page_url) if final_page_url.startswith(("http://", "https://")) else ""
+    has_http_page = final_page_url.startswith(("http://", "https://"))
+    page_origin = _mask_origin_unless_declared(final_page_url, allow_hosts)
     page_path_tmpl = (
         normalize_path_template(urllib.parse.urlsplit(final_page_url).path, allow_segments=declared_segs)
-        if page_origin
+        if has_http_page
         else ""
     )
     endpoints = sorted(dedup.values(), key=lambda r: (r["origin"], r["path_template"], r["method"]))

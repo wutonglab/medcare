@@ -9,6 +9,8 @@ INITIAL_URL="${INITIAL_URL:-about:blank}"
 XRDP_DYNAMIC_RESIZE="${XRDP_DYNAMIC_RESIZE:-true}"
 BROWSER_PROXY="${BROWSER_PROXY:-}"
 MEDCARE_CHROME_NO_SANDBOX="${MEDCARE_CHROME_NO_SANDBOX:-0}"
+MEDCARE_ALLOW_PRIVATE_NET="${MEDCARE_ALLOW_PRIVATE_NET:-0}"
+MEDCARE_EXPECTED_MOUNTS="${MEDCARE_EXPECTED_MOUNTS:-}"
 HOST_UID="${HOST_UID:-1000}"
 HOST_GID="${HOST_GID:-1000}"
 
@@ -30,6 +32,67 @@ fi
 if [[ ! -f "${RDP_PASS_FILE}" ]] || [[ -L "${RDP_PASS_FILE}" ]] || [[ ! -s "${RDP_PASS_FILE}" ]]; then
     echo "medcare-browser: missing or invalid mounted RDP_PASS_FILE (${RDP_PASS_FILE})" >&2
     exit 2
+fi
+
+# Verify exact mounted (st_dev, st_ino) identity BEFORE reading RDP_PASS_FILE or launching Xvnc/xrdp/Chrome!
+if [[ -n "${MEDCARE_EXPECTED_MOUNTS}" ]]; then
+    MEDCARE_EXPECTED_MOUNTS="${MEDCARE_EXPECTED_MOUNTS}" RDP_PASS_FILE="${RDP_PASS_FILE}" python3 - <<'PY'
+import os, stat, sys
+
+spec = os.environ["MEDCARE_EXPECTED_MOUNTS"].strip()
+pass_file = os.environ["RDP_PASS_FILE"]
+mount_targets = {
+    "profile": ("/data/profile", True),
+    "inbox": ("/data/inbox", True),
+    "raw": ("/data/raw", True),
+    "rdp_pass": (pass_file, False),
+}
+
+parsed: dict[str, tuple[int, int]] = {}
+for item in spec.split(","):
+    parts = item.strip().split(":")
+    if len(parts) != 3 or parts[0] not in mount_targets:
+        print(f"medcare-browser: malformed MEDCARE_EXPECTED_MOUNTS entry: {item!r}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        parsed[parts[0]] = (int(parts[1]), int(parts[2]))
+    except ValueError:
+        print(f"medcare-browser: non-integer dev/ino in MEDCARE_EXPECTED_MOUNTS: {item!r}", file=sys.stderr)
+        sys.exit(2)
+
+if set(parsed.keys()) != set(mount_targets.keys()):
+    print(f"medcare-browser: incomplete MEDCARE_EXPECTED_MOUNTS keys: {sorted(parsed.keys())}", file=sys.stderr)
+    sys.exit(2)
+
+o_dir = getattr(os, "O_DIRECTORY", 0)
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+for key, (path, is_dir) in mount_targets.items():
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode):
+        print(f"medcare-browser: symlink forbidden on mount {key} ({path})", file=sys.stderr)
+        sys.exit(2)
+    flags = os.O_RDONLY | o_nofollow | (o_dir if is_dir else 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if is_dir and not stat.S_ISDIR(fst.st_mode):
+            print(f"medcare-browser: mount {key} ({path}) is not a directory", file=sys.stderr)
+            sys.exit(2)
+        if not is_dir and not stat.S_ISREG(fst.st_mode):
+            print(f"medcare-browser: mount {key} ({path}) is not a regular file", file=sys.stderr)
+            sys.exit(2)
+        got = (fst.st_dev, fst.st_ino)
+        exp = parsed[key]
+        if got != exp:
+            print(
+                f"medcare-browser: mount {key} ({path}) identity mismatch: got dev:ino={got[0]}:{got[1]}, expected {exp[0]}:{exp[1]}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    finally:
+        os.close(fd)
+PY
 fi
 
 if [[ "$(id -g browser)" != "${HOST_GID}" ]]; then
@@ -66,14 +129,21 @@ chmod 0755 /data
 
 # Never chown host bind mounts (/data/profile, /data/inbox, /data/raw)!
 # Initialize /data/profile strictly after dropping privileges to HOST_UID:HOST_GID using O_NOFOLLOW.
-setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --clear-groups -- python3 - <<'PY'
+MEDCARE_EXPECTED_MOUNTS="${MEDCARE_EXPECTED_MOUNTS}" setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --clear-groups -- python3 - <<'PY'
 import contextlib, errno, json, os, secrets, stat
 
 my_uid = os.getuid()
 o_dir = getattr(os, "O_DIRECTORY", 0)
 o_nofollow = getattr(os, "O_NOFOLLOW", 0)
 
-for req_mount in ("/data/profile", "/data/inbox", "/data/raw"):
+exp_map: dict[str, tuple[int, int]] = {}
+raw_spec = os.environ.get("MEDCARE_EXPECTED_MOUNTS", "").strip()
+if raw_spec:
+    for item in raw_spec.split(","):
+        k, d_s, i_s = item.strip().split(":")
+        exp_map[k] = (int(d_s), int(i_s))
+
+for key, req_mount in (("profile", "/data/profile"), ("inbox", "/data/inbox"), ("raw", "/data/raw")):
     mfd = os.open(req_mount, os.O_RDONLY | o_dir | o_nofollow)
     try:
         mst = os.fstat(mfd)
@@ -81,11 +151,17 @@ for req_mount in ("/data/profile", "/data/inbox", "/data/raw"):
             raise SystemExit(f"mount {req_mount} is not a directory")
         if mst.st_uid != my_uid:
             raise SystemExit(f"mount {req_mount} uid={mst.st_uid} != browser uid={my_uid}")
+        if key in exp_map and (mst.st_dev, mst.st_ino) != exp_map[key]:
+            raise SystemExit(f"mount {req_mount} inode changed before profile init")
     finally:
         os.close(mfd)
 
 prof_fd = os.open("/data/profile", os.O_RDONLY | o_dir | o_nofollow)
 try:
+    if "profile" in exp_map:
+        pst0 = os.fstat(prof_fd)
+        if (pst0.st_dev, pst0.st_ino) != exp_map["profile"]:
+            raise SystemExit("profile mount identity changed before Preferences init")
     for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
         with contextlib.suppress(FileNotFoundError):
             os.unlink(lock_name, dir_fd=prof_fd)
@@ -235,6 +311,40 @@ PY
 
 trap 'graceful_shutdown; exit 0' SIGTERM SIGINT
 
+# Start CDP proxy + connection-time egress guard (127.0.0.1:9224) BEFORE Chrome launches!
+PROXY_ARGS=(
+    "--listen-host" "0.0.0.0"
+    "--listen-port" "9223"
+    "--target-host" "127.0.0.1"
+    "--target-port" "9222"
+    "--egress-host" "127.0.0.1"
+    "--egress-port" "9224"
+)
+if [[ -n "${BROWSER_PROXY}" && "${BROWSER_PROXY}" == http://* ]]; then
+    PROXY_ARGS+=("--upstream-proxy" "${BROWSER_PROXY}")
+fi
+if [[ "${MEDCARE_ALLOW_PRIVATE_NET}" == "1" ]]; then
+    PROXY_ARGS+=("--allow-private-net")
+fi
+
+HOME=/home/browser \
+setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
+    python3 /usr/local/lib/medcare-browser/cdp_proxy.py "${PROXY_ARGS[@]}" >/var/log/cdp-proxy.log 2>&1 &
+PROXY_PID=$!
+
+python3 - <<'PY'
+import socket, sys, time
+deadline = time.monotonic() + 8.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", 9224), timeout=0.5):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.1)
+print("medcare-browser: egress guard 127.0.0.1:9224 failed to start", file=sys.stderr)
+sys.exit(1)
+PY
+
 HOME=/home/browser \
 XDG_CONFIG_HOME=/home/browser/.config \
 XDG_CACHE_HOME=/home/browser/.cache \
@@ -290,12 +400,15 @@ CHROME_ARGS=(
     "--disable-background-networking"
     "--disable-sync"
     "--window-position=0,0"
+    "--proxy-bypass-list=<-loopback>"
 )
 if [[ -n "${CHROME_SCALE_FACTOR}" ]]; then
     CHROME_ARGS+=("--force-device-scale-factor=${CHROME_SCALE_FACTOR}")
 fi
-if [[ -n "${BROWSER_PROXY}" ]]; then
+if [[ -n "${BROWSER_PROXY}" && "${BROWSER_PROXY}" != http://* ]]; then
     CHROME_ARGS+=("--proxy-server=${BROWSER_PROXY}")
+else
+    CHROME_ARGS+=("--proxy-server=http://127.0.0.1:9224")
 fi
 if [[ "${MEDCARE_CHROME_NO_SANDBOX}" == "1" ]]; then
     CHROME_ARGS+=("--no-sandbox")
@@ -310,15 +423,6 @@ XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
 setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
     google-chrome-stable "${CHROME_ARGS[@]}" >/var/log/chrome.log 2>&1 &
 CHROME_PID=$!
-
-HOME=/home/browser \
-setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
-    python3 /usr/local/lib/medcare-browser/cdp_proxy.py \
-    --listen-host 0.0.0.0 \
-    --listen-port 9223 \
-    --target-host 127.0.0.1 \
-    --target-port 9222 >/var/log/cdp-proxy.log 2>&1 &
-PROXY_PID=$!
 
 while true; do
     for critical_pid in "${XVNC_PID}" "${OPENBOX_PID}" "${CHANSRV_PID}" "${XRDP_PID}" "${CHROME_PID}" "${PROXY_PID}"; do

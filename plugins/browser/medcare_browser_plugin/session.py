@@ -7,8 +7,11 @@ Security invariants:
     so sibling containers cannot cross-connect to another case's CDP proxy
   - Auto-generated per-session RDP password written via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`)
     and mounted read-only at `/run/medcare-browser/rdp-password` (NEVER in argv, env, or logs)
-  - Pinned `O_DIRECTORY | O_NOFOLLOW` directory descriptors held open across `docker run`
-    with `/proc/self/fd/<fd>` canonical paths and post-mount `(st_dev, st_ino)` + `Mounts` verification
+  - Pinned `O_DIRECTORY | O_NOFOLLOW` directory descriptors held open across `docker run`,
+    passing `MEDCARE_EXPECTED_MOUNTS` (`st_dev:st_ino` for all 4 mounts) verified inside
+    `entrypoint.sh` BEFORE `Xvnc`, `xrdp`, or `google-chrome-stable` can touch any mount
+  - `verify_bound_case_session` reconciles BOTH `9223/tcp` (CDP) and `3389/tcp` (RDP)
+    published bindings against `session.json` and returns container-derived endpoints
   - Host caller UID/GID passed into container (`HOST_UID`/`HOST_GID`) so bind-mounted `0700`
     case directories NEVER change ownership on non-1000 hosts
 """
@@ -77,6 +80,11 @@ def validate_rdp_bind(bind_addr: str) -> str:
     if ip.is_multicast:
         raise ValueError(f"multicast --rdp-bind {raw!r} forbidden")
     return str(ip)
+
+
+def format_cdp_url_from_bind(cdp_bind: str, cdp_port: int) -> str:
+    fmt_host = f"[{cdp_bind}]" if ":" in cdp_bind and not cdp_bind.startswith("[") else cdp_bind
+    return f"http://{fmt_host}:{int(cdp_port)}"
 
 
 def validate_proxy_url(proxy: str) -> str:
@@ -370,6 +378,14 @@ def resolve_case_layout(case_dir: str | Path, *, profile: str | None = None, cre
     }
 
 
+def format_expected_mounts_env(expected_ids: dict[str, tuple[int, int]]) -> str:
+    prof_d, prof_i = expected_ids["browser_profile"]
+    inb_d, inb_i = expected_ids["inbox"]
+    raw_d, raw_i = expected_ids["raw"]
+    pw_d, pw_i = expected_ids["pass_file"]
+    return f"profile:{prof_d}:{prof_i},inbox:{inb_d}:{inb_i},raw:{raw_d}:{raw_i},rdp_pass:{pw_d}:{pw_i}"
+
+
 @contextlib.contextmanager
 def _pinned_session_mounts(
     case_dir: str | Path,
@@ -378,7 +394,7 @@ def _pinned_session_mounts(
     profile: str | None = None,
     reuse_password: bool = False,
 ):
-    """Hold all directory & secret FDs open across `docker run` and verify zero path swap."""
+    """Hold all directory & secret FDs open across `docker run` and emit exact `(st_dev, st_ino)` identities."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     opened_fds: list[int] = []
     try:
@@ -426,16 +442,18 @@ def _pinned_session_mounts(
                 raise PermissionError("rdp-password must be a regular 0600/0400 file")
 
             def _snapshot_identities() -> dict[str, tuple[Path, tuple[int, int]]]:
+                cur_pst = os.fstat(pass_fd)
                 return {
                     "case_prof": (_resolve_fd_canonical_path(case_prof_fd, case_prof_p), (os.fstat(case_prof_fd).st_dev, os.fstat(case_prof_fd).st_ino)),
                     "inbox": (_resolve_fd_canonical_path(inbox_fd, inbox_p), (os.fstat(inbox_fd).st_dev, os.fstat(inbox_fd).st_ino)),
                     "raw": (_resolve_fd_canonical_path(raw_fd, raw_p), (os.fstat(raw_fd).st_dev, os.fstat(raw_fd).st_ino)),
                     "state": (_resolve_fd_canonical_path(st_fd, st_p), (os.fstat(st_fd).st_dev, os.fstat(st_fd).st_ino)),
                     "browser_profile": (_resolve_fd_canonical_path(bprof_fd, bprof_p), (os.fstat(bprof_fd).st_dev, os.fstat(bprof_fd).st_ino)),
-                    "pass_file": (_resolve_fd_canonical_path(pass_fd, sess_p / "rdp-password"), (pst.st_dev, pst.st_ino)),
+                    "pass_file": (_resolve_fd_canonical_path(pass_fd, sess_p / "rdp-password"), (cur_pst.st_dev, cur_pst.st_ino)),
                 }
 
             snap = _snapshot_identities()
+            exp_ids = {k: v[1] for k, v in snap.items()}
             case_sha256 = hashlib.sha256(str(snap["case_prof"][0]).encode("utf-8")).hexdigest()
             bprof_sha256 = hashlib.sha256(str(snap["browser_profile"][0]).encode("utf-8")).hexdigest()
             yield {
@@ -450,8 +468,9 @@ def _pinned_session_mounts(
                 "case_id": case_sha256[:10],
                 "case_sha256": case_sha256,
                 "browser_profile_sha256": bprof_sha256,
+                "expected_mounts_env": format_expected_mounts_env(exp_ids),
                 "reverify": _snapshot_identities,
-                "expected_ids": {k: v[1] for k, v in snap.items()},
+                "expected_ids": exp_ids,
             }
     finally:
         for fd in reversed(opened_fds):
@@ -523,7 +542,6 @@ def _ensure_isolated_docker_network(docker: str, network_name: str = ISOLATED_NE
         check=False,
     )
     if create_proc.returncode != 0:
-        # Handle concurrent create race cleanly by re-inspecting
         insp2 = subprocess.run([docker, "network", "inspect", network_name], capture_output=True, text=True, timeout=10, check=False)
         if insp2.returncode == 0:
             arr2 = json.loads(insp2.stdout or "[]")
@@ -798,11 +816,13 @@ def build_docker_run_argv(
     inbox_dir: Path,
     raw_dir: Path,
     pass_file: Path,
+    expected_mounts_env: str,
     host_uid: int,
     host_gid: int,
     url: str,
     ephemeral: bool,
     proxy: str = "",
+    allow_private_network: bool = False,
     cpus: str = "2.0",
     memory: str = "4g",
     shm_size: str = "2g",
@@ -833,11 +853,14 @@ def build_docker_run_argv(
         "-v", f"{raw_dir}:/data/raw:rw",
         "-v", f"{pass_file}:/run/medcare-browser/rdp-password:ro",
         "-e", "RDP_PASS_FILE=/run/medcare-browser/rdp-password",
+        "-e", f"MEDCARE_EXPECTED_MOUNTS={expected_mounts_env}",
         "-e", f"HOST_UID={host_uid}",
         "-e", f"HOST_GID={host_gid}",
         "-e", f"SCREEN_RES={screen_res}",
         "-e", f"INITIAL_URL={url}",
     ]
+    if allow_private_network:
+        cmd.extend(["-e", "MEDCARE_ALLOW_PRIVATE_NET=1"])
     if proxy:
         cmd.extend(["-e", f"BROWSER_PROXY={proxy}"])
     cmd.append(image)
@@ -909,9 +932,7 @@ def start_session(
     if cpus_val <= 0 or cpus_val > 64:
         raise ValueError(f"invalid --cpus {cpus!r}")
 
-    cdp_probe_host = "127.0.0.1" if eff_cdp_bind in ("127.0.0.1", "::1") else eff_cdp_bind
-    fmt_cdp_host = f"[{cdp_probe_host}]" if ":" in cdp_probe_host else cdp_probe_host
-    cdp_url = f"http://{fmt_cdp_host}:{cdp_port}"
+    cdp_url = format_cdp_url_from_bind(eff_cdp_bind, cdp_port)
     if url != "about:blank":
         cdp.validate_navigation_url(url, cdp_url=cdp_url, resolve_dns=False, allow_private_network=allow_private_network)
 
@@ -951,11 +972,13 @@ def start_session(
             inbox_dir=pinned["inbox_dir"],
             raw_dir=pinned["raw_dir"],
             pass_file=pinned["pass_file"],
+            expected_mounts_env=pinned["expected_mounts_env"],
             host_uid=host_uid,
             host_gid=host_gid,
             url=url,
             ephemeral=ephemeral,
             proxy=eff_proxy,
+            allow_private_network=allow_private_network,
             cpus=f"{cpus_val:g}",
             memory=memory,
             shm_size=shm_size,
@@ -978,7 +1001,7 @@ def start_session(
             subprocess.run([docker, "rm", cname], capture_output=True, timeout=10, check=False)
             raise
 
-        rdp_probe_host = "127.0.0.1" if eff_rdp_bind in ("0.0.0.0", "::", "127.0.0.1", "::1") else eff_rdp_bind
+        rdp_probe_host = "127.0.0.1" if eff_rdp_bind in ("0.0.0.0", "::") else eff_rdp_bind
         deadline = time.monotonic() + max(1.0, ready_timeout)
         last_probe: dict = {}
         ready = False
@@ -1036,6 +1059,64 @@ def start_session(
         )
 
     return {"ok": True, "status": "RUNNING", **meta}
+
+
+def _reconcile_inspected_ports(cname: str, ins: dict, meta: dict) -> tuple[str, int, str]:
+    """Verify BOTH `9223/tcp` (CDP) and `3389/tcp` (RDP) in `docker inspect` against `session.json` and derive endpoints."""
+    labels = (ins.get("Config") or {}).get("Labels") or {}
+    ports_map = (ins.get("NetworkSettings") or {}).get("Ports") or {}
+
+    try:
+        meta_cdp_bind = validate_cdp_bind(str(meta.get("cdp_bind") or ""), allow_nonloopback_cdp=True)
+        meta_cdp_port = validate_port(int(meta.get("cdp_port") or 0), "cdp_port")
+        meta_cdp_url, _, _ = cdp.validate_cdp_endpoint(str(meta.get("cdp_url") or ""), allow_nonloopback_cdp=True)
+        meta_rdp_bind = validate_rdp_bind(str(meta.get("rdp_bind") or ""))
+        meta_rdp_port = validate_port(int(meta.get("rdp_port") or 0), "rdp_port")
+    except (ValueError, TypeError, PermissionError) as exc:
+        raise PermissionError(f"invalid persisted endpoint metadata in session.json for {cname}: {exc}") from exc
+
+    if str(labels.get("medcare.cdp_port") or "") != str(meta_cdp_port):
+        raise PermissionError(f"container {cname} medcare.cdp_port label mismatch")
+    if str(labels.get("medcare.rdp_port") or "") != str(meta_rdp_port):
+        raise PermissionError(f"container {cname} medcare.rdp_port label mismatch")
+
+    cdp_raw = ports_map.get("9223/tcp") or []
+    cdp_pairs: set[tuple[str, int]] = set()
+    for b in cdp_raw:
+        if isinstance(b, dict) and b.get("HostPort"):
+            cdp_pairs.add((validate_cdp_bind(str(b.get("HostIp") or ""), allow_nonloopback_cdp=True), validate_port(int(b["HostPort"]), "cdp_port")))
+    if cdp_pairs != {(meta_cdp_bind, meta_cdp_port)}:
+        raise PermissionError(
+            f"container {cname} published 9223/tcp bindings {sorted(cdp_pairs)} != persisted {(meta_cdp_bind, meta_cdp_port)}"
+        )
+    inspected_cdp_bind, inspected_cdp_port = next(iter(cdp_pairs))
+    derived_cdp_url = format_cdp_url_from_bind(inspected_cdp_bind, inspected_cdp_port)
+    if meta_cdp_url != derived_cdp_url:
+        raise PermissionError(
+            f"persisted cdp_url {meta_cdp_url!r} disagrees with inspected 9223/tcp binding {derived_cdp_url!r}"
+        )
+
+    rdp_raw = ports_map.get("3389/tcp") or []
+    rdp_pairs: set[tuple[str, int]] = set()
+    for b in rdp_raw:
+        if isinstance(b, dict) and b.get("HostPort"):
+            rdp_pairs.add((validate_rdp_bind(str(b.get("HostIp") or "")), validate_port(int(b["HostPort"]), "rdp_port")))
+    if not rdp_pairs:
+        raise PermissionError(f"container {cname} has no published 3389/tcp RDP binding")
+    if (meta_rdp_bind, meta_rdp_port) not in rdp_pairs:
+        raise PermissionError(
+            f"container {cname} published 3389/tcp bindings {sorted(rdp_pairs)} missing persisted {(meta_rdp_bind, meta_rdp_port)}"
+        )
+    if any(p != meta_rdp_port for _, p in rdp_pairs):
+        raise PermissionError(f"container {cname} has conflicting 3389/tcp host ports: {sorted(rdp_pairs)}")
+    if meta_rdp_bind not in ("0.0.0.0", "::") and rdp_pairs != {(meta_rdp_bind, meta_rdp_port)}:
+        raise PermissionError(f"container {cname} has unexpected extra 3389/tcp host IP bindings: {sorted(rdp_pairs)}")
+    if meta.get("rdp_endpoint") and str(meta["rdp_endpoint"]) != f"{meta_rdp_bind}:{meta_rdp_port}":
+        raise PermissionError(f"persisted rdp_endpoint {meta.get('rdp_endpoint')!r} disagrees with 3389/tcp binding")
+
+    derived_rdp_host = "127.0.0.1" if meta_rdp_bind in ("0.0.0.0", "::") else meta_rdp_bind
+    derived_rdp_port = meta_rdp_port
+    return derived_rdp_host, derived_rdp_port, derived_cdp_url
 
 
 def verify_bound_case_session(
@@ -1099,7 +1180,6 @@ def verify_bound_case_session(
         or labels.get("medcare.case_sha256") != layout["case_sha256"]
         or labels.get("medcare.profile_sha256") != expected_bprof_sha
         or labels.get("medcare.session") != sess
-        or str(labels.get("medcare.cdp_port") or "") != str(meta.get("cdp_port"))
     ):
         raise PermissionError(f"running container {cname} labels do not match active case/profile/session binding")
 
@@ -1115,39 +1195,27 @@ def verify_bound_case_session(
         if by_dest.get(dst) != exp_src:
             raise PermissionError(f"running container {cname} mount {dst} ({by_dest.get(dst)!r}) != active case {exp_src!r}")
 
-    ports = ((ins.get("NetworkSettings") or {}).get("Ports") or {}).get("9223/tcp") or []
-    bound_cdp_port = str(meta["cdp_port"])
-    bound_cdp_ip = str(meta["cdp_bind"])
-    if not any(
-        isinstance(b, dict) and str(b.get("HostPort") or "") == bound_cdp_port and str(b.get("HostIp") or "") == bound_cdp_ip
-        for b in ports
-    ):
-        raise PermissionError(f"running container {cname} published CDP port does not match {bound_cdp_ip}:{bound_cdp_port}")
+    derived_rdp_host, derived_rdp_port, derived_cdp_url = _reconcile_inspected_ports(cname, ins, meta)
 
-    bound_cdp_url, _, _ = cdp.validate_cdp_endpoint(str(meta["cdp_url"]))
     if expected_cdp_url:
-        req_base, _, _ = cdp.validate_cdp_endpoint(expected_cdp_url)
-        if req_base != bound_cdp_url:
+        req_base, _, _ = cdp.validate_cdp_endpoint(expected_cdp_url, allow_nonloopback_cdp=True)
+        if req_base != derived_cdp_url:
             raise PermissionError(
-                f"requested cdp_url {req_base!r} does not match active case bound session {bound_cdp_url!r}"
+                f"requested cdp_url {req_base!r} does not match active case bound session {derived_cdp_url!r}"
             )
-
-    rb = str(meta.get("rdp_bind") or "127.0.0.1")
-    bound_rdp_host = "127.0.0.1" if rb in ("0.0.0.0", "::") else rb
-    bound_rdp_port = int(meta["rdp_port"])
-    if expected_rdp_port and int(expected_rdp_port) != bound_rdp_port:
-        raise PermissionError(f"requested rdp_port {expected_rdp_port} != active case bound rdp_port {bound_rdp_port}")
-    if expected_rdp_host and expected_rdp_host.strip() != bound_rdp_host:
-        raise PermissionError(f"requested rdp_host {expected_rdp_host!r} != active case bound rdp_host {bound_rdp_host!r}")
+    if expected_rdp_port and int(expected_rdp_port) != derived_rdp_port:
+        raise PermissionError(f"requested rdp_port {expected_rdp_port} != active case bound rdp_port {derived_rdp_port}")
+    if expected_rdp_host and expected_rdp_host.strip() != derived_rdp_host:
+        raise PermissionError(f"requested rdp_host {expected_rdp_host!r} != active case bound rdp_host {derived_rdp_host!r}")
 
     return {
         "session": sess,
         "container_name": cname,
         "case_dir": layout["profile_dir"],
         "profile": layout["profile"],
-        "rdp_host": bound_rdp_host,
-        "rdp_port": bound_rdp_port,
-        "cdp_url": bound_cdp_url,
+        "rdp_host": derived_rdp_host,
+        "rdp_port": derived_rdp_port,
+        "cdp_url": derived_cdp_url,
         "meta": meta,
     }
 
@@ -1299,22 +1367,25 @@ def status_sessions(
                         cname = str(meta.get("container_name") or container_name_for(layout["case_id"], sname))
                         seen_containers.add(cname)
                         cinfo = containers_by_name.get(cname)
-                        bound_ok = False
+                        bound_info = None
                         if cinfo and cinfo.get("state") == "running" and resolved_docker:
                             try:
-                                verify_bound_case_session(case_dir, session=sname, profile=profile, docker_bin=resolved_docker)
-                                bound_ok = True
+                                bound_info = verify_bound_case_session(case_dir, session=sname, profile=profile, docker_bin=resolved_docker)
                             except Exception:
-                                bound_ok = False
+                                bound_info = None
                         sessions_out.append({
                             "session": sname,
                             "container_name": cname,
                             "running": bool(cinfo and cinfo.get("state") == "running"),
-                            "bound_verified": bound_ok,
+                            "bound_verified": bound_info is not None,
                             "container_state": cinfo.get("state", "absent") if cinfo else "absent",
-                            "rdp_endpoint": meta.get("rdp_endpoint"),
+                            "rdp_endpoint": (
+                                f"{bound_info['rdp_host']}:{bound_info['rdp_port']}"
+                                if bound_info is not None
+                                else meta.get("rdp_endpoint")
+                            ),
                             "rdp_password_file": meta.get("rdp_password_file"),
-                            "cdp_url": meta.get("cdp_url"),
+                            "cdp_url": bound_info["cdp_url"] if bound_info is not None else meta.get("cdp_url"),
                             "ephemeral": bool(meta.get("ephemeral")),
                             "profile_dir": meta.get("profile_dir"),
                         })

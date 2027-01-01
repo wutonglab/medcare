@@ -1,18 +1,21 @@
 """Authenticated hospital portal file/DICOM/report downloader (`plugins/browser`).
 
 Security invariants:
-  - Pre-request & pre-redirect same-origin + resolved-IP SSRF enforcement via `Fetch.enable`
-    (even when reusing an existing authenticated tab!) and Playwright `page.route`
+  - Playwright backend connects directly to the verified `ws://` `webSocketDebuggerUrl` (`pinned_ws`)
+    and attaches a real CDP session (`context.new_cdp_session(page)`) with
+    `Network.setBypassServiceWorker(bypass=True)` + `Fetch.enable` pre-request interception
+  - Both CDP and Playwright backends execute `fetch(..., {mode: "same-origin", redirect: "manual"})`
+    inside a bounded explicit hop-by-hop redirect loop where EVERY hop URL is pre-validated against
+    scheme, `same_origin`, `allow_hosts`/`deny_hosts`, and DNS/IP SSRF policy BEFORE issuing the hop
   - Kernel-atomic zero-overwrite file placement (`os.link` + SHA-256 content deduplication or
     `_1`, `_2`, ... collision-free naming) inside `O_NOFOLLOW` case `inbox/` or `raw/`
-  - `fcntl.flock`-serialized `0600` SHA-256 manifest updates so concurrent downloads never
-    drop entries or leave stale digests
+  - `fcntl.flock`-serialized `0600` SHA-256 manifest updates
 """
 from __future__ import annotations
 
 import asyncio, base64, concurrent.futures, contextlib, datetime, errno, fcntl, hashlib, importlib.util, json, os, re, secrets, stat, urllib.parse
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 from . import cdp, session as sess_mod
 
 VALID_DESTS = frozenset({"inbox", "raw"})
@@ -24,6 +27,7 @@ CONTENT_DISP_FILENAME_RE = re.compile(r"""filename\*?=(?:UTF-8''|["']?)([^"';\r\
 AGENT_BROWSER_PINNED_VERSION = "v0.45.1"
 AGENT_BROWSER_LINUX_X64_SHA256 = "02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b7f9d289fc23b934603"
 CHUNK_RAW_BYTES = 3 * 1024 * 1024  # 3 MiB raw -> 4 MiB base64 per RPC slice
+MAX_REDIRECT_HOPS = 5
 MANIFEST_LOCK_FILENAME = ".manifest.lock"
 
 
@@ -138,6 +142,18 @@ def _manifest_flock_at_fd(dl_fd: int):
             fcntl.flock(lfd, fcntl.LOCK_UN)
     finally:
         os.close(lfd)
+
+
+def _extract_location_header(headers: Any) -> str:
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "location" and v:
+                return str(v).splitlines()[0].strip()
+    elif isinstance(headers, list):
+        for item in headers:
+            if isinstance(item, dict) and str(item.get("name") or "").lower() == "location" and item.get("value"):
+                return str(item["value"]).splitlines()[0].strip()
+    return ""
 
 
 def _commit_stream_to_case(
@@ -330,6 +346,75 @@ def _find_or_open_same_origin_tab(
     return created, str(created["id"])
 
 
+def _build_manual_hop_fetch_js(hop_url: str, *, max_bytes: int, inline_cap: int, slot_key: str) -> str:
+    return f"""
+    (async () => {{
+      const resp = await fetch({json.dumps(hop_url)}, {{
+        method: "GET",
+        mode: "same-origin",
+        credentials: "include",
+        redirect: "manual"
+      }});
+      if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {{
+        return {{
+          ok: false,
+          isRedirect: true,
+          status: resp.status || 302,
+          redirectLocation: String(resp.headers.get("location") || "")
+        }};
+      }}
+      const finalUrl = String(resp.url || {json.dumps(hop_url)});
+      if (!resp.ok) {{
+        return {{ ok: false, isRedirect: false, status: resp.status, finalUrl }};
+      }}
+      const ctype = String(resp.headers.get("content-type") || "");
+      const cdisp = String(resp.headers.get("content-disposition") || "");
+      const reader = resp.body ? resp.body.getReader() : null;
+      const maxBytes = {int(max_bytes)};
+      const inlineCap = {int(inline_cap)};
+      let total = 0;
+      const parts = [];
+      if (reader) {{
+        while (true) {{
+          const {{ done, value }} = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) {{
+            total += value.byteLength;
+            if (total > maxBytes) {{
+              await reader.cancel();
+              return {{ ok: false, error: "max_bytes_exceeded", total }};
+            }}
+            parts.push(value);
+          }}
+        }}
+      }} else {{
+        const ab = new Uint8Array(await resp.arrayBuffer());
+        total = ab.byteLength;
+        if (total > maxBytes) return {{ ok: false, error: "max_bytes_exceeded", total }};
+        parts.push(ab);
+      }}
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {{ merged.set(p, off); off += p.byteLength; }}
+      const toB64 = (u8) => {{
+        let s = "";
+        const step = 0x8000;
+        for (let i = 0; i < u8.length; i += step) {{
+          s += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+        }}
+        return btoa(s);
+      }};
+      if (total <= inlineCap) {{
+        return {{ ok: true, total, ctype, cdisp, finalUrl, inlineB64: toB64(merged) }};
+      }}
+      Object.defineProperty(window, {json.dumps(slot_key)}, {{
+        value: merged, configurable: true, enumerable: false, writable: false
+      }});
+      return {{ ok: true, total, ctype, cdisp, finalUrl, inlineB64: null }};
+    }})()
+    """
+
+
 def download_via_cdp(
     case_dir: str | Path,
     target_url: str,
@@ -371,11 +456,30 @@ def download_via_cdp(
         timeout=timeout,
     )
     blocked_urls: list[str] = []
+    redirect_state: dict[str, str] = {}
     ws_ref: cdp.CdpWebSocket | None = None
     guard_hook = None
+
+    def _on_redirect_evt(evt: dict) -> None:
+        m = evt.get("method")
+        params = evt.get("params") or {}
+        if m == "Network.responseReceivedExtraInfo":
+            sc = int(params.get("statusCode") or 0)
+            if 300 <= sc < 400:
+                loc = _extract_location_header(params.get("headers"))
+                if loc:
+                    redirect_state["location"] = loc
+        elif m == "Network.responseReceived":
+            resp = params.get("response") or {}
+            sc = int(resp.get("status") or 0)
+            if 300 <= sc < 400:
+                loc = _extract_location_header(resp.get("headers"))
+                if loc:
+                    redirect_state["location"] = loc
+
     try:
         ws_ref = cdp.CdpWebSocket(str(target_tab["webSocketDebuggerUrl"]), timeout=timeout)
-        # ALWAYS install pre-request same-origin + resolved-IP SSRF guard, even when reusing an existing tab!
+        ws_ref.add_event_hook(_on_redirect_evt)
         guard_hook = cdp._install_request_guard(
             ws_ref,
             cdp_url=base_cdp,
@@ -397,81 +501,54 @@ def download_via_cdp(
                 timeout=timeout,
             )
 
-        init_js = f"""
-        (async () => {{
-          const resp = await fetch({json.dumps(target_url)}, {{
-            method: "GET",
-            mode: "same-origin",
-            credentials: "include",
-            redirect: "follow"
-          }});
-          const finalUrl = String(resp.url || "");
-          if (!resp.ok) {{
-            return {{ ok: false, status: resp.status, finalUrl }};
-          }}
-          const ctype = String(resp.headers.get("content-type") || "");
-          const cdisp = String(resp.headers.get("content-disposition") || "");
-          const reader = resp.body ? resp.body.getReader() : null;
-          const maxBytes = {int(max_bytes)};
-          const inlineCap = {int(CHUNK_RAW_BYTES)};
-          let total = 0;
-          const parts = [];
-          if (reader) {{
-            while (true) {{
-              const {{ done, value }} = await reader.read();
-              if (done) break;
-              if (value && value.byteLength) {{
-                total += value.byteLength;
-                if (total > maxBytes) {{
-                  await reader.cancel();
-                  return {{ ok: false, error: "max_bytes_exceeded", total }};
-                }}
-                parts.push(value);
-              }}
-            }}
-          }} else {{
-            const ab = new Uint8Array(await resp.arrayBuffer());
-            total = ab.byteLength;
-            if (total > maxBytes) return {{ ok: false, error: "max_bytes_exceeded", total }};
-            parts.push(ab);
-          }}
-          const merged = new Uint8Array(total);
-          let off = 0;
-          for (const p of parts) {{ merged.set(p, off); off += p.byteLength; }}
-          const toB64 = (u8) => {{
-            let s = "";
-            const step = 0x8000;
-            for (let i = 0; i < u8.length; i += step) {{
-              s += String.fromCharCode.apply(null, u8.subarray(i, i + step));
-            }}
-            return btoa(s);
-          }};
-          if (total <= inlineCap) {{
-            return {{ ok: true, total, ctype, cdisp, finalUrl, inlineB64: toB64(merged) }};
-          }}
-          Object.defineProperty(window, {json.dumps(slot_key)}, {{
-            value: merged, configurable: true, enumerable: false, writable: false
-          }});
-          return {{ ok: true, total, ctype, cdisp, finalUrl, inlineB64: null }};
-        }})()
-        """
-        eval_out = ws_ref.call(
-            "Runtime.evaluate",
-            {"expression": init_js, "awaitPromise": True, "returnByValue": True},
-            timeout=timeout,
-        )
-        if blocked_urls:
-            raise PermissionError(f"same-origin / SSRF guard blocked download hop: {blocked_urls[0]}")
-        if eval_out.get("exceptionDetails"):
-            raise RuntimeError(f"CDP same-origin fetch failed: {eval_out['exceptionDetails'].get('text', 'JS exception')}")
-        meta = (eval_out.get("result") or {}).get("value")
-        if not isinstance(meta, dict) or not meta.get("ok"):
+        cur_url = target_url
+        meta: dict | None = None
+        for hop in range(MAX_REDIRECT_HOPS + 1):
+            cdp.validate_navigation_url(
+                cur_url,
+                cdp_url=base_cdp,
+                allow_hosts=allow_hosts,
+                deny_hosts=deny_hosts,
+                same_origin=target_origin,
+                resolve_dns=True,
+                allow_private_network=allow_private_network,
+            )
+            redirect_state.clear()
+            hop_js = _build_manual_hop_fetch_js(cur_url, max_bytes=max_bytes, inline_cap=CHUNK_RAW_BYTES, slot_key=slot_key)
+            eval_out = ws_ref.call(
+                "Runtime.evaluate",
+                {"expression": hop_js, "awaitPromise": True, "returnByValue": True},
+                timeout=timeout,
+            )
+            if blocked_urls:
+                raise PermissionError(f"same-origin / SSRF guard blocked download request: {blocked_urls[0]}")
+            if eval_out.get("exceptionDetails"):
+                raise RuntimeError(f"CDP same-origin fetch failed: {eval_out['exceptionDetails'].get('text', 'JS exception')}")
+            cand_meta = (eval_out.get("result") or {}).get("value")
+            if not isinstance(cand_meta, dict):
+                raise RuntimeError("empty CDP fetch result")
+
+            if cand_meta.get("isRedirect"):
+                if hop >= MAX_REDIRECT_HOPS:
+                    raise RuntimeError(f"portal download exceeded max_redirects ({MAX_REDIRECT_HOPS})")
+                if not cand_meta.get("redirectLocation") and not redirect_state.get("location"):
+                    ws_ref.pump_events(0.05)
+                loc = str(cand_meta.get("redirectLocation") or redirect_state.get("location") or "").strip()
+                if not loc:
+                    raise PermissionError("portal returned redirect without Location header (fail-closed)")
+                cur_url = urllib.parse.urljoin(cur_url, loc)
+                continue
+
+            meta = cand_meta
+            break
+
+        if meta is None or not meta.get("ok"):
             err_detail = meta if isinstance(meta, dict) else {"error": "empty_response"}
             if err_detail.get("error") == "max_bytes_exceeded":
                 raise ValueError(f"portal response exceeded max_bytes ({max_bytes})")
             raise RuntimeError(f"portal HTTP fetch failed (status={err_detail.get('status')}): {path_tmpl}")
 
-        final_u = str(meta.get("finalUrl") or target_url)
+        final_u = str(meta.get("finalUrl") or cur_url)
         cdp.validate_navigation_url(
             final_u,
             cdp_url=base_cdp,
@@ -484,7 +561,7 @@ def download_via_cdp(
 
         ctype = str(meta.get("ctype") or "")
         cdisp = str(meta.get("cdisp") or "")
-        eff_fn = explicit_fn or derive_safe_filename(target_url, cdisp, ctype)
+        eff_fn = explicit_fn or derive_safe_filename(cur_url, cdisp, ctype)
         total_len = int(meta.get("total") or 0)
         inline_b64 = meta.get("inlineB64")
 
@@ -535,6 +612,8 @@ def download_via_cdp(
         )
     finally:
         try:
+            if ws_ref is not None:
+                ws_ref.remove_event_hook(_on_redirect_evt)
             if created_tab_id is not None:
                 if not cdp._close_tab_confirmed(base_cdp, created_tab_id, ws=ws_ref, timeout=5.0):
                     raise RuntimeError(f"unconfirmed_tab_recovery: failed to confirm closure of download tab {created_tab_id}")
@@ -573,7 +652,7 @@ def download_via_playwright(
     ver = cdp.cdp_http_json(base_cdp, "/json/version", method="GET", timeout=min(timeout, 5.0))
     if not isinstance(ver, dict) or not ver.get("webSocketDebuggerUrl"):
         raise RuntimeError("CDP /json/version missing webSocketDebuggerUrl")
-    cdp.verify_ws_bound_to_cdp(
+    pinned_ws = cdp.verify_ws_bound_to_cdp(
         str(ver["webSocketDebuggerUrl"]), cdp_scheme=cdp_scheme, cdp_host=cdp_host, cdp_port=cdp_port
     )
 
@@ -590,21 +669,44 @@ def download_via_playwright(
     layout = sess_mod.resolve_case_layout(case_dir, profile=profile, create=True)
     target_origin = cdp.canonical_origin(sp)
     path_tmpl = cdp.normalize_path_template(sp.path)
+    slot_key = f"__mc_pw_dl_{secrets.token_hex(8)}"
 
-    def _run_sync_pw() -> tuple[bytes, str, str]:
+    def _run_sync_pw() -> tuple[bytes, str, str, str]:
         from playwright.sync_api import sync_playwright
         blocked_hops: list[str] = []
+        redirect_state: dict[str, str] = {}
+
         with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(base_cdp, timeout=int(timeout * 1000))
+            # Pass the verified `ws://` endpoint (`pinned_ws`) directly—never rediscover over HTTP!
+            browser = pw.chromium.connect_over_cdp(pinned_ws, timeout=int(timeout * 1000))
             if not browser.contexts:
                 raise RuntimeError("connected Chrome session has no active browser context")
             ctx = browser.contexts[0]
             page = ctx.new_page()
+            cdp_sess = ctx.new_cdp_session(page)
             try:
-                def _guard_route(route) -> None:
-                    r_url = route.request.url
+                cdp_sess.send("Network.enable")
+                cdp_sess.send("Network.setBypassServiceWorker", {"bypass": True})
+                cdp_sess.send(
+                    "Network.setBlockedURLs",
+                    {
+                        "urls": [
+                            "http://169.254.169.254/*",
+                            "https://169.254.169.254/*",
+                            "http://metadata.google.internal/*",
+                            "https://metadata.google.internal/*",
+                            "file://*",
+                        ]
+                    },
+                )
+
+                def _on_paused(params: dict) -> None:
+                    req_id = params.get("requestId")
+                    r_url = str((params.get("request") or {}).get("url") or "")
+                    if not req_id:
+                        return
                     if r_url == "" or r_url.startswith("about:blank"):
-                        route.continue_()
+                        cdp_sess.send("Fetch.continueRequest", {"requestId": req_id})
                         return
                     try:
                         cdp.validate_navigation_url(
@@ -618,55 +720,73 @@ def download_via_playwright(
                         )
                     except (PermissionError, ValueError):
                         blocked_hops.append(r_url)
-                        route.abort("blockedbyclient")
+                        cdp_sess.send("Fetch.failRequest", {"requestId": req_id, "errorReason": "BlockedByClient"})
                     else:
-                        route.continue_()
+                        cdp_sess.send("Fetch.continueRequest", {"requestId": req_id})
 
-                page.route("**/*", _guard_route)
+                def _on_extra_resp(params: dict) -> None:
+                    sc = int(params.get("statusCode") or 0)
+                    if 300 <= sc < 400:
+                        loc = _extract_location_header(params.get("headers"))
+                        if loc:
+                            redirect_state["location"] = loc
+
+                def _on_resp(params: dict) -> None:
+                    resp = params.get("response") or {}
+                    sc = int(resp.get("status") or 0)
+                    if 300 <= sc < 400:
+                        loc = _extract_location_header(resp.get("headers"))
+                        if loc:
+                            redirect_state["location"] = loc
+
+                cdp_sess.on("Fetch.requestPaused", _on_paused)
+                cdp_sess.on("Network.responseReceivedExtraInfo", _on_extra_resp)
+                cdp_sess.on("Network.responseReceived", _on_resp)
+                cdp_sess.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+
                 page.goto(f"{target_origin}/", wait_until="domcontentloaded", timeout=int(min(timeout, 15.0) * 1000))
                 if blocked_hops:
-                    raise PermissionError(f"Playwright pre-request SSRF / same-origin guard blocked {blocked_hops[0]}")
+                    raise PermissionError(f"Playwright CDP Fetch guard blocked {blocked_hops[0]}")
 
-                res_obj = page.evaluate(
-                    """async ({ url, maxBytes }) => {
-                      const resp = await fetch(url, {
-                        method: "GET",
-                        mode: "same-origin",
-                        credentials: "include",
-                        redirect: "follow"
-                      });
-                      if (!resp.ok) {
-                        return { ok: false, status: resp.status, finalUrl: String(resp.url || "") };
-                      }
-                      const ab = new Uint8Array(await resp.arrayBuffer());
-                      if (ab.byteLength > maxBytes) {
-                        return { ok: false, error: "max_bytes_exceeded" };
-                      }
-                      let s = "";
-                      const step = 0x8000;
-                      for (let i = 0; i < ab.length; i += step) {
-                        s += String.fromCharCode.apply(null, ab.subarray(i, i + step));
-                      }
-                      return {
-                        ok: true,
-                        b64: btoa(s),
-                        ctype: String(resp.headers.get("content-type") || ""),
-                        cdisp: String(resp.headers.get("content-disposition") || ""),
-                        finalUrl: String(resp.url || "")
-                      };
-                    }""",
-                    {"url": target_url, "maxBytes": int(max_bytes)},
-                )
-                if blocked_hops:
-                    raise PermissionError(f"Playwright pre-request SSRF / same-origin guard blocked {blocked_hops[0]}")
-                if not isinstance(res_obj, dict) or not res_obj.get("ok"):
-                    if isinstance(res_obj, dict) and res_obj.get("error") == "max_bytes_exceeded":
+                cur_url = target_url
+                meta: dict | None = None
+                for hop in range(MAX_REDIRECT_HOPS + 1):
+                    cdp.validate_navigation_url(
+                        cur_url,
+                        cdp_url=base_cdp,
+                        allow_hosts=allow_hosts,
+                        deny_hosts=deny_hosts,
+                        same_origin=target_origin,
+                        resolve_dns=True,
+                        allow_private_network=allow_private_network,
+                    )
+                    redirect_state.clear()
+                    hop_js = _build_manual_hop_fetch_js(cur_url, max_bytes=max_bytes, inline_cap=max_bytes, slot_key=slot_key)
+                    res_obj = page.evaluate(f"() => {hop_js}")
+                    if blocked_hops:
+                        raise PermissionError(f"Playwright CDP Fetch guard blocked {blocked_hops[0]}")
+                    if not isinstance(res_obj, dict):
+                        raise RuntimeError("Playwright manual fetch returned non-object payload")
+                    if res_obj.get("isRedirect"):
+                        if hop >= MAX_REDIRECT_HOPS:
+                            raise RuntimeError(f"Playwright download exceeded max_redirects ({MAX_REDIRECT_HOPS})")
+                        loc = str(res_obj.get("redirectLocation") or redirect_state.get("location") or "").strip()
+                        if not loc:
+                            raise PermissionError("Playwright portal returned redirect without Location header (fail-closed)")
+                        cur_url = urllib.parse.urljoin(cur_url, loc)
+                        continue
+                    meta = res_obj
+                    break
+
+                if meta is None or not meta.get("ok"):
+                    if isinstance(meta, dict) and meta.get("error") == "max_bytes_exceeded":
                         raise ValueError(f"portal response exceeded max_bytes ({max_bytes})")
-                    st_code = res_obj.get("status") if isinstance(res_obj, dict) else None
+                    st_code = meta.get("status") if isinstance(meta, dict) else None
                     raise RuntimeError(f"Playwright same-origin portal GET failed (status={st_code}): {path_tmpl}")
 
+                final_u = str(meta.get("finalUrl") or cur_url)
                 cdp.validate_navigation_url(
-                    str(res_obj.get("finalUrl") or target_url),
+                    final_u,
                     cdp_url=base_cdp,
                     allow_hosts=allow_hosts,
                     deny_hosts=deny_hosts,
@@ -675,11 +795,14 @@ def download_via_playwright(
                     allow_private_network=allow_private_network,
                 )
                 return (
-                    base64.b64decode(str(res_obj["b64"])),
-                    str(res_obj.get("ctype") or ""),
-                    str(res_obj.get("cdisp") or ""),
+                    base64.b64decode(str(meta["inlineB64"])),
+                    str(meta.get("ctype") or ""),
+                    str(meta.get("cdisp") or ""),
+                    cur_url,
                 )
             finally:
+                with contextlib.suppress(Exception):
+                    cdp_sess.detach()
                 with contextlib.suppress(Exception):
                     page.close()
 
@@ -691,11 +814,11 @@ def download_via_playwright(
 
     if in_loop:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            raw_bytes, ctype, cdisp = pool.submit(_run_sync_pw).result(timeout=timeout + 5.0)
+            raw_bytes, ctype, cdisp, resolved_url = pool.submit(_run_sync_pw).result(timeout=timeout + 5.0)
     else:
-        raw_bytes, ctype, cdisp = _run_sync_pw()
+        raw_bytes, ctype, cdisp, resolved_url = _run_sync_pw()
 
-    eff_fn = explicit_fn or derive_safe_filename(target_url, cdisp, ctype)
+    eff_fn = explicit_fn or derive_safe_filename(resolved_url, cdisp, ctype)
     return _commit_stream_to_case(
         layout,
         dest=eff_dest,
