@@ -275,7 +275,7 @@
       "uma_peak_gib": 32.0,
       "min_hardware_tier": "gpu-16g",
       "license_classification": "non_commercial_research_only",
-      "license_note": "Includes MIC-DKFZ/nnUNet_panorama ResEncUNet-L weights under CC-BY-NC-SA-4.0 (trained on CC-BY-NC-4.0 PANORAMA data) and Qwen2.5-VL-3B-Instruct weights under Qwen Research License, gated behind workspace --allow-noncommercial AND worker MEDCARE_ALLOW_NONCOMMERCIAL=1. Commercial deployments omit those two endpoints and use Apache-2.0/MIT/CC-BY-4.0 models (TotalSegmentator, MONAI DiNTS, PANTHER, Merlin, TorchXRayVision, RapidOCR).",
+      "license_note": "Includes MIC-DKFZ/nnUNet_panorama ResEncUNet-L weights under CC-BY-NC-SA-4.0 (trained on CC-BY-NC-4.0 PANORAMA data) and Qwen2.5-VL-3B-Instruct weights under Qwen Research License, enabled by default for personal/family & academic research care and excluded when --commercial-only or MEDCARE_COMMERCIAL_ONLY=1 is set. Commercial-only mode retains Apache-2.0/MIT/CC-BY-4.0 models (TotalSegmentator, MONAI DiNTS, PANTHER, Merlin, TorchXRayVision, RapidOCR).",
       "specialties": [
         "hepatobiliary",
         "pancreas",
@@ -479,7 +479,7 @@
       "uma_peak_gib": 4.0,
       "min_hardware_tier": "gpu-16g",
       "license_classification": "lgpl_subprocess",
-      "license_note": "TotalSpineSeg is invoked across a clean LGPL-3.0 CLI subprocess boundary and vertebrae_body is Apache-2.0; optional Oxford VGG spinetools/SpineNet LICENCE.md restricts both code and pretrained weights strictly to non-commercial academic research (--allow-noncommercial required).",
+      "license_note": "TotalSpineSeg is invoked across a clean LGPL-3.0 CLI subprocess boundary and vertebrae_body is Apache-2.0; optional Oxford VGG spinetools/SpineNet LICENCE.md restricts both code and pretrained weights strictly to non-commercial academic research (enabled in personal default mode, excluded under --commercial-only).",
       "specialties": [
         "spine",
         "orthopedics",
@@ -683,7 +683,7 @@
       "uma_peak_gib": 58.5,
       "min_hardware_tier": "gpu-16g",
       "license_classification": "gated_terms_required",
-      "license_note": "Base MedSAM (Apache-2.0/CC-BY-4.0) and BiomedCLIP (MIT) are open; optional wanglab/MedSAM2 model card restricts weights to research and education only (--allow-noncommercial required); optional Google MedGemma (4B/27B) and MedSigLIP-448 require accepting Google HAI-DEF terms on Hugging Face and scale by actual VRAM/UMA capacity.",
+      "license_note": "Base MedSAM (Apache-2.0/CC-BY-4.0) and BiomedCLIP (MIT) are open; optional wanglab/MedSAM2 model card restricts weights to research and education only (enabled in personal default mode, excluded under --commercial-only); optional Google MedGemma (4B/27B) and MedSigLIP-448 remain subject to upstream Google HAI-DEF terms on Hugging Face and scale by actual VRAM/UMA capacity.",
       "specialties": [
         "general",
         "multimodal",

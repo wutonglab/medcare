@@ -1039,21 +1039,54 @@ def _verify_pack_receipt_against_catalog(
         errs.append(f"state/{srel}: receipt forged noncommercial_required={lg.get('noncommercial_required')!r} for non-commercial model {mid!r}")
     if cat_model_gt and lg.get("gated_terms_required") is not True:
         errs.append(f"state/{srel}: receipt forged gated_terms_required={lg.get('gated_terms_required')!r} for gated-terms model {mid!r}")
+    if lg.get("upstream_terms_verified") is True:
+        errs.append(f"state/{srel}: receipt forged upstream_terms_verified=True (local runtime cannot verify upstream portal acceptance)")
 
     if robj.get("status") == "SUCCEEDED":
         if pid not in enabled_packs:
             errs.append(f"state/{srel}: SUCCEEDED receipt for pack {pid!r} which is disabled in state/packs.json")
         ws_pcfg = pack_configs.get(pid) or {}
-        if pk["contains_noncommercial"] and ws_pcfg.get("allow_noncommercial") is not True:
-            errs.append(f"state/{srel}: SUCCEEDED receipt for {pid!r} lacks workspace allow_noncommercial=true in state/packs.json")
-        if cat_model_nc and lg.get("cli_allow_noncommercial") is not True:
-            errs.append(f"state/{srel}: SUCCEEDED receipt for non-commercial model {mid!r} lacks cli_allow_noncommercial=true")
-        if cat_model_nc and cat_disp["mode"] in ("builtin_core", "subprocess_cpu", "subprocess_gpu") and lg.get("local_host_noncommercial_env_set") is not True:
-            errs.append(f"state/{srel}: local SUCCEEDED receipt for {mid!r} lacks MEDCARE_ALLOW_NONCOMMERCIAL=1 host opt-in")
-        if pk["contains_gated_terms"] and ws_pcfg.get("accept_gated_terms") is not True:
-            errs.append(f"state/{srel}: SUCCEEDED receipt for {pid!r} lacks workspace accept_gated_terms=true in state/packs.json")
-        if cat_model_gt and lg.get("cli_accept_gated_terms") is not True:
-            errs.append(f"state/{srel}: SUCCEEDED receipt for gated model {mid!r} lacks cli_accept_gated_terms=true")
+        ws_commercial_only = (
+            ws_pcfg.get("commercial_only") is True
+            or ws_pcfg.get("allow_noncommercial") is False
+            or ws_pcfg.get("noncommercial_permitted") is False
+        )
+        ws_gt_forbidden = (
+            ws_pcfg.get("accept_gated_terms") is False
+            or ws_pcfg.get("gated_terms_permitted") is False
+        )
+        ws_has_explicit_nc = (
+            not ws_commercial_only
+            and ws_pcfg.get("explicit_allow_noncommercial") is True
+        )
+        ws_has_explicit_gt = (
+            not ws_gt_forbidden
+            and ws_pcfg.get("explicit_accept_gated_terms") is True
+        )
+        if lg.get("workspace_noncommercial_opt_in") is True and not ws_has_explicit_nc:
+            errs.append(f"state/{srel}: receipt forged workspace_noncommercial_opt_in=True without explicit_allow_noncommercial=True provenance in state/packs.json")
+        if lg.get("workspace_gated_terms_opt_in") is True and not ws_has_explicit_gt:
+            errs.append(f"state/{srel}: receipt forged workspace_gated_terms_opt_in=True without explicit_accept_gated_terms=True provenance in state/packs.json")
+        if cat_model_nc:
+            if ws_commercial_only:
+                errs.append(
+                    f"state/{srel}: SUCCEEDED receipt for non-commercial model {mid!r} violates workspace commercial_only/allow_noncommercial=false policy in state/packs.json"
+                )
+            if (
+                lg.get("commercial_only") is True
+                or lg.get("effective_license_policy") == "commercial_only"
+                or lg.get("policy_mode") == "commercial_only"
+                or lg.get("noncommercial_permitted") is False
+                or lg.get("local_noncommercial_permitted") is False
+            ):
+                errs.append(
+                    f"state/{srel}: SUCCEEDED receipt for non-commercial model {mid!r} contradicts commercial-only receipt gate"
+                )
+        if cat_model_gt:
+            if ws_gt_forbidden or lg.get("gated_terms_permitted") is False:
+                errs.append(
+                    f"state/{srel}: SUCCEEDED receipt for gated model {mid!r} violates accept_gated_terms=false policy"
+                )
 
         needs_local_model_dir = (
             cat_disp["mode"] in ("subprocess_cpu", "subprocess_gpu")

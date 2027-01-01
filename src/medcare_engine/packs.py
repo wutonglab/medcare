@@ -126,8 +126,88 @@ def _pack_gated_models(pack: dict) -> list[dict]:
     return [m for m in pack.get("models", []) if m.get("license_classification") == "gated_terms_required"]
 
 
+_TRUTHY_ENV_VALUES = ("1", "true", "yes")
+_FALSY_ENV_VALUES = ("0", "false", "no")
+
+
+def is_commercial_only_env() -> bool:
+    if os.environ.get("MEDCARE_COMMERCIAL_ONLY", "").strip().lower() in _TRUTHY_ENV_VALUES:
+        return True
+    if os.environ.get("MEDCARE_ALLOW_NONCOMMERCIAL", "").strip().lower() in _FALSY_ENV_VALUES:
+        return True
+    return False
+
+
 def is_noncommercial_env_enabled() -> bool:
-    return os.environ.get("MEDCARE_ALLOW_NONCOMMERCIAL", "").strip().lower() in ("1", "true", "yes")
+    return not is_commercial_only_env()
+
+
+def _resolve_license_policy(
+    *,
+    allow_noncommercial: bool | None = None,
+    accept_gated_terms: bool | None = None,
+    commercial_only: bool = False,
+) -> dict:
+    eff_commercial_only = bool(commercial_only) or is_commercial_only_env()
+    explicit_allow_nc = allow_noncommercial is True
+    explicit_accept_gt = accept_gated_terms is True
+    eff_allow_nc = False if (eff_commercial_only or allow_noncommercial is False) else True
+    eff_accept_gt = False if accept_gated_terms is False else True
+    eff_policy = (
+        "commercial_only"
+        if eff_commercial_only
+        else ("explicit_restricted" if (not eff_allow_nc or not eff_accept_gt) else "personal_noncommercial_default")
+    )
+    return {
+        "effective_license_policy": eff_policy,
+        "commercial_only": eff_commercial_only,
+        "eff_allow_nc": eff_allow_nc,
+        "eff_accept_gt": eff_accept_gt,
+        "explicit_allow_nc": explicit_allow_nc,
+        "explicit_accept_gt": explicit_accept_gt,
+    }
+
+
+def _is_model_license_eligible(
+    m: dict,
+    *,
+    allow_noncommercial: bool,
+    accept_gated_terms: bool,
+    allow_lgpl_subprocess: bool = True,
+) -> bool:
+    lic = m["license_classification"]
+    if lic == "non_commercial_research_only" and not allow_noncommercial:
+        return False
+    if lic == "gated_terms_required" and not accept_gated_terms:
+        return False
+    if lic == "lgpl_subprocess" and not allow_lgpl_subprocess:
+        return False
+    return True
+
+
+def _eligible_pack_models(
+    pk: dict,
+    *,
+    allow_noncommercial: bool,
+    accept_gated_terms: bool,
+    allow_lgpl_subprocess: bool = True,
+) -> tuple[list[dict], list[dict], list[dict]]:
+    elig: list[dict] = []
+    blocked_req: list[dict] = []
+    blocked_opt: list[dict] = []
+    for m in pk.get("models", []):
+        if _is_model_license_eligible(
+            m,
+            allow_noncommercial=allow_noncommercial,
+            accept_gated_terms=accept_gated_terms,
+            allow_lgpl_subprocess=allow_lgpl_subprocess,
+        ):
+            elig.append(m)
+        elif m.get("optional"):
+            blocked_opt.append(m)
+        else:
+            blocked_req.append(m)
+    return elig, blocked_req, blocked_opt
 
 
 def model_base_id(model_id: str) -> str:
@@ -1096,7 +1176,15 @@ def active_runtime_profile(explicit_profile: str | None = None) -> str | None:
     return resolve_runtime_context(explicit_profile, need_inbox=False)["profile"]
 
 
-def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | None, check_profile: bool = True) -> tuple[list[str], dict[str, dict]]:
+_TOP_POLICY_KEYS = ("commercial_only", "allow_noncommercial", "accept_gated_terms")
+
+
+def _validate_packs_state_full(
+    st: dict,
+    sf: Path,
+    expected_profile: str | None,
+    check_profile: bool = True,
+) -> tuple[list[str], dict[str, dict], dict[str, dict], dict[str, bool]]:
     if not isinstance(st, dict) or st.get("schema") != STATE_SCHEMA:
         raise ValueError(f"invalid packs state schema in {sf} (expected {STATE_SCHEMA!r})")
     if check_profile and st.get("profile") != expected_profile:
@@ -1106,30 +1194,63 @@ def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | No
     raw_cfgs = st.get("pack_configs") or {}
     if not isinstance(raw_en, list) or not isinstance(raw_cfgs, dict):
         raise ValueError(f"malformed enabled_packs or pack_configs in {sf}")
-    configs: dict[str, dict] = {}
+    top_overrides: dict[str, bool] = {}
+    for tk in _TOP_POLICY_KEYS:
+        if tk in st and st[tk] is not None:
+            if not isinstance(st[tk], bool):
+                raise ValueError(f"invalid {tk} in {sf}")
+            top_overrides[tk] = st[tk]
+    top_co = top_overrides.get("commercial_only")
+    top_nc = top_overrides.get("allow_noncommercial")
+    top_gt = top_overrides.get("accept_gated_terms")
+    if top_co is True and top_nc is True:
+        raise ValueError(f"contradictory commercial_only=true and allow_noncommercial=true in {sf}")
+
+    def _apply_top_restrictions(cfg_d: dict) -> dict:
+        out_c = dict(cfg_d)
+        if top_co is True:
+            out_c["commercial_only"] = True
+            out_c["allow_noncommercial"] = False
+            out_c["noncommercial_permitted"] = False
+            out_c["effective_license_policy"] = "commercial_only"
+        elif top_nc is False:
+            out_c["allow_noncommercial"] = False
+            out_c["noncommercial_permitted"] = False
+            if out_c.get("effective_license_policy") == "personal_noncommercial_default":
+                out_c["effective_license_policy"] = "explicit_restricted"
+        if top_gt is False:
+            out_c["accept_gated_terms"] = False
+            out_c["gated_terms_permitted"] = False
+            if out_c.get("effective_license_policy") == "personal_noncommercial_default":
+                out_c["effective_license_policy"] = "explicit_restricted"
+        return out_c
+
+    raw_configs: dict[str, dict] = {}
+    eff_configs: dict[str, dict] = {}
     for k, v in raw_cfgs.items():
         if not isinstance(k, str) or k not in by_id or not isinstance(v, dict):
             raise ValueError(f"invalid pack_configs entry {k!r} in {sf}")
-        configs[k] = dict(v)
+        for bk in ("commercial_only", "allow_noncommercial", "accept_gated_terms", "noncommercial_permitted", "gated_terms_permitted", "explicit_allow_noncommercial", "explicit_accept_gated_terms"):
+            if bk in v and v[bk] is not None and not isinstance(v[bk], bool):
+                raise ValueError(f"invalid boolean field {bk!r} on pack_configs[{k!r}] in {sf}")
+        if v.get("commercial_only") is True and v.get("allow_noncommercial") is True:
+            raise ValueError(f"contradictory commercial_only=true and allow_noncommercial=true for {k!r} in {sf}")
+        raw_configs[k] = dict(v)
+        eff_configs[k] = _apply_top_restrictions(v)
     enabled = ["core-cpu"]
     for pid in raw_en:
         if not isinstance(pid, str) or pid not in by_id:
             raise ValueError(f"unknown pack {pid!r} in {sf}")
-        if by_id[pid]["contains_noncommercial"]:
-            pcfg = configs.get(pid)
-            if not isinstance(pcfg, dict) or pcfg.get("allow_noncommercial") is not True:
-                raise ValueError(
-                    f"non-commercial pack {pid!r} in {sf} lacks explicit allow_noncommercial=true acknowledgment"
-                )
-        if by_id[pid]["contains_gated_terms"]:
-            pcfg = configs.get(pid)
-            if not isinstance(pcfg, dict) or pcfg.get("accept_gated_terms") is not True:
-                raise ValueError(
-                    f"gated-terms pack {pid!r} in {sf} lacks explicit accept_gated_terms=true acknowledgment"
-                )
+        if pid != "core-cpu" and pid not in eff_configs and (top_co is True or top_nc is False or top_gt is False):
+            eff_configs[pid] = _apply_top_restrictions({})
         if pid not in enabled:
             enabled.append(pid)
-    return enabled, configs
+    return enabled, eff_configs, raw_configs, top_overrides
+
+
+def _validate_packs_state_payload(st: dict, sf: Path, expected_profile: str | None, check_profile: bool = True) -> tuple[list[str], dict[str, dict]]:
+    enabled, eff_configs, _, _ = _validate_packs_state_full(st, sf, expected_profile, check_profile=check_profile)
+    return enabled, eff_configs
 
 
 def read_packs_state(case_dir: str | Path, profile: str | None = None) -> dict:
@@ -1137,18 +1258,21 @@ def read_packs_state(case_dir: str | Path, profile: str | None = None) -> dict:
     sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
     enabled = ["core-cpu"]
     configs: dict[str, dict] = {}
+    top_overrides: dict[str, bool] = {}
     if state_dir.exists():
         raw_b = _read_rel_regular_bytes(state_dir, PACKS_STATE_FILENAME)
         if raw_b is not None:
             st = json.loads(raw_b.decode("utf-8"))
-            enabled, configs = _validate_packs_state_payload(st, sf, eff_prof, check_profile=True)
-    return {
+            enabled, configs, _, top_overrides = _validate_packs_state_full(st, sf, eff_prof, check_profile=True)
+    out = {
         "schema": STATE_SCHEMA,
         "profile": eff_prof,
         "state_file": str(sf),
         "enabled_packs": enabled,
         "pack_configs": configs,
     }
+    out.update(top_overrides)
+    return out
 
 
 def require_state_noncommercial_opt_in(
@@ -1175,11 +1299,16 @@ def require_state_noncommercial_opt_in(
         enabled, configs = _validate_packs_state_payload(st, sf, want_prof, check_profile=True)
     except ValueError as exc:
         raise PermissionError(f"non-commercial state validation failed: {exc}") from exc
-    if pack_id not in enabled or configs.get(pack_id, {}).get("allow_noncommercial") is not True:
+    if pack_id not in enabled:
         raise PermissionError(
-            f"non-commercial model blocked: pack {pack_id!r} requires explicit `medcare pack enable <case_dir> {pack_id} --allow-noncommercial`"
+            f"non-commercial model blocked: pack {pack_id!r} is disabled in {sf} (run `medcare pack enable <case_dir> {pack_id}`)"
         )
-    return configs[pack_id]
+    pcfg = configs.get(pack_id) or {}
+    if pcfg.get("commercial_only") is True or pcfg.get("allow_noncommercial") is False or pcfg.get("noncommercial_permitted") is False:
+        raise PermissionError(
+            f"non-commercial model blocked: pack {pack_id!r} has commercial_only / allow_noncommercial=false policy in {sf}"
+        )
+    return pcfg
 
 
 def require_state_gated_terms_opt_in(
@@ -1196,7 +1325,7 @@ def require_state_gated_terms_opt_in(
     raw_b = _read_rel_regular_bytes(st_root, PACKS_STATE_FILENAME)
     if raw_b is None:
         raise PermissionError(
-            f"gated-terms model blocked: pack {pack_id!r} is not enabled with --accept-gated-terms in {sf}"
+            f"gated-terms model blocked: pack {pack_id!r} is not enabled in {sf}"
         )
     st = json.loads(raw_b.decode("utf-8"))
     want_prof = (
@@ -1206,11 +1335,16 @@ def require_state_gated_terms_opt_in(
         enabled, configs = _validate_packs_state_payload(st, sf, want_prof, check_profile=True)
     except ValueError as exc:
         raise PermissionError(f"gated-terms state validation failed: {exc}") from exc
-    if pack_id not in enabled or configs.get(pack_id, {}).get("accept_gated_terms") is not True:
+    if pack_id not in enabled:
         raise PermissionError(
-            f"gated-terms model blocked: pack {pack_id!r} requires explicit `medcare pack enable <case_dir> {pack_id} --accept-gated-terms`"
+            f"gated-terms model blocked: pack {pack_id!r} is disabled in {sf} (run `medcare pack enable <case_dir> {pack_id}`)"
         )
-    return configs[pack_id]
+    pcfg = configs.get(pack_id) or {}
+    if pcfg.get("accept_gated_terms") is False or pcfg.get("gated_terms_permitted") is False:
+        raise PermissionError(
+            f"gated-terms model blocked: pack {pack_id!r} has accept_gated_terms=false in {sf}"
+        )
+    return pcfg
 
 
 def list_packs(tier: str = "all", case_dir: str | Path | None = None, profile: str | None = None) -> dict:
@@ -1434,7 +1568,13 @@ def _check_pack_hardware_fit(pack: dict, hw: dict) -> tuple[bool, str | None]:
     return False, f"requires GPU ({pack['vram_peak_gib']} GiB VRAM or {pack['uma_peak_gib']} GiB UMA); current host is CPU-only"
 
 
-def _scaled_models_for_hardware(pack: dict, hw: dict) -> list[dict]:
+def _scaled_models_for_hardware(
+    pack: dict,
+    hw: dict,
+    *,
+    allow_noncommercial: bool = True,
+    accept_gated_terms: bool = True,
+) -> list[dict]:
     arch = hw["memory_architecture"]
     vram = float(hw.get("vram_gib") or 0.0)
     uma = float(hw.get("uma_gib") or 0.0)
@@ -1451,6 +1591,9 @@ def _scaled_models_for_hardware(pack: dict, hw: dict) -> list[dict]:
             fits = vram >= v_req and (hram is None or hram >= float(m["peak_mem_gib"]))
         else:
             fits = False
+        lic_elig = _is_model_license_eligible(
+            m, allow_noncommercial=allow_noncommercial, accept_gated_terms=accept_gated_terms
+        )
         out.append({
             "model_id": m["model_id"],
             "pinned_revision": m["pinned_revision"],
@@ -1461,6 +1604,7 @@ def _scaled_models_for_hardware(pack: dict, hw: dict) -> list[dict]:
             "uma_req_gib": u_req,
             "optional": bool(m.get("optional", False)),
             "hardware_fit": fits,
+            "license_eligible": lic_elig,
         })
     return out
 
@@ -1646,22 +1790,25 @@ def _raw_pack_argv(
     case_arg: str,
     pack_id: str,
     profile: str | None,
-    has_nc: bool,
-    allow_noncommercial: bool,
+    lic_ok: bool,
     model_root: str | None = None,
     *,
-    has_gt: bool = False,
-    accept_gated_terms: bool = False,
+    explicit_allow_nc: bool = False,
+    explicit_accept_gt: bool = False,
+    commercial_only: bool = False,
 ) -> list[str] | None:
-    if (has_nc and not allow_noncommercial) or (has_gt and not accept_gated_terms):
+    if not lic_ok:
         return None
     argv = ["./bin/medcare", "pack", "enable", case_arg, pack_id]
     if profile:
         argv.extend(["--profile", profile])
-    if has_nc and allow_noncommercial:
-        argv.append("--allow-noncommercial")
-    if has_gt and accept_gated_terms:
-        argv.append("--accept-gated-terms")
+    if commercial_only:
+        argv.append("--commercial-only")
+    else:
+        if explicit_allow_nc:
+            argv.append("--allow-noncommercial")
+        if explicit_accept_gt:
+            argv.append("--accept-gated-terms")
     if model_root:
         argv.extend(["--model-root", model_root])
     return argv
@@ -1728,15 +1875,78 @@ def _check_slot_option_license(
     return True, []
 
 
+def _effective_state_pack_policy(
+    pol_info: dict,
+    *,
+    allow_noncommercial: bool | None,
+    accept_gated_terms: bool | None,
+    ws_state: dict | None = None,
+    pack_configs: dict[str, dict] | None = None,
+    pack_id: str | None = None,
+) -> tuple[bool, bool, bool, str]:
+    """Return (eff_allow_nc, eff_accept_gt, eff_commercial_only, effective_license_policy) honoring persisted state."""
+    ws_top_co = bool(ws_state and ws_state.get("commercial_only") is True)
+    ws_top_nc_off = ws_top_co or bool(ws_state and ws_state.get("allow_noncommercial") is False)
+    ws_top_gt_off = bool(ws_state and ws_state.get("accept_gated_terms") is False)
+    cfgs = pack_configs if pack_configs is not None else ((ws_state.get("pack_configs") if ws_state else None) or {})
+    pcfg = (cfgs.get(pack_id) or {}) if pack_id else {}
+    pk_co = pcfg.get("commercial_only") is True
+    pk_nc_off = pk_co or (pcfg.get("allow_noncommercial") is False) or (pcfg.get("noncommercial_permitted") is False)
+    pk_gt_off = (pcfg.get("accept_gated_terms") is False) or (pcfg.get("gated_terms_permitted") is False)
+
+    if pol_info["commercial_only"] or ws_top_co:
+        eff_co = True
+        eff_nc = False
+    elif ws_top_nc_off or allow_noncommercial is False:
+        eff_co = pk_co
+        eff_nc = False
+    elif allow_noncommercial is True:
+        eff_co = False
+        eff_nc = True
+    else:
+        eff_co = pk_co
+        eff_nc = not pk_nc_off
+
+    if ws_top_gt_off or accept_gated_terms is False:
+        eff_gt = False
+    elif accept_gated_terms is True:
+        eff_gt = True
+    else:
+        eff_gt = not pk_gt_off
+
+    eff_pol = (
+        "commercial_only"
+        if eff_co
+        else ("explicit_restricted" if (not eff_nc or not eff_gt) else "personal_noncommercial_default")
+    )
+    return eff_nc, eff_gt, eff_co, eff_pol
+
+
 def build_pipeline_slot_plan(
     *,
     hardware: str = "auto",
     hw_probe: dict | None = None,
-    allow_noncommercial: bool = False,
-    accept_gated_terms: bool = False,
+    allow_noncommercial: bool | None = None,
+    accept_gated_terms: bool | None = None,
     allow_lgpl_subprocess: bool = True,
+    commercial_only: bool = False,
+    ws_state: dict | None = None,
+    pack_configs: dict[str, dict] | None = None,
     catalog: dict | None = None,
 ) -> dict:
+    pol_info = _resolve_license_policy(
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        commercial_only=commercial_only,
+    )
+    eff_allow_nc, eff_accept_gt, eff_commercial_only, eff_policy = _effective_state_pack_policy(
+        pol_info,
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        ws_state=ws_state,
+        pack_configs=pack_configs,
+        pack_id=None,
+    )
     if hw_probe is None:
         if hardware not in VALID_HARDWARE_TIERS:
             raise ValueError(f"unsupported --hardware {hardware!r}; expected one of {VALID_HARDWARE_TIERS}")
@@ -1757,11 +1967,19 @@ def build_pipeline_slot_plan(
         )
         eval_by_sr: dict[str, list[dict]] = {sr["sub_role"]: [] for sr in sr_defs}
         for opt in sorted(sl["options"], key=lambda o: (o["sub_role"], o["rank"])):
+            opt_allow_nc, opt_accept_gt, _, _ = _effective_state_pack_policy(
+                pol_info,
+                allow_noncommercial=allow_noncommercial,
+                accept_gated_terms=accept_gated_terms,
+                ws_state=ws_state,
+                pack_configs=pack_configs,
+                pack_id=opt["pack_id"],
+            )
             hw_ok, hw_gap = _check_slot_option_hardware(opt, hw)
             lic_ok, req_flags = _check_slot_option_license(
                 opt,
-                allow_noncommercial=allow_noncommercial,
-                accept_gated_terms=accept_gated_terms,
+                allow_noncommercial=opt_allow_nc,
+                accept_gated_terms=opt_accept_gt,
                 allow_lgpl_subprocess=allow_lgpl_subprocess,
             )
             presets = opt.get("tier_presets") or {}
@@ -1845,8 +2063,13 @@ def build_pipeline_slot_plan(
         "stages": list(VALID_PIPELINE_STAGES),
         "effective_hardware_tier": eff_hw,
         "memory_architecture": hw["memory_architecture"],
-        "allow_noncommercial": bool(allow_noncommercial),
-        "accept_gated_terms": bool(accept_gated_terms),
+        "effective_license_policy": eff_policy,
+        "policy_mode": eff_policy,
+        "commercial_only": eff_commercial_only,
+        "allow_noncommercial": eff_allow_nc,
+        "accept_gated_terms": eff_accept_gt,
+        "explicit_allow_noncommercial": pol_info["explicit_allow_nc"],
+        "explicit_accept_gated_terms": pol_info["explicit_accept_gt"],
         "allow_lgpl_subprocess": bool(allow_lgpl_subprocess),
         "slot_count": len(slots_out),
         "model_option_slots_count": model_slot_count,
@@ -1861,18 +2084,36 @@ def recommend_packs(
     profile: str | None = None,
     hardware: str = "auto",
     specialty: str | None = None,
-    allow_noncommercial: bool = False,
-    accept_gated_terms: bool = False,
+    allow_noncommercial: bool | None = None,
+    accept_gated_terms: bool | None = None,
+    commercial_only: bool = False,
 ) -> dict:
     if hardware not in VALID_HARDWARE_TIERS:
         raise ValueError(f"unsupported --hardware {hardware!r}; expected one of {VALID_HARDWARE_TIERS}")
+    pol_info = _resolve_license_policy(
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        commercial_only=commercial_only,
+    )
+    eff_allow_nc = pol_info["eff_allow_nc"]
+    eff_accept_gt = pol_info["eff_accept_gt"]
+    eff_commercial_only = pol_info["commercial_only"]
+    eff_policy = pol_info["effective_license_policy"]
     norm_spec = normalize_specialty(specialty)
     hw_probe = detect_hardware_tier() if hardware == "auto" else dict(EXPLICIT_HARDWARE_PROFILES[hardware])
     eff_hw = hw_probe["detected_tier"]
 
     inspection = inspect_case(case_dir, profile=profile) if case_dir else None
     eff_prof = inspection["profile"] if inspection else (profiles.effective_selector(profile))
-    enabled_now = set(read_packs_state(case_dir, profile=profile)["enabled_packs"]) if case_dir else {"core-cpu"}
+    ws_state = read_packs_state(case_dir, profile=profile) if case_dir else None
+    enabled_now = set(ws_state["enabled_packs"]) if ws_state else {"core-cpu"}
+    eff_allow_nc, eff_accept_gt, eff_commercial_only, eff_policy = _effective_state_pack_policy(
+        pol_info,
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        ws_state=ws_state,
+        pack_id=None,
+    )
     has_placeholder_case = inspection is None
     case_arg = inspection["case_dir"] if inspection else "<case_dir>"
 
@@ -1909,10 +2150,20 @@ def recommend_packs(
     optional_gpu_upgrades: list[dict] = []
     for pid, reasons in matched:
         pk = by_id[pid]
+        pk_allow_nc, pk_accept_gt, pk_co, pk_policy = _effective_state_pack_policy(
+            pol_info,
+            allow_noncommercial=allow_noncommercial,
+            accept_gated_terms=accept_gated_terms,
+            ws_state=ws_state,
+            pack_id=pid,
+        )
         fits_hw, hw_gap = _check_pack_hardware_fit(pk, hw_probe)
         has_nc = pk["contains_noncommercial"]
         has_gt = pk["contains_gated_terms"]
-        lic_ok = ((not has_nc) or allow_noncommercial) and ((not has_gt) or accept_gated_terms)
+        elig_models, blocked_req, blocked_opt = _eligible_pack_models(
+            pk, allow_noncommercial=pk_allow_nc, accept_gated_terms=pk_accept_gt
+        )
+        lic_ok = bool(elig_models) and not blocked_req
         act_ready = fits_hw and lic_ok
         lic_warn = None
         lic_notice = None
@@ -1920,35 +2171,58 @@ def recommend_packs(
             nc_names = ", ".join(pk["noncommercial_models"])
             lic_warn = (
                 f"Contains non-commercial research weights ({nc_names}). "
-                "Commercial use is prohibited without separate upstream licensing."
+                "Personal/family & academic research use enabled by default; commercial use is prohibited without separate upstream licensing."
             )
-            if not allow_noncommercial:
+            if not pk_allow_nc:
+                if lic_ok:
+                    lic_notice = (
+                        f"Commercial-only / restricted policy active: non-commercial models ({nc_names}) are blocked; "
+                        "commercial/attribution models in this pack remain runnable."
+                    )
+                else:
+                    lic_notice = (
+                        f"Command withheld under commercial-only policy ({nc_names} are non_commercial_research_only); "
+                        "omit --commercial-only / MEDCARE_COMMERCIAL_ONLY for personal or academic research use."
+                    )
+            else:
                 lic_notice = (
-                    f"Command withheld until non-commercial research eligibility is confirmed for {nc_names}; "
-                    "pass --allow-noncommercial (and set MEDCARE_ALLOW_NONCOMMERCIAL=1 on GPU worker) if eligible."
+                    f"Personal/family non-commercial default active for {nc_names}; "
+                    "pass --commercial-only (or set MEDCARE_COMMERCIAL_ONLY=1) to restrict to commercial-compatible models."
                 )
         if has_gt:
             gt_names = ", ".join(pk["gated_terms_models"])
-            gt_msg = f"Contains gated-terms weights ({gt_names}) requiring upstream terms acceptance (--accept-gated-terms)."
+            gt_msg = f"Contains gated-terms weights ({gt_names}) governed by upstream terms (e.g. Google HAI-DEF)."
             lic_warn = f"{lic_warn} {gt_msg}" if lic_warn else gt_msg
-            if not accept_gated_terms and lic_notice is None:
+            if not pk_accept_gt and not lic_ok:
                 lic_notice = f"Command withheld until upstream gated terms are accepted for {gt_names}; pass --accept-gated-terms."
-        elif pk["license_classification"] == "lgpl_subprocess":
+            elif not pk_accept_gt and lic_notice is None:
+                lic_notice = f"Gated-terms models ({gt_names}) excluded; open commercial/attribution models remain runnable."
+            elif lic_notice is None:
+                lic_notice = f"Personal/family default active; upstream gated terms apply to {gt_names}."
+        elif pk["license_classification"] == "lgpl_subprocess" and lic_warn is None:
             lic_warn = "LGPL-3.0 component runs via isolated CLI subprocess boundary."
 
-        cand_argv = _raw_pack_argv(case_arg, pid, eff_prof, has_nc, allow_noncommercial, has_gt=has_gt, accept_gated_terms=accept_gated_terms)
-        cand_sh_argv = _raw_pack_argv(
-            case_arg, pid, eff_prof, has_nc, allow_noncommercial,
-            model_root=SHARED_MODEL_ROOT_EXAMPLE, has_gt=has_gt, accept_gated_terms=accept_gated_terms,
+        cand_argv = _raw_pack_argv(
+            case_arg, pid, eff_prof, lic_ok,
+            explicit_allow_nc=pol_info["explicit_allow_nc"],
+            explicit_accept_gt=pol_info["explicit_accept_gt"],
+            commercial_only=pk_co,
         )
-        # Emit executable enable_command ONLY when activation_ready is True; use preconfigure_command when license-consented but hardware-deferred
+        cand_sh_argv = _raw_pack_argv(
+            case_arg, pid, eff_prof, lic_ok,
+            model_root=SHARED_MODEL_ROOT_EXAMPLE,
+            explicit_allow_nc=pol_info["explicit_allow_nc"],
+            explicit_accept_gt=pol_info["explicit_accept_gt"],
+            commercial_only=pk_co,
+        )
+        # Emit executable enable_command ONLY when activation_ready is True; use preconfigure_command when license-eligible but hardware-deferred
         en_argv = cand_argv if act_ready else None
         sh_argv = cand_sh_argv if act_ready else None
         precfg_cmd = _quote_argv(cand_argv, has_placeholder_case) if (not fits_hw and lic_ok) else None
         req_opt_flags = []
-        if has_nc and not allow_noncommercial:
+        if any(m["license_classification"] == "non_commercial_research_only" for m in blocked_req):
             req_opt_flags.append("--allow-noncommercial")
-        if has_gt and not accept_gated_terms:
+        if any(m["license_classification"] == "gated_terms_required" for m in blocked_req):
             req_opt_flags.append("--accept-gated-terms")
 
         entry = {
@@ -1965,16 +2239,21 @@ def recommend_packs(
             "vram_peak_gib": pk["vram_peak_gib"],
             "uma_peak_gib": pk["uma_peak_gib"],
             "license_classification": pk["license_classification"],
+            "effective_license_policy": pk_policy,
+            "commercial_only": pk_co,
             "contains_noncommercial": has_nc,
             "contains_gated_terms": has_gt,
             "requires_allow_noncommercial": has_nc,
             "requires_accept_gated_terms": has_gt,
             "required_opt_in_flag": " ".join(req_opt_flags) if req_opt_flags else None,
+            "excluded_optional_models": [m["model_id"] for m in blocked_opt],
             "activation_ready": act_ready,
             "license_warning": lic_warn,
             "license_notice": lic_notice,
             "matched_reasons": reasons,
-            "scaled_models": _scaled_models_for_hardware(pk, hw_probe),
+            "scaled_models": _scaled_models_for_hardware(
+                pk, hw_probe, allow_noncommercial=pk_allow_nc, accept_gated_terms=pk_accept_gt
+            ),
             "enable_argv": en_argv,
             "enable_command": _quote_argv(en_argv, has_placeholder_case),
             "shared_model_root_command": _quote_argv(sh_argv, has_placeholder_case),
@@ -1994,6 +2273,8 @@ def recommend_packs(
         hw_probe=hw_probe,
         allow_noncommercial=allow_noncommercial,
         accept_gated_terms=accept_gated_terms,
+        commercial_only=commercial_only,
+        ws_state=ws_state,
         catalog=cat,
     )
     out = {
@@ -2002,8 +2283,13 @@ def recommend_packs(
         "effective_hardware_tier": eff_hw,
         "hardware_probe": hw_probe,
         "specialty_requested": norm_spec,
-        "allow_noncommercial": allow_noncommercial,
-        "accept_gated_terms": accept_gated_terms,
+        "effective_license_policy": eff_policy,
+        "policy_mode": eff_policy,
+        "commercial_only": eff_commercial_only,
+        "allow_noncommercial": eff_allow_nc,
+        "accept_gated_terms": eff_accept_gt,
+        "explicit_allow_noncommercial": pol_info["explicit_allow_nc"],
+        "explicit_accept_gated_terms": pol_info["explicit_accept_gt"],
         "case_inspection": inspection,
         "recommended_packs": recommended,
         "optional_gpu_upgrades": optional_gpu_upgrades,
@@ -2024,23 +2310,29 @@ def enable_pack(
     pack_id: str,
     *,
     profile: str | None = None,
-    allow_noncommercial: bool = False,
-    accept_gated_terms: bool = False,
+    allow_noncommercial: bool | None = None,
+    accept_gated_terms: bool | None = None,
+    commercial_only: bool = False,
     model_root: str | Path | None = None,
     _model_root_lock_held: bool = False,
 ) -> dict:
+    pol_info = _resolve_license_policy(
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        commercial_only=commercial_only,
+    )
+    eff_allow_nc = pol_info["eff_allow_nc"]
+    eff_accept_gt = pol_info["eff_accept_gt"]
+    eff_commercial_only = pol_info["commercial_only"]
+    eff_policy = pol_info["effective_license_policy"]
     pk = inspect_pack(pack_id)
-    if pk["contains_noncommercial"] and not allow_noncommercial:
-        nc_str = ", ".join(pk["noncommercial_models"]) or pk["id"]
+    elig_models, blocked_req, blocked_opt = _eligible_pack_models(
+        pk, allow_noncommercial=eff_allow_nc, accept_gated_terms=eff_accept_gt
+    )
+    if not elig_models or blocked_req:
+        blk_ids = ", ".join(m["model_id"] for m in blocked_req) or pk["id"]
         raise ValueError(
-            f"pack {pk['id']!r} includes non-commercial research models ({nc_str}); "
-            "re-run with --allow-noncommercial to acknowledge non-commercial terms"
-        )
-    if pk["contains_gated_terms"] and not accept_gated_terms:
-        gt_str = ", ".join(pk["gated_terms_models"]) or pk["id"]
-        raise ValueError(
-            f"pack {pk['id']!r} includes gated-terms models ({gt_str}); "
-            "re-run with --accept-gated-terms after accepting upstream terms"
+            f"pack {pk['id']!r} required models ({blk_ids}) are ineligible under {eff_policy} policy"
         )
     valid_mroot = validate_model_root(model_root, pack_id=pk["id"], _lock_held=_model_root_lock_held)
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
@@ -2049,27 +2341,69 @@ def enable_pack(
     try:
         os.fchmod(st_dfd, 0o700)
         with _flock_in_dir_fd(st_dfd, PACKS_LOCK_FILENAME):
-            cur = read_packs_state(repo_dir, profile=eff_prof)
-            enabled = list(cur["enabled_packs"])
+            sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
+            raw_b = _read_rel_regular_bytes(state_dir, PACKS_STATE_FILENAME)
+            if raw_b is not None:
+                enabled, eff_cfgs, cfgs, top_overrides = _validate_packs_state_full(
+                    json.loads(raw_b.decode("utf-8")), sf, eff_prof, check_profile=True
+                )
+            else:
+                enabled, eff_cfgs, cfgs, top_overrides = ["core-cpu"], {}, {}, {}
+            prev_raw_pcfg = cfgs.get(pk["id"]) or {}
+            ws_st_view = dict(top_overrides, pack_configs=eff_cfgs)
+            final_nc, final_gt, final_co, final_policy = _effective_state_pack_policy(
+                pol_info,
+                allow_noncommercial=allow_noncommercial,
+                accept_gated_terms=accept_gated_terms,
+                ws_state=ws_st_view,
+                pack_configs=eff_cfgs,
+                pack_id=pk["id"],
+            )
+            final_elig, final_blk_req, final_blk_opt = _eligible_pack_models(
+                pk, allow_noncommercial=final_nc, accept_gated_terms=final_gt
+            )
+            if not final_elig or final_blk_req:
+                blk_ids = ", ".join(m["model_id"] for m in final_blk_req) or pk["id"]
+                raise ValueError(
+                    f"pack {pk['id']!r} required models ({blk_ids}) blocked by workspace-level license policy in {sf}"
+                )
             if pk["id"] not in enabled:
                 enabled.append(pk["id"])
-            cfgs = dict(cur["pack_configs"])
-            entry_cfg = {
+            exp_nc = (
+                pol_info["explicit_allow_nc"] or (prev_raw_pcfg.get("explicit_allow_noncommercial") is True)
+            ) and bool(final_nc)
+            exp_gt = (
+                pol_info["explicit_accept_gt"] or (prev_raw_pcfg.get("explicit_accept_gated_terms") is True)
+            ) and bool(final_gt)
+            entry_cfg: dict = {
                 "enabled_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "tier": pk["tier"],
                 "license_classification": pk["license_classification"],
-                "allow_noncommercial": bool(allow_noncommercial) if pk["contains_noncommercial"] else False,
-                "accept_gated_terms": bool(accept_gated_terms) if pk["contains_gated_terms"] else False,
+                "effective_license_policy": final_policy,
+                "commercial_only": final_co,
+                "noncommercial_permitted": bool(final_nc),
+                "gated_terms_permitted": bool(final_gt),
+                "explicit_allow_noncommercial": exp_nc,
+                "explicit_accept_gated_terms": exp_gt,
+                "excluded_models": [m["model_id"] for m in final_blk_opt],
             }
+            if not final_nc:
+                entry_cfg["allow_noncommercial"] = False
+            elif exp_nc:
+                entry_cfg["allow_noncommercial"] = True
+            if not final_gt:
+                entry_cfg["accept_gated_terms"] = False
+            elif exp_gt:
+                entry_cfg["accept_gated_terms"] = True
             if valid_mroot is not None:
                 entry_cfg["model_root"] = valid_mroot
             elif pk["id"] in cfgs and "model_root" in cfgs[pk["id"]]:
                 entry_cfg["model_root"] = cfgs[pk["id"]]["model_root"]
             cfgs[pk["id"]] = entry_cfg
-            sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
-            payload = {
+            payload: dict = {
                 "schema": STATE_SCHEMA,
                 "profile": eff_prof,
+                **top_overrides,
                 "enabled_packs": enabled,
                 "pack_configs": cfgs,
             }
@@ -2087,7 +2421,10 @@ def enable_pack(
         "pack_id": pk["id"],
         "tier": pk["tier"],
         "execution_scope": "workspace_pack_state",
-        "worker_runtime_switch_required": "MEDCARE_ALLOW_NONCOMMERCIAL=1" if pk["contains_noncommercial"] else None,
+        "effective_license_policy": final_policy,
+        "policy_mode": final_policy,
+        "commercial_only": final_co,
+        "worker_runtime_switch_required": None,
         "case_dir": str(repo_dir),
         "resolved_profile_dir": str(pdir),
         "state_file": str(sf),
@@ -2113,32 +2450,36 @@ def disable_pack(
         raise ValueError(f"cannot disable built-in base pack {pk['id']!r}")
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
     sf = profiles.assert_no_symlinks_in_relpath(state_dir, PACKS_STATE_FILENAME)
-    enabled = ["core-cpu"]
-    cfgs: dict[str, dict] = {}
-    if state_dir.exists():
-        raw_b = _read_rel_regular_bytes(state_dir, PACKS_STATE_FILENAME)
-        if raw_b is not None:
-            raw_st = json.loads(raw_b.decode("utf-8"))
-            rem_st = dict(
-                raw_st,
-                enabled_packs=[x for x in (raw_st.get("enabled_packs") or []) if x != pk["id"]],
-                pack_configs={k: v for k, v in (raw_st.get("pack_configs") or {}).items() if k != pk["id"]},
+    st_dfd = _open_dir_fd_strict_nofollow(state_dir, create=True, mode=0o700)
+    try:
+        os.fchmod(st_dfd, 0o700)
+        with _flock_in_dir_fd(st_dfd, PACKS_LOCK_FILENAME):
+            raw_b = _read_rel_regular_bytes(state_dir, PACKS_STATE_FILENAME)
+            if raw_b is not None:
+                raw_st = json.loads(raw_b.decode("utf-8"))
+                rem_st = dict(
+                    raw_st,
+                    enabled_packs=[x for x in (raw_st.get("enabled_packs") or []) if x != pk["id"]],
+                    pack_configs={k: v for k, v in (raw_st.get("pack_configs") or {}).items() if k != pk["id"]},
+                )
+                enabled, _, cfgs, top_overrides = _validate_packs_state_full(rem_st, sf, eff_prof, check_profile=True)
+            else:
+                enabled, cfgs, top_overrides = ["core-cpu"], {}, {}
+            payload = {
+                "schema": STATE_SCHEMA,
+                "profile": eff_prof,
+                **top_overrides,
+                "enabled_packs": enabled,
+                "pack_configs": cfgs,
+            }
+            _atomic_write_in_dir_fd(
+                st_dfd,
+                PACKS_STATE_FILENAME,
+                (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                mode=0o600,
             )
-            enabled, cfgs = _validate_packs_state_payload(rem_st, sf, eff_prof, check_profile=True)
-
-    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(state_dir, 0o700)
-    payload = {
-        "schema": STATE_SCHEMA,
-        "profile": eff_prof,
-        "enabled_packs": enabled,
-        "pack_configs": cfgs,
-    }
-    with tempfile.NamedTemporaryFile(dir=state_dir, mode="w", encoding="utf-8", delete=False) as tf:
-        json.dump(payload, tf, ensure_ascii=False, indent=2)
-        tf.write("\n")
-    os.chmod(tf.name, 0o600)
-    os.replace(tf.name, sf)
+    finally:
+        os.close(st_dfd)
 
     out = {
         "action": "disabled",
@@ -2946,13 +3287,27 @@ def install_pack(
     from_upstream: bool = False,
     include_optional: bool = False,
     model_filter: str | None = None,
-    allow_noncommercial: bool = False,
-    accept_gated_terms: bool = False,
+    allow_noncommercial: bool | None = None,
+    accept_gated_terms: bool | None = None,
+    commercial_only: bool = False,
     enable: bool = False,
     dry_run: bool = False,
 ) -> dict:
+    pol_info = _resolve_license_policy(
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        commercial_only=commercial_only,
+    )
     pk = inspect_pack(pack_id)
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
+    st = read_packs_state(repo_dir, profile=eff_prof)
+    eff_allow_nc, eff_accept_gt, eff_commercial_only, eff_policy = _effective_state_pack_policy(
+        pol_info,
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        ws_state=st,
+        pack_id=pk["id"],
+    )
     has_src = source_root is not None and str(source_root).strip() != ""
     if has_src and from_upstream:
         raise ValueError("pass either --source-root or --from-upstream, not both")
@@ -2962,26 +3317,56 @@ def install_pack(
     dst_dir = _validate_prospective_path_no_symlinks(raw_dst, allow_inside_engine=False)
     _enforce_allowed_model_roots_prospective(dst_dir)
 
-    cand_models = list(pk["models"])
+    all_models = list(pk["models"])
+    excluded_policy_models: list[str] = []
     if model_filter:
-        matched_m = _match_model_in_list(cand_models, model_filter)
+        matched_m = _match_model_in_list(all_models, model_filter)
         if matched_m is None:
             raise ValueError(f"model {model_filter!r} not found in pack {pk['id']!r}")
         cand_models = [matched_m]
+        checked_models = [matched_m]
+    elif include_optional:
+        cand_models = all_models
+        checked_models = all_models
+    else:
+        cand_models = []
+        for m in all_models:
+            if not m.get("optional") or _is_model_license_eligible(
+                m, allow_noncommercial=eff_allow_nc, accept_gated_terms=eff_accept_gt
+            ):
+                cand_models.append(m)
+            else:
+                excluded_policy_models.append(m["model_id"])
+        checked_models = [m for m in all_models if not m.get("optional")]
 
     missing_flags: list[str] = []
-    if pk["contains_noncommercial"] and not allow_noncommercial:
+    blocked_nc_models = [
+        m["model_id"] for m in checked_models
+        if m["license_classification"] == "non_commercial_research_only" and not eff_allow_nc
+    ]
+    blocked_gt_models = [
+        m["model_id"] for m in checked_models
+        if m["license_classification"] == "gated_terms_required" and not eff_accept_gt
+    ]
+    if blocked_nc_models:
         missing_flags.append("--allow-noncommercial")
-    if pk["contains_gated_terms"] and not accept_gated_terms:
+    if blocked_gt_models:
         missing_flags.append("--accept-gated-terms")
     license_checks = {
         "pack_license_classification": pk["license_classification"],
+        "effective_license_policy": eff_policy,
+        "policy_mode": eff_policy,
+        "commercial_only": eff_commercial_only,
         "contains_noncommercial": pk["contains_noncommercial"],
         "noncommercial_models": pk["noncommercial_models"],
-        "allow_noncommercial_passed": bool(allow_noncommercial),
+        "noncommercial_permitted": bool(eff_allow_nc),
+        "allow_noncommercial_passed": pol_info["explicit_allow_nc"],
         "contains_gated_terms": pk["contains_gated_terms"],
         "gated_terms_models": pk["gated_terms_models"],
-        "accept_gated_terms_passed": bool(accept_gated_terms),
+        "gated_terms_permitted": bool(eff_accept_gt),
+        "accept_gated_terms_passed": pol_info["explicit_accept_gt"],
+        "upstream_terms_verified": False,
+        "excluded_optional_models": excluded_policy_models,
         "gates_satisfied": len(missing_flags) == 0,
         "missing_flags": missing_flags,
     }
@@ -3028,16 +3413,16 @@ def install_pack(
         return _sanitize_obj(out_plan)
 
     # Hard-gates BEFORE any staging, network calls, or target directory creation
-    if pk["contains_noncommercial"] and not allow_noncommercial:
-        nc_str = ", ".join(pk["noncommercial_models"]) or pk["id"]
+    if blocked_nc_models:
+        nc_str = ", ".join(blocked_nc_models)
         raise PermissionError(
-            f"pack {pk['id']!r} contains non-commercial research models ({nc_str}); "
-            "pass --allow-noncommercial before staging or downloading weights"
+            f"pack {pk['id']!r} requested non-commercial research models ({nc_str}); "
+            "blocked by commercial-only policy before staging or downloading weights"
         )
-    if pk["contains_gated_terms"] and not accept_gated_terms:
-        gt_str = ", ".join(pk["gated_terms_models"]) or pk["id"]
+    if blocked_gt_models:
+        gt_str = ", ".join(blocked_gt_models)
         raise PermissionError(
-            f"pack {pk['id']!r} contains gated-terms models ({gt_str}); "
+            f"pack {pk['id']!r} requested gated-terms models ({gt_str}); "
             "accept upstream terms and pass --accept-gated-terms before staging or downloading weights"
         )
 
@@ -3077,7 +3462,7 @@ def install_pack(
             )
 
     staged_models: list[str] = []
-    skipped_optional: list[str] = []
+    skipped_optional: list[str] = list(excluded_policy_models)
     staged_files_count = 0
     sums_verified = False
 
@@ -3154,7 +3539,7 @@ def install_pack(
                 if any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes") for k in ("HF_HUB_OFFLINE", "MEDCARE_OFFLINE")):
                     raise RuntimeError("cannot run --from-upstream while HF_HUB_OFFLINE or MEDCARE_OFFLINE is enabled; pass --source-root")
                 models_to_dl = [m for m in cand_models if (not m.get("optional")) or include_optional or bool(model_filter)]
-                skipped_optional = [m["model_id"] for m in cand_models if m not in models_to_dl]
+                skipped_optional = list(dict.fromkeys([*excluded_policy_models, *[m["model_id"] for m in cand_models if m not in models_to_dl]]))
                 for m in models_to_dl:
                     up_ok, _prov, _eff = _model_upstream_download_info(m)
                     if not up_ok:
@@ -3290,6 +3675,7 @@ def install_pack(
                         profile=eff_prof,
                         allow_noncommercial=allow_noncommercial,
                         accept_gated_terms=accept_gated_terms,
+                        commercial_only=eff_commercial_only,
                         model_root=verified_target,
                         _model_root_lock_held=True,
                     )
@@ -3543,13 +3929,14 @@ def _resolve_adapter_python() -> str:
 
 
 def _clean_subprocess_env(*, allow_nc: bool, verified_mroot: str | None) -> dict[str, str]:
-    """Build scrubbed child environment; NEVER synthesize MEDCARE_ALLOW_NONCOMMERCIAL=1 when host env lacks it."""
+    """Build scrubbed child environment respecting personal-use default and commercial-only overrides."""
     sub_env = {k: v for k, v in os.environ.items() if k not in _SECRET_ENV_KEYS}
     sub_env["HF_HUB_OFFLINE"] = "1"
     sub_env["TRANSFORMERS_OFFLINE"] = "1"
     sub_env["PYTHONDONTWRITEBYTECODE"] = "1"
     if allow_nc and is_noncommercial_env_enabled():
         sub_env["MEDCARE_ALLOW_NONCOMMERCIAL"] = "1"
+        sub_env.pop("MEDCARE_COMMERCIAL_ONLY", None)
     else:
         sub_env["MEDCARE_ALLOW_NONCOMMERCIAL"] = "0"
     if verified_mroot:
@@ -3569,9 +3956,18 @@ def run_pack(
     model_root: str | Path | None = None,
     task: str | None = None,
     dry_run: bool = False,
-    allow_noncommercial: bool = False,
-    accept_gated_terms: bool = False,
+    allow_noncommercial: bool | None = None,
+    accept_gated_terms: bool | None = None,
+    commercial_only: bool = False,
 ) -> dict:
+    pol_info = _resolve_license_policy(
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        commercial_only=commercial_only,
+    )
+    eff_allow_nc = pol_info["eff_allow_nc"]
+    eff_accept_gt = pol_info["eff_accept_gt"]
+    eff_commercial_only = pol_info["commercial_only"]
     pk = inspect_pack(pack_id)
     repo_dir, eff_prof, pdir, state_dir = _resolve_case_state_dir(case_dir, profile)
     st = read_packs_state(repo_dir, profile=eff_prof)
@@ -3624,25 +4020,50 @@ def run_pack(
         valid_ids = [a["model_id"] for a in actions]
         raise ValueError(f"unknown --model {model!r} for pack {pk['id']!r}; choose from {valid_ids}")
 
+    ws_pcfg = st["pack_configs"].get(pk["id"]) or {}
+    ws_co = (st.get("commercial_only") is True) or (ws_pcfg.get("commercial_only") is True)
+    ws_nc_forbidden = (
+        ws_co
+        or (st.get("allow_noncommercial") is False)
+        or (ws_pcfg.get("allow_noncommercial") is False)
+        or (ws_pcfg.get("noncommercial_permitted") is False)
+    )
+    ws_gt_forbidden = (
+        (st.get("accept_gated_terms") is False)
+        or (ws_pcfg.get("accept_gated_terms") is False)
+        or (ws_pcfg.get("gated_terms_permitted") is False)
+    )
+    if ws_co:
+        eff_commercial_only = True
+    if ws_nc_forbidden:
+        eff_allow_nc = False
+    if ws_gt_forbidden:
+        eff_accept_gt = False
+    eff_policy = (
+        "commercial_only"
+        if eff_commercial_only
+        else ("explicit_restricted" if (not eff_allow_nc or not eff_accept_gt) else "personal_noncommercial_default")
+    )
+
     disp = sel_model["dispatch"]
-    if pk["contains_noncommercial"]:
-        require_state_noncommercial_opt_in(state_dir, pk["id"], expected_profile=eff_prof, strict_profile=True)
     needs_nc = (
         sel_model["license_classification"] == "non_commercial_research_only"
         or disp["action"] in NONCOMMERCIAL_DISPATCH_ACTIONS
     )
-    if needs_nc and not allow_noncommercial:
-        raise PermissionError(
-            f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --allow-noncommercial on `medcare pack run`"
-        )
+    if needs_nc:
+        require_state_noncommercial_opt_in(state_dir, pk["id"], expected_profile=eff_prof, strict_profile=True)
+        if not eff_allow_nc or not is_noncommercial_env_enabled():
+            raise PermissionError(
+                f"pack {pk['id']!r} / model {sel_model['model_id']!r} is non-commercial research only and blocked by commercial-only policy"
+            )
 
-    if pk["contains_gated_terms"]:
-        require_state_gated_terms_opt_in(state_dir, pk["id"], expected_profile=eff_prof, strict_profile=True)
     needs_gt = sel_model["license_classification"] == "gated_terms_required"
-    if needs_gt and not accept_gated_terms:
-        raise PermissionError(
-            f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires explicit --accept-gated-terms on `medcare pack run`"
-        )
+    if needs_gt:
+        require_state_gated_terms_opt_in(state_dir, pk["id"], expected_profile=eff_prof, strict_profile=True)
+        if not eff_accept_gt:
+            raise PermissionError(
+                f"pack {pk['id']!r} / model {sel_model['model_id']!r} requires --accept-gated-terms on `medcare pack run`"
+            )
 
     raw_mroot = (
         str(model_root).strip()
@@ -3672,6 +4093,27 @@ def run_pack(
         "builtin" if sel_model["pinned_revision"] == "builtin"
         else (sel_model["pinned_revision"] if resolved_model_dir is not None else None)
     )
+    ws_explicit_nc_opt_in = (not ws_nc_forbidden) and (ws_pcfg.get("explicit_allow_noncommercial") is True)
+    ws_explicit_gt_opt_in = (not ws_gt_forbidden) and (ws_pcfg.get("explicit_accept_gated_terms") is True)
+    nc_opt_in_prov = (
+        "restricted"
+        if ws_nc_forbidden
+        else (
+            ("explicit_cli_flag" if ws_pcfg["explicit_allow_noncommercial"] else "personal_default_no_flag")
+            if isinstance(ws_pcfg.get("explicit_allow_noncommercial"), bool)
+            else ("unverified_legacy_state" if ws_pcfg.get("allow_noncommercial") is True else "personal_default_no_flag")
+        )
+    )
+    gt_opt_in_prov = (
+        "restricted"
+        if ws_gt_forbidden
+        else (
+            ("explicit_cli_flag" if ws_pcfg["explicit_accept_gated_terms"] else "personal_default_no_flag")
+            if isinstance(ws_pcfg.get("explicit_accept_gated_terms"), bool)
+            else ("unverified_legacy_state" if ws_pcfg.get("accept_gated_terms") is True else "personal_default_no_flag")
+        )
+    )
+    explicit_nc_env = os.environ.get("MEDCARE_ALLOW_NONCOMMERCIAL", "").strip().lower() in _TRUTHY_ENV_VALUES
     base_receipt = {
         "schema": RUN_RECEIPT_SCHEMA,
         "pack_id": pk["id"],
@@ -3694,14 +4136,26 @@ def run_pack(
         "output": str(out_file) if out_file else None,
         "python_packages": pk["python_packages"],
         "license_gate": {
+            "effective_license_policy": eff_policy,
+            "policy_mode": eff_policy,
+            "personal_noncommercial_default": eff_policy == "personal_noncommercial_default",
+            "commercial_only": eff_commercial_only,
             "noncommercial_required": needs_nc,
-            "workspace_noncommercial_opt_in": pk["contains_noncommercial"],
-            "cli_allow_noncommercial": bool(allow_noncommercial),
+            "noncommercial_permitted": bool(eff_allow_nc) and is_noncommercial_env_enabled(),
+            "workspace_noncommercial_opt_in": ws_explicit_nc_opt_in,
+            "cli_allow_noncommercial": pol_info["explicit_allow_nc"],
             "gated_terms_required": needs_gt,
-            "workspace_gated_terms_opt_in": pk["contains_gated_terms"],
-            "cli_accept_gated_terms": bool(accept_gated_terms),
-            "worker_env_required": "MEDCARE_ALLOW_NONCOMMERCIAL=1" if needs_nc else None,
-            "local_host_noncommercial_env_set": is_noncommercial_env_enabled(),
+            "gated_terms_permitted": bool(eff_accept_gt),
+            "workspace_gated_terms_opt_in": ws_explicit_gt_opt_in,
+            "cli_accept_gated_terms": pol_info["explicit_accept_gt"],
+            "workspace_opt_in_provenance": {
+                "noncommercial": nc_opt_in_prov,
+                "gated_terms": gt_opt_in_prov,
+            },
+            "upstream_terms_verified": False,
+            "worker_env_required": None,
+            "local_host_noncommercial_env_set": explicit_nc_env,
+            "local_noncommercial_permitted": is_noncommercial_env_enabled(),
         },
     }
     if eff_prof is not None:
@@ -3778,7 +4232,7 @@ def run_pack(
             proc = subprocess.run(
                 [adapter_py, "-B", "-c", _CPU_SUBPROCESS_ADAPTER_SCRIPT],
                 input=json.dumps(req_obj).encode("utf-8"),
-                env=_clean_subprocess_env(allow_nc=(needs_nc and allow_noncommercial), verified_mroot=verified_mroot),
+                env=_clean_subprocess_env(allow_nc=(needs_nc and eff_allow_nc), verified_mroot=verified_mroot),
                 capture_output=True,
                 timeout=300,
                 check=False,
@@ -3866,9 +4320,10 @@ def run_pack(
             verified_model_root=verified_mroot,
             resolved_model_dir=resolved_model_dir,
             needs_noncommercial=needs_nc,
-            allow_noncommercial=allow_noncommercial,
+            allow_noncommercial=eff_allow_nc,
+            commercial_only=eff_commercial_only,
             adapter_python=_resolve_adapter_python(),
-            sub_env=_clean_subprocess_env(allow_nc=(needs_nc and allow_noncommercial), verified_mroot=verified_mroot),
+            sub_env=_clean_subprocess_env(allow_nc=(needs_nc and eff_allow_nc), verified_mroot=verified_mroot),
         )
         if int(gpu_res.get("exit_code", 0)) != PACK_EXIT_OK:
             return _sanitize_obj(dict(base_receipt, **gpu_res))

@@ -1007,15 +1007,17 @@ def main(argv=None):
     pk_rc.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     pk_rc.add_argument("--hardware", choices=list(packs.VALID_HARDWARE_TIERS), default="auto", help="Target hardware tier")
     pk_rc.add_argument("--specialty", default="", help="Optional explicit clinical specialty hint (hepatobiliary|spine|dental|voice|research|general)")
-    pk_rc.add_argument("--allow-noncommercial", action="store_true", help="Mark non-commercial research packs ready for research activation")
-    pk_rc.add_argument("--accept-gated-terms", action="store_true", help="Mark gated-terms packs ready after accepting upstream terms")
+    pk_rc.add_argument("--allow-noncommercial", action="store_true", help="Backward-compatible flag acknowledging non-commercial research/personal terms (default)")
+    pk_rc.add_argument("--accept-gated-terms", action="store_true", help="Backward-compatible flag confirming upstream gated terms (default)")
+    pk_rc.add_argument("--commercial-only", action="store_true", help="Restrict selection strictly to commercial/attribution-compatible models")
     pk_rc.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pk_en = pck_sub.add_parser("enable", help="Enable a model pack for a patient workspace (<case_dir>/state/packs.json)")
     pk_en.add_argument("case_dir")
     pk_en.add_argument("pack_id")
     pk_en.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
-    pk_en.add_argument("--allow-noncommercial", action="store_true", help="Explicitly acknowledge non-commercial research model terms")
-    pk_en.add_argument("--accept-gated-terms", action="store_true", help="Explicitly confirm upstream gated-terms acceptance (e.g. HAI-DEF)")
+    pk_en.add_argument("--allow-noncommercial", action="store_true", help="Backward-compatible flag acknowledging non-commercial research/personal terms (default)")
+    pk_en.add_argument("--accept-gated-terms", action="store_true", help="Backward-compatible flag confirming upstream gated-terms acceptance (default)")
+    pk_en.add_argument("--commercial-only", action="store_true", help="Enforce commercial-only mode (enables commercial/attribution models while excluding non-commercial models)")
     pk_en.add_argument("--model-root", default="", help="Optional shared read-only model root directory (e.g. /mnt/models/medcare)")
     pk_en.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     pk_di = pck_sub.add_parser("disable", help="Disable an optional model pack for a patient workspace")
@@ -1036,8 +1038,9 @@ def main(argv=None):
     pk_is.add_argument("--from-upstream", action="store_true", help="Download pinned revisions from official HuggingFace/HTTP endpoints")
     pk_is.add_argument("--include-optional", action="store_true", help="Require staging/downloading optional models in the pack")
     pk_is.add_argument("--model", default="", help="Optional single model_id within the pack to stage/download")
-    pk_is.add_argument("--allow-noncommercial", action="store_true", help="Required hard-gate opt-in for packs containing non-commercial models")
-    pk_is.add_argument("--accept-gated-terms", action="store_true", help="Required hard-gate opt-in for packs containing gated-terms models (e.g. HAI-DEF)")
+    pk_is.add_argument("--allow-noncommercial", action="store_true", help="Backward-compatible flag acknowledging non-commercial research/personal terms (default)")
+    pk_is.add_argument("--accept-gated-terms", action="store_true", help="Backward-compatible flag confirming upstream gated-terms acceptance (default)")
+    pk_is.add_argument("--commercial-only", action="store_true", help="Enforce commercial-only mode and block non-commercial pack staging")
     pk_is.add_argument("--enable", action="store_true", help="Automatically enable the installed pack with --model-root=<target_root>")
     pk_is.add_argument("--dry-run", action="store_true", help="Print deterministic install & license plan with zero network or filesystem writes")
     pk_is.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
@@ -1052,8 +1055,9 @@ def main(argv=None):
     pk_rn.add_argument("--model-root", default="", help="Verified model root directory (overrides packs.json / MEDCARE_MODEL_ROOT)")
     pk_rn.add_argument("--task", default="", help="Optional model task override (e.g. liver_segments, vertebrae_body, teeth)")
     pk_rn.add_argument("--dry-run", action="store_true", help="Validate gates and emit deterministic execution plan without running inference")
-    pk_rn.add_argument("--allow-noncommercial", action="store_true", help="Explicitly confirm non-commercial research eligibility for this run")
-    pk_rn.add_argument("--accept-gated-terms", action="store_true", help="Explicitly confirm upstream gated-terms acceptance for this run")
+    pk_rn.add_argument("--allow-noncommercial", action="store_true", help="Backward-compatible flag confirming non-commercial research/personal terms (default)")
+    pk_rn.add_argument("--accept-gated-terms", action="store_true", help="Backward-compatible flag confirming upstream gated-terms acceptance (default)")
+    pk_rn.add_argument("--commercial-only", action="store_true", help="Enforce commercial-only mode and block non-commercial model execution")
     pk_rn.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     s_prof = sub.add_parser("profile", help="Manage backward-compatible multi-profile manifest (profiles.json)")
@@ -1358,6 +1362,11 @@ def main(argv=None):
             st = plugin_loader.set_workspace_plugin(st_dir, args.name, False)
             res = {"patient_dir": str(pdir), "enabled_plugins": st["enabled"]}
     elif args.cmd == "pack":
+        if getattr(args, "commercial_only", False) and getattr(args, "allow_noncommercial", False):
+            p.error("conflicting flags: --commercial-only cannot be combined with --allow-noncommercial")
+        cli_co = bool(getattr(args, "commercial_only", False))
+        cli_explicit_nc = True if getattr(args, "allow_noncommercial", False) else None
+        cli_explicit_gt = True if getattr(args, "accept_gated_terms", False) else None
         if args.pack_action == "list":
             data = packs.list_packs(tier=args.tier, case_dir=args.case_dir or None, profile=args.profile)
             fmt_fn = packs.format_pack_list
@@ -1370,8 +1379,9 @@ def main(argv=None):
                 profile=args.profile,
                 hardware=args.hardware,
                 specialty=args.specialty or None,
-                allow_noncommercial=args.allow_noncommercial,
-                accept_gated_terms=args.accept_gated_terms,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
+                commercial_only=cli_co,
             )
             fmt_fn = packs.format_recommendations
         elif args.pack_action == "enable":
@@ -1379,8 +1389,9 @@ def main(argv=None):
                 args.case_dir,
                 args.pack_id,
                 profile=args.profile,
-                allow_noncommercial=args.allow_noncommercial,
-                accept_gated_terms=args.accept_gated_terms,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
+                commercial_only=cli_co,
                 model_root=args.model_root or None,
             )
             fmt_fn = packs.format_pack_mutation
@@ -1400,8 +1411,9 @@ def main(argv=None):
                 from_upstream=args.from_upstream,
                 include_optional=args.include_optional,
                 model_filter=args.model or None,
-                allow_noncommercial=args.allow_noncommercial,
-                accept_gated_terms=args.accept_gated_terms,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
+                commercial_only=cli_co,
                 enable=args.enable,
                 dry_run=args.dry_run,
             )
@@ -1418,8 +1430,9 @@ def main(argv=None):
                 model_root=args.model_root or None,
                 task=args.task or None,
                 dry_run=args.dry_run,
-                allow_noncommercial=args.allow_noncommercial,
-                accept_gated_terms=args.accept_gated_terms,
+                allow_noncommercial=cli_explicit_nc,
+                accept_gated_terms=cli_explicit_gt,
+                commercial_only=cli_co,
             )
             fmt_fn = packs.format_pack_run
         data = packs._sanitize_obj(data)

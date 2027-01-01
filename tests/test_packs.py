@@ -111,7 +111,7 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.addCleanup(env.stop)
         for k in (
             "MEDCARE_PROFILE", "MEDCARE_HARDWARE_TIER", "MEDCARE_HARDWARE_PROFILE_JSON",
-            "MEDCARE_MODEL_ROOT", "MEDCARE_ALLOWED_MODEL_ROOTS", "MEDCARE_ALLOW_NONCOMMERCIAL",
+            "MEDCARE_MODEL_ROOT", "MEDCARE_ALLOWED_MODEL_ROOTS", "MEDCARE_ALLOW_NONCOMMERCIAL", "MEDCARE_COMMERCIAL_ONLY",
             "MEDCARE_PATIENT_DIR", "MEDCARE_MOUNT", "MEDCARE_VM_CONFIG", "MEDCARE_INSTALL_DEST",
             "TOTALSEG_HOME_DIR", "TOTALSEG_WEIGHTS_PATH", "MEDCARE_PACK_PYTHON",
             "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_OFFLINE", "MEDCARE_OFFLINE", "MEDCARE_GPU_SSH",
@@ -243,22 +243,28 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         (cache_dir / ".complete").write_text("ok\n", encoding="utf-8")
 
         # Pre-resolve MEDCARE_HOME ancestor symlink MUST fail BEFORE viewer.home() resolves it!
-        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
-        with patch.dict(os.environ, {"MEDCARE_HOME": str(sym_anc / "real_ws/state"), "MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
+        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu"])
+        with patch.dict(os.environ, {"MEDCARE_HOME": str(sym_anc / "real_ws/state")}):
             with self.assertRaises(ValueError):
                 gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
 
-        # Worker gate off blocks BOTH local cache and remote cache; worker gate on succeeds with CC-BY-NC-SA-4.0
-        with self.assertRaises(PermissionError):
-            gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
+        # Personal/family default enables worker + local cache without extra flags; commercial-only env/remote disables it
+        self.assertTrue(gpu_worker.is_worker_noncommercial_enabled())
+        gpu_worker.require_worker_noncommercial_opt_in("nnunet_panorama")
+        res_cached = gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
+        self.assertEqual(res_cached["backend"], "cached")
+        self.assertTrue(res_cached["spdx_license"].startswith("CC-BY-NC-SA-4.0"))
+
+        for co_env in ({"MEDCARE_COMMERCIAL_ONLY": "1"}, {"MEDCARE_ALLOW_NONCOMMERCIAL": "0"}):
+            with patch.dict(os.environ, co_env):
+                self.assertFalse(gpu_worker.is_worker_noncommercial_enabled())
+                with self.assertRaises(PermissionError):
+                    gpu_worker.require_worker_noncommercial_opt_in("nnunet_panorama")
+                with self.assertRaises(PermissionError):
+                    gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
         with patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": False}, b"")):
             with self.assertRaises(PermissionError):
                 gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama", plugin_cfg={"ssh": "medcare-gpu@gpu-host"})
-
-        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}):
-            res_cached = gpu_client.run_specialist_model(tok, sid, model_type="nnunet_panorama")
-            self.assertEqual(res_cached["backend"], "cached")
-            self.assertTrue(res_cached["spdx_license"].startswith("CC-BY-NC-SA-4.0"))
 
         (cache_dir / ".complete").unlink()
         with patch.object(gpu_client, "_ssh_call", side_effect=lambda _g, hdr, _p=b"", timeout=600: (
@@ -1378,21 +1384,51 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         ) + "\n"
         (src / "SHA256SUMS").write_text(good_sums, encoding="utf-8")
 
-        # 1) --allow-noncommercial & --accept-gated-terms hard blocks across install & enable
+        # 1) Personal default vs explicit flags vs --commercial-only / accept_gated_terms=False across install & enable
+        dry_gm = self._cli_json(["pack", "install", str(ws), "general-multimodal-gpu", "--dry-run"])
+        self.assertEqual(dry_gm["license_checks"]["missing_flags"], [])
+        self.assertEqual(dry_gm["license_checks"]["effective_license_policy"], "personal_noncommercial_default")
+        self.assertFalse(dry_gm["license_checks"]["allow_noncommercial_passed"])
+        self.assertFalse(dry_gm["license_checks"]["accept_gated_terms_passed"])
+        self.assertFalse(dry_gm["license_checks"]["upstream_terms_verified"])
+
+        dry_gm_exp = self._cli_json([
+            "pack", "install", str(ws), "general-multimodal-gpu", "--dry-run", "--allow-noncommercial", "--accept-gated-terms",
+        ])
+        self.assertTrue(dry_gm_exp["license_checks"]["allow_noncommercial_passed"])
+        self.assertTrue(dry_gm_exp["license_checks"]["accept_gated_terms_passed"])
+        self.assertFalse(dry_gm_exp["license_checks"]["upstream_terms_verified"])
+
+        dry_gm_co = self._cli_json(["pack", "install", str(ws), "general-multimodal-gpu", "--dry-run", "--commercial-only"])
+        self.assertEqual(dry_gm_co["license_checks"]["missing_flags"], [])
+        self.assertEqual(dry_gm_co["license_checks"]["excluded_optional_models"], ["wanglab/MedSAM2"])
+        dry_gm_co_all = self._cli_json([
+            "pack", "install", str(ws), "general-multimodal-gpu", "--dry-run", "--include-optional", "--commercial-only",
+        ])
+        self.assertEqual(dry_gm_co_all["license_checks"]["missing_flags"], ["--allow-noncommercial"])
+
         nc_dst = self.base / "blocked_nc_dst"
         with self.assertRaises(PermissionError):
-            packs.install_pack(ws, "hepatobiliary-gpu", source_root=src, target_root=nc_dst)
+            packs.install_pack(ws, "hepatobiliary-gpu", source_root=src, target_root=nc_dst, model_filter="MIC-DKFZ/nnUNet_panorama", commercial_only=True)
         self.assertFalse(nc_dst.exists())
 
         gt_dst = self.base / "blocked_gt_dst"
         with self.assertRaises(PermissionError):
-            packs.install_pack(ws, "general-multimodal-gpu", source_root=src, target_root=gt_dst, allow_noncommercial=True)
+            packs.install_pack(ws, "general-multimodal-gpu", source_root=src, target_root=gt_dst, model_filter="google/medsiglip-448", accept_gated_terms=False)
         self.assertFalse(gt_dst.exists())
-        with self.assertRaises(ValueError):
-            packs.enable_pack(ws, "general-multimodal-gpu", allow_noncommercial=True)
 
-        dry_gm = self._cli_json(["pack", "install", str(ws), "general-multimodal-gpu", "--dry-run"])
-        self.assertEqual(dry_gm["license_checks"]["missing_flags"], ["--allow-noncommercial", "--accept-gated-terms"])
+        # Contradictory --commercial-only + --allow-noncommercial fails cleanly across pack CLI subcommands
+        for bad_argv in (
+            ["pack", "recommend", "--commercial-only", "--allow-noncommercial"],
+            ["pack", "enable", str(ws), "voice-clinic-cpu", "--commercial-only", "--allow-noncommercial"],
+            ["pack", "install", str(ws), "voice-clinic-cpu", "--dry-run", "--commercial-only", "--allow-noncommercial"],
+            ["pack", "run", str(ws), "core-cpu", "--dry-run", "--commercial-only", "--allow-noncommercial"],
+        ):
+            err_b = io.StringIO()
+            with contextlib.redirect_stderr(err_b), self.assertRaises(SystemExit) as cm_bad:
+                cli.main(bad_argv)
+            self.assertNotEqual(cm_bad.exception.code, 0)
+            self.assertIn("--commercial-only", err_b.getvalue())
 
         # 2) Reject source directories that contain only tarballs/README without loadable weights
         tar_only_src = self.base / "tar_only_src"
@@ -1693,25 +1729,85 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             mtf.add(str(tmp_m_nii), arcname="liver_segment_1.nii.gz")
         mask_tar_bytes = mask_tar_buf.getvalue()
 
-        # 1) Disabled-pack, non-commercial, gated-terms, and local-host vs remote-SSH non-commercial separation
+        # 1) Disabled-pack rejection, personal-default vs explicit opt-in provenance, and workspace top-level policy override
         with self.assertRaises(PermissionError):
             packs.run_pack(ws, "spine-mri-gpu", dry_run=True)
-        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
-        self.assertEqual(packs.run_pack(ws, "hepatobiliary-gpu", dry_run=True)["status"], "DRY_RUN")
+        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu"])
+        pan_dry = self._cli_json(["pack", "run", str(ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run"])
+        self.assertEqual(pan_dry["status"], "DRY_RUN")
+        self.assertEqual(pan_dry["license_gate"]["effective_license_policy"], "personal_noncommercial_default")
+        self.assertFalse(pan_dry["license_gate"]["cli_allow_noncommercial"])
+        self.assertFalse(pan_dry["license_gate"]["workspace_noncommercial_opt_in"])
+        self.assertTrue(pan_dry["license_gate"]["noncommercial_required"])
         with self.assertRaises(PermissionError):
-            packs.run_pack(ws, "hepatobiliary-gpu", model="MIC-DKFZ/nnUNet_panorama", dry_run=True)
+            self._cli_json(["pack", "run", str(ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run", "--commercial-only"])
 
-        self._cli_json(["pack", "enable", str(ws), "general-multimodal-gpu", "--allow-noncommercial", "--accept-gated-terms"])
+        en_gm_def = self._cli_json(["pack", "enable", str(ws), "general-multimodal-gpu"])
+        self.assertNotIn("accept_gated_terms", en_gm_def["pack_config"])
+        self.assertFalse(en_gm_def["pack_config"]["explicit_accept_gated_terms"])
+        sig_dry = self._cli_json(["pack", "run", str(ws), "general-multimodal-gpu", "--model", "google/medsiglip-448", "--dry-run"])
+        self.assertEqual(sig_dry["status"], "DRY_RUN")
+        self.assertEqual(sig_dry["license_gate"]["effective_license_policy"], "personal_noncommercial_default")
+        self.assertFalse(sig_dry["license_gate"]["cli_accept_gated_terms"])
+        self.assertFalse(sig_dry["license_gate"]["workspace_gated_terms_opt_in"])
+        self.assertFalse(sig_dry["license_gate"]["upstream_terms_verified"])
+
+        en_gm_exp = self._cli_json(["pack", "enable", str(ws), "general-multimodal-gpu", "--allow-noncommercial", "--accept-gated-terms"])
+        self.assertIs(en_gm_exp["pack_config"]["accept_gated_terms"], True)
+        sig_exp = self._cli_json(["pack", "run", str(ws), "general-multimodal-gpu", "--model", "google/medsiglip-448", "--dry-run", "--accept-gated-terms"])
+        self.assertTrue(sig_exp["license_gate"]["cli_accept_gated_terms"])
+        self.assertTrue(sig_exp["license_gate"]["workspace_gated_terms_opt_in"])
+        self.assertEqual(sig_exp["license_gate"]["workspace_opt_in_provenance"]["gated_terms"], "explicit_cli_flag")
+        self.assertFalse(sig_exp["license_gate"]["upstream_terms_verified"])
         with self.assertRaises(PermissionError):
-            packs.run_pack(ws, "general-multimodal-gpu", model="google/medsiglip-448", dry_run=True, allow_noncommercial=True)
+            packs.run_pack(ws, "general-multimodal-gpu", model="google/medsiglip-448", dry_run=True, accept_gated_terms=False)
 
-        # Unimplemented GPU extension action MUST return status="unavailable" & exit 3 (never fake exit 0)
+        # Legacy upgrade state (allow_noncommercial=true / accept_gated_terms=true WITHOUT explicit_* provenance fields)
+        # MUST NOT report workspace_*_opt_in=True, while preserving personal-default execution
+        pf_file = ws / "state/packs.json"
+        saved_pf = pf_file.read_text(encoding="utf-8")
+        leg_obj = json.loads(saved_pf)
+        leg_obj["pack_configs"]["general-multimodal-gpu"] = {
+            "enabled_at": "2027-01-01T00:00:00Z",
+            "tier": "gpu",
+            "license_classification": "gated_terms_required",
+            "commercial_only": False,
+            "allow_noncommercial": True,
+            "accept_gated_terms": True,
+        }
+        pf_file.write_text(json.dumps(leg_obj), encoding="utf-8")
+        sig_leg = self._cli_json(["pack", "run", str(ws), "general-multimodal-gpu", "--model", "google/medsiglip-448", "--dry-run"])
+        self.assertEqual(sig_leg["status"], "DRY_RUN")
+        self.assertEqual(sig_leg["license_gate"]["effective_license_policy"], "personal_noncommercial_default")
+        self.assertFalse(sig_leg["license_gate"]["workspace_noncommercial_opt_in"])
+        self.assertFalse(sig_leg["license_gate"]["workspace_gated_terms_opt_in"])
+        self.assertEqual(
+            sig_leg["license_gate"]["workspace_opt_in_provenance"],
+            {"noncommercial": "unverified_legacy_state", "gated_terms": "unverified_legacy_state"},
+        )
+        pf_file.write_text(saved_pf, encoding="utf-8")
+
+        # Workspace-level commercial_only=true / allow_noncommercial=false MUST override pre-existing personal pack_configs and persist across enable/disable
+        for top_k, top_v in (("commercial_only", True), ("allow_noncommercial", False)):
+            pf_obj = json.loads(saved_pf)
+            pf_obj[top_k] = top_v
+            pf_file.write_text(json.dumps(pf_obj), encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                self._cli_json(["pack", "run", str(ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run"])
+            packs.enable_pack(ws, "voice-clinic-cpu")
+            packs.disable_pack(ws, "voice-clinic-cpu")
+            persisted = json.loads(pf_file.read_text(encoding="utf-8"))
+            self.assertEqual(persisted.get(top_k), top_v)
+            with self.assertRaises(PermissionError):
+                self._cli_json(["pack", "run", str(ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run"])
+        pf_file.write_text(saved_pf, encoding="utf-8")
+
+        # Unimplemented GPU extension action MUST return status="unavailable" & exit 3 (with & without legacy flags)
         png_in = self.base / "slide.png"
         from PIL import Image
         Image.new("RGB", (16, 16), color=(10, 20, 30)).save(png_in)
         unimpl_buf = io.StringIO()
-        with patch.dict(os.environ, {"MEDCARE_ALLOW_NONCOMMERCIAL": "1"}), \
-             contextlib.redirect_stdout(unimpl_buf), self.assertRaises(SystemExit) as cm_unimpl:
+        with contextlib.redirect_stdout(unimpl_buf), self.assertRaises(SystemExit) as cm_unimpl:
             cli.main([
                 "pack", "run", str(ws), "general-multimodal-gpu", "--model", "google/medsiglip-448",
                 "--input", str(png_in), "--allow-noncommercial", "--accept-gated-terms", "--json",
@@ -1719,13 +1815,16 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
         self.assertEqual(cm_unimpl.exception.code, 3)
         self.assertEqual(json.loads(unimpl_buf.getvalue())["status"], "unavailable")
 
-        # Local subprocess_gpu MUST enforce local host MEDCARE_ALLOW_NONCOMMERCIAL=1 even when MEDCARE_GPU_SSH is set!
-        self._cli_json(["pack", "enable", str(ws), "spine-mri-gpu", "--allow-noncommercial"])
-        self.assertEqual(packs._clean_subprocess_env(allow_nc=True, verified_mroot=None)["MEDCARE_ALLOW_NONCOMMERCIAL"], "0")
-        with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "medcare-gpu@gpu-node"}), \
-             patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": True}, b"")):
-            with self.assertRaises(PermissionError):
-                packs.run_pack(ws, "spine-mri-gpu", model="spinetools/SpineNet", input_path=str(nii_in), allow_noncommercial=True)
+        # Local subprocess_gpu permits personal default, and enforces local MEDCARE_COMMERCIAL_ONLY=1 / MEDCARE_ALLOW_NONCOMMERCIAL=0 even when MEDCARE_GPU_SSH is set!
+        self._cli_json(["pack", "enable", str(ws), "spine-mri-gpu"])
+        self.assertEqual(packs._clean_subprocess_env(allow_nc=True, verified_mroot=None)["MEDCARE_ALLOW_NONCOMMERCIAL"], "1")
+        self.assertEqual(packs.run_pack(ws, "spine-mri-gpu", model="spinetools/SpineNet", input_path=str(nii_in))["exit_code"], 3)
+        for co_env in ({"MEDCARE_COMMERCIAL_ONLY": "1"}, {"MEDCARE_ALLOW_NONCOMMERCIAL": "0"}):
+            with patch.dict(os.environ, {"MEDCARE_GPU_SSH": "medcare-gpu@gpu-node", **co_env}), \
+                 patch.object(gpu_client, "_ssh_call", return_value=({"ok": True, "noncommercial_runtime_enabled": True}, b"")):
+                self.assertEqual(packs._clean_subprocess_env(allow_nc=True, verified_mroot=None)["MEDCARE_ALLOW_NONCOMMERCIAL"], "0")
+                with self.assertRaises(PermissionError):
+                    packs.run_pack(ws, "spine-mri-gpu", model="spinetools/SpineNet", input_path=str(nii_in))
 
         # 2) Input kind boundary enforcement (reject mismatched file types & outside-inbox images before SSH)
         bad_txt = self.base / "note.txt"
@@ -2026,13 +2125,10 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             packs.install_pack(ws, "research-rag-cpu", model_filter="ncbi/MedCPT-Query-Encoder", source_root=local_src, target_root=no_fb_dst)
         self.assertFalse(no_fb_dst.exists())
 
-        # (b) Mixed-pack Apache-2.0 models succeed without MEDCARE_ALLOW_NONCOMMERCIAL while non-commercial models stay blocked
-        with self.assertRaises(ValueError):
-            packs.enable_pack(ws, "spine-mri-gpu")
-        with self.assertRaises(ValueError):
-            packs.enable_pack(ws, "hepatobiliary-gpu")
+        # (b) Personal default enables without flags; commercial-only enables commercial subset while blocking non-commercial models
+        self._cli_json(["pack", "enable", str(ws), "dental-cbct-gpu", "--commercial-only"])
         self._cli_json(["pack", "enable", str(ws), "spine-mri-gpu", "--allow-noncommercial"])
-        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+        self._cli_json(["pack", "enable", str(ws), "hepatobiliary-gpu"])
 
         vol = sitk.GetImageFromArray(np.ones((16, 8, 8), dtype=np.int16))
         vol.SetSpacing([1.0, 1.0, 2.0])
@@ -2075,15 +2171,20 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertEqual(vert_ok["status"], "SUCCEEDED")
             self.assertFalse(vert_ok["license_gate"]["noncommercial_required"])
             self.assertTrue(vert_ok["license_gate"]["workspace_noncommercial_opt_in"])
+            self.assertTrue(vert_ok["license_gate"]["cli_allow_noncommercial"])
+            self.assertFalse(tot_ok["license_gate"]["workspace_noncommercial_opt_in"])
+            self.assertFalse(tot_ok["license_gate"]["cli_allow_noncommercial"])
             self.assertEqual(tot_ok["status"], "SUCCEEDED")
             self.assertEqual(ocr_ok["status"], "SUCCEEDED")
             for nc_pack, nc_model, nc_in in (
                 ("hepatobiliary-gpu", "MIC-DKFZ/nnUNet_panorama", nii_in),
                 ("hepatobiliary-gpu", "Qwen/Qwen2.5-VL-3B-Instruct", slip_png),
-                ("spine-mri-gpu", "spinetools/SpineNet", nii_in),
             ):
                 with self.assertRaises(PermissionError):
-                    packs.run_pack(ws, nc_pack, model=nc_model, input_path=str(nc_in), allow_noncommercial=True)
+                    packs.run_pack(ws, nc_pack, model=nc_model, input_path=str(nc_in))
+            with patch.dict(os.environ, {"MEDCARE_COMMERCIAL_ONLY": "1"}):
+                with self.assertRaises(PermissionError):
+                    packs.run_pack(ws, "spine-mri-gpu", model="spinetools/SpineNet", input_path=str(nii_in))
 
     def test_pipeline_slots_zero_orphan_bijection_and_hardware_tier_scaling(self):
         cat = packs.load_catalog()
@@ -2188,46 +2289,145 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertIn("host RAM", s12_27b["hardware_gap_reason"])
             self.assertEqual(p_low_ram_gpu["S12"]["selected_mode"], "cpu_fallback")
 
-        # 2. gpu-16g commercial default vs permissive-only (no LGPL subprocess) vs research+gated opt-in
-        p_16_com = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-16g"])["pipeline_slot_plan"])
-        self.assertEqual(p_16_com["S1"]["selected_mode"], "cpu_fallback")
-        self.assertEqual(p_16_com["S2"]["selected_option"]["model_ids"], ["mobiuslabsgmbh/faster-whisper-large-v3-turbo"])
-        self.assertEqual(p_16_com["S3"]["selected_option"]["execution_preset"], "fast")
-        self.assertEqual(p_16_com["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
-        self.assertEqual(p_16_com["S5"]["selected_option"]["model_ids"], ["MIC-DKFZ/PANTHER_Task1_T1CE_MRI"])
-        self.assertEqual([o["model_ids"][0] for o in p_16_com["S6"]["selected_options"]], ["neuropoly/totalspineseg"])
-        self.assertEqual(p_16_com["S7"]["selected_option"]["model_ids"], ["gaudot/SlicerDentalSegmentator"])
-        self.assertEqual(p_16_com["S8"]["selected_option"]["model_ids"], ["bowang-lab/MedSAM"])
-        self.assertEqual([o["model_ids"][0] for o in p_16_com["S9"]["selected_options"]], ["stanfordmimi/Merlin", "mlmed/torchxrayvision"])
-        self.assertEqual(p_16_com["S10"]["selected_option"]["model_ids"], ["microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"])
-        self.assertEqual(p_16_com["S11"]["selected_option"]["model_ids"], ["BAAI/bge-m3"])
-        self.assertEqual(p_16_com["S12"]["selected_mode"], "cpu_fallback")
+        # 2. gpu-16g personal/family default selects best clinical models across S1-S12 without extra flags;
+        #    explicit --commercial-only / MEDCARE_COMMERCIAL_ONLY=1 / MEDCARE_ALLOW_NONCOMMERCIAL=0 cleanly fall back
+        rec_16_def = self._cli_json(["pack", "recommend", "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+        self.assertEqual(rec_16_def["policy_mode"], "personal_noncommercial_default")
+        self.assertFalse(rec_16_def["commercial_only"])
+        hb_rec = next(p for p in rec_16_def["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+        self.assertTrue(hb_rec["activation_ready"])
+        self.assertTrue(hb_rec["contains_noncommercial"])
+        self.assertIn("CC-BY-NC-SA-4.0", json.dumps(hb_rec["scaled_models"]))
+        self.assertIsNotNone(hb_rec["license_warning"])
+        self.assertIsNotNone(hb_rec["license_notice"])
 
-        p_16_perm = _by_slot(packs.build_pipeline_slot_plan(hardware="gpu-16g", allow_lgpl_subprocess=False))
-        self.assertEqual([o["model_ids"][0] for o in p_16_perm["S6"]["selected_options"]], ["wasserth/TotalSegmentator:vertebrae_body"])
-
-        p_16_full = _by_slot(self._cli_json([
-            "pack", "recommend", "--hardware", "gpu-16g", "--allow-noncommercial", "--accept-gated-terms",
-        ])["pipeline_slot_plan"])
+        p_16_full = _by_slot(rec_16_def["pipeline_slot_plan"])
         self.assertEqual(p_16_full["S1"]["selected_option"]["model_ids"], ["Qwen/Qwen2.5-VL-3B-Instruct"])
+        self.assertEqual(p_16_full["S2"]["selected_option"]["model_ids"], ["mobiuslabsgmbh/faster-whisper-large-v3-turbo"])
+        self.assertEqual(p_16_full["S3"]["selected_option"]["execution_preset"], "fast")
         self.assertEqual(p_16_full["S4"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_panorama"])
+        self.assertEqual(p_16_full["S5"]["selected_option"]["model_ids"], ["MIC-DKFZ/PANTHER_Task1_T1CE_MRI"])
         self.assertEqual([o["model_ids"][0] for o in p_16_full["S6"]["selected_options"]], ["neuropoly/totalspineseg", "spinetools/SpineNet"])
+        self.assertEqual(p_16_full["S7"]["selected_option"]["model_ids"], ["gaudot/SlicerDentalSegmentator"])
         self.assertEqual(p_16_full["S8"]["selected_option"]["model_ids"], ["wanglab/MedSAM2"])
+        self.assertEqual([o["model_ids"][0] for o in p_16_full["S9"]["selected_options"]], ["stanfordmimi/Merlin", "mlmed/torchxrayvision"])
         self.assertEqual(p_16_full["S10"]["selected_option"]["model_ids"], ["google/medsiglip-448"])
+        self.assertEqual(p_16_full["S11"]["selected_option"]["model_ids"], ["BAAI/bge-m3"])
         self.assertEqual(p_16_full["S12"]["selected_option"]["model_ids"], ["google/medgemma-1.5-4b-it"])
 
-        # 3. Tier scaling across gpu-24g -> gpu-32g -> gpu-64g / uma-128g
-        p_24 = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-24g", "--accept-gated-terms"])["pipeline_slot_plan"])
+        for co_mode in ("cli", "env_co", "env_nc0"):
+            ctx_env = (
+                {"MEDCARE_COMMERCIAL_ONLY": "1"} if co_mode == "env_co"
+                else ({"MEDCARE_ALLOW_NONCOMMERCIAL": "0"} if co_mode == "env_nc0" else {})
+            )
+            cli_extra = ["--commercial-only"] if co_mode == "cli" else []
+            co_ws = self.base / f"e2e_co_{co_mode}"
+            cli.cmd_init(cli.argparse.Namespace(patient_dir=str(co_ws), orca_bot_dir="", server_name="medcare"))
+            with patch.dict(os.environ, ctx_env):
+                rec_co = self._cli_json(["pack", "recommend", str(co_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary", *cli_extra])
+                self.assertTrue(rec_co["commercial_only"], co_mode)
+                hb_co = next(p for p in rec_co["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+                self.assertTrue(hb_co["activation_ready"], co_mode)
+                self.assertIsNotNone(hb_co["enable_command"], co_mode)
+                p_16_com = _by_slot(rec_co["pipeline_slot_plan"])
+                self.assertEqual(p_16_com["S1"]["selected_mode"], "cpu_fallback")
+                self.assertEqual(p_16_com["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+                self.assertEqual([o["model_ids"][0] for o in p_16_com["S6"]["selected_options"]], ["neuropoly/totalspineseg"])
+                self.assertEqual(p_16_com["S8"]["selected_option"]["model_ids"], ["bowang-lab/MedSAM"])
+                self._cli_json(["pack", "enable", str(co_ws), "hepatobiliary-gpu", *cli_extra])
+                inst_monai = self._cli_json([
+                    "pack", "install", str(co_ws), "hepatobiliary-gpu", "--model", "MONAI/pancreas_ct_dints_segmentation", "--dry-run", *cli_extra,
+                ])
+                self.assertTrue(inst_monai["license_checks"]["gates_satisfied"])
+                run_monai = self._cli_json([
+                    "pack", "run", str(co_ws), "hepatobiliary-gpu", "--model", "MONAI/pancreas_ct_dints_segmentation", "--dry-run", *cli_extra,
+                ])
+                self.assertEqual(run_monai["status"], "DRY_RUN")
+                self.assertTrue(run_monai["license_gate"]["commercial_only"])
+                with self.assertRaises(PermissionError):
+                    self._cli_json(["pack", "run", str(co_ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run", *cli_extra])
+
+            # Persisted pack-level --commercial-only MUST be honored by subsequent flagless `pack recommend` (GPU -> MONAI DiNTS, CPU -> cpu_fallback)
+            rec_persisted_gpu = self._cli_json(["pack", "recommend", str(co_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+            hb_persisted = next(p for p in rec_persisted_gpu["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+            pan_scaled = next(m for m in hb_persisted["scaled_models"] if m["model_id"] == "MIC-DKFZ/nnUNet_panorama")
+            self.assertFalse(pan_scaled["license_eligible"], co_mode)
+            self.assertEqual(_by_slot(rec_persisted_gpu["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+            self.assertEqual(_by_slot(rec_persisted_gpu["pipeline_slot_plan"])["S1"]["selected_mode"], "cpu_fallback")
+            rec_persisted_cpu = self._cli_json(["pack", "recommend", str(co_ws), "--hardware", "cpu", "--specialty", "hepatobiliary"])
+            self.assertEqual(_by_slot(rec_persisted_cpu["pipeline_slot_plan"])["S4"]["selected_mode"], "cpu_fallback")
+            # Explicit --allow-noncommercial overrides pack-level persisted commercial_only in recommend preview
+            rec_override = self._cli_json(["pack", "recommend", str(co_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary", "--allow-noncommercial"])
+            self.assertEqual(_by_slot(rec_override["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_panorama"])
+
+        # Persisted top-level commercial_only=true and allow_noncommercial=false in state/packs.json MUST also be honored by flagless `pack recommend`
+        top_ws = self.base / "persisted_top_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(top_ws), orca_bot_dir="", server_name="medcare"))
+        self._cli_json(["pack", "enable", str(top_ws), "hepatobiliary-gpu"])
+        top_pf = top_ws / "state/packs.json"
+        base_top_doc = json.loads(top_pf.read_text(encoding="utf-8"))
+        for top_patch in ({"commercial_only": True}, {"allow_noncommercial": False}):
+            doc_t = json.loads(json.dumps(base_top_doc))
+            doc_t.update(top_patch)
+            top_pf.write_text(json.dumps(doc_t), encoding="utf-8")
+            rec_top_gpu = self._cli_json(["pack", "recommend", str(top_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+            self.assertFalse(rec_top_gpu["allow_noncommercial"])
+            hb_top = next(p for p in rec_top_gpu["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+            self.assertFalse(next(m for m in hb_top["scaled_models"] if m["model_id"] == "MIC-DKFZ/nnUNet_panorama")["license_eligible"])
+            self.assertEqual(_by_slot(rec_top_gpu["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+            rec_top_cpu = self._cli_json(["pack", "recommend", str(top_ws), "--hardware", "cpu", "--specialty", "hepatobiliary"])
+            self.assertEqual(_by_slot(rec_top_cpu["pipeline_slot_plan"])["S4"]["selected_mode"], "cpu_fallback")
+
+        # Persisted pack-level allow_noncommercial=false (with commercial_only=false): executing the recommended
+        # Enable command MUST preserve allow_noncommercial=false so PANORAMA stays ineligible across recommend/install/run!
+        pk_nc_ws = self.base / "persisted_pk_nc_false_ws"
+        cli.cmd_init(cli.argparse.Namespace(patient_dir=str(pk_nc_ws), orca_bot_dir="", server_name="medcare"))
+        packs.enable_pack(pk_nc_ws, "hepatobiliary-gpu", allow_noncommercial=False, commercial_only=False)
+        rec_before = self._cli_json(["pack", "recommend", str(pk_nc_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+        hb_before = next(p for p in rec_before["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+        self.assertEqual(_by_slot(rec_before["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+        self.assertFalse(next(m for m in hb_before["scaled_models"] if m["model_id"] == "MIC-DKFZ/nnUNet_panorama")["license_eligible"])
+        en_tokens = shlex.split(hb_before["enable_command"])
+        self.assertEqual(en_tokens[:2], ["./bin/medcare", "pack"])
+        en_after_res = self._cli_json(en_tokens[1:])
+        self.assertFalse(en_after_res["pack_config"]["noncommercial_permitted"])
+        self.assertIs(en_after_res["pack_config"]["allow_noncommercial"], False)
+        rec_after = self._cli_json(["pack", "recommend", str(pk_nc_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+        hb_after = next(p for p in rec_after["recommended_packs"] if p["id"] == "hepatobiliary-gpu")
+        self.assertEqual(_by_slot(rec_after["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MONAI/pancreas_ct_dints_segmentation"])
+        self.assertFalse(next(m for m in hb_after["scaled_models"] if m["model_id"] == "MIC-DKFZ/nnUNet_panorama")["license_eligible"])
+        inst_pan_after = self._cli_json(["pack", "install", str(pk_nc_ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run"])
+        self.assertFalse(inst_pan_after["license_checks"]["gates_satisfied"])
+        with self.assertRaises(PermissionError):
+            self._cli_json(["pack", "run", str(pk_nc_ws), "hepatobiliary-gpu", "--model", "MIC-DKFZ/nnUNet_panorama", "--dry-run"])
+        # Explicit --allow-noncommercial on `pack enable` cleanly lifts the pack-level restriction when requested
+        self._cli_json(["pack", "enable", str(pk_nc_ws), "hepatobiliary-gpu", "--allow-noncommercial"])
+        rec_lifted = self._cli_json(["pack", "recommend", str(pk_nc_ws), "--hardware", "gpu-16g", "--specialty", "hepatobiliary"])
+        self.assertEqual(_by_slot(rec_lifted["pipeline_slot_plan"])["S4"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_panorama"])
+
+        p_16_perm = _by_slot(packs.build_pipeline_slot_plan(hardware="gpu-16g", commercial_only=True, accept_gated_terms=False, allow_lgpl_subprocess=False))
+        self.assertEqual([o["model_ids"][0] for o in p_16_perm["S6"]["selected_options"]], ["wasserth/TotalSegmentator:vertebrae_body"])
+        self.assertEqual(p_16_perm["S10"]["selected_option"]["model_ids"], ["microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224"])
+        self.assertEqual(p_16_perm["S12"]["selected_mode"], "cpu_fallback")
+
+        # Backward-compatible --allow-noncommercial / --accept-gated-terms flags still succeed cleanly
+        p_16_compat = _by_slot(self._cli_json([
+            "pack", "recommend", "--hardware", "gpu-16g", "--allow-noncommercial", "--accept-gated-terms",
+        ])["pipeline_slot_plan"])
+        self.assertEqual(p_16_compat["S4"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_panorama"])
+
+        # 3. Tier scaling across gpu-24g -> gpu-32g -> gpu-64g / uma-128g out-of-the-box without extra flags
+        p_24 = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-24g"])["pipeline_slot_plan"])
         self.assertEqual(p_24["S3"]["selected_option"]["execution_preset"], "full")
         self.assertEqual(p_24["S7"]["selected_option"]["model_ids"], ["MIC-DKFZ/nnUNet_toothfairy2"])
         self.assertEqual(p_24["S12"]["selected_option"]["model_ids"], ["google/medgemma-1.5-4b-it"])
 
-        p_32 = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-32g", "--accept-gated-terms"])["pipeline_slot_plan"])
+        p_32 = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-32g"])["pipeline_slot_plan"])
         self.assertEqual(p_32["S7"]["selected_option"]["model_ids"], ["wasserth/TotalSegmentator:teeth+craniofacial_structures"])
         self.assertEqual(p_32["S12"]["selected_option"]["model_ids"], ["google/medgemma-1.5-4b-it"])
 
         for hi_tier in ("gpu-64g", "uma-128g"):
-            p_hi = _by_slot(self._cli_json(["pack", "recommend", "--hardware", hi_tier, "--accept-gated-terms"])["pipeline_slot_plan"])
+            p_hi = _by_slot(self._cli_json(["pack", "recommend", "--hardware", hi_tier])["pipeline_slot_plan"])
             self.assertEqual(p_hi["S7"]["selected_option"]["model_ids"], ["wasserth/TotalSegmentator:teeth+craniofacial_structures"])
             self.assertEqual(p_hi["S12"]["selected_option"]["model_ids"], ["google/medgemma-27b-it"])
 

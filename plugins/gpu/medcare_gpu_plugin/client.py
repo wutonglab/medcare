@@ -67,16 +67,17 @@ def status(plugin_cfg: dict | None = None) -> dict:
 
 
 def _require_worker_noncommercial_ready(gcfg: dict, action: str) -> None:
+    if not worker.is_worker_noncommercial_enabled():
+        raise PermissionError(
+            f"Non-commercial action {action!r} blocked on local host: commercial-only policy enforced "
+            "(MEDCARE_COMMERCIAL_ONLY=1 or MEDCARE_ALLOW_NONCOMMERCIAL=0)"
+        )
     if gcfg["ssh"]:
         meta, _ = _ssh_call(gcfg, {"action": "ping"}, b"", timeout=20)
         if not meta.get("noncommercial_runtime_enabled"):
             raise PermissionError(
-                f"Non-commercial action {action!r} blocked: remote GPU worker has MEDCARE_ALLOW_NONCOMMERCIAL disabled"
+                f"Non-commercial action {action!r} blocked: remote GPU worker has commercial-only policy enforced"
             )
-    elif not worker.is_worker_noncommercial_enabled():
-        raise PermissionError(
-            f"Non-commercial action {action!r} blocked: set MEDCARE_ALLOW_NONCOMMERCIAL=1 on GPU worker to permit non-commercial weights or cached masks"
-        )
 
 
 def _resolve_inbox_dir(active_profile: str | None = None) -> Path:
@@ -948,9 +949,10 @@ def dispatch_pack_gpu_run(
     verified_model_root: str | None,
     resolved_model_dir: str | None,
     needs_noncommercial: bool,
-    allow_noncommercial: bool,
-    adapter_python: str,
-    sub_env: dict[str, str],
+    allow_noncommercial: bool = True,
+    commercial_only: bool = False,
+    adapter_python: str = "",
+    sub_env: dict[str, str] | None = None,
 ) -> dict:
     import base64
     from medcare_engine import plugin_loader
@@ -979,6 +981,10 @@ def dispatch_pack_gpu_run(
             upstream_loader_actions = {"merlin_3d", "xray_18", "ocr"}
             remote_ping_meta: dict = {}
 
+            if eff_needs_nc and (commercial_only or not allow_noncommercial or not worker.is_worker_noncommercial_enabled()):
+                raise PermissionError(
+                    f"Non-commercial action {act!r} blocked on local host: commercial-only policy enforced"
+                )
             if is_remote:
                 try:
                     remote_ping_meta, _ = _ssh_call(gcfg, {"action": "ping"}, b"", timeout=20)
@@ -993,13 +999,9 @@ def dispatch_pack_gpu_run(
                     }
                 if eff_needs_nc and not remote_ping_meta.get("noncommercial_runtime_enabled"):
                     raise PermissionError(
-                        f"Non-commercial action {act!r} blocked: remote GPU worker has MEDCARE_ALLOW_NONCOMMERCIAL disabled"
+                        f"Non-commercial action {act!r} blocked: remote GPU worker has commercial-only policy enforced"
                     )
             else:
-                if eff_needs_nc and not worker.is_worker_noncommercial_enabled():
-                    raise PermissionError(
-                        f"Non-commercial action {act!r} blocked on local host: set MEDCARE_ALLOW_NONCOMMERCIAL=1"
-                    )
                 local_probe = worker.probe_gpu()
                 req_mods = dispatch.get("runtime_modules") or []
                 missing = []
@@ -1092,8 +1094,10 @@ def dispatch_pack_gpu_run(
                     hdr = {"action": act, "device": "gpu", "suffix": ".nii.gz"}
                     if task:
                         hdr["task"] = task
-                    if eff_needs_nc and allow_noncommercial:
+                    if eff_needs_nc and allow_noncommercial and not commercial_only:
                         hdr["allow_noncommercial"] = True
+                    elif commercial_only:
+                        hdr["commercial_only"] = True
                 else:
                     raise ValueError(f"unsupported GPU worker action: {act!r}")
 
@@ -1188,10 +1192,9 @@ def dispatch_pack_gpu_run(
             or model_entry.get("license_classification") == "non_commercial_research_only"
             or dispatch["action"] in worker.NONCOMMERCIAL_WORKER_ACTIONS
         )
-        if eff_sub_nc and not worker.is_worker_noncommercial_enabled():
+        if eff_sub_nc and (commercial_only or not allow_noncommercial or not worker.is_worker_noncommercial_enabled()):
             raise PermissionError(
-                f"Non-commercial GPU subprocess {dispatch['action']!r} blocked on local host: "
-                "set MEDCARE_ALLOW_NONCOMMERCIAL=1 on the host executing inference"
+                f"Non-commercial GPU subprocess {dispatch['action']!r} blocked on local host: commercial-only policy enforced"
             )
 
         act_sub = dispatch["action"]
