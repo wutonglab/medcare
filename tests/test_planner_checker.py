@@ -488,6 +488,24 @@ class PlannerCheckerLoopTests(unittest.TestCase):
             c6_top = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C6_license_and_capability_honesty")
             self.assertEqual(c6_top["status"], "FAIL")
             self.assertTrue(any("commercial_only/allow_noncommercial=false" in e for e in c6_top["evidence"]))
+
+        # Legacy state without explicit_allow_noncommercial=True allows personal receipt (opt_in=False), but rejects forged workspace_noncommercial_opt_in=True
+        leg_pf = json.loads(orig_pf)
+        leg_pf["pack_configs"]["hepatobiliary-gpu"] = {
+            "enabled_at": "2027-01-01T00:00:00Z",
+            "tier": "gpu",
+            "license_classification": "non_commercial_research_only",
+            "commercial_only": False,
+            "allow_noncommercial": True,
+        }
+        pf_path.write_text(json.dumps(leg_pf), encoding="utf-8")
+        self.assertEqual(next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C6_license_and_capability_honesty")["status"], "WARN")
+        rcpt_doc = json.loads(valid_nc_rcpt.read_text(encoding="utf-8"))
+        rcpt_doc["license_gate"]["workspace_noncommercial_opt_in"] = True
+        valid_nc_rcpt.write_text(json.dumps(rcpt_doc), encoding="utf-8")
+        c6_leg_forge = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C6_license_and_capability_honesty")
+        self.assertEqual(c6_leg_forge["status"], "FAIL")
+        self.assertTrue(any("explicit_allow_noncommercial=True provenance" in e for e in c6_leg_forge["evidence"]))
         pf_path.write_text(orig_pf, encoding="utf-8")
         valid_nc_rcpt.unlink()
 

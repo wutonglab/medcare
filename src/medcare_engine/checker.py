@@ -1057,22 +1057,16 @@ def _verify_pack_receipt_against_catalog(
         )
         ws_has_explicit_nc = (
             not ws_commercial_only
-            and (
-                ws_pcfg.get("explicit_allow_noncommercial") is True
-                or (ws_pcfg.get("allow_noncommercial") is True and ws_pcfg.get("explicit_allow_noncommercial") is not False)
-            )
+            and ws_pcfg.get("explicit_allow_noncommercial") is True
         )
         ws_has_explicit_gt = (
             not ws_gt_forbidden
-            and (
-                ws_pcfg.get("explicit_accept_gated_terms") is True
-                or (ws_pcfg.get("accept_gated_terms") is True and ws_pcfg.get("explicit_accept_gated_terms") is not False)
-            )
+            and ws_pcfg.get("explicit_accept_gated_terms") is True
         )
         if lg.get("workspace_noncommercial_opt_in") is True and not ws_has_explicit_nc:
-            errs.append(f"state/{srel}: receipt forged workspace_noncommercial_opt_in=True without explicit workspace opt-in")
+            errs.append(f"state/{srel}: receipt forged workspace_noncommercial_opt_in=True without explicit_allow_noncommercial=True provenance in state/packs.json")
         if lg.get("workspace_gated_terms_opt_in") is True and not ws_has_explicit_gt:
-            errs.append(f"state/{srel}: receipt forged workspace_gated_terms_opt_in=True without explicit workspace opt-in")
+            errs.append(f"state/{srel}: receipt forged workspace_gated_terms_opt_in=True without explicit_accept_gated_terms=True provenance in state/packs.json")
         if cat_model_nc:
             if ws_commercial_only:
                 errs.append(
