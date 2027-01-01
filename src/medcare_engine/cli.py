@@ -1051,6 +1051,8 @@ def main(argv=None):
     pt_cp.add_argument("--duration", type=float, default=10.0, help="Capture window in seconds")
     pt_cp.add_argument("--allow-host", action="append", default=[], help="Allowlist hostname rule (repeatable)")
     pt_cp.add_argument("--deny-host", action="append", default=[], help="Denylist hostname rule (repeatable)")
+    pt_cp.add_argument("--allow-segment", action="append", default=[], help="Declarative URL path segment allowlist token (repeatable)")
+    pt_cp.add_argument("--allow-key", action="append", default=[], help="Declarative query/JSON key allowlist token (repeatable)")
     pt_dl = ptl_sub.add_parser("download", help="Authenticated same-origin CDP/Playwright portal download with SHA-256 verification")
     pt_dl.add_argument("case_dir", help="Patient case workspace directory outside engine repo")
     pt_dl.add_argument("--cdp-url", required=True, help="Local CDP base URL, e.g. http://127.0.0.1:19222")
@@ -1490,6 +1492,8 @@ def main(argv=None):
                     duration=args.duration,
                     allow_hosts=args.allow_host or None,
                     deny_hosts=args.deny_host or None,
+                    allow_segments=args.allow_segment or None,
+                    allow_keys=args.allow_key or None,
                 )
             elif args.portal_action == "download":
                 res = bplug.download.portal_download(

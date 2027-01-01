@@ -31,6 +31,7 @@ RUN set -eux; \
         tigervnc-standalone-server \
         tigervnc-tools \
         tini \
+        util-linux \
         x11-xserver-utils \
         xrdp; \
     locale-gen zh_CN.UTF-8 en_US.UTF-8; \
@@ -65,7 +66,19 @@ RUN set -eux; \
         groupadd -g 1000 browser; \
     fi; \
     usermod -g 1000 browser; \
-    install -d -m 0700 -o 1000 -g 1000 /data /data/profile /data/inbox /data/raw /home/browser/.config/openbox; \
+    install -d -m 0755 -o 0 -g 0 /data; \
+    install -d -m 0700 -o 1000 -g 1000 \
+        /data/profile /data/inbox /data/raw \
+        /home/browser \
+        /home/browser/.config \
+        /home/browser/.config/openbox \
+        /home/browser/.config/google-chrome \
+        "/home/browser/.config/google-chrome/Crash Reports" \
+        /home/browser/.cache \
+        /home/browser/.local \
+        /home/browser/.local/share \
+        /home/browser/.pki; \
+    chown -hR 1000:1000 /home/browser; \
     install -d -m 0755 /var/run/dbus /var/run/xrdp /usr/local/lib/medcare-browser; \
     if [ ! -f /etc/xrdp/rsakeys.ini ]; then \
         xrdp-keygen xrdp /etc/xrdp/rsakeys.ini; \
@@ -77,12 +90,15 @@ COPY openbox-rc.xml /home/browser/.config/openbox/rc.xml
 COPY cdp_proxy.py /usr/local/lib/medcare-browser/cdp_proxy.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 
-RUN chown 1000:1000 /home/browser/.config/openbox/rc.xml && \
+RUN chown -hR 1000:1000 /home/browser && \
     chmod 0644 /etc/xrdp/xrdp.ini /etc/xdg/openbox/rc.xml /home/browser/.config/openbox/rc.xml /usr/local/lib/medcare-browser/cdp_proxy.py && \
     chmod 0755 /usr/local/bin/entrypoint.sh
 
 ENV LANG=zh_CN.UTF-8 \
     LC_ALL=zh_CN.UTF-8 \
+    HOME=/home/browser \
+    XDG_CONFIG_HOME=/home/browser/.config \
+    XDG_CACHE_HOME=/home/browser/.cache \
     DISPLAY=:99 \
     SCREEN_RES=1920x1080 \
     RDP_PASS_FILE=/run/medcare-browser/rdp-password

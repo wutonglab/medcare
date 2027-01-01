@@ -1,7 +1,11 @@
-"""Pluggable Isolated Headed-Browser & Hospital Portal Intake Extension (`plugins/browser`)."""
+"""Pluggable Isolated Headed-Browser & Hospital Portal Intake Extension (`plugins/browser`).
+
+All MCP tools fail closed unless an active container session is cryptographically bound
+to the active patient workspace (`viewer.home()` / `MEDCARE_PATIENT_DIR`), active profile,
+and session ID—never falling back to shared default ports.
+"""
 from __future__ import annotations
 
-import json, os
 from . import cdp, download, session as sess_mod
 
 PLUGIN_TOOLS = frozenset({
@@ -13,47 +17,25 @@ PLUGIN_TOOLS = frozenset({
 })
 
 
-def _resolve_session_endpoints(
-    case_dir,
-    prof: str | None,
+def _resolve_bound_mcp_endpoints(
     sess_name: str,
     cfg: dict,
     *,
     rdp_host: str = "",
     rdp_port: int = 0,
     cdp_url: str = "",
-) -> tuple[str, int, str]:
+) -> tuple[object, str | None, str, int, str]:
+    case_dir, prof = sess_mod.resolve_active_workspace_case_dir()
     eff_session = sess_mod.validate_session_id(sess_name or str(cfg.get("session") or "default"))
-    eff_rdp_host = (rdp_host or str(cfg.get("rdp_host") or "")).strip()
-    eff_rdp_port = int(rdp_port or cfg.get("rdp_port") or 0)
-    eff_cdp_url = (cdp_url or str(cfg.get("cdp_url") or "")).strip()
-
-    try:
-        layout = sess_mod.resolve_case_layout(case_dir, profile=prof, create=False)
-        with sess_mod.open_pinned_case_dir(layout["state_dir"], create=False) as (st_p, st_fd):
-            _, sfd = sess_mod.walk_subdir_nofollow(st_fd, st_p, ["browser-sessions", eff_session], create=False)
-            try:
-                raw_m = sess_mod.read_regular_at_fd(sfd, "session.json")
-            finally:
-                os.close(sfd)
-        if raw_m:
-            meta = json.loads(raw_m.decode("utf-8"))
-            if isinstance(meta, dict):
-                if not eff_cdp_url and meta.get("cdp_url"):
-                    eff_cdp_url = str(meta["cdp_url"])
-                if not eff_rdp_port and meta.get("rdp_port"):
-                    eff_rdp_port = int(meta["rdp_port"])
-                if not eff_rdp_host and meta.get("rdp_bind"):
-                    rb = str(meta["rdp_bind"])
-                    eff_rdp_host = "127.0.0.1" if rb in ("0.0.0.0", "::") else rb
-    except Exception:
-        pass
-
-    return (
-        eff_rdp_host or "127.0.0.1",
-        eff_rdp_port or sess_mod.DEFAULT_RDP_PORT,
-        eff_cdp_url or f"http://127.0.0.1:{sess_mod.DEFAULT_CDP_PORT}",
+    bound = sess_mod.verify_bound_case_session(
+        case_dir,
+        session=eff_session,
+        profile=prof,
+        expected_cdp_url=cdp_url or str(cfg.get("cdp_url") or ""),
+        expected_rdp_host=rdp_host or str(cfg.get("rdp_host") or ""),
+        expected_rdp_port=int(rdp_port or cfg.get("rdp_port") or 0),
     )
+    return case_dir, prof, str(bound["rdp_host"]), int(bound["rdp_port"]), str(bound["cdp_url"])
 
 
 def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
@@ -61,7 +43,7 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
 
     @mcp.tool(structured_output=False)
     def browser_session_status(session: str = "") -> dict:
-        """[Browser Plugin] List isolated headed-Chrome/RDP container status and local metadata scoped to the active patient workspace."""
+        """[Browser Plugin] List isolated headed-Chrome/RDP container status and verified binding scoped to the active patient workspace."""
         case_dir, prof = sess_mod.resolve_active_workspace_case_dir()
         return sess_mod.status_sessions(case_dir, session=session or None, profile=prof)
 
@@ -72,10 +54,9 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
         rdp_port: int = 0,
         cdp_url: str = "",
     ) -> dict:
-        """[Browser Plugin] Zero-write protocol healthcheck verifying MS-RDPBCGR X.224 handshake and non-headless desktop Chrome CDP readiness."""
-        case_dir, prof = sess_mod.resolve_active_workspace_case_dir()
-        rh, rp, cu = _resolve_session_endpoints(
-            case_dir, prof, session, cfg, rdp_host=rdp_host, rdp_port=rdp_port, cdp_url=cdp_url
+        """[Browser Plugin] Zero-write protocol healthcheck on the active case's bound browser container (MS-RDPBCGR X.224 + headed Chrome CDP)."""
+        _, _, rh, rp, cu = _resolve_bound_mcp_endpoints(
+            session, cfg, rdp_host=rdp_host, rdp_port=rdp_port, cdp_url=cdp_url
         )
         return sess_mod.probe_session(rh, rp, cu)
 
@@ -88,9 +69,8 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
         deny_hosts: list[str] | None = None,
         session: str = "default",
     ) -> dict:
-        """[Browser Plugin] Inspect compact accessibility tree (@e1, role, name, value; passwords redacted) on active or isolated pinned portal tab."""
-        case_dir, prof = sess_mod.resolve_active_workspace_case_dir()
-        _, _, eff_cdp = _resolve_session_endpoints(case_dir, prof, session, cfg, cdp_url=cdp_url)
+        """[Browser Plugin] Inspect compact accessibility tree (@e1, role, name, value; passwords redacted) on the active case's bound browser session."""
+        _, _, _, _, eff_cdp = _resolve_bound_mcp_endpoints(session, cfg, cdp_url=cdp_url)
         res = cdp.cdp_a11y(
             eff_cdp,
             url=url or None,
@@ -98,8 +78,8 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
             allow_hosts=allow_hosts,
             deny_hosts=deny_hosts,
         )
-        if res.get("page_url", "").startswith(("http://", "https://")):
-            res["agent_browser_hints"] = download.agent_browser_hints(eff_cdp, target_url=res["page_url"])
+        if res.get("page_origin"):
+            res["agent_browser_hints"] = download.agent_browser_hints(eff_cdp, target_url=res["page_origin"])
         return res
 
     @mcp.tool(structured_output=False)
@@ -109,17 +89,20 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
         duration: float = 10.0,
         allow_hosts: list[str] | None = None,
         deny_hosts: list[str] | None = None,
+        allow_segments: list[str] | None = None,
+        allow_keys: list[str] | None = None,
         session: str = "default",
     ) -> dict:
-        """[Browser Plugin] Capture allowlisted XHR/Fetch portal endpoints and inferred JSON response schemas with all raw values scrubbed."""
-        case_dir, prof = sess_mod.resolve_active_workspace_case_dir()
-        _, _, eff_cdp = _resolve_session_endpoints(case_dir, prof, session, cfg, cdp_url=cdp_url)
+        """[Browser Plugin] Capture allowlisted XHR/Fetch portal endpoints and declarative JSON schemas (zero raw URL/values) on the bound session."""
+        _, _, _, _, eff_cdp = _resolve_bound_mcp_endpoints(session, cfg, cdp_url=cdp_url)
         return cdp.cdp_capture(
             eff_cdp,
             url=url or None,
             duration=duration,
             allow_hosts=allow_hosts,
             deny_hosts=deny_hosts,
+            allow_segments=allow_segments,
+            allow_keys=allow_keys,
         )
 
     @mcp.tool(structured_output=False)
@@ -134,9 +117,8 @@ def register_tools(mcp, plugin_cfg: dict | None = None) -> None:
         deny_hosts: list[str] | None = None,
         session: str = "default",
     ) -> dict:
-        """[Browser Plugin] Download authorized portal file/DICOM/PDF inside the live authenticated browser session into inbox/ or raw/ with SHA-256 verification."""
-        case_dir, prof = sess_mod.resolve_active_workspace_case_dir()
-        _, _, eff_cdp = _resolve_session_endpoints(case_dir, prof, session, cfg, cdp_url=cdp_url)
+        """[Browser Plugin] Download authorized portal file/DICOM/PDF inside the active case's bound browser session into inbox/ or raw/ with SHA-256 verification."""
+        case_dir, prof, _, _, eff_cdp = _resolve_bound_mcp_endpoints(session, cfg, cdp_url=cdp_url)
         return download.portal_download(
             case_dir,
             target_url,

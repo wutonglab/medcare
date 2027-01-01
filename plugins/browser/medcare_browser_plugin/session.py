@@ -3,14 +3,18 @@
 Security invariants:
   - Pure `subprocess.run` list `argv` (`shell=False` everywhere)
   - CDP binds to `127.0.0.1` by default and NEVER permits wildcard `0.0.0.0` / `::`
+  - Dedicated ICC-disabled Docker bridge network (`medcare-browser-isolated`, `enable_icc=false`)
+    so sibling containers cannot cross-connect to another case's CDP proxy
   - Auto-generated per-session RDP password written via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`)
     and mounted read-only at `/run/medcare-browser/rdp-password` (NEVER in argv, env, or logs)
-  - Strict `O_DIRECTORY | O_NOFOLLOW` case workspace mounts (`inbox/`, `raw/`, `state/browser-profile/<session>/`)
-    outside `ENGINE_ROOT`
+  - Pinned `O_DIRECTORY | O_NOFOLLOW` directory descriptors held open across `docker run`
+    with `/proc/self/fd/<fd>` canonical paths and post-mount `(st_dev, st_ino)` + `Mounts` verification
+  - Host caller UID/GID passed into container (`HOST_UID`/`HOST_GID`) so bind-mounted `0700`
+    case directories NEVER change ownership on non-1000 hosts
 """
 from __future__ import annotations
 
-import contextlib, datetime, errno, hashlib, ipaddress, json, os, re, secrets, shutil, socket, stat, subprocess, sys, time
+import contextlib, datetime, errno, fcntl, hashlib, ipaddress, json, os, re, secrets, shutil, socket, stat, subprocess, sys, time
 from pathlib import Path
 from medcare_engine import profiles, sync, viewer
 from medcare_engine.viewer import ENGINE_ROOT
@@ -24,6 +28,7 @@ SCREEN_RES_RE = re.compile(r"^[0-9]{3,4}x[0-9]{3,4}$")
 ASCII_SECRET_RE = re.compile(r"^[!-~]{16,128}$")
 
 DEFAULT_IMAGE = "medcare/browser-session:latest"
+ISOLATED_NETWORK_NAME = "medcare-browser-isolated"
 DEFAULT_RDP_BIND = "127.0.0.1"
 DEFAULT_CDP_BIND = "127.0.0.1"
 DEFAULT_RDP_PORT = 13389
@@ -91,14 +96,54 @@ def validate_proxy_url(proxy: str) -> str:
     return raw
 
 
-def _assert_owned_dir_stat(st: os.stat_result, label: Path | str) -> None:
+def _effective_browser_ugid() -> tuple[int, int]:
+    uid = os.getuid()
+    gid = os.getgid()
+    if uid <= 0 or gid <= 0:
+        return 1000, 1000
+    return uid, gid
+
+
+def _resolve_fd_canonical_path(fd: int, fallback: Path) -> Path:
+    if sys.platform.startswith("linux"):
+        proc_link = f"/proc/self/fd/{fd}"
+        if os.path.exists(proc_link):
+            resolved = Path(os.readlink(proc_link))
+            st_fd = os.fstat(fd)
+            st_path = os.lstat(resolved)
+            if stat.S_ISLNK(st_path.st_mode) or (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                raise ValueError(f"pinned descriptor path replaced or symlinked during setup: {resolved}")
+            return resolved
+    elif sys.platform == "darwin":
+        f_getpath = getattr(fcntl, "F_GETPATH", 50)
+        raw = fcntl.fcntl(fd, f_getpath, bytes(1024))
+        resolved = Path(raw.split(b"\x00", 1)[0].decode("utf-8"))
+        st_fd = os.fstat(fd)
+        st_path = os.lstat(resolved)
+        if stat.S_ISLNK(st_path.st_mode) or (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+            raise ValueError(f"pinned descriptor path replaced or symlinked during setup: {resolved}")
+        return resolved
+    st_fd = os.fstat(fd)
+    st_fb = os.lstat(fallback)
+    if stat.S_ISLNK(st_fb.st_mode) or (st_fd.st_dev, st_fd.st_ino) != (st_fb.st_dev, st_fb.st_ino):
+        raise ValueError(f"pinned descriptor identity mismatch at {fallback}")
+    return fallback
+
+
+def _assert_owned_dir_stat(st: os.stat_result, label: Path | str, *, is_leaf: bool = False) -> None:
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"non-directory component in path: {label}")
     my_uid = os.geteuid()
-    if st.st_uid not in (my_uid, 0):
-        raise PermissionError(f"foreign directory ownership forbidden (uid={st.st_uid} != {my_uid}): {label}")
-    if (st.st_mode & 0o002) and not (st.st_mode & stat.S_ISVTX):
-        raise PermissionError(f"world-writable directory forbidden: {label}")
+    if is_leaf:
+        if my_uid != 0 and st.st_uid != my_uid:
+            raise PermissionError(f"case directory ownership mismatch (uid={st.st_uid} != {my_uid}): {label}")
+        if st.st_mode & 0o022:
+            raise PermissionError(f"group/world-writable case directory forbidden: {label}")
+    else:
+        if st.st_uid not in (my_uid, 0):
+            raise PermissionError(f"foreign directory ownership forbidden (uid={st.st_uid} != {my_uid}): {label}")
+        if (st.st_mode & 0o002) and not (st.st_mode & stat.S_ISVTX):
+            raise PermissionError(f"world-writable directory forbidden: {label}")
 
 
 @contextlib.contextmanager
@@ -123,8 +168,10 @@ def open_pinned_case_dir(raw_path: str | Path, *, create: bool = False):
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     cur_fd = os.open(p.anchor, os.O_RDONLY | o_dir)
     cur_path = Path(p.anchor)
+    parts_tail = p.parts[1:]
     try:
-        for idx, part in enumerate(p.parts[1:]):
+        for idx, part in enumerate(parts_tail):
+            is_last = idx == len(parts_tail) - 1
             next_label = cur_path / part
             if sys.platform == "darwin" and idx == 0 and part in ("var", "tmp", "etc") and next_label.is_symlink():
                 res_root = next_label.resolve(strict=True)
@@ -150,16 +197,14 @@ def open_pinned_case_dir(raw_path: str | Path, *, create: bool = False):
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise ValueError(f"symlink or non-directory forbidden in path: {next_label}") from exc
                 raise
-            _assert_owned_dir_stat(os.fstat(nfd), next_label)
+            if create and is_last:
+                os.fchmod(nfd, 0o700)
+            _assert_owned_dir_stat(os.fstat(nfd), next_label, is_leaf=is_last)
             os.close(cur_fd)
             cur_fd = nfd
             cur_path = next_label
 
-        leaf_st = os.fstat(cur_fd)
-        if leaf_st.st_mode & 0o002:
-            raise PermissionError(f"world-writable case directory forbidden: {cur_path}")
-        proc_fd = Path(f"/proc/self/fd/{cur_fd}")
-        canon = Path(os.readlink(proc_fd)) if proc_fd.exists() else cur_path.resolve(strict=True)
+        canon = _resolve_fd_canonical_path(cur_fd, cur_path)
         if canon.is_relative_to(ENGINE_ROOT):
             raise ValueError("patient case workspace must reside outside the medcare engine repository")
         yield canon, cur_fd
@@ -181,7 +226,8 @@ def walk_subdir_nofollow(
     dfd = os.dup(root_fd)
     cur = root_path
     try:
-        for seg in parts:
+        for idx, seg in enumerate(parts):
+            is_last = idx == len(parts) - 1
             if not seg or seg in (".", "..") or "/" in seg or "\\" in seg:
                 raise ValueError(f"unsafe relative segment {seg!r}")
             cur = cur / seg
@@ -194,12 +240,13 @@ def walk_subdir_nofollow(
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise ValueError(f"symlink or non-directory forbidden in path: {cur}") from exc
                 raise
-            _assert_owned_dir_stat(os.fstat(nfd), cur)
+            if enforce_private_leaf and is_last:
+                os.fchmod(nfd, mode)
+            _assert_owned_dir_stat(os.fstat(nfd), cur, is_leaf=is_last)
             os.close(dfd)
             dfd = nfd
-        if enforce_private_leaf:
-            os.fchmod(dfd, mode)
-        return cur, dfd
+        canon_cur = _resolve_fd_canonical_path(dfd, cur)
+        return canon_cur, dfd
     except BaseException:
         os.close(dfd)
         raise
@@ -253,6 +300,8 @@ def read_regular_at_fd(dir_fd: int, filename: str, *, max_bytes: int = 1_048_576
         st = os.fstat(ffd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"non-regular file forbidden: {filename}")
+        if os.geteuid() != 0 and st.st_uid != os.geteuid():
+            raise PermissionError(f"foreign file ownership forbidden: {filename}")
         if st.st_size > max_bytes:
             raise ValueError(f"file exceeds size cap: {filename}")
         chunks: list[bytes] = []
@@ -308,7 +357,7 @@ def resolve_case_layout(case_dir: str | Path, *, profile: str | None = None, cre
             os.close(prof_fd)
         st_p, st_fd = walk_subdir_nofollow(root_fd, canon_root, st_rel, create=create, mode=0o700, enforce_private_leaf=create)
         os.close(st_fd)
-    case_id = hashlib.sha256(str(prof_p).encode("utf-8")).hexdigest()[:10]
+    case_sha256 = hashlib.sha256(str(prof_p).encode("utf-8")).hexdigest()
     return {
         "case_root": canon_root,
         "profile": eff_prof,
@@ -316,8 +365,98 @@ def resolve_case_layout(case_dir: str | Path, *, profile: str | None = None, cre
         "state_dir": st_p,
         "inbox_dir": inbox_p,
         "raw_dir": raw_p,
-        "case_id": case_id,
+        "case_id": case_sha256[:10],
+        "case_sha256": case_sha256,
     }
+
+
+@contextlib.contextmanager
+def _pinned_session_mounts(
+    case_dir: str | Path,
+    sess: str,
+    *,
+    profile: str | None = None,
+    reuse_password: bool = False,
+):
+    """Hold all directory & secret FDs open across `docker run` and verify zero path swap."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    opened_fds: list[int] = []
+    try:
+        with open_pinned_case_dir(case_dir, create=True) as (canon_root, root_fd):
+            eff_prof, prof_dir_rel = profiles.resolve_profile(canon_root, profiles.effective_selector(profile))
+            st_dir_rel = profiles.default_state_dir(canon_root, eff_prof, prof_dir_rel)
+            prof_parts = [] if prof_dir_rel == canon_root else list(prof_dir_rel.relative_to(canon_root).parts)
+            st_parts = list(st_dir_rel.relative_to(canon_root).parts)
+
+            case_prof_p, case_prof_fd = walk_subdir_nofollow(root_fd, canon_root, prof_parts, create=True, mode=0o700)
+            opened_fds.append(case_prof_fd)
+
+            inbox_p, inbox_fd = walk_subdir_nofollow(
+                case_prof_fd, case_prof_p, ["inbox"], create=True, mode=0o700, enforce_private_leaf=True
+            )
+            opened_fds.append(inbox_fd)
+
+            raw_p, raw_fd = walk_subdir_nofollow(
+                case_prof_fd, case_prof_p, ["raw"], create=True, mode=0o700, enforce_private_leaf=True
+            )
+            opened_fds.append(raw_fd)
+
+            st_p, st_fd = walk_subdir_nofollow(
+                root_fd, canon_root, st_parts, create=True, mode=0o700, enforce_private_leaf=True
+            )
+            opened_fds.append(st_fd)
+
+            bprof_p, bprof_fd = walk_subdir_nofollow(
+                st_fd, st_p, ["browser-profile", sess], create=True, mode=0o700, enforce_private_leaf=True
+            )
+            opened_fds.append(bprof_fd)
+
+            sess_p, sess_fd = walk_subdir_nofollow(
+                st_fd, st_p, ["browser-sessions", sess], create=True, mode=0o700, enforce_private_leaf=True
+            )
+            opened_fds.append(sess_fd)
+
+            _scrub_profile_crash_marker_at_fd(bprof_fd)
+            _ensure_rdp_password_file(sess_fd, sess_p, reuse_password=reuse_password)
+
+            pass_fd = os.open("rdp-password", os.O_RDONLY | o_nofollow, dir_fd=sess_fd)
+            opened_fds.append(pass_fd)
+            pst = os.fstat(pass_fd)
+            if not stat.S_ISREG(pst.st_mode) or stat.S_IMODE(pst.st_mode) not in (0o600, 0o400):
+                raise PermissionError("rdp-password must be a regular 0600/0400 file")
+
+            def _snapshot_identities() -> dict[str, tuple[Path, tuple[int, int]]]:
+                return {
+                    "case_prof": (_resolve_fd_canonical_path(case_prof_fd, case_prof_p), (os.fstat(case_prof_fd).st_dev, os.fstat(case_prof_fd).st_ino)),
+                    "inbox": (_resolve_fd_canonical_path(inbox_fd, inbox_p), (os.fstat(inbox_fd).st_dev, os.fstat(inbox_fd).st_ino)),
+                    "raw": (_resolve_fd_canonical_path(raw_fd, raw_p), (os.fstat(raw_fd).st_dev, os.fstat(raw_fd).st_ino)),
+                    "state": (_resolve_fd_canonical_path(st_fd, st_p), (os.fstat(st_fd).st_dev, os.fstat(st_fd).st_ino)),
+                    "browser_profile": (_resolve_fd_canonical_path(bprof_fd, bprof_p), (os.fstat(bprof_fd).st_dev, os.fstat(bprof_fd).st_ino)),
+                    "pass_file": (_resolve_fd_canonical_path(pass_fd, sess_p / "rdp-password"), (pst.st_dev, pst.st_ino)),
+                }
+
+            snap = _snapshot_identities()
+            case_sha256 = hashlib.sha256(str(snap["case_prof"][0]).encode("utf-8")).hexdigest()
+            bprof_sha256 = hashlib.sha256(str(snap["browser_profile"][0]).encode("utf-8")).hexdigest()
+            yield {
+                "profile": eff_prof,
+                "case_prof_dir": snap["case_prof"][0],
+                "inbox_dir": snap["inbox"][0],
+                "raw_dir": snap["raw"][0],
+                "state_dir": snap["state"][0],
+                "browser_profile_dir": snap["browser_profile"][0],
+                "pass_file": snap["pass_file"][0],
+                "sess_fd": sess_fd,
+                "case_id": case_sha256[:10],
+                "case_sha256": case_sha256,
+                "browser_profile_sha256": bprof_sha256,
+                "reverify": _snapshot_identities,
+                "expected_ids": {k: v[1] for k, v in snap.items()},
+            }
+    finally:
+        for fd in reversed(opened_fds):
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def resolve_active_workspace_case_dir(explicit_profile: str | None = None) -> tuple[Path, str | None]:
@@ -348,6 +487,54 @@ def _require_docker_binary(docker_bin: str = "docker") -> str:
     return resolved
 
 
+def _ensure_isolated_docker_network(docker: str, network_name: str = ISOLATED_NETWORK_NAME) -> str:
+    insp = subprocess.run(
+        [docker, "network", "inspect", network_name],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if insp.returncode == 0:
+        arr = json.loads(insp.stdout or "[]")
+        if not isinstance(arr, list) or not arr:
+            raise RuntimeError(f"docker network inspect {network_name} returned empty payload")
+        opts = (arr[0].get("Options") or {}) if isinstance(arr[0], dict) else {}
+        if str(opts.get("com.docker.network.bridge.enable_icc", "")).lower() != "false":
+            raise PermissionError(
+                f"existing Docker network {network_name!r} does not disable inter-container communication "
+                "(com.docker.network.bridge.enable_icc=false required)"
+            )
+        return network_name
+
+    create_proc = subprocess.run(
+        [
+            docker,
+            "network",
+            "create",
+            "--driver", "bridge",
+            "--opt", "com.docker.network.bridge.enable_icc=false",
+            "--label", "medcare.plugin=browser",
+            network_name,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if create_proc.returncode != 0:
+        # Handle concurrent create race cleanly by re-inspecting
+        insp2 = subprocess.run([docker, "network", "inspect", network_name], capture_output=True, text=True, timeout=10, check=False)
+        if insp2.returncode == 0:
+            arr2 = json.loads(insp2.stdout or "[]")
+            opts2 = (arr2[0].get("Options") or {}) if (isinstance(arr2, list) and arr2) else {}
+            if str(opts2.get("com.docker.network.bridge.enable_icc", "")).lower() == "false":
+                return network_name
+        err = (create_proc.stderr or create_proc.stdout or "").strip()[-300:]
+        raise RuntimeError(f"failed to create isolated Docker network {network_name}: {err}")
+    return network_name
+
+
 def _ensure_rdp_password_file(sess_fd: int, sess_dir: Path, *, reuse_password: bool = False) -> Path:
     pw_path = sess_dir / "rdp-password"
     if reuse_password:
@@ -367,34 +554,44 @@ def _ensure_rdp_password_file(sess_fd: int, sess_dir: Path, *, reuse_password: b
     return pw_path
 
 
+def _scrub_profile_crash_marker_at_fd(prof_fd: int) -> None:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(lock_name, dir_fd=prof_fd)
+    try:
+        def_fd = os.open("Default", os.O_RDONLY | o_dir | o_nofollow, dir_fd=prof_fd)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError("symlink or non-directory forbidden at browser-profile/Default") from exc
+        raise
+    try:
+        raw = read_regular_at_fd(def_fd, "Preferences", max_bytes=8 * 1024 * 1024)
+        if raw is None:
+            return
+        try:
+            prefs = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(prefs, dict):
+            return
+        p_sec = prefs.get("profile")
+        if isinstance(p_sec, dict) and p_sec.get("exit_type") == "Crashed":
+            p_sec["exit_type"] = "Normal"
+            p_sec["exited_cleanly"] = True
+            atomic_write_secret_at_fd(def_fd, "Preferences", json.dumps(prefs, ensure_ascii=False).encode("utf-8"), mode=0o600)
+    finally:
+        os.close(def_fd)
+
+
 def _scrub_profile_crash_marker(profile_dir: Path) -> None:
     if not profile_dir.exists() or profile_dir.is_symlink():
         return
-    with open_pinned_case_dir(profile_dir, create=False) as (prof_p, prof_fd):
-        for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(lock_name, dir_fd=prof_fd)
-        try:
-            _, def_fd = walk_subdir_nofollow(prof_fd, prof_p, ["Default"], create=False)
-        except FileNotFoundError:
-            return
-        try:
-            raw = read_regular_at_fd(def_fd, "Preferences", max_bytes=8 * 1024 * 1024)
-            if raw is None:
-                return
-            try:
-                prefs = json.loads(raw.decode("utf-8"))
-            except Exception:
-                return
-            if not isinstance(prefs, dict):
-                return
-            p_sec = prefs.get("profile")
-            if isinstance(p_sec, dict) and p_sec.get("exit_type") == "Crashed":
-                p_sec["exit_type"] = "Normal"
-                p_sec["exited_cleanly"] = True
-                atomic_write_secret_at_fd(def_fd, "Preferences", json.dumps(prefs, ensure_ascii=False).encode("utf-8"), mode=0o600)
-        finally:
-            os.close(def_fd)
+    with open_pinned_case_dir(profile_dir, create=False) as (_, prof_fd):
+        _scrub_profile_crash_marker_at_fd(prof_fd)
 
 
 def probe_rdp_x224(host: str, port: int, *, timeout: float = 5.0) -> dict:
@@ -447,7 +644,8 @@ def probe_rdp_x224(host: str, port: int, *, timeout: float = 5.0) -> dict:
 
 
 def probe_cdp_headed(cdp_url: str, *, timeout: float = 5.0) -> dict:
-    base_url, _, _ = cdp.validate_cdp_endpoint(cdp_url)
+    base_url, cdp_host, cdp_port = cdp.validate_cdp_endpoint(cdp_url)
+    cdp_scheme = "https" if base_url.startswith("https://") else "http"
     t0 = time.monotonic()
     try:
         ver = cdp.cdp_http_json(base_url, "/json/version", method="GET", timeout=timeout)
@@ -463,6 +661,10 @@ def probe_cdp_headed(cdp_url: str, *, timeout: float = 5.0) -> dict:
 
     if not browser_str or not ws_url.startswith(("ws://", "wss://")):
         return {"ok": False, "url": base_url, "error": "missing Browser or webSocketDebuggerUrl in /json/version"}
+    try:
+        cdp.verify_ws_bound_to_cdp(ws_url, cdp_scheme=cdp_scheme, cdp_host=cdp_host, cdp_port=cdp_port)
+    except Exception as exc:
+        return {"ok": False, "url": base_url, "error": str(exc)}
     if "HeadlessChrome" in browser_str or "HeadlessChrome" in ua_str:
         return {"ok": False, "url": base_url, "headed": False, "error": "HeadlessChrome detected; headed desktop Chrome required"}
 
@@ -536,7 +738,9 @@ def _inspect_container(docker: str, cname: str) -> dict | None:
     )
     if proc.returncode != 0:
         err = (proc.stderr or "").strip()
-        if f"No such object: {cname}" in err or f"No such container: {cname}" in err:
+        err_low = err.lower()
+        cname_low = cname.lower()
+        if f"no such object: {cname_low}" in err_low or f"no such container: {cname_low}" in err_low:
             return None
         raise RuntimeError(f"docker inspect {cname} failed: {err[:300]}")
     arr = json.loads(proc.stdout or "[]")
@@ -544,6 +748,7 @@ def _inspect_container(docker: str, cname: str) -> dict | None:
 
 
 def _graceful_flush_root_chrome(docker: str, cname: str) -> None:
+    b_uid, b_gid = _effective_browser_ugid()
     flush_py = (
         "import os, signal, time\n"
         "from pathlib import Path\n"
@@ -567,7 +772,7 @@ def _graceful_flush_root_chrome(docker: str, cname: str) -> None:
         "  time.sleep(0.2)\n"
     )
     subprocess.run(
-        [docker, "exec", "--user", "1000:1000", cname, "python3", "-c", flush_py],
+        [docker, "exec", "--user", f"{b_uid}:{b_gid}", cname, "python3", "-c", flush_py],
         capture_output=True,
         text=True,
         timeout=12,
@@ -579,8 +784,11 @@ def build_docker_run_argv(
     *,
     docker_bin: str,
     container_name: str,
+    network_name: str,
     image: str,
     case_id: str,
+    case_sha256: str,
+    browser_profile_sha256: str,
     session: str,
     rdp_bind: str,
     rdp_port: int,
@@ -590,6 +798,8 @@ def build_docker_run_argv(
     inbox_dir: Path,
     raw_dir: Path,
     pass_file: Path,
+    host_uid: int,
+    host_gid: int,
     url: str,
     ephemeral: bool,
     proxy: str = "",
@@ -603,8 +813,11 @@ def build_docker_run_argv(
         "run",
         "-d",
         "--name", container_name,
+        "--network", network_name,
         "--label", "medcare.plugin=browser",
         "--label", f"medcare.case_id={case_id}",
+        "--label", f"medcare.case_sha256={case_sha256}",
+        "--label", f"medcare.profile_sha256={browser_profile_sha256}",
         "--label", f"medcare.session={session}",
         "--label", f"medcare.rdp_port={rdp_port}",
         "--label", f"medcare.cdp_port={cdp_port}",
@@ -620,6 +833,8 @@ def build_docker_run_argv(
         "-v", f"{raw_dir}:/data/raw:rw",
         "-v", f"{pass_file}:/run/medcare-browser/rdp-password:ro",
         "-e", "RDP_PASS_FILE=/run/medcare-browser/rdp-password",
+        "-e", f"HOST_UID={host_uid}",
+        "-e", f"HOST_GID={host_gid}",
         "-e", f"SCREEN_RES={screen_res}",
         "-e", f"INITIAL_URL={url}",
     ]
@@ -627,6 +842,27 @@ def build_docker_run_argv(
         cmd.extend(["-e", f"BROWSER_PROXY={proxy}"])
     cmd.append(image)
     return cmd
+
+
+def _verify_container_mounts_against_pinned(ins: dict, pinned: dict) -> None:
+    post_snap = pinned["reverify"]()
+    for k, (_, cur_id) in post_snap.items():
+        if cur_id != pinned["expected_ids"][k]:
+            raise RuntimeError(f"TOCTOU mount source changed during container launch: {k}")
+
+    mounts = ins.get("Mounts")
+    if isinstance(mounts, list) and mounts:
+        by_dest = {str(m.get("Destination") or ""): str(m.get("Source") or "") for m in mounts if isinstance(m, dict)}
+        expected_map = {
+            "/data/profile": str(pinned["browser_profile_dir"]),
+            "/data/inbox": str(pinned["inbox_dir"]),
+            "/data/raw": str(pinned["raw_dir"]),
+            "/run/medcare-browser/rdp-password": str(pinned["pass_file"]),
+        }
+        for dst, exp_src in expected_map.items():
+            got_src = by_dest.get(dst, "")
+            if got_src != exp_src:
+                raise RuntimeError(f"container mount mismatch for {dst}: got {got_src!r}, expected {exp_src!r}")
 
 
 def start_session(
@@ -649,6 +885,7 @@ def start_session(
     recreate: bool = False,
     profile: str | None = None,
     allow_nonloopback_cdp: bool = False,
+    allow_private_network: bool = False,
     ready_timeout: float = 30.0,
     docker_bin: str = "docker",
 ) -> dict:
@@ -676,11 +913,12 @@ def start_session(
     fmt_cdp_host = f"[{cdp_probe_host}]" if ":" in cdp_probe_host else cdp_probe_host
     cdp_url = f"http://{fmt_cdp_host}:{cdp_port}"
     if url != "about:blank":
-        cdp.validate_navigation_url(url, cdp_url=cdp_url)
+        cdp.validate_navigation_url(url, cdp_url=cdp_url, resolve_dns=False, allow_private_network=allow_private_network)
 
-    layout = resolve_case_layout(case_dir, profile=profile, create=True)
+    pre_layout = resolve_case_layout(case_dir, profile=profile, create=True)
     docker = _require_docker_binary(docker_bin)
-    cname = container_name_for(layout["case_id"], sess)
+    net_name = _ensure_isolated_docker_network(docker)
+    cname = container_name_for(pre_layout["case_id"], sess)
 
     existing = _inspect_container(docker, cname)
     if existing is not None:
@@ -692,109 +930,226 @@ def start_session(
             )
         stop_session(case_dir, session=sess, ephemeral=False, profile=profile, docker_bin=docker)
 
-    with open_pinned_case_dir(layout["state_dir"], create=False) as (st_p, st_fd):
-        prof_dir, prof_fd = walk_subdir_nofollow(
-            st_fd, st_p, ["browser-profile", sess], create=True, mode=0o700, enforce_private_leaf=True
+    host_uid, host_gid = _effective_browser_ugid()
+    with _pinned_session_mounts(case_dir, sess, profile=profile, reuse_password=reuse_password) as pinned:
+        if pinned["case_id"] != pre_layout["case_id"]:
+            raise RuntimeError("case workspace identity changed before container launch")
+        argv = build_docker_run_argv(
+            docker_bin=docker,
+            container_name=cname,
+            network_name=net_name,
+            image=image,
+            case_id=pinned["case_id"],
+            case_sha256=pinned["case_sha256"],
+            browser_profile_sha256=pinned["browser_profile_sha256"],
+            session=sess,
+            rdp_bind=eff_rdp_bind,
+            rdp_port=rdp_port,
+            cdp_bind=eff_cdp_bind,
+            cdp_port=cdp_port,
+            profile_dir=pinned["browser_profile_dir"],
+            inbox_dir=pinned["inbox_dir"],
+            raw_dir=pinned["raw_dir"],
+            pass_file=pinned["pass_file"],
+            host_uid=host_uid,
+            host_gid=host_gid,
+            url=url,
+            ephemeral=ephemeral,
+            proxy=eff_proxy,
+            cpus=f"{cpus_val:g}",
+            memory=memory,
+            shm_size=shm_size,
+            screen_res=screen_res,
         )
-        os.close(prof_fd)
-        sess_dir, sess_fd = walk_subdir_nofollow(
-            st_fd, st_p, ["browser-sessions", sess], create=True, mode=0o700, enforce_private_leaf=True
+
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[-400:]
+            raise RuntimeError(f"docker run failed for {cname} (exit {proc.returncode}): {err}")
+        container_id = (proc.stdout or "").strip()[:64]
+
+        ins_initial = _inspect_container(docker, cname)
+        if ins_initial is None:
+            raise RuntimeError(f"container {cname} vanished immediately after docker run")
+        try:
+            _verify_container_mounts_against_pinned(ins_initial, pinned)
+        except BaseException:
+            subprocess.run([docker, "kill", cname], capture_output=True, timeout=10, check=False)
+            subprocess.run([docker, "rm", cname], capture_output=True, timeout=10, check=False)
+            raise
+
+        rdp_probe_host = "127.0.0.1" if eff_rdp_bind in ("0.0.0.0", "::", "127.0.0.1", "::1") else eff_rdp_bind
+        deadline = time.monotonic() + max(1.0, ready_timeout)
+        last_probe: dict = {}
+        ready = False
+        while time.monotonic() < deadline:
+            ins = _inspect_container(docker, cname)
+            if ins is not None and not (ins.get("State") or {}).get("Running"):
+                break
+            last_probe = probe_session(rdp_probe_host, rdp_port, cdp_url, timeout=1.5)
+            if last_probe.get("ok"):
+                ready = True
+                break
+            time.sleep(0.35)
+
+        if not ready:
+            subprocess.run([docker, "stop", "-t", "5", cname], capture_output=True, timeout=15, check=False)
+            subprocess.run([docker, "rm", cname], capture_output=True, timeout=15, check=False)
+            if ephemeral:
+                with open_pinned_case_dir(pinned["state_dir"], create=False) as (st_p2, st_fd2):
+                    _, bp_fd = walk_subdir_nofollow(st_fd2, st_p2, ["browser-profile"], create=True, mode=0o700)
+                    try:
+                        _rmtree_at_fd_nofollow(bp_fd, sess, st_p2 / "browser-profile" / sess)
+                    finally:
+                        os.close(bp_fd)
+            raise RuntimeError(f"browser session {cname} failed readiness probe (fail-closed): {last_probe}")
+
+        meta = {
+            "schema": "medcare.browser_session.v1",
+            "session": sess,
+            "container_name": cname,
+            "container_id": container_id,
+            "network": net_name,
+            "image": image,
+            "case_id": pinned["case_id"],
+            "case_sha256": pinned["case_sha256"],
+            "browser_profile_sha256": pinned["browser_profile_sha256"],
+            "case_dir": str(pinned["case_prof_dir"]),
+            "profile": pinned["profile"],
+            "inbox_dir": str(pinned["inbox_dir"]),
+            "raw_dir": str(pinned["raw_dir"]),
+            "profile_dir": str(pinned["browser_profile_dir"]),
+            "rdp_bind": eff_rdp_bind,
+            "rdp_port": rdp_port,
+            "rdp_endpoint": f"{eff_rdp_bind}:{rdp_port}",
+            "rdp_password_file": str(pinned["pass_file"]),
+            "cdp_bind": eff_cdp_bind,
+            "cdp_port": cdp_port,
+            "cdp_url": cdp_url,
+            "initial_url": url,
+            "ephemeral": bool(ephemeral),
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "probe": last_probe,
+        }
+        atomic_write_secret_at_fd(
+            pinned["sess_fd"], "session.json", (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600
         )
-        try:
-            pass_file = _ensure_rdp_password_file(sess_fd, sess_dir, reuse_password=reuse_password)
-        finally:
-            os.close(sess_fd)
-
-    _scrub_profile_crash_marker(prof_dir)
-
-    argv = build_docker_run_argv(
-        docker_bin=docker,
-        container_name=cname,
-        image=image,
-        case_id=layout["case_id"],
-        session=sess,
-        rdp_bind=eff_rdp_bind,
-        rdp_port=rdp_port,
-        cdp_bind=eff_cdp_bind,
-        cdp_port=cdp_port,
-        profile_dir=prof_dir,
-        inbox_dir=layout["inbox_dir"],
-        raw_dir=layout["raw_dir"],
-        pass_file=pass_file,
-        url=url,
-        ephemeral=ephemeral,
-        proxy=eff_proxy,
-        cpus=f"{cpus_val:g}",
-        memory=memory,
-        shm_size=shm_size,
-        screen_res=screen_res,
-    )
-
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()[-400:]
-        raise RuntimeError(f"docker run failed for {cname} (exit {proc.returncode}): {err}")
-    container_id = (proc.stdout or "").strip()[:64]
-
-    rdp_probe_host = "127.0.0.1" if eff_rdp_bind in ("0.0.0.0", "::", "127.0.0.1", "::1") else eff_rdp_bind
-    deadline = time.monotonic() + max(1.0, ready_timeout)
-    last_probe: dict = {}
-    ready = False
-    while time.monotonic() < deadline:
-        ins = _inspect_container(docker, cname)
-        if ins is not None and not (ins.get("State") or {}).get("Running"):
-            break
-        last_probe = probe_session(rdp_probe_host, rdp_port, cdp_url, timeout=1.5)
-        if last_probe.get("ok"):
-            ready = True
-            break
-        time.sleep(0.35)
-
-    if not ready:
-        subprocess.run([docker, "stop", "-t", "5", cname], capture_output=True, timeout=15, check=False)
-        subprocess.run([docker, "rm", cname], capture_output=True, timeout=15, check=False)
-        if ephemeral:
-            with open_pinned_case_dir(layout["state_dir"], create=False) as (st_p2, st_fd2):
-                _, bp_fd = walk_subdir_nofollow(st_fd2, st_p2, ["browser-profile"], create=True, mode=0o700)
-                try:
-                    _rmtree_at_fd_nofollow(bp_fd, sess, st_p2 / "browser-profile" / sess)
-                finally:
-                    os.close(bp_fd)
-        raise RuntimeError(f"browser session {cname} failed readiness probe (fail-closed): {last_probe}")
-
-    meta = {
-        "schema": "medcare.browser_session.v1",
-        "session": sess,
-        "container_name": cname,
-        "container_id": container_id,
-        "image": image,
-        "case_dir": str(layout["profile_dir"]),
-        "profile": layout["profile"],
-        "inbox_dir": str(layout["inbox_dir"]),
-        "raw_dir": str(layout["raw_dir"]),
-        "profile_dir": str(prof_dir),
-        "rdp_bind": eff_rdp_bind,
-        "rdp_port": rdp_port,
-        "rdp_endpoint": f"{eff_rdp_bind}:{rdp_port}",
-        "rdp_password_file": str(pass_file),
-        "cdp_bind": eff_cdp_bind,
-        "cdp_port": cdp_port,
-        "cdp_url": cdp_url,
-        "initial_url": url,
-        "ephemeral": bool(ephemeral),
-        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "probe": last_probe,
-    }
-    with open_pinned_case_dir(layout["state_dir"], create=False) as (st_p, st_fd):
-        _, sess_fd = walk_subdir_nofollow(st_fd, st_p, ["browser-sessions", sess], create=True, mode=0o700)
-        try:
-            atomic_write_secret_at_fd(
-                sess_fd, "session.json", (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600
-            )
-        finally:
-            os.close(sess_fd)
 
     return {"ok": True, "status": "RUNNING", **meta}
+
+
+def verify_bound_case_session(
+    case_dir: str | Path,
+    *,
+    session: str = "default",
+    profile: str | None = None,
+    expected_cdp_url: str = "",
+    expected_rdp_host: str = "",
+    expected_rdp_port: int = 0,
+    docker_bin: str = "docker",
+) -> dict:
+    """Strictly verify that a running browser session container is cryptographically bound to `case_dir`."""
+    sess = validate_session_id(session)
+    layout = resolve_case_layout(case_dir, profile=profile, create=False)
+    expected_bprof = layout["state_dir"] / "browser-profile" / sess
+    expected_bprof_sha = hashlib.sha256(str(expected_bprof).encode("utf-8")).hexdigest()
+
+    try:
+        with open_pinned_case_dir(layout["state_dir"], create=False) as (st_p, st_fd):
+            _, sfd = walk_subdir_nofollow(st_fd, st_p, ["browser-sessions", sess], create=False)
+            try:
+                raw_m = read_regular_at_fd(sfd, "session.json")
+            finally:
+                os.close(sfd)
+    except FileNotFoundError as exc:
+        raise PermissionError(
+            f"no bound browser session {sess!r} exists for active case workspace ({layout['profile_dir']}); "
+            "refusing fallback to shared default ports"
+        ) from exc
+
+    if not raw_m:
+        raise PermissionError(f"missing session.json binding for browser session {sess!r} in {layout['state_dir']}")
+    try:
+        meta = json.loads(raw_m.decode("utf-8"))
+    except Exception as exc:
+        raise PermissionError(f"corrupt session.json binding for browser session {sess!r}") from exc
+    if not isinstance(meta, dict):
+        raise PermissionError(f"invalid session.json payload for browser session {sess!r}")
+
+    cname = container_name_for(layout["case_id"], sess)
+    if (
+        meta.get("session") != sess
+        or meta.get("container_name") != cname
+        or meta.get("case_sha256") != layout["case_sha256"]
+        or meta.get("case_dir") != str(layout["profile_dir"])
+        or meta.get("profile") != layout["profile"]
+        or meta.get("profile_dir") != str(expected_bprof)
+    ):
+        raise PermissionError(f"session.json binding mismatch for case {layout['profile_dir']} / session {sess!r}")
+
+    docker = _require_docker_binary(docker_bin)
+    ins = _inspect_container(docker, cname)
+    if ins is None or not (ins.get("State") or {}).get("Running"):
+        raise PermissionError(f"bound browser container {cname} is not running for active case workspace")
+
+    labels = (ins.get("Config") or {}).get("Labels") or {}
+    if (
+        labels.get("medcare.plugin") != "browser"
+        or labels.get("medcare.case_id") != layout["case_id"]
+        or labels.get("medcare.case_sha256") != layout["case_sha256"]
+        or labels.get("medcare.profile_sha256") != expected_bprof_sha
+        or labels.get("medcare.session") != sess
+        or str(labels.get("medcare.cdp_port") or "") != str(meta.get("cdp_port"))
+    ):
+        raise PermissionError(f"running container {cname} labels do not match active case/profile/session binding")
+
+    mounts = ins.get("Mounts")
+    if not isinstance(mounts, list):
+        raise PermissionError(f"running container {cname} missing Mounts metadata")
+    by_dest = {str(m.get("Destination") or ""): str(m.get("Source") or "") for m in mounts if isinstance(m, dict)}
+    for dst, exp_src in (
+        ("/data/profile", str(expected_bprof)),
+        ("/data/inbox", str(layout["inbox_dir"])),
+        ("/data/raw", str(layout["raw_dir"])),
+    ):
+        if by_dest.get(dst) != exp_src:
+            raise PermissionError(f"running container {cname} mount {dst} ({by_dest.get(dst)!r}) != active case {exp_src!r}")
+
+    ports = ((ins.get("NetworkSettings") or {}).get("Ports") or {}).get("9223/tcp") or []
+    bound_cdp_port = str(meta["cdp_port"])
+    bound_cdp_ip = str(meta["cdp_bind"])
+    if not any(
+        isinstance(b, dict) and str(b.get("HostPort") or "") == bound_cdp_port and str(b.get("HostIp") or "") == bound_cdp_ip
+        for b in ports
+    ):
+        raise PermissionError(f"running container {cname} published CDP port does not match {bound_cdp_ip}:{bound_cdp_port}")
+
+    bound_cdp_url, _, _ = cdp.validate_cdp_endpoint(str(meta["cdp_url"]))
+    if expected_cdp_url:
+        req_base, _, _ = cdp.validate_cdp_endpoint(expected_cdp_url)
+        if req_base != bound_cdp_url:
+            raise PermissionError(
+                f"requested cdp_url {req_base!r} does not match active case bound session {bound_cdp_url!r}"
+            )
+
+    rb = str(meta.get("rdp_bind") or "127.0.0.1")
+    bound_rdp_host = "127.0.0.1" if rb in ("0.0.0.0", "::") else rb
+    bound_rdp_port = int(meta["rdp_port"])
+    if expected_rdp_port and int(expected_rdp_port) != bound_rdp_port:
+        raise PermissionError(f"requested rdp_port {expected_rdp_port} != active case bound rdp_port {bound_rdp_port}")
+    if expected_rdp_host and expected_rdp_host.strip() != bound_rdp_host:
+        raise PermissionError(f"requested rdp_host {expected_rdp_host!r} != active case bound rdp_host {bound_rdp_host!r}")
+
+    return {
+        "session": sess,
+        "container_name": cname,
+        "case_dir": layout["profile_dir"],
+        "profile": layout["profile"],
+        "rdp_host": bound_rdp_host,
+        "rdp_port": bound_rdp_port,
+        "cdp_url": bound_cdp_url,
+        "meta": meta,
+    }
 
 
 def stop_session(
@@ -842,7 +1197,8 @@ def stop_session(
                 [resolved_docker, "rm", cname],
                 capture_output=True, text=True, timeout=15, check=False,
             )
-            if rm_proc.returncode != 0 and f"No such container: {cname}" not in (rm_proc.stderr or ""):
+            rm_err = (rm_proc.stderr or "").lower()
+            if rm_proc.returncode != 0 and f"no such container: {cname.lower()}" not in rm_err and f"no such object: {cname.lower()}" not in rm_err:
                 raise RuntimeError(f"docker rm failed for {cname}: {(rm_proc.stderr or '').strip()[:300]}")
             container_stopped = True
 
@@ -887,11 +1243,12 @@ def status_sessions(
     resolved_docker = shutil.which(docker_bin) if "/" not in docker_bin else (docker_bin if os.access(docker_bin, os.X_OK) else None)
     docker_available = bool(resolved_docker)
     if resolved_docker:
-        ps_cmd = [resolved_docker, "ps", "-a", "--filter", "label=medcare.plugin=browser", "--format", "{{json .}}"]
+        ps_cmd = [resolved_docker, "ps", "-a", "--filter", "label=medcare.plugin=browser"]
         if layout is not None:
-            ps_cmd[4:4] = ["--filter", f"label=medcare.case_id={layout['case_id']}"]
+            ps_cmd.extend(["--filter", f"label=medcare.case_sha256={layout['case_sha256']}"])
         if sess_filter:
-            ps_cmd[4:4] = ["--filter", f"label=medcare.session={sess_filter}"]
+            ps_cmd.extend(["--filter", f"label=medcare.session={sess_filter}"])
+        ps_cmd.extend(["--format", "{{json .}}"])
         proc = subprocess.run(ps_cmd, capture_output=True, text=True, timeout=15, check=False)
         if proc.returncode == 0:
             for ln in (proc.stdout or "").splitlines():
@@ -942,10 +1299,18 @@ def status_sessions(
                         cname = str(meta.get("container_name") or container_name_for(layout["case_id"], sname))
                         seen_containers.add(cname)
                         cinfo = containers_by_name.get(cname)
+                        bound_ok = False
+                        if cinfo and cinfo.get("state") == "running" and resolved_docker:
+                            try:
+                                verify_bound_case_session(case_dir, session=sname, profile=profile, docker_bin=resolved_docker)
+                                bound_ok = True
+                            except Exception:
+                                bound_ok = False
                         sessions_out.append({
                             "session": sname,
                             "container_name": cname,
                             "running": bool(cinfo and cinfo.get("state") == "running"),
+                            "bound_verified": bound_ok,
                             "container_state": cinfo.get("state", "absent") if cinfo else "absent",
                             "rdp_endpoint": meta.get("rdp_endpoint"),
                             "rdp_password_file": meta.get("rdp_password_file"),
@@ -962,6 +1327,7 @@ def status_sessions(
                 "session": sess_filter or cname,
                 "container_name": cname,
                 "running": cinfo.get("state") == "running",
+                "bound_verified": False,
                 "container_state": cinfo.get("state", "unknown"),
                 "image": cinfo.get("image", ""),
                 "ports": cinfo.get("ports", ""),

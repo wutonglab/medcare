@@ -9,6 +9,8 @@ INITIAL_URL="${INITIAL_URL:-about:blank}"
 XRDP_DYNAMIC_RESIZE="${XRDP_DYNAMIC_RESIZE:-true}"
 BROWSER_PROXY="${BROWSER_PROXY:-}"
 MEDCARE_CHROME_NO_SANDBOX="${MEDCARE_CHROME_NO_SANDBOX:-0}"
+HOST_UID="${HOST_UID:-1000}"
+HOST_GID="${HOST_GID:-1000}"
 
 if ! [[ "${SCREEN_RES}" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]]; then
     echo "medcare-browser: invalid SCREEN_RES=${SCREEN_RES}" >&2
@@ -20,52 +22,134 @@ if [[ -n "${CHROME_SCALE_FACTOR}" ]] && ! [[ "${CHROME_SCALE_FACTOR}" =~ ^[0-9]+
     exit 2
 fi
 
+if ! [[ "${HOST_UID}" =~ ^[1-9][0-9]{0,8}$ ]] || ! [[ "${HOST_GID}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "medcare-browser: invalid non-zero HOST_UID/HOST_GID (${HOST_UID}:${HOST_GID})" >&2
+    exit 2
+fi
+
 if [[ ! -f "${RDP_PASS_FILE}" ]] || [[ -L "${RDP_PASS_FILE}" ]] || [[ ! -s "${RDP_PASS_FILE}" ]]; then
     echo "medcare-browser: missing or invalid mounted RDP_PASS_FILE (${RDP_PASS_FILE})" >&2
     exit 2
 fi
 
+if [[ "$(id -g browser)" != "${HOST_GID}" ]]; then
+    groupmod -o -g "${HOST_GID}" browser
+fi
+if [[ "$(id -u browser)" != "${HOST_UID}" ]]; then
+    usermod -o -u "${HOST_UID}" -g "${HOST_GID}" browser
+fi
+
+XDG_RUNTIME_DIR="/tmp/.medcare-runtime"
+rm -rf "${XDG_RUNTIME_DIR}"
+install -d -m 0700 -o "${HOST_UID}" -g "${HOST_GID}" \
+    "${XDG_RUNTIME_DIR}" \
+    /home/browser \
+    /home/browser/.config \
+    /home/browser/.config/openbox \
+    /home/browser/.config/google-chrome \
+    "/home/browser/.config/google-chrome/Crash Reports" \
+    /home/browser/.cache \
+    /home/browser/.local \
+    /home/browser/.local/share \
+    /home/browser/.pki
+chown -hR "${HOST_UID}:${HOST_GID}" /home/browser
+
 umask 077
 VNC_PASSWD_RUNTIME="/tmp/.medcare-vncpasswd"
 rm -f "${VNC_PASSWD_RUNTIME}"
 tr -d '\r\n' < "${RDP_PASS_FILE}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
-chown 1000:1000 "${VNC_PASSWD_RUNTIME}"
+chown "${HOST_UID}:${HOST_GID}" "${VNC_PASSWD_RUNTIME}"
 chmod 0600 "${VNC_PASSWD_RUNTIME}"
 
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 /var/run/xrdp/xrdp.pid /var/run/xrdp/xrdp-chansrv.pid
-rm -f /data/profile/SingletonLock /data/profile/SingletonCookie /data/profile/SingletonSocket
-chown 1000:1000 /data/profile /data/inbox /data/raw
+chmod 0755 /data
 
-python3 - <<'PY'
-import json, os
-from pathlib import Path
+# Never chown host bind mounts (/data/profile, /data/inbox, /data/raw)!
+# Initialize /data/profile strictly after dropping privileges to HOST_UID:HOST_GID using O_NOFOLLOW.
+setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --clear-groups -- python3 - <<'PY'
+import contextlib, errno, json, os, secrets, stat
 
-pref_dir = Path("/data/profile/Default")
-pref_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-os.chown(pref_dir, 1000, 1000)
-pref_file = pref_dir / "Preferences"
-prefs = {}
-if pref_file.is_file() and not pref_file.is_symlink():
+my_uid = os.getuid()
+o_dir = getattr(os, "O_DIRECTORY", 0)
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+for req_mount in ("/data/profile", "/data/inbox", "/data/raw"):
+    mfd = os.open(req_mount, os.O_RDONLY | o_dir | o_nofollow)
     try:
-        prefs = json.loads(pref_file.read_text(encoding="utf-8"))
-    except Exception:
+        mst = os.fstat(mfd)
+        if not stat.S_ISDIR(mst.st_mode):
+            raise SystemExit(f"mount {req_mount} is not a directory")
+        if mst.st_uid != my_uid:
+            raise SystemExit(f"mount {req_mount} uid={mst.st_uid} != browser uid={my_uid}")
+    finally:
+        os.close(mfd)
+
+prof_fd = os.open("/data/profile", os.O_RDONLY | o_dir | o_nofollow)
+try:
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(lock_name, dir_fd=prof_fd)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir("Default", 0o700, dir_fd=prof_fd)
+    def_fd = os.open("Default", os.O_RDONLY | o_dir | o_nofollow, dir_fd=prof_fd)
+    try:
+        def_st = os.fstat(def_fd)
+        if not stat.S_ISDIR(def_st.st_mode) or def_st.st_uid != my_uid:
+            raise SystemExit("unsafe /data/profile/Default directory")
         prefs = {}
-if not isinstance(prefs, dict):
-    prefs = {}
-prof = prefs.setdefault("profile", {})
-if isinstance(prof, dict):
-    prof["exit_type"] = "Normal"
-    prof["exited_cleanly"] = True
-dl = prefs.setdefault("download", {})
-if isinstance(dl, dict):
-    dl["default_directory"] = "/data/inbox"
-    dl["prompt_for_download"] = False
-    dl["directory_upgrade"] = True
-tmp = pref_dir / ".Preferences.medcare"
-tmp.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
-os.chown(tmp, 1000, 1000)
-os.chmod(tmp, 0o600)
-os.replace(tmp, pref_file)
+        try:
+            pfd = os.open("Preferences", os.O_RDONLY | o_nofollow, dir_fd=def_fd)
+        except FileNotFoundError:
+            pfd = -1
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise SystemExit("symlink forbidden at /data/profile/Default/Preferences") from exc
+            raise
+        if pfd >= 0:
+            try:
+                pst = os.fstat(pfd)
+                if not stat.S_ISREG(pst.st_mode):
+                    raise SystemExit("non-regular file forbidden at /data/profile/Default/Preferences")
+                raw = os.read(pfd, 8 * 1024 * 1024)
+                with contextlib.suppress(Exception):
+                    loaded = json.loads(raw.decode("utf-8"))
+                    if isinstance(loaded, dict):
+                        prefs = loaded
+            finally:
+                os.close(pfd)
+        prof_sec = prefs.setdefault("profile", {})
+        if isinstance(prof_sec, dict):
+            prof_sec["exit_type"] = "Normal"
+            prof_sec["exited_cleanly"] = True
+        dl_sec = prefs.setdefault("download", {})
+        if isinstance(dl_sec, dict):
+            dl_sec["default_directory"] = "/data/inbox"
+            dl_sec["prompt_for_download"] = False
+            dl_sec["directory_upgrade"] = True
+
+        tmp_name = f".Preferences.new.{os.getpid()}.{secrets.token_hex(6)}"
+        payload = json.dumps(prefs, ensure_ascii=False).encode("utf-8")
+        tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600, dir_fd=def_fd)
+        try:
+            os.fchmod(tfd, 0o600)
+            mv = memoryview(payload)
+            while mv:
+                mv = mv[os.write(tfd, mv):]
+            os.fsync(tfd)
+            os.close(tfd)
+            tfd = -1
+            os.replace(tmp_name, "Preferences", src_dir_fd=def_fd, dst_dir_fd=def_fd)
+            os.fsync(def_fd)
+        except BaseException:
+            if tfd >= 0:
+                os.close(tfd)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=def_fd)
+            raise
+    finally:
+        os.close(def_fd)
+finally:
+    os.close(prof_fd)
 PY
 
 mkdir -p /var/run/dbus /var/run/xrdp /tmp/.X11-unix
@@ -103,9 +187,11 @@ graceful_shutdown() {
         done
     fi
 
-    python3 - <<'PY' || true
+    EFF_BROWSER_UID="${HOST_UID}" python3 - <<'PY' || true
 import os, signal, time
 from pathlib import Path
+
+target_uid = int(os.environ["EFF_BROWSER_UID"])
 
 def chrome_pids():
     found = []
@@ -114,17 +200,16 @@ def chrome_pids():
             continue
         try:
             st = p.stat()
-            if st.st_uid != 1000:
+            if st.st_uid != target_uid:
                 continue
             raw = (p / "cmdline").read_bytes()
         except OSError:
             continue
-        if b"chrome" in raw:
+        if b"chrome" in raw and b"cdp_proxy" not in raw:
             found.append(int(p.name))
     return found
 
-rem = chrome_pids()
-for pid in rem:
+for pid in chrome_pids():
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
@@ -150,7 +235,12 @@ PY
 
 trap 'graceful_shutdown; exit 0' SIGTERM SIGINT
 
-runuser -u browser -- Xvnc :99 \
+HOME=/home/browser \
+XDG_CONFIG_HOME=/home/browser/.config \
+XDG_CACHE_HOME=/home/browser/.cache \
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
+setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
+    Xvnc :99 \
     -localhost \
     -rfbport 5900 \
     -geometry "${SCREEN_RES}" \
@@ -175,7 +265,13 @@ if [[ ! -S /tmp/.X11-unix/X99 ]]; then
     exit 1
 fi
 
-DISPLAY=:99 runuser -u browser -- openbox --config-file /home/browser/.config/openbox/rc.xml >/var/log/openbox.log 2>&1 &
+DISPLAY=:99 \
+HOME=/home/browser \
+XDG_CONFIG_HOME=/home/browser/.config \
+XDG_CACHE_HOME=/home/browser/.cache \
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
+setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
+    openbox --config-file /home/browser/.config/openbox/rc.xml >/var/log/openbox.log 2>&1 &
 OPENBOX_PID=$!
 
 DISPLAY=:99 xrdp-chansrv >/var/log/xrdp-chansrv.log 2>&1 &
@@ -206,10 +302,18 @@ if [[ "${MEDCARE_CHROME_NO_SANDBOX}" == "1" ]]; then
 fi
 CHROME_ARGS+=("${INITIAL_URL}")
 
-DISPLAY=:99 HOME=/home/browser runuser -u browser -- google-chrome-stable "${CHROME_ARGS[@]}" >/var/log/chrome.log 2>&1 &
+DISPLAY=:99 \
+HOME=/home/browser \
+XDG_CONFIG_HOME=/home/browser/.config \
+XDG_CACHE_HOME=/home/browser/.cache \
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
+setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
+    google-chrome-stable "${CHROME_ARGS[@]}" >/var/log/chrome.log 2>&1 &
 CHROME_PID=$!
 
-python3 /usr/local/lib/medcare-browser/cdp_proxy.py \
+HOME=/home/browser \
+setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
+    python3 /usr/local/lib/medcare-browser/cdp_proxy.py \
     --listen-host 0.0.0.0 \
     --listen-port 9223 \
     --target-host 127.0.0.1 \
