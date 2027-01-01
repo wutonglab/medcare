@@ -1206,6 +1206,15 @@ def main(argv=None):
     s_bpr.add_argument("--sex", default="")
     s_bpr.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
 
+    s_crd = sub.add_parser("build-cards", help="Compile declarative JSON spec into v4 3-tier mobile clinic/care HTML cards, gallery & optional @2x PNGs")
+    s_crd.add_argument("spec", help="Path to declarative card-deck JSON specification")
+    s_crd.add_argument("--out", required=True, help="Output directory for generated HTML cards, index.html & manifest.json")
+    s_crd.add_argument("--export-prompts", default="", help="Optional path to export Zero-PHI validated illustration prompts JSON")
+    s_crd.add_argument("--render-png", action="store_true", help="Render tight-height @2x PNGs via --image-studio / MEDCARE_IMAGE_STUDIO_CLI")
+    s_crd.add_argument("--image-studio", default="", help="Optional path or command for image-studio CLI renderer")
+    s_crd.add_argument("--allow-extra-exams", action="store_true", help="Explicitly allow > 2 exam items on kind='exams' cards")
+    s_crd.add_argument("--json", action="store_true", help="Emit machine-readable JSON manifest to stdout")
+
     s_val = sub.add_parser("verify-all", help="Programmatic full-stack gate: Six-Principles (check1..check6 claim/body audit) + Zero-Layer HTML layout audit")
     s_val.add_argument("patient_dir")
     s_val.add_argument("--reports-dir", required=True)
@@ -1666,6 +1675,28 @@ def main(argv=None):
             imaging_token=args.imaging_token, clinic_date=args.clinic_date, state_dir=st_dir or None,
             profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
         )
+    elif args.cmd == "build-cards":
+        from . import cards
+        try:
+            card_res = cards.build_cards(
+                args.spec,
+                args.out,
+                export_prompts=args.export_prompts or None,
+                render_png=args.render_png,
+                image_studio=args.image_studio or None,
+                allow_extra_exams=args.allow_extra_exams,
+            )
+        except (ValueError, TypeError, KeyError, FileNotFoundError, PermissionError, RuntimeError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"schema": cards.CARDS_SCHEMA, "status": "ERROR", "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"medcare build-cards: error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.json:
+            res = card_res
+        else:
+            print(cards.format_cards_text(card_res))
+            res = None
     elif args.cmd == "verify-all":
         from . import reconcile, ward
         repo_dir = sync.patient_root(args.patient_dir)

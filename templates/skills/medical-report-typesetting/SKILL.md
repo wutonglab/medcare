@@ -1,6 +1,6 @@
 ---
 name: medical-report-typesetting
-description: Zero-Layer Flat Academic Paper HTML typesetting, full-clarity inline medical figures, and real-CJK DOM/SVG collision inspection gate.
+description: Zero-Layer Flat Academic Paper HTML typesetting, 4-stage Zero-PHI mobile visit/care card workflow (medcare build-cards), full-clarity inline medical figures, and real-CJK DOM/SVG collision inspection gate.
 allowed-tools:
   - read
   - grep
@@ -44,7 +44,7 @@ allowed-tools:
 1. **题头与置顶 3 张白话保底红卡**（带原装药盒不私自停药 / 问清换管禁食 / 补打模糊旧单）；
 2. **出门清点打钩表 + 护士站必测 3 项大号填数格**（身高、体重、指脉氧）；
 3. **进诊室顺序提问卡（第 1～6 问）**：每题均由**浅蓝底大字「直接照着念给医生听的话」**与**高行距（`≥28px`）宽敞手写医嘱线/勾选框**上下平铺组成；
-4. **检查开单防漏打钩表**（常规必查 vs 术前建议加开）→ **今日新化验手填对比表** → **入院前 4 天大格居家安全打卡表** → **底部急诊红线框**。
+4. **既有资料核对与面诊请示表**（带齐外院旧片/原单供医生核验 vs 请接诊医生评估是否重拍或加查）→ **今日新化验手填对比表** → **入院前 4 天大格居家安全打卡表** → **底部急诊红线框**。
 
 ---
 
@@ -65,4 +65,19 @@ allowed-tools:
    # 2) 重刷不可变快照签名并跑通六原则全量对账（6/6 PASS）：
    ~/medcare/bin/medcare render-reports <patient_dir> --reports-dir <reports_dir> --records-json <records.json> --imaging-token <token>
    ~/medcare/bin/medcare reconcile all <patient_dir> --reports-dir <reports_dir> ...
+   ```
+
+---
+
+## 四、手机端看诊与居家照护卡四阶段闭环（`medcare build-cards`）
+
+面向患者与家属在诊间手持手机快速查看的场景，严禁直接把提示词丢给生图模型硬画中文海报（会导致小字糊团、中文错别字、满屏粗体 AI 廉价感、隐私外泄及检查项选择过载），必须走确定性四阶段流水线：
+
+1. **阶段 1｜临床谦逊启发式初筛与人工签核边界（严禁替医生下开单或否决重拍指令）**：将看诊要点拆为 `route | script | exams | notes | care` 单主题卡片 JSON；检查与沟通页默认定位必须为**「带齐既有客观资料 + 提出 2–3 个请医生面诊判断的问题」**，并强制附不可移除的客观免责边界。基层或外院旧片的清晰度、层厚或序列可能本身不达标，是否重拍核磁/CT 或加拍其他检查必须完全由接诊医生当面看片判断——引擎 `validate_card_clinical_humility` 对卡片与画廊可见渲染文本执行**确定性启发式正则初筛**（输出诚实边界字段 `clinical_humility_heuristic_check: "passed"` 与 `requires_human_clinical_signoff: true`，不宣称对任意自然语言语义做形式化完备证明，最终临床范围与开单决策须经人工/接诊医师签核），且 `kind: "exams"` 默认限制 `<= 2` 条精简请示项（超限阻断，显式 `--allow-extra-exams` 才放行并记告警）。
+2. **阶段 2｜Zero-PHI 固定白名单场景枚举外发（`SCENE_PRESETS` + `slot_01`）**：真实患者文案与自定义标识 100% 隔离在本机私有 `0700`/`0600` 产物内；导出外部生图提示词（`--export-prompts`）时严禁外发任何本地自由文本或自定义卡片 ID，仅允许输出内置 `scene_preset` 白名单抽象英文场景常量与顺序槽位号（`slot_01`、`slot_02`）并自动附 `zero text, no words, no numbers, no watermark`。
+3. **阶段 3｜`medcare build-cards` v4 三级视觉层级与 `0700`/`0600` 私有发布**：经固定目录描述符（`O_NOFOLLOW`）原子输出 `0700` 目录与 `0600` 权限的 `1080px` 宽单卡（`card-01-<slug>.html`）、单文件手机画廊（`index.html`）与 `manifest.json`：`62px` 主标题 `<h1>`、右侧 `300px` 紧凑插画槽（`object-fit: contain`）、彩色粗体 `42px` 独立 **L1 行动标题行**、常规字重 `400` `35px` 深灰蓝 **L2 正文**、稀疏暖琥珀色 **L3 重点高亮**（`==关键词==`），高度紧贴内容零留白。
+4. **阶段 4｜`0700` 私有暂存 `@2x` 渲染、完整 PNG 校验与优雅降级**：配置 `--image-studio <cli>`（或 `MEDCARE_IMAGE_STUDIO_CLI`）并加 `--render-png` 时，在 `0700` 私有暂存区内执行两遍紧致高度渲染（`lint` 取 `canvas.h + 8` → `render --scale 2 --lint`）并完整校验 PNG 块链/IHDR/IDAT/IEND 后以 `0600` 发布；若插画缺失、渲染器不可用或 Chromium 失败，自动优雅降级为完整可复现的 `fallback_svg_html`（清理旧残留并写入结构化 `warnings`）：
+   ```bash
+   ~/medcare/bin/medcare build-cards <spec.json> --out <cards_dir> --export-prompts <prompts.json> --render-png --json
+   ~/medcare/bin/medcare check-layout <cards_dir> --zero-layer
    ```

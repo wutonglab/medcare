@@ -2,7 +2,7 @@
 
 **[English](README.md)** | **简体中文** · **[系统总体架构方案](docs/ARCHITECTURE.md)** · **[5分钟上手](docs/QUICKSTART.md)** · **[第三方开源与论文致谢](THIRD_PARTY_NOTICES.md)** · **协议：Apache-2.0**
 
-**MedCare v2.0** 是一套面向临床医生、科研人员、医院信息科/AI 团队与患者家庭的开源（`Apache-2.0`）、**Zero-PHI（代码仓零患者隐私）**、**CPU 优先**、支持**跨专科按需模型包（`N=7` 包 · `24` 款独立外部模型）**与 16-bit 定量三维 DICOM 复核的 **Model Context Protocol（MCP）** 引擎，原生适配 **Devin、Cursor、Claude Code、Codex 与 Orca Bot**。
+**MedCare v2.1** 是一套面向临床医生、科研人员、医院信息科/AI 团队与患者家庭的开源（`Apache-2.0`）、**Zero-PHI（代码仓零患者隐私）**、**CPU 优先**、支持**跨专科按需模型包（`N=7` 包 · `24` 款独立外部模型）**与 16-bit 定量三维 DICOM 复核的 **Model Context Protocol（MCP）** 引擎，原生适配 **Devin、Cursor、Claude Code、Codex 与 Orca Bot**。
 
 ## 项目宗旨（Project Mission）
 
@@ -15,13 +15,13 @@ MedCare 立足三大工程与科研准则：
 |---|---|---|
 | **临床与三维核心** | 同行评议临床公式（`CKD-EPI 2021`、`MELD-Na`、`ALBI`、`ARISCAT`、`RCRI`、`Caprini`、`NRS-2002`、`ISGPS`、`IBSI`）与开源标准库（`SimpleITK`、`pydicom`、`highdicom`、`OpenCV`、`mcp`）。 | **36 项纯 CPU MCP 工具**：`check1` 守恒对账（`4` 类生化恒等式 + 独立引流非负校验 + 可选缓存肝段和校验，须核对适用计数非零）、慢病药洗脱冲突、16-bit `HU/ADC/PDFF` 物理值、`SimpleITK` 三维弹性配准、360° 血管接触角、MPR/CPR、离线 WebGL、`DICOM-SEG` 及 `medcare ward` `0700` 多床位隔离看板。 |
 | **跨专科模型（`N=24`）** | **7 大包共 24 款独立外部模型**（`TotalSegmentator`、`PANORAMA`*、`PANTHER`、`MONAI DiNTS`、`Merlin`、`TorchXRayVision`、`Qwen2.5-VL-3B`*、`RapidOCR`、`TotalSpineSeg`、`SpineNet`*、`DentalSegmentator`、`ToothFairy2`、`MedSAM`、`MedSAM2`*、`BiomedCLIP`、`SenseVoiceSmall`、`faster-whisper` `small`/`large-v3-turbo`、`MedCPT` 双编码器、`bge-m3`、`MedSigLIP-448`、`MedGemma` `4B`/`27B`）。 | **`medcare pack` 声明式注册与硬件适配引擎**（`26` 条目录项）、`O_NOFOLLOW` 无软链 `medcare_models_manifest.json`/`LEDGER.json` 哈希校验、非商用双层门禁、受限 `OpenSSH ForceCommand`（`exit 126`）与 **+6 项无状态 GPU MCP 工具**（合计 `42` 项）。 |
-| **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集、**5 大内置 Skill**（`templates/skills/`）、`check1..check6` 哈希校验清单及零页签/零弹窗**《临床医生 MDT 参考简报》+《家属门诊沟通单》**（`verify-all` 全单元格验账）。 |
+| **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集（含扫描件 PDF 本地光栅化 OCR 兜底）、`medcare plan` ↔ `medcare check`（`C0`–`C9`）闭环审计、**5 大内置 Skill**、`check1..check6`（`tol=0.0` 化验零误差对账 + 时序因果/急变守卫）及**《临床医生 MDT 参考简报》+《家属门诊沟通单》+《Zero-PHI 手机看诊/照护卡》**三轨交付（`build-papers`、`verify-all`、`build-cards`）。 |
 
 ### 端到端四步工作流（连接临床一线与 AI 工程团队）
-1. **数字病历与云胶片/光盘统一归集**：将医院电子报告 PDF、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
-2. **Agent 驱动纯 CPU 零门槛建库**：`medcare up` 离线解析草稿、构建去标识 16-bit 三维空间索引，零 GPU 即可启用 **36 项确定性核心工具（`core-cpu`）**。
+1. **数字病历与云胶片/光盘统一归集**：将医院电子/扫描版 PDF 报告（`pdftotext` 仅提取内嵌文本层、不对扫描件做 OCR，扫描件自动走本地 `pdftoppm`/`sips` + `RapidOCR`/`Tesseract` 分页光栅化并标 `needs_human_review`）、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
+2. **Agent 驱动纯 CPU 零门槛建库与问题规划**：`medcare up` 离线解析草稿、构建去标识 16-bit 三维空间索引，零 GPU 启用 **36 项确定性核心工具（`core-cpu`）**；`medcare plan` 自动巡检 `P1`–`P8` 状态。
 3. **`medcare pack` 专科与算力按需登记**：`medcare pack recommend` 检测病例模态与硬件档位（`cpu | gpu-16g | gpu-24g | uma-128g`）输出硬件适配建议（不绕过许可证门禁、不自动加载权重）；`medcare pack enable` 写入 `state/packs.json` 状态（可选 `--model-root` 哈希清单预检，非商用包强制 `--allow-noncommercial`）。
-4. **跨专科双轨标准参考报告交付**：输出经 `check1..check6` `SHA-256` 哈希校验与 `verify-all` 全单元格核验的**《临床医生 MDT 参考简报》**与**《患者及家属门诊沟通单》**。
+4. **三轨交付与明确审计边界**：输出经 `check1..check6`（`tol=0.0` 精确验账）核验的**《临床医生 MDT 参考简报》**与**《患者及家属门诊沟通单》**（`verify-all`，连同工作区入库/MCP/模型包由 `medcare check` `C0`–`C9` 审计）；同时支持独立生成 **`0700`/`0600` 私有手机看诊/照护卡**（`medcare build-cards` -> `cards/`，由编译器自带的确定性启发式正则初筛 `clinical_humility_heuristic_check` + 强制人工/医师临床签核边界 `requires_human_clinical_signoff: true`、固定枚举 `scene_preset` 外发提示词白名单、默认 `<= 2` 项请示防过载及 `medcare check-layout --zero-layer` 独立把关；当前 `medcare check` 不审计 `cards/` 目录）。
 
 ![MedCare v2.0 三层解耦拓扑与 7 包按需架构图](docs/assets/medcare-architecture-zh.png)
 
@@ -71,9 +71,12 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # 完整命令见 docs/ARCHITECTURE.md
 ./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial --accept-gated-terms   # 仅在已接受上游门控条款后使用
 
-# 5. 一键生成跨专科双轨零层平铺《家属门诊沟通单》与《临床医生 MDT 参考简报》并全栈对账：
+# 5. 一键生成零层平铺《家属门诊沟通单》与《临床医生 MDT 参考简报》、手机看诊卡包及 C0-C9 闭环审计：
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
 ./bin/medcare verify-all ~/medcare-cases/case-01 --reports-dir ~/medcare-cases/case-01/reports --age 70 --sex F
+./bin/medcare build-cards ~/medcare-cases/case-01/cards-spec.json --out ~/medcare-cases/case-01/cards --json
+./bin/medcare plan ~/medcare-cases/case-01 --output ~/medcare-cases/case-01/state/plan.json
+./bin/medcare check ~/medcare-cases/case-01 --plan ~/medcare-cases/case-01/state/plan.json
 ```
 
 ### 七大跨专科声明式模型包（`medcare pack` · `N=7` 包、`26` 条目录项 → `24` 款独立模型）

@@ -226,18 +226,18 @@ class ColleagueWorkflowTests(unittest.TestCase):
                 self.assertEqual(im.format, "PNG")
 
     def test_v2_version_alignment_and_repo_skill_mirror_parity(self):
-        self.assertEqual(medcare_engine.__version__, "2.0.0")
+        self.assertEqual(medcare_engine.__version__, "2.1.0")
         ver_buf = io.StringIO()
         with contextlib.redirect_stdout(ver_buf), self.assertRaises(SystemExit) as cm_ver:
             cli.main(["--version"])
         self.assertEqual(cm_ver.exception.code, 0)
-        self.assertEqual(ver_buf.getvalue().strip(), "medcare 2.0.0")
+        self.assertEqual(ver_buf.getvalue().strip(), "medcare 2.1.0")
 
         pyproj = tomllib.loads((ENGINE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproj["project"]["version"], "2.0.0")
-        self.assertEqual(json.loads((ENGINE_ROOT / "plugins/gpu/plugin.json").read_text(encoding="utf-8"))["version"], "2.0.0")
-        self.assertIn('version: "2.0.0"', (ENGINE_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
-        self.assertIn("## [2.0.0]", (ENGINE_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertEqual(pyproj["project"]["version"], "2.1.0")
+        self.assertEqual(json.loads((ENGINE_ROOT / "plugins/gpu/plugin.json").read_text(encoding="utf-8"))["version"], "2.1.0")
+        self.assertIn('version: "2.1.0"', (ENGINE_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
+        self.assertIn("## [2.1.0]", (ENGINE_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
 
         tpl_names = sorted(p.parent.name for p in (ENGINE_ROOT / "templates/skills").glob("*/SKILL.md"))
         dev_names = sorted(p.parent.name for p in (ENGINE_ROOT / ".devin/skills").glob("*/SKILL.md"))
