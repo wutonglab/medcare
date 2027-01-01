@@ -38,6 +38,10 @@ MANDATORY_CLINICAL_DISCLAIMER = (
     "客观免责边界：本卡仅整理既有客观病历资料与面诊请示问题，不替代接诊医生看片与查体；"
     "外院旧片清晰度或序列是否合格、是否需重拍核磁/CT或加做检查，均须完全由接诊医生当面判断决定。"
 )
+CLINICAL_HUMILITY_BOUNDARY_NOTE = (
+    "Deterministic regex screen only (cannot formally prove arbitrary natural-language semantics); "
+    "clinical scope and exam/treatment decisions require human/physician sign-off."
+)
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
@@ -625,7 +629,7 @@ _TYPED_ASIDE_ATOM = (
     r"(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2}\s*日?)?"
     r"|(?:周[一二三四五六日天]|星期[一二三四五六日天]|今[天日]|明[天日]|上午|下午|早间|晨起)(?:上午|下午|全天|早间)?"
     r"|\d{1,2}:\d{2}(?:\s*[-–~至]\s*\d{1,2}:\d{2})?(?:前|后|左右)?"
-    r"|(?:约|满|至少|空腹|禁食|禁水|静息)?\s*\d+(?:\.\d+)?\s*(?:分钟|小时|h|min|天|周|个月)"
+    r"|(?:约)?\s*\d+(?:\.\d+)?\s*(?:分钟|小时|h|min|天|周|个月)"
     r"|(?:门诊|急诊|住院部?|医技楼?|[A-Za-z0-9一二三四五六七八九十]+号?楼)?\s*"
     r"(?:[BbFf]?\d{1,2}\s*(?:楼|层)|[Bb]\d|\d{1,4}\s*(?:诊室|室|号窗口|窗口|号台|台))"
     r"|(?:门诊大厅|分诊台|护士站|自助机|挂号处|收费处|取药窗口|采血窗口|外科门诊|内科门诊|专科门诊|特需门诊|放射科入口|超声科入口)"
@@ -647,9 +651,11 @@ _NON_MEDICAL_LOGISTICS_CLAUSE_FULLMATCH_RE = re.compile(
     r"(?:专家|普通|专科|特需|复诊|门诊)?(?:门诊号|挂号|号源))"
     r"(?:\s*[、和与及]\s*(?:(?:家属|亲属|护工)(?:陪同|陪诊|陪护|同行)|接送车辆|专车|车辆|轮椅|停车位?|门诊号|出行路线))?"
     r"|"
-    r"(?:already\s+)?(?:arranged|booked|confirmed)\s+"
-    r"(?:family\s+escort|escort|wheelchair(?:\s+transport)?|clinic\s+transport|transport|ride\s+to\s+(?:the\s+)?clinic)"
-    r"(?:\s+for\s+(?:the\s+)?visit)?"
+    r"(?:(?:we|i|family|our\s+family)\s+(?:have\s+|had\s+)?)?(?:already\s+)?(?:arranged|booked|confirmed)\s+"
+    r"(?:a\s+|an\s+|the\s+|our\s+)?"
+    r"(?:family\s+escort|escort|wheelchair(?:\s+transport)?|clinic\s+transport|transport|"
+    r"(?:taxi|cab|ride|car|shuttle)(?:\s+to\s+(?:the\s+)?(?:clinic|hospital))?|parking)"
+    r"(?:\s+(?:to\s+(?:the\s+)?(?:clinic|hospital)|for\s+(?:the\s+)?visit))?"
     r")[。；;！!.]*$",
     re.IGNORECASE,
 )
@@ -2569,7 +2575,9 @@ def build_cards(
             "html_files": [str(rel_dir_path / c["html_file"]) for c in compiled_cards],
             "png_files": png_files,
             "prompts_exported": str(prompt_dst) if prompt_dst is not None else None,
-            "clinical_humility_verified": True,
+            "clinical_humility_heuristic_check": "passed",
+            "requires_human_clinical_signoff": True,
+            "clinical_humility_boundary_note": CLINICAL_HUMILITY_BOUNDARY_NOTE,
             "mandatory_disclaimer": MANDATORY_CLINICAL_DISCLAIMER,
             "exam_choice_guard": {
                 "max_essential_exams": max_essential_exams,

@@ -132,7 +132,10 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         self.assertEqual(manifest["status"], "OK")
         self.assertEqual(manifest["render_status"], "html_only")
         self.assertEqual(manifest["cards_count"], 5)
-        self.assertTrue(manifest["clinical_humility_verified"])
+        self.assertNotIn("clinical_humility_verified", manifest)
+        self.assertEqual(manifest["clinical_humility_heuristic_check"], "passed")
+        self.assertIs(manifest["requires_human_clinical_signoff"], True)
+        self.assertEqual(manifest["clinical_humility_boundary_note"], cards.CLINICAL_HUMILITY_BOUNDARY_NOTE)
         self.assertEqual(out_dir.stat().st_mode & 0o777, 0o700)
         for p in out_dir.iterdir():
             exp_mode = 0o700 if p.is_dir() else 0o600
@@ -253,6 +256,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "请带齐证件（医保卡、外院原片）",
             "已安排家属陪同就诊。",
             "已约好接送车辆。",
+            "We booked a taxi to the clinic.",
+            "We booked a ride to the clinic.",
             "请问医生是否需要空腹（「带上外院旧片供医生看片」）？",
             "请问医生是否需要空腹（\u201c带上外院旧片供医生看片\u201d）？",
             '请问医生是否需要空腹（"带上外院旧片供医生看片"）？',
@@ -270,6 +275,8 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         for idx_g, (card_idx, ok_sub) in enumerate((
             (0, "已安排家属陪同就诊。"),
             (0, "已约好接送车辆。"),
+            (0, "We booked a taxi to the clinic."),
+            (0, "We booked a ride to the clinic."),
             (0, "请带齐证件（医保卡、外院原片）"),
             (1, "请问医生是否需要空腹（08:30前）？"),
             (1, "请医生判断是否需要把核磁安排在今天？"),
@@ -292,12 +299,17 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             rc_gq, out_gq, err_gq = self._run_cli(["build-cards", str(gp), "--out", str(g_out), "--json"])
             self.assertEqual(rc_gq, 0, err_gq)
             mf_gq = json.loads(out_gq)
-            self.assertTrue(mf_gq["clinical_humility_verified"])
+            self.assertNotIn("clinical_humility_verified", mf_gq)
+            self.assertEqual(mf_gq["clinical_humility_heuristic_check"], "passed")
+            self.assertIs(mf_gq["requires_human_clinical_signoff"], True)
             raw_card_html = (g_out / mf_gq["cards"][card_idx]["html_file"]).read_text(encoding="utf-8")
             vis_card = html.unescape(re.sub(r"<[^>]+>", "", raw_card_html))
             self.assertIn(ok_sub, vis_card)
 
         forbidden_lines = [
+            "请问医生是否需要带旧片（禁水24小时）？",
+            "请问医生是否需要带旧片（禁食24小时）？",
+            "We booked a mammogram at the clinic.",
             "请问医生是否需要带旧片（眼底广角摄影本次作罢）？",
             "请问医生是否需要空腹（本次眼底广角摄影必选）？",
             "请问医生是否需要空腹（量子扫描暂且免谈）？",
@@ -377,6 +389,9 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（禁水24小时）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（禁食24小时）？"),
+            lambda d: d["cards"][0].__setitem__("subtitle", "We booked a mammogram at the clinic."),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（眼底广角摄影本次作罢）？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（本次眼底广角摄影必选）？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "眼底广角摄影本次作罢。"),
