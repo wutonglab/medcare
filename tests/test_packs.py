@@ -2106,11 +2106,33 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
             self.assertEqual(s["cpu_fallback"]["vram_req_gib"], 0.0)
             self.assertEqual(s["cpu_fallback"]["pack_id"], "core-cpu")
 
-        # Tampered orphan check fails catalog validation closed
-        bad_raw = json.loads((ENGINE_ROOT / "src/medcare_engine/packs_catalog.json").read_text(encoding="utf-8"))
-        bad_raw["pipeline_slots"][-1]["options"].pop()
+        # Tampered orphan, duplicate RapidOCR in S8 fallback, undeclared fallback model, and fake GPU tier on subprocess_cpu all fail closed
+        raw_cat_txt = (ENGINE_ROOT / "src/medcare_engine/packs_catalog.json").read_text(encoding="utf-8")
+        bad_orphan = json.loads(raw_cat_txt)
+        bad_orphan["pipeline_slots"][-1]["options"].pop()
         with self.assertRaisesRegex(ValueError, "orphans"):
-            packs.validate_catalog_data(bad_raw)
+            packs.validate_catalog_data(bad_orphan)
+
+        bad_dup_ocr = json.loads(raw_cat_txt)
+        bad_dup_ocr["pipeline_slots"][7]["cpu_fallback"]["model_ids"].append(packs.BUILTIN_RAPIDOCR_MODEL_ID)
+        with self.assertRaisesRegex(ValueError, "S1"):
+            packs.validate_catalog_data(bad_dup_ocr)
+
+        bad_undecl = json.loads(raw_cat_txt)
+        bad_undecl["pipeline_slots"][7]["cpu_fallback"]["model_ids"].append("synthetic/undeclared-fallback-model")
+        with self.assertRaisesRegex(ValueError, "undeclared"):
+            packs.validate_catalog_data(bad_undecl)
+
+        bad_exec = json.loads(raw_cat_txt)
+        bad_exec["pipeline_slots"][1]["options"][-1]["min_hardware_tier"] = "gpu-16g"
+        with self.assertRaisesRegex(ValueError, "CPU-dispatched"):
+            packs.validate_catalog_data(bad_exec)
+
+        # Honest core-cpu fallbacks for S8 (no false GrabCut claim) and S11 (offline local evidence review, no external web APIs)
+        self.assertIn("roi/quant/quant_3d/segment_3d", slots[7]["cpu_fallback"]["label"])
+        self.assertIn("optional gpu plugin", slots[7]["cpu_fallback"]["label"])
+        self.assertIn("zero network", slots[10]["cpu_fallback"]["label"])
+        self.assertNotIn("E-utilities", slots[10]["cpu_fallback"]["label"])
 
         # Discrete nvidia-smi auto-detection cleanly distinguishes gpu-32g and gpu-64g
         for mib_b, exp_t in ((b"RTX 5090, 32768\n", "gpu-32g"), (b"H100, 81920\n", "gpu-64g")):
@@ -2133,14 +2155,38 @@ class ModelPacksAndGpuExpansionTests(unittest.TestCase):
                         self.assertLessEqual(sum(1 for o in sr["available_options"] if o["selected"]), 1)
             return out
 
-        # 1. Pure CPU tier: CPU-only ASR (SenseVoiceSmall, single winner) + coupled MedCPT dual-tower; remaining 10 slots on cpu_fallback
+        # 1. CPU RAM ladder honesty (subprocess_cpu S2 & S11 step cleanly across 0.8G -> 1.2G -> 2.0G -> 16G RAM with 0 VRAM)
+        for ram_g, exp_s2, exp_s11 in (
+            (0.8, None, None),
+            (1.2, ["Systran/faster-whisper-small"], ["ncbi/MedCPT-Query-Encoder", "ncbi/MedCPT-Article-Encoder"]),
+            (2.0, ["FunAudioLLM/SenseVoiceSmall"], ["ncbi/MedCPT-Query-Encoder", "ncbi/MedCPT-Article-Encoder"]),
+        ):
+            with patch.dict(os.environ, {"MEDCARE_HARDWARE_PROFILE_JSON": json.dumps({
+                "memory_architecture": "cpu", "host_ram_gib": ram_g,
+            })}):
+                p_low = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "auto"])["pipeline_slot_plan"])
+                self.assertEqual(p_low["S2"]["selected_option"]["model_ids"] if p_low["S2"]["selected_option"] else None, exp_s2)
+                self.assertEqual(p_low["S11"]["selected_option"]["model_ids"] if p_low["S11"]["selected_option"] else None, exp_s11)
+
         p_cpu = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "cpu"])["pipeline_slot_plan"])
-        self.assertEqual(p_cpu["S1"]["selected_mode"], "cpu_fallback")
-        self.assertEqual(p_cpu["S2"]["selected_option"]["model_ids"], ["FunAudioLLM/SenseVoiceSmall"])
-        self.assertEqual(p_cpu["S11"]["selected_option"]["model_ids"], ["ncbi/MedCPT-Query-Encoder", "ncbi/MedCPT-Article-Encoder"])
+        self.assertEqual(p_cpu["S2"]["selected_option"]["model_ids"], ["mobiuslabsgmbh/faster-whisper-large-v3-turbo"])
+        self.assertEqual(p_cpu["S2"]["selected_option"]["vram_req_gib"], 0.0)
+        self.assertEqual(p_cpu["S11"]["selected_option"]["model_ids"], ["BAAI/bge-m3"])
+        self.assertEqual(p_cpu["S11"]["selected_option"]["vram_req_gib"], 0.0)
         for fb_sid in ("S1", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S12"):
             self.assertEqual(p_cpu[fb_sid]["selected_mode"], "cpu_fallback")
             self.assertIsNone(p_cpu[fb_sid]["selected_option"])
+
+        # Discrete GPU with 64G VRAM but only 8G host RAM MUST reject s12-medgemma-27b (ram_req_gib=58.5) on --hardware auto
+        with patch.dict(os.environ, {"MEDCARE_HARDWARE_PROFILE_JSON": json.dumps({
+            "memory_architecture": "discrete_vram", "vram_gib": 64.0, "host_ram_gib": 8.0,
+        })}):
+            rec_low_ram_gpu = self._cli_json(["pack", "recommend", "--hardware", "auto", "--accept-gated-terms"])
+            p_low_ram_gpu = _by_slot(rec_low_ram_gpu["pipeline_slot_plan"])
+            s12_27b = next(o for o in p_low_ram_gpu["S12"]["available_options"] if o["option_id"] == "s12-medgemma-27b")
+            self.assertFalse(s12_27b["hardware_fit"])
+            self.assertIn("host RAM", s12_27b["hardware_gap_reason"])
+            self.assertEqual(p_low_ram_gpu["S12"]["selected_mode"], "cpu_fallback")
 
         # 2. gpu-16g commercial default vs permissive-only (no LGPL subprocess) vs research+gated opt-in
         p_16_com = _by_slot(self._cli_json(["pack", "recommend", "--hardware", "gpu-16g"])["pipeline_slot_plan"])

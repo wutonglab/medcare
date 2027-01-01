@@ -145,11 +145,11 @@
           "license_classification": "commercial_ok",
           "disk_gb": 1.62,
           "peak_mem_gib": 2.4,
-          "vram_req_gib": 2.4,
+          "vram_req_gib": 0.0,
           "uma_req_gib": 2.4,
           "optional": true,
-          "min_hardware_tier": "gpu-16g",
-          "role": "Optional GPU high-accuracy accented speech transcription upgrade",
+          "min_hardware_tier": "cpu",
+          "role": "Optional higher-RAM CPU INT8 high-accuracy accented speech transcription upgrade",
           "dispatch": {
             "mode": "subprocess_cpu",
             "action": "asr_faster_whisper",
@@ -249,11 +249,11 @@
           "license_classification": "commercial_ok",
           "disk_gb": 4.59,
           "peak_mem_gib": 2.8,
-          "vram_req_gib": 2.8,
+          "vram_req_gib": 0.0,
           "uma_req_gib": 2.8,
           "optional": true,
-          "min_hardware_tier": "gpu-16g",
-          "role": "Optional multilingual Chinese+English clinical guideline retriever",
+          "min_hardware_tier": "cpu",
+          "role": "Optional higher-RAM CPU multilingual Chinese+English clinical guideline retriever",
           "dispatch": {
             "mode": "subprocess_cpu",
             "action": "embed_transformers_cls",
@@ -930,14 +930,14 @@
           "option_id": "s2-faster-whisper-large-v3-turbo",
           "sub_role": "primary",
           "rank": 3,
-          "label": "GPU faster-whisper-large-v3-turbo high-accuracy accented clinical ASR",
+          "label": "CPU INT8 faster-whisper-large-v3-turbo higher-RAM accented clinical ASR (subprocess_cpu)",
           "pack_id": "voice-clinic-cpu",
           "model_ids": [
             "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
           ],
-          "min_hardware_tier": "gpu-16g",
+          "min_hardware_tier": "cpu",
           "ram_req_gib": 2.4,
-          "vram_req_gib": 2.4,
+          "vram_req_gib": 0.0,
           "uma_req_gib": 2.4,
           "spdx_license": "MIT",
           "license_classification": "commercial_ok"
@@ -1237,8 +1237,8 @@
       "optional": false,
       "selection_policy": "single_best",
       "cpu_fallback": {
-        "option_id": "s8-cpu-opencv-grabcut",
-        "label": "Pure-CPU OpenCV GrabCut 2D bounding-box segmentation",
+        "option_id": "s8-cpu-dicom-roi-quant",
+        "label": "36-tool core-cpu DICOM roi/quant/quant_3d/segment_3d 16-bit HU/ADC/PDFF ROI & geometric caliper measurement (box_guided_2d GrabCut requires optional gpu plugin)",
         "pack_id": "core-cpu",
         "model_ids": [
           "wutonglab/medcare-core-36-tools"
@@ -1411,8 +1411,8 @@
       "optional": false,
       "selection_policy": "single_best",
       "cpu_fallback": {
-        "option_id": "s11-cpu-deterministic-rag",
-        "label": "Deterministic PubMed E-utilities, ClinicalTrials.gov & OpenFDA structured lookup",
+        "option_id": "s11-cpu-local-evidence-review",
+        "label": "Offline core-cpu local clinical record & 4-way evidence-anchor review (zero network/literature index; offline neural retrieval requires research-rag-cpu)",
         "pack_id": "core-cpu",
         "model_ids": [
           "wutonglab/medcare-core-36-tools"
@@ -1428,7 +1428,7 @@
           "option_id": "s11-medcpt-dual-tower",
           "sub_role": "primary",
           "rank": 1,
-          "label": "MedCPT Query+Article coupled dual-tower English PubMed semantic retriever",
+          "label": "MedCPT Query+Article coupled dual-tower English PubMed semantic retriever (subprocess_cpu)",
           "pack_id": "research-rag-cpu",
           "model_ids": [
             "ncbi/MedCPT-Query-Encoder",
@@ -1445,14 +1445,14 @@
           "option_id": "s11-bge-m3-bilingual",
           "sub_role": "primary",
           "rank": 2,
-          "label": "BAAI/bge-m3 bilingual Chinese+English clinical guideline & literature retriever",
+          "label": "CPU BAAI/bge-m3 higher-RAM bilingual Chinese+English clinical guideline & literature retriever (subprocess_cpu)",
           "pack_id": "research-rag-cpu",
           "model_ids": [
             "BAAI/bge-m3"
           ],
-          "min_hardware_tier": "gpu-16g",
+          "min_hardware_tier": "cpu",
           "ram_req_gib": 2.8,
-          "vram_req_gib": 2.8,
+          "vram_req_gib": 0.0,
           "uma_req_gib": 2.8,
           "spdx_license": "MIT",
           "license_classification": "commercial_ok"

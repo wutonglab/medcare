@@ -731,6 +731,10 @@ def validate_catalog_data(data: dict) -> dict:
             for pk in validated
             for m in pk["models"]
         }
+        pack_action_mids = {
+            pk["id"]: {m["model_id"] for m in _pack_action_entries(pk)}
+            for pk in validated
+        }
         all_external_mids = {
             m["model_id"]
             for pk in validated
@@ -739,7 +743,7 @@ def validate_catalog_data(data: dict) -> dict:
         }
         seen_opt_ids: set[str] = set()
         mapped_ext_mids: list[str] = []
-        fallback_mids: set[str] = set()
+        rapidocr_slots: list[str] = []
         for sl in raw_slots:
             sid = sl["slot_id"]
             if sl.get("stage") not in VALID_PIPELINE_STAGES or not str(sl.get("title") or "").strip():
@@ -748,15 +752,31 @@ def validate_catalog_data(data: dict) -> dict:
             if pol not in ("single_best", "dual_sub_role"):
                 raise ValueError(f"pipeline slot {sid!r} invalid selection_policy {pol!r}")
             fb = sl.get("cpu_fallback")
+            fb_mids = fb.get("model_ids") if isinstance(fb, dict) else None
             if (not isinstance(fb, dict) or not str(fb.get("option_id") or "").strip()
                     or fb.get("pack_id") != "core-cpu" or float(fb.get("vram_req_gib", -1)) != 0.0
                     or float(fb.get("uma_req_gib", -1)) != 0.0 or fb.get("license_classification") != "commercial_ok"
-                    or not isinstance(fb.get("model_ids"), list) or not fb["model_ids"]):
-                raise ValueError(f"pipeline slot {sid!r} must declare a pure-CPU core-cpu cpu_fallback")
+                    or not isinstance(fb_mids, list) or not fb_mids
+                    or any(not isinstance(x, str) or not x.strip() for x in fb_mids)
+                    or len(fb_mids) != len(set(fb_mids))):
+                raise ValueError(f"pipeline slot {sid!r} must declare a pure-CPU core-cpu cpu_fallback with unique model_ids")
             if fb["option_id"] in seen_opt_ids:
                 raise ValueError(f"duplicate pipeline option_id {fb['option_id']!r}")
             seen_opt_ids.add(fb["option_id"])
-            fallback_mids.update(str(x) for x in fb["model_ids"])
+            allowed_fb_mids = pack_action_mids.get(fb["pack_id"], set())
+            if BUILTIN_CORE_MODEL_ID not in fb_mids:
+                raise ValueError(f"slot {sid!r} cpu_fallback must include {BUILTIN_CORE_MODEL_ID!r}")
+            for fmid in fb_mids:
+                if fmid not in allowed_fb_mids:
+                    raise ValueError(
+                        f"slot {sid!r} cpu_fallback references undeclared or cross-pack model_id {fmid!r} for pack {fb['pack_id']!r}"
+                    )
+                if fmid == BUILTIN_RAPIDOCR_MODEL_ID:
+                    if sid != "S1":
+                        raise ValueError(f"{BUILTIN_RAPIDOCR_MODEL_ID!r} must appear only in S1 cpu_fallback, found in {sid!r}")
+                    rapidocr_slots.append(sid)
+                elif fmid != BUILTIN_CORE_MODEL_ID:
+                    raise ValueError(f"slot {sid!r} cpu_fallback contains unexpected non-core model_id {fmid!r}")
             if pol == "dual_sub_role":
                 sroles = sl.get("sub_roles")
                 if not isinstance(sroles, list) or len(sroles) < 2:
@@ -783,7 +803,7 @@ def validate_catalog_data(data: dict) -> dict:
                 if (not oid or oid in seen_opt_ids or sr not in valid_sr or isinstance(rnk, bool)
                         or not isinstance(rnk, int) or rnk < 1 or (sr, rnk) in seen_ranks
                         or mhw not in HARDWARE_RANK or olic not in VALID_LICENSE_CLASSES
-                        or not isinstance(mids, list) or not mids):
+                        or not isinstance(mids, list) or not mids or len(mids) != len(set(mids))):
                     raise ValueError(f"slot {sid!r} contains invalid option metadata: {opt!r}")
                 seen_opt_ids.add(oid)
                 seen_ranks.add((sr, rnk))
@@ -792,19 +812,32 @@ def validate_catalog_data(data: dict) -> dict:
                     if isinstance(nv, bool) or not isinstance(nv, (int, float)) or nv < 0:
                         raise ValueError(f"option {oid!r} invalid {nk}: {nv!r}")
                 for mid in mids:
+                    if mid in (BUILTIN_CORE_MODEL_ID, BUILTIN_RAPIDOCR_MODEL_ID):
+                        raise ValueError(f"option {oid!r} cannot redeclare built-in fallback model {mid!r}")
                     cm = pack_models.get((opk, mid))
                     if cm is None:
                         raise ValueError(f"option {oid!r} references unknown ({opk!r}, {mid!r})")
                     if cm["license_classification"] != olic:
                         raise ValueError(f"option {oid!r} license {olic!r} mismatches catalog model {mid!r}")
+                    dmode = (cm.get("dispatch") or {}).get("mode")
+                    if dmode in ("subprocess_cpu", "builtin_cpu_ocr", "builtin_core"):
+                        if mhw != "cpu" or float(opt["vram_req_gib"]) != 0.0:
+                            raise ValueError(
+                                f"CPU-dispatched option {oid!r} ({mid!r}, mode={dmode!r}) must set min_hardware_tier='cpu' and vram_req_gib=0.0"
+                            )
+                    elif dmode in ("gpu_worker", "subprocess_gpu"):
+                        if mhw == "cpu" or float(opt["vram_req_gib"]) <= 0.0:
+                            raise ValueError(
+                                f"GPU-dispatched option {oid!r} ({mid!r}, mode={dmode!r}) must require a GPU tier and vram_req_gib > 0.0"
+                            )
                     mapped_ext_mids.append(mid)
             validated_slots.append(dict(sl))
         dup_mids = sorted({m for m in mapped_ext_mids if mapped_ext_mids.count(m) > 1})
         orphan_mids = sorted(all_external_mids - set(mapped_ext_mids))
-        if dup_mids or orphan_mids or BUILTIN_RAPIDOCR_MODEL_ID not in fallback_mids:
+        if dup_mids or orphan_mids or rapidocr_slots != ["S1"]:
             raise ValueError(
                 f"pipeline_slots coverage mismatch: duplicates={dup_mids}, orphans={orphan_mids}, "
-                f"rapidocr_mapped={BUILTIN_RAPIDOCR_MODEL_ID in fallback_mids}"
+                f"rapidocr_slots={rapidocr_slots}"
             )
 
     out_cat = {
@@ -1415,7 +1448,7 @@ def _scaled_models_for_hardware(pack: dict, hw: dict) -> list[dict]:
         elif arch == "unified_uma":
             fits = uma >= u_req
         elif arch == "discrete_vram":
-            fits = vram >= v_req
+            fits = vram >= v_req and (hram is None or hram >= float(m["peak_mem_gib"]))
         else:
             fits = False
         out.append({
@@ -1654,6 +1687,10 @@ def _check_slot_option_hardware(opt: dict, hw: dict) -> tuple[bool, str | None]:
     r_req = float(opt["ram_req_gib"])
 
     if v_req == 0.0 and min_tier == "cpu":
+        if arch == "unified_uma":
+            uma = float(hw.get("uma_gib") or 0.0)
+            if uma < u_req:
+                return False, f"requires >= {u_req} GiB UMA (detected {uma:.2f} GiB)"
         if hram is not None and hram < r_req:
             return False, f"requires >= {r_req} GiB host RAM (detected {hram:.2f} GiB)"
         return True, None
@@ -1669,6 +1706,8 @@ def _check_slot_option_hardware(opt: dict, hw: dict) -> tuple[bool, str | None]:
     vram = float(hw.get("vram_gib") or 0.0)
     if vram < v_req:
         return False, f"requires >= {v_req} GiB VRAM (detected {vram:.2f} GiB)"
+    if hram is not None and hram < r_req:
+        return False, f"requires >= {r_req} GiB host RAM (detected {hram:.2f} GiB)"
     return True, None
 
 
