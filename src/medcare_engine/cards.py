@@ -269,19 +269,19 @@ _EXAM_ENTITY_RE = re.compile(
 )
 
 _EXAM_UNCONDITIONAL_DISQUALIFIER_RE = re.compile(
-    r"(?:(?:必查|必开|必拍|必检|"
+    r"(?:(?:必查|必开|必拍|必检|必选|必做(?![一二三四五六七八九十\d]+件事)|必须做(?![一二三四五六七八九十\d]+件事)|"
     r"(?:必须|务必|一定要|务请|要求(?:接诊|主诊|门诊)?(?:医生|医师|主任)?)\s*(?:先\s*|当面\s*)?"
     r"(?:开单|开具|开这|加开|重拍|拍片|拍核磁|拍CT|拍X\s*[光线]|做核磁|做CT|做检查))|"
     r"(?:(?:只|仅)\s*(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:先\s*)?(?:开|拍|查|做)|"
     r"(?:请|让|找|叫)[A-Za-z0-9\u4e00-\u9fff]{0,8}?(?:只|仅|就)\s*(?:先\s*)?(?:开|拍|查|做))|"
     r"(?<![A-Za-z])(?:ask\s+(?:the\s+|your\s+)?(?:doctor|physician|clinician)\s+to\s+only\s+order|"
-    r"(?:mandatory|must-?order|must-?check)\s+(?:exam|test|scan|lab)s?)(?![A-Za-z]))",
+    r"(?:mandatory|must-?order|must-?check|must-?do)\s+(?:exam|test|scan|lab|procedure)s?)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 
 _EXAM_POLARITY_DISQUALIFIER_RES = (
     re.compile(
-        r"(?:省了|省掉|省去|省下|省略|免了|免掉|免除|免去|免做|免拍|算了|跳过|缓做|暂缓|取消(?:检查|复查|核磁|CT|拍片|了)?|"
+        r"(?:省了|省掉|省去|省下|省略|免了|免掉|免除|免去|免做|免拍|算了|作罢|搁置|敲定|跳过|缓做|暂缓|取消(?:检查|复查|核磁|CT|拍片|了)?|"
         r"放在(?:今天|今日|本次|上午|下午|门诊)|安排在(?:今天|今日|本次|上午|下午|门诊)|"
         r"(?:做完|拍完|查完|抽完|扫完)[A-Za-z0-9\u4e00-\u9fff\s/-]{0,14}?"
         + _SPECIFIC_MODALITY_PAT
@@ -346,10 +346,10 @@ _EXAM_POLARITY_DISQUALIFIER_RES = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:(?:已决定|已经决定|决定了|自行决定|商定先|定下先|已安排|已经安排|自行安排|已约好|约好了)"
+        r"(?:(?:已决定|已经决定|决定了|自行决定|商定先|定下先|已安排|已经安排|自行安排|已约好?|约好了|已预约|已联系好?|已确认好?)"
         r"[^，。！？；\n]{0,18}|"
-        r"决定\s*(?:先\s*|再\s*|今天\s*|今日\s*|本次\s*)?(?:做|查|拍|照|扫|抽|开|停|改|不做|不拍|不查)|"
-        r"(?:不做了|不拍了|不查了|不扫了)|"
+        r"(?:决定|确定|敲定)\s*(?:先\s*|再\s*|今天\s*|今日\s*|本次\s*)?(?:做|查|拍|照|扫|抽|开|停|改|不做|不拍|不查)|"
+        r"(?:不做了|不拍了|不查了|不扫了|作罢|搁置)|"
         r"(?:今天|今日|明天|明日|本次|这次|上午|下午)?\s*先做(?![一二三四五六七八九十\d]+件事)|"
         r"(?:直接|安排|改为|改成|换成)\s*(?:先\s*|去\s*)?(?:做|拍|查|扫|抽|开)(?!记录|整理|汇总|参考|备忘)|"
         r"(?:去|到|前往)\s*(?:做|拍|查|扫|抽)(?!记录|整理|汇总)|"
@@ -358,6 +358,7 @@ _EXAM_POLARITY_DISQUALIFIER_RES = (
         r"(?:不做|不拍|不查|不扫|不检|免做|免除|免掉|省掉|省了|跳过|取消|缓做|暂缓)\s*[\u4e00-\u9fffA-Za-z0-9]{0,14}|"
         r"(?:去|到|前往)(?:放射科|影像科|超声科|检验科|内镜室|功能科|核医学科|B超室|CT室|核磁室|抽血处)[^，。！？；\n]{0,14}|"
         r"(?<![A-Za-z])(?:already\s+decided\s+to|decided\s+to\s+(?:do|get|take|have|undergo|skip|omit|cancel|schedule|not\s+do)|"
+        r"(?:already\s+)?(?:arranged|booked)\s+(?:a|an|the|this|today'?s)?\s*[a-z0-9\s-]{2,28}|"
         r"(?:not|aren'?t|isn'?t)\s+doing\s+(?:a|an|the|any|this|today'?s)?\s*[a-z0-9\s-]{2,28}|"
         r"(?:skip|skipping|omit|omitting|cancel|cancelling)\s+(?:a|an|the|any|this|today'?s|repeating)?\s*[a-z0-9\s-]{2,28}|"
         r"(?:will|going\s+to)\s+(?:do|get|take|have|undergo|skip|omit|cancel)\s+(?:a|an|the|this)?\s*[a-z0-9\s-]{2,28})(?![A-Za-z]))",
@@ -418,8 +419,8 @@ _BRANCH_1B_HISTORY_FULLMATCH_RE = re.compile(
 
 _QUESTION_FORBIDDEN_ASSERTION_RE = re.compile(
     r"(?:[()（）\[\]［］【】「」『』《》〈〉{}“”‘’\"＂—－:：]|"
-    r"已决定|已经决定|决定了|已定|定下|已约|约好|已安排|已经安排|"
-    r"不做了|不拍了|不查了|不扫了|省了|省掉|省去|省略|免了|免掉|免除|免做|跳过|算了|取消了|暂缓|推迟|自行|"
+    r"已决定|已经决定|决定了|已定|定下|敲定|已约|约好|已安排|已经安排|"
+    r"不做了|不拍了|不查了|不扫了|作罢|搁置|必选|省了|省掉|省去|省略|免了|免掉|免除|免做|跳过|算了|取消了|暂缓|推迟|自行|"
     r"\b(?:already\s+decided|decided\s+to|going\s+to|will\s+(?:do|take|skip|omit)|skipping|omitting)\b)",
     re.IGNORECASE,
 )
@@ -619,12 +620,37 @@ _BARE_DOCTOR_SALUTATION_RE = re.compile(
     r"^(?:\d+\s*[.、]?\s*)?(?:第[一二三四五六七八九十\d]+问\s*)?"
     r"(?:请问|请教|咨询|请)(?:接诊|主诊|门诊)?(?:医生|医师|主任|大夫)$"
 )
-_SAFE_STATIC_ASIDE_NOTE_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9\s.@#/+°℃%-]{1,24}[。.]*$")
-_ASIDE_FORBIDDEN_ACTION_RE = re.compile(
-    r"(?:做|拍|照(?!顾|护)|扫|查|抽|采|验|开|行|检|测|定|决定|安排|预约|完成|进行|接受|执行|体验|"
-    r"放弃|免|省|跳|算了|取消|暂缓|推迟|缓做|不|勿|别|无|没|先|再|去|到|前往|改|换|停|加|补|"
-    r"\b(?:do|doing|did|done|take|taking|get|getting|have|having|undergo|skip|skipping|"
-    r"omit|omitting|cancel|decided|decide|will|going|today|first|not|no|never|order|schedule|perform|book)\b)",
+_TYPED_ASIDE_ATOM = (
+    r"(?:"
+    r"(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2}\s*日?)?"
+    r"|(?:周[一二三四五六日天]|星期[一二三四五六日天]|今[天日]|明[天日]|上午|下午|早间|晨起)(?:上午|下午|全天|早间)?"
+    r"|\d{1,2}:\d{2}(?:\s*[-–~至]\s*\d{1,2}:\d{2})?(?:前|后|左右)?"
+    r"|(?:约|满|至少|空腹|禁食|禁水|静息)?\s*\d+(?:\.\d+)?\s*(?:分钟|小时|h|min|天|周|个月)"
+    r"|(?:门诊|急诊|住院部?|医技楼?|[A-Za-z0-9一二三四五六七八九十]+号?楼)?\s*"
+    r"(?:[BbFf]?\d{1,2}\s*(?:楼|层)|[Bb]\d|\d{1,4}\s*(?:诊室|室|号窗口|窗口|号台|台))"
+    r"|(?:门诊大厅|分诊台|护士站|自助机|挂号处|收费处|取药窗口|采血窗口|外科门诊|内科门诊|专科门诊|特需门诊|放射科入口|超声科入口)"
+    r"|(?:共|第|约)?\s*\d+(?:\.\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?\s*(?:张|份|页|本|盒|片|粒|支|次|项|袋|岁|ml|mL|mg|g|kg|cm|mm|mmHg|℃|°C|%|次/分)"
+    r"|#\d{1,3}|@[123]x"
+    r"|(?:含胶片|含光盘|含报告|纸质报告|电子胶片|云胶片|外院原片|外院旧片|既往旧片|既往原片|原始报告|"
+    r"化验原单|化验单|病历本|门诊病历|出院小结|医保卡|身份证|就诊卡|原装药盒|药盒|饮用水|温水|轮椅|轮椅通道|"
+    r"家属陪同|亲属陪同|专人陪护|家属代述)"
+    r")"
+)
+_CLOSED_TYPED_ASIDE_META_FULLMATCH_RE = re.compile(
+    r"^\s*" + _TYPED_ASIDE_ATOM + r"(?:\s*[、/·]\s*" + _TYPED_ASIDE_ATOM + r"){0,3}\s*[。.]*$"
+)
+_NON_MEDICAL_LOGISTICS_CLAUSE_FULLMATCH_RE = re.compile(
+    r"^(?:"
+    r"(?:已|已经)?(?:安排|约好|联系好?|确认好?|备好|订好|预约好?)\s*"
+    r"(?:(?:家属|亲属|子女|家人|护工|陪诊员?|专人)(?:全程|一同|到院)?(?:陪同|陪诊|陪护|同行)(?:就诊|到院|面诊|看诊|出行)?|"
+    r"(?:往返|到院)?(?:接送车辆|接送专车|专车接送|车辆接送|接送|专车|车辆|出租车|网约车|轮椅(?:通道)?|平车|停车位?|停车|住宿|出行路线)|"
+    r"(?:专家|普通|专科|特需|复诊|门诊)?(?:门诊号|挂号|号源))"
+    r"(?:\s*[、和与及]\s*(?:(?:家属|亲属|护工)(?:陪同|陪诊|陪护|同行)|接送车辆|专车|车辆|轮椅|停车位?|门诊号|出行路线))?"
+    r"|"
+    r"(?:already\s+)?(?:arranged|booked|confirmed)\s+"
+    r"(?:family\s+escort|escort|wheelchair(?:\s+transport)?|clinic\s+transport|transport|ride\s+to\s+(?:the\s+)?clinic)"
+    r"(?:\s+for\s+(?:the\s+)?visit)?"
+    r")[。；;！!.]*$",
     re.IGNORECASE,
 )
 _ZH_LOCAL_POLARITY_BRIDGE_RE = re.compile(
@@ -753,14 +779,11 @@ def _clause_passes_positive_exam_allowlist(clause: str, sentence: str) -> bool:
 
 
 def _aside_clause_passes_strict_allowlist(clause: str, sentence: str) -> bool:
-    """Deny-by-Default for extracted asides: only 3-branch positive grammar OR verb-free static notes pass."""
-    if _clause_passes_positive_exam_allowlist(clause, sentence):
-        return True
-    if _EXAM_ENTITY_RE.search(clause):
-        return False
-    if _ASIDE_FORBIDDEN_ACTION_RE.search(clause):
-        return False
-    return bool(_SAFE_STATIC_ASIDE_NOTE_RE.fullmatch(clause))
+    """Closed aside allowlist: ONLY 3-branch positive grammar OR strongly-typed metadata (zero free prose)."""
+    return bool(
+        _clause_passes_positive_exam_allowlist(clause, sentence)
+        or _CLOSED_TYPED_ASIDE_META_FULLMATCH_RE.fullmatch(clause)
+    )
 
 
 def validate_card_clinical_humility(
@@ -793,6 +816,8 @@ def validate_card_clinical_humility(
             for sub in _SUBCLAUSE_SPLIT_RE.split(sent):
                 cl = sub.strip()
                 if not cl or re.fullmatch(r"[。！？!?；;，,、.\s]+", cl):
+                    continue
+                if not _EXAM_ENTITY_RE.search(cl) and _NON_MEDICAL_LOGISTICS_CLAUSE_FULLMATCH_RE.fullmatch(cl):
                     continue
                 for rx_pol in _EXAM_POLARITY_DISQUALIFIER_RES:
                     for m_p in rx_pol.finditer(cl):

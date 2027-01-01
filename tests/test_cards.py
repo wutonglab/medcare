@@ -249,6 +249,10 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             "请医生判断是否需要把核磁安排在今天？",
             "请问医生是否可以把腹部CT放在今天做？",
             "请医生判断旧片是否够用、是否需要重拍核磁？",
+            "请问医生是否需要空腹（08:30前）？",
+            "请带齐证件（医保卡、外院原片）",
+            "已安排家属陪同就诊。",
+            "已约好接送车辆。",
             "请问医生是否需要空腹（「带上外院旧片供医生看片」）？",
             "请问医生是否需要空腹（\u201c带上外院旧片供医生看片\u201d）？",
             '请问医生是否需要空腹（"带上外院旧片供医生看片"）？',
@@ -263,21 +267,25 @@ class TestMobileCardsWorkflow(unittest.TestCase):
         for hl in humble_lines:
             cards.validate_card_clinical_humility(hl)
 
-        for idx_g, ok_sub in enumerate((
-            "请医生判断是否需要把核磁安排在今天？",
-            "既往已查血常规，带上化验单请医生复核。",
-            "请问医生何时复查？",
-            "请问医生是否需要带上既往核磁原片？",
-            "Ask the physician which tests I need?",
-            "Ask the doctor whether imaging is needed?",
-            "Confirm with the physician when to follow up?",
-            "请问医生是否需要空腹（\u201c带上外院旧片供医生看片\u201d）？",
-            '请问医生是否需要空腹（"带上外院旧片供医生看片"）？',
-            "请问接诊医生，是否可以不拍核磁？",
-            "请问医生目前是否只需做一项检查？",
+        for idx_g, (card_idx, ok_sub) in enumerate((
+            (0, "已安排家属陪同就诊。"),
+            (0, "已约好接送车辆。"),
+            (0, "请带齐证件（医保卡、外院原片）"),
+            (1, "请问医生是否需要空腹（08:30前）？"),
+            (1, "请医生判断是否需要把核磁安排在今天？"),
+            (1, "既往已查血常规，带上化验单请医生复核。"),
+            (1, "请问医生何时复查？"),
+            (1, "请问医生是否需要带上既往核磁原片？"),
+            (1, "Ask the physician which tests I need?"),
+            (1, "Ask the doctor whether imaging is needed?"),
+            (1, "Confirm with the physician when to follow up?"),
+            (1, "请问医生是否需要空腹（\u201c带上外院旧片供医生看片\u201d）？"),
+            (1, '请问医生是否需要空腹（"带上外院旧片供医生看片"）？'),
+            (1, "请问接诊医生，是否可以不拍核磁？"),
+            (1, "请问医生目前是否只需做一项检查？"),
         )):
             good_q_spec = _sample_deck_spec()
-            good_q_spec["cards"][1]["subtitle"] = ok_sub
+            good_q_spec["cards"][card_idx]["subtitle"] = ok_sub
             gp = self.base / f"good-q-{idx_g}.json"
             gp.write_text(json.dumps(good_q_spec, ensure_ascii=False), encoding="utf-8")
             g_out = self.base / f"gq-out-{idx_g}"
@@ -285,11 +293,19 @@ class TestMobileCardsWorkflow(unittest.TestCase):
             self.assertEqual(rc_gq, 0, err_gq)
             mf_gq = json.loads(out_gq)
             self.assertTrue(mf_gq["clinical_humility_verified"])
-            raw_card_html = (g_out / mf_gq["cards"][1]["html_file"]).read_text(encoding="utf-8")
+            raw_card_html = (g_out / mf_gq["cards"][card_idx]["html_file"]).read_text(encoding="utf-8")
             vis_card = html.unescape(re.sub(r"<[^>]+>", "", raw_card_html))
             self.assertIn(ok_sub, vis_card)
 
         forbidden_lines = [
+            "请问医生是否需要带旧片（眼底广角摄影本次作罢）？",
+            "请问医生是否需要空腹（本次眼底广角摄影必选）？",
+            "请问医生是否需要空腹（量子扫描暂且免谈）？",
+            "眼底广角摄影本次作罢。",
+            "本次眼底广角摄影必选。",
+            "已安排眼底广角摄影。",
+            "已约好乳腺钼靶。",
+            "已安排家属陪同去做眼底广角摄影。",
             "请问医生是否需要空腹（已决定今天先做乳腺钼靶）？",
             "请问医生是否需要带旧片（本次不做乳腺钼靶）？",
             "请问医生是否需要空腹（已决定今天先做胶囊内镜）？",
@@ -361,6 +377,11 @@ class TestMobileCardsWorkflow(unittest.TestCase):
                 cards.validate_card_clinical_humility(bad)
 
         for field_mut in (
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（眼底广角摄影本次作罢）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（本次眼底广角摄影必选）？"),
+            lambda d: d["cards"][1].__setitem__("subtitle", "眼底广角摄影本次作罢。"),
+            lambda d: d["cards"][0].__setitem__("subtitle", "已安排眼底广角摄影。"),
+            lambda d: d["cards"][0].__setitem__("subtitle", "已约好乳腺钼靶。"),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（已决定今天先做乳腺钼靶）？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要带旧片（本次不做乳腺钼靶）？"),
             lambda d: d["cards"][1].__setitem__("subtitle", "请问医生是否需要空腹（已决定今天先做胶囊内镜）？"),
