@@ -35,14 +35,30 @@ REQUIRED_PACK_IDS = (
 PACK_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,47}\Z")
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 VALID_TIERS = ("cpu", "gpu")
-VALID_HARDWARE_TIERS = ("auto", "cpu", "gpu-16g", "gpu-24g", "uma-128g")
-HARDWARE_RANK = {"cpu": 0, "gpu-16g": 1, "gpu-24g": 2, "uma-32g": 2, "uma-64g": 3, "uma-128g": 4}
+VALID_HARDWARE_TIERS = ("auto", "cpu", "gpu-16g", "gpu-24g", "gpu-32g", "gpu-64g", "uma-128g")
+HARDWARE_RANK = {
+    "cpu": 0,
+    "gpu-16g": 1,
+    "gpu-24g": 2,
+    "uma-32g": 2,
+    "gpu-32g": 3,
+    "uma-64g": 4,
+    "gpu-64g": 4,
+    "uma-128g": 5,
+}
 EXPLICIT_HARDWARE_PROFILES = {
     "cpu": {"detected_tier": "cpu", "memory_architecture": "cpu", "memory_source": "declared", "host_ram_gib": 16.0, "vram_gib": 0.0, "uma_gib": 0.0, "source": "explicit"},
     "gpu-16g": {"detected_tier": "gpu-16g", "memory_architecture": "discrete_vram", "memory_source": "declared", "host_ram_gib": 32.0, "vram_gib": 16.0, "uma_gib": 0.0, "source": "explicit"},
     "gpu-24g": {"detected_tier": "gpu-24g", "memory_architecture": "discrete_vram", "memory_source": "declared", "host_ram_gib": 32.0, "vram_gib": 24.0, "uma_gib": 0.0, "source": "explicit"},
+    "gpu-32g": {"detected_tier": "gpu-32g", "memory_architecture": "discrete_vram", "memory_source": "declared", "host_ram_gib": 64.0, "vram_gib": 32.0, "uma_gib": 0.0, "source": "explicit"},
+    "gpu-64g": {"detected_tier": "gpu-64g", "memory_architecture": "discrete_vram", "memory_source": "declared", "host_ram_gib": 128.0, "vram_gib": 64.0, "uma_gib": 0.0, "source": "explicit"},
     "uma-128g": {"detected_tier": "uma-128g", "memory_architecture": "unified_uma", "memory_source": "declared", "host_ram_gib": 128.0, "vram_gib": 0.0, "uma_gib": 128.0, "source": "explicit"},
 }
+PIPELINE_SLOT_PLAN_SCHEMA = "medcare-pipeline-slot-plan.v1"
+VALID_PIPELINE_STAGES = ("intake", "imaging", "screening", "evidence_reasoning")
+REQUIRED_PIPELINE_SLOT_IDS = tuple(f"S{i}" for i in range(1, 13))
+BUILTIN_CORE_MODEL_ID = "wutonglab/medcare-core-36-tools"
+BUILTIN_RAPIDOCR_MODEL_ID = "RapidAI/RapidOCR"
 VALID_LICENSE_CLASSES = (
     "commercial_ok",
     "attribution_required",
@@ -704,16 +720,142 @@ def validate_catalog_data(data: dict) -> dict:
     missing = [req for req in REQUIRED_PACK_IDS if req not in seen]
     if missing:
         raise ValueError(f"packs catalog missing required verified packs: {missing}")
-    return {
+
+    validated_slots: list[dict] = []
+    if "pipeline_slots" in data:
+        raw_slots = data.get("pipeline_slots")
+        if not isinstance(raw_slots, list) or [s.get("slot_id") for s in raw_slots if isinstance(s, dict)] != list(REQUIRED_PIPELINE_SLOT_IDS):
+            raise ValueError(f"packs catalog 'pipeline_slots' must declare ordered slots {list(REQUIRED_PIPELINE_SLOT_IDS)}")
+        pack_models = {
+            (pk["id"], m["model_id"]): m
+            for pk in validated
+            for m in pk["models"]
+        }
+        pack_action_mids = {
+            pk["id"]: {m["model_id"] for m in _pack_action_entries(pk)}
+            for pk in validated
+        }
+        all_external_mids = {
+            m["model_id"]
+            for pk in validated
+            for m in pk["models"]
+            if m["model_id"] != BUILTIN_CORE_MODEL_ID
+        }
+        seen_opt_ids: set[str] = set()
+        mapped_ext_mids: list[str] = []
+        rapidocr_slots: list[str] = []
+        for sl in raw_slots:
+            sid = sl["slot_id"]
+            if sl.get("stage") not in VALID_PIPELINE_STAGES or not str(sl.get("title") or "").strip():
+                raise ValueError(f"pipeline slot {sid!r} has invalid stage or title")
+            pol = sl.get("selection_policy")
+            if pol not in ("single_best", "dual_sub_role"):
+                raise ValueError(f"pipeline slot {sid!r} invalid selection_policy {pol!r}")
+            fb = sl.get("cpu_fallback")
+            fb_mids = fb.get("model_ids") if isinstance(fb, dict) else None
+            if (not isinstance(fb, dict) or not str(fb.get("option_id") or "").strip()
+                    or fb.get("pack_id") != "core-cpu" or float(fb.get("vram_req_gib", -1)) != 0.0
+                    or float(fb.get("uma_req_gib", -1)) != 0.0 or fb.get("license_classification") != "commercial_ok"
+                    or not isinstance(fb_mids, list) or not fb_mids
+                    or any(not isinstance(x, str) or not x.strip() for x in fb_mids)
+                    or len(fb_mids) != len(set(fb_mids))):
+                raise ValueError(f"pipeline slot {sid!r} must declare a pure-CPU core-cpu cpu_fallback with unique model_ids")
+            if fb["option_id"] in seen_opt_ids:
+                raise ValueError(f"duplicate pipeline option_id {fb['option_id']!r}")
+            seen_opt_ids.add(fb["option_id"])
+            allowed_fb_mids = pack_action_mids.get(fb["pack_id"], set())
+            if BUILTIN_CORE_MODEL_ID not in fb_mids:
+                raise ValueError(f"slot {sid!r} cpu_fallback must include {BUILTIN_CORE_MODEL_ID!r}")
+            for fmid in fb_mids:
+                if fmid not in allowed_fb_mids:
+                    raise ValueError(
+                        f"slot {sid!r} cpu_fallback references undeclared or cross-pack model_id {fmid!r} for pack {fb['pack_id']!r}"
+                    )
+                if fmid == BUILTIN_RAPIDOCR_MODEL_ID:
+                    if sid != "S1":
+                        raise ValueError(f"{BUILTIN_RAPIDOCR_MODEL_ID!r} must appear only in S1 cpu_fallback, found in {sid!r}")
+                    rapidocr_slots.append(sid)
+                elif fmid != BUILTIN_CORE_MODEL_ID:
+                    raise ValueError(f"slot {sid!r} cpu_fallback contains unexpected non-core model_id {fmid!r}")
+            if pol == "dual_sub_role":
+                sroles = sl.get("sub_roles")
+                if not isinstance(sroles, list) or len(sroles) < 2:
+                    raise ValueError(f"dual_sub_role slot {sid!r} must declare >=2 sub_roles")
+                valid_sr = {str(sr.get("sub_role") or "").strip() for sr in sroles if isinstance(sr, dict)}
+                if "" in valid_sr or len(valid_sr) != len(sroles):
+                    raise ValueError(f"slot {sid!r} has duplicate or empty sub_roles")
+            else:
+                valid_sr = {"primary"}
+            opts = sl.get("options")
+            if not isinstance(opts, list) or not opts:
+                raise ValueError(f"pipeline slot {sid!r} must declare non-empty options")
+            seen_ranks: set[tuple[str, int]] = set()
+            for opt in opts:
+                if not isinstance(opt, dict):
+                    raise ValueError(f"slot {sid!r} option must be an object")
+                oid = str(opt.get("option_id") or "").strip()
+                sr = str(opt.get("sub_role") or "").strip()
+                rnk = opt.get("rank")
+                opk = str(opt.get("pack_id") or "").strip()
+                mids = opt.get("model_ids")
+                mhw = opt.get("min_hardware_tier")
+                olic = opt.get("license_classification")
+                if (not oid or oid in seen_opt_ids or sr not in valid_sr or isinstance(rnk, bool)
+                        or not isinstance(rnk, int) or rnk < 1 or (sr, rnk) in seen_ranks
+                        or mhw not in HARDWARE_RANK or olic not in VALID_LICENSE_CLASSES
+                        or not isinstance(mids, list) or not mids or len(mids) != len(set(mids))):
+                    raise ValueError(f"slot {sid!r} contains invalid option metadata: {opt!r}")
+                seen_opt_ids.add(oid)
+                seen_ranks.add((sr, rnk))
+                for nk in ("ram_req_gib", "vram_req_gib", "uma_req_gib"):
+                    nv = opt.get(nk)
+                    if isinstance(nv, bool) or not isinstance(nv, (int, float)) or nv < 0:
+                        raise ValueError(f"option {oid!r} invalid {nk}: {nv!r}")
+                for mid in mids:
+                    if mid in (BUILTIN_CORE_MODEL_ID, BUILTIN_RAPIDOCR_MODEL_ID):
+                        raise ValueError(f"option {oid!r} cannot redeclare built-in fallback model {mid!r}")
+                    cm = pack_models.get((opk, mid))
+                    if cm is None:
+                        raise ValueError(f"option {oid!r} references unknown ({opk!r}, {mid!r})")
+                    if cm["license_classification"] != olic:
+                        raise ValueError(f"option {oid!r} license {olic!r} mismatches catalog model {mid!r}")
+                    dmode = (cm.get("dispatch") or {}).get("mode")
+                    if dmode in ("subprocess_cpu", "builtin_cpu_ocr", "builtin_core"):
+                        if mhw != "cpu" or float(opt["vram_req_gib"]) != 0.0:
+                            raise ValueError(
+                                f"CPU-dispatched option {oid!r} ({mid!r}, mode={dmode!r}) must set min_hardware_tier='cpu' and vram_req_gib=0.0"
+                            )
+                    elif dmode in ("gpu_worker", "subprocess_gpu"):
+                        if mhw == "cpu" or float(opt["vram_req_gib"]) <= 0.0:
+                            raise ValueError(
+                                f"GPU-dispatched option {oid!r} ({mid!r}, mode={dmode!r}) must require a GPU tier and vram_req_gib > 0.0"
+                            )
+                    mapped_ext_mids.append(mid)
+            validated_slots.append(dict(sl))
+        dup_mids = sorted({m for m in mapped_ext_mids if mapped_ext_mids.count(m) > 1})
+        orphan_mids = sorted(all_external_mids - set(mapped_ext_mids))
+        if dup_mids or orphan_mids or rapidocr_slots != ["S1"]:
+            raise ValueError(
+                f"pipeline_slots coverage mismatch: duplicates={dup_mids}, orphans={orphan_mids}, "
+                f"rapidocr_slots={rapidocr_slots}"
+            )
+
+    out_cat = {
         "schema": CATALOG_SCHEMA,
         "shared_model_root_example": str(data.get("shared_model_root_example") or SHARED_MODEL_ROOT_EXAMPLE),
         "packs": validated,
     }
+    if validated_slots:
+        out_cat["pipeline_slots"] = validated_slots
+    return out_cat
 
 
 def load_catalog() -> dict:
     raw = json.loads(_catalog_path().read_text(encoding="utf-8"))
-    return validate_catalog_data(raw)
+    cat = validate_catalog_data(raw)
+    if not cat.get("pipeline_slots"):
+        raise ValueError("packs_catalog.json missing required 'pipeline_slots'")
+    return cat
 
 
 def normalize_specialty(specialty: str | None) -> str | None:
@@ -1109,6 +1251,10 @@ def inspect_pack(pack_id: str) -> dict:
 
 
 def _discrete_tier_label(vram_gib_unrounded: float) -> str:
+    if vram_gib_unrounded >= 64.0:
+        return "gpu-64g"
+    if vram_gib_unrounded >= 32.0:
+        return "gpu-32g"
     if vram_gib_unrounded >= 24.0:
         return "gpu-24g"
     if vram_gib_unrounded >= 16.0:
@@ -1302,7 +1448,7 @@ def _scaled_models_for_hardware(pack: dict, hw: dict) -> list[dict]:
         elif arch == "unified_uma":
             fits = uma >= u_req
         elif arch == "discrete_vram":
-            fits = vram >= v_req
+            fits = vram >= v_req and (hram is None or hram >= float(m["peak_mem_gib"]))
         else:
             fits = False
         out.append({
@@ -1529,6 +1675,186 @@ def _quote_argv(argv: list[str] | None, has_placeholder_case: bool) -> str | Non
     return " ".join("<case_dir>" if tok == "<case_dir>" else shlex.quote(tok) for tok in argv)
 
 
+def _check_slot_option_hardware(opt: dict, hw: dict) -> tuple[bool, str | None]:
+    arch = hw["memory_architecture"]
+    det_tier = hw["detected_tier"]
+    eff_rank = HARDWARE_RANK.get(det_tier, 0)
+    min_tier = opt["min_hardware_tier"]
+    req_rank = HARDWARE_RANK[min_tier]
+    hram = hw.get("host_ram_gib")
+    v_req = float(opt["vram_req_gib"])
+    u_req = float(opt["uma_req_gib"])
+    r_req = float(opt["ram_req_gib"])
+
+    if v_req == 0.0 and min_tier == "cpu":
+        if arch == "unified_uma":
+            uma = float(hw.get("uma_gib") or 0.0)
+            if uma < u_req:
+                return False, f"requires >= {u_req} GiB UMA (detected {uma:.2f} GiB)"
+        if hram is not None and hram < r_req:
+            return False, f"requires >= {r_req} GiB host RAM (detected {hram:.2f} GiB)"
+        return True, None
+    if arch == "cpu":
+        return False, f"requires GPU tier >= {min_tier} ({v_req} GiB VRAM / {u_req} GiB UMA); host is CPU-only"
+    if eff_rank < req_rank:
+        return False, f"requires hardware tier >= {min_tier} (detected {det_tier})"
+    if arch == "unified_uma":
+        uma = float(hw.get("uma_gib") or 0.0)
+        if uma < u_req:
+            return False, f"requires >= {u_req} GiB UMA (detected {uma:.2f} GiB)"
+        return True, None
+    vram = float(hw.get("vram_gib") or 0.0)
+    if vram < v_req:
+        return False, f"requires >= {v_req} GiB VRAM (detected {vram:.2f} GiB)"
+    if hram is not None and hram < r_req:
+        return False, f"requires >= {r_req} GiB host RAM (detected {hram:.2f} GiB)"
+    return True, None
+
+
+def _check_slot_option_license(
+    opt: dict,
+    *,
+    allow_noncommercial: bool,
+    accept_gated_terms: bool,
+    allow_lgpl_subprocess: bool,
+) -> tuple[bool, list[str]]:
+    lic = opt["license_classification"]
+    if lic == "non_commercial_research_only" and not allow_noncommercial:
+        return False, ["--allow-noncommercial"]
+    if lic == "gated_terms_required" and not accept_gated_terms:
+        return False, ["--accept-gated-terms"]
+    if lic == "lgpl_subprocess" and not allow_lgpl_subprocess:
+        return False, ["--allow-lgpl-subprocess"]
+    return True, []
+
+
+def build_pipeline_slot_plan(
+    *,
+    hardware: str = "auto",
+    hw_probe: dict | None = None,
+    allow_noncommercial: bool = False,
+    accept_gated_terms: bool = False,
+    allow_lgpl_subprocess: bool = True,
+    catalog: dict | None = None,
+) -> dict:
+    if hw_probe is None:
+        if hardware not in VALID_HARDWARE_TIERS:
+            raise ValueError(f"unsupported --hardware {hardware!r}; expected one of {VALID_HARDWARE_TIERS}")
+        hw = detect_hardware_tier() if hardware == "auto" else dict(EXPLICIT_HARDWARE_PROFILES[hardware])
+    else:
+        hw = dict(hw_probe)
+    eff_hw = hw["detected_tier"]
+    cat = catalog if catalog is not None else load_catalog()
+
+    slots_out: list[dict] = []
+    model_slot_count = 0
+    for sl in cat["pipeline_slots"]:
+        pol = sl["selection_policy"]
+        sr_defs = (
+            [dict(sr) for sr in sl["sub_roles"]]
+            if pol == "dual_sub_role"
+            else [{"sub_role": "primary", "title": sl["title"], "cpu_fallback_label": sl["cpu_fallback"]["label"]}]
+        )
+        eval_by_sr: dict[str, list[dict]] = {sr["sub_role"]: [] for sr in sr_defs}
+        for opt in sorted(sl["options"], key=lambda o: (o["sub_role"], o["rank"])):
+            hw_ok, hw_gap = _check_slot_option_hardware(opt, hw)
+            lic_ok, req_flags = _check_slot_option_license(
+                opt,
+                allow_noncommercial=allow_noncommercial,
+                accept_gated_terms=accept_gated_terms,
+                allow_lgpl_subprocess=allow_lgpl_subprocess,
+            )
+            presets = opt.get("tier_presets") or {}
+            preset = presets.get(eff_hw, presets.get("default")) if presets else None
+            ev = {
+                "option_id": opt["option_id"],
+                "sub_role": opt["sub_role"],
+                "rank": opt["rank"],
+                "label": opt["label"],
+                "pack_id": opt["pack_id"],
+                "model_ids": list(opt["model_ids"]),
+                "min_hardware_tier": opt["min_hardware_tier"],
+                "ram_req_gib": opt["ram_req_gib"],
+                "vram_req_gib": opt["vram_req_gib"],
+                "uma_req_gib": opt["uma_req_gib"],
+                "spdx_license": opt["spdx_license"],
+                "license_classification": opt["license_classification"],
+                "hardware_fit": hw_ok,
+                "hardware_gap_reason": hw_gap,
+                "license_ok": lic_ok,
+                "required_opt_in_flags": req_flags,
+                "eligible": hw_ok and lic_ok,
+                "selected": False,
+                "selection_note": None,
+            }
+            if preset is not None:
+                ev["execution_preset"] = preset
+            eval_by_sr[opt["sub_role"]].append(ev)
+
+        resolved_sub_roles: list[dict] = []
+        active_options: list[dict] = []
+        flat_ladder: list[dict] = []
+        for sr in sr_defs:
+            sr_key = sr["sub_role"]
+            cands = eval_by_sr[sr_key]
+            elig = [c for c in cands if c["eligible"]]
+            winner = max(elig, key=lambda c: c["rank"]) if elig else None
+            for c in cands:
+                if winner is not None and c["option_id"] == winner["option_id"]:
+                    c["selected"] = True
+                    c["selection_note"] = "selected_best_fit"
+                elif c["eligible"] and winner is not None:
+                    c["selection_note"] = f"superseded_by:{winner['option_id']}"
+                elif not c["license_ok"]:
+                    c["selection_note"] = f"blocked_license:{','.join(c['required_opt_in_flags'])}"
+                else:
+                    c["selection_note"] = f"blocked_hardware:{c['hardware_gap_reason']}"
+                flat_ladder.append(c)
+            if winner is not None:
+                active_options.append(winner)
+            resolved_sub_roles.append({
+                "sub_role": sr_key,
+                "title": sr["title"],
+                "cpu_fallback_label": sr["cpu_fallback_label"],
+                "selected_mode": "model_option" if winner is not None else "cpu_fallback",
+                "selected_option": winner,
+                "available_options": cands,
+            })
+
+        slot_mode = "model_option" if active_options else "cpu_fallback"
+        if slot_mode == "model_option":
+            model_slot_count += 1
+        slot_entry = {
+            "slot_id": sl["slot_id"],
+            "stage": sl["stage"],
+            "title": sl["title"],
+            "optional": bool(sl.get("optional", False)),
+            "selection_policy": pol,
+            "cpu_fallback": dict(sl["cpu_fallback"]),
+            "selected_mode": slot_mode,
+            "selected_option": active_options[0] if active_options else None,
+            "selected_options": active_options,
+            "available_options": flat_ladder,
+        }
+        if pol == "dual_sub_role":
+            slot_entry["sub_roles"] = resolved_sub_roles
+        slots_out.append(slot_entry)
+
+    return {
+        "schema": PIPELINE_SLOT_PLAN_SCHEMA,
+        "stages": list(VALID_PIPELINE_STAGES),
+        "effective_hardware_tier": eff_hw,
+        "memory_architecture": hw["memory_architecture"],
+        "allow_noncommercial": bool(allow_noncommercial),
+        "accept_gated_terms": bool(accept_gated_terms),
+        "allow_lgpl_subprocess": bool(allow_lgpl_subprocess),
+        "slot_count": len(slots_out),
+        "model_option_slots_count": model_slot_count,
+        "cpu_fallback_slots_count": len(slots_out) - model_slot_count,
+        "slots": slots_out,
+    }
+
+
 def recommend_packs(
     case_dir: str | Path | None = None,
     *,
@@ -1663,6 +1989,13 @@ def recommend_packs(
     for idx, item in enumerate(recommended, start=1):
         item["priority"] = idx
 
+    slot_plan = build_pipeline_slot_plan(
+        hardware=hardware,
+        hw_probe=hw_probe,
+        allow_noncommercial=allow_noncommercial,
+        accept_gated_terms=accept_gated_terms,
+        catalog=cat,
+    )
     out = {
         "schema": "medcare-pack-recommendation.v1",
         "hardware_requested": hardware,
@@ -1670,9 +2003,11 @@ def recommend_packs(
         "hardware_probe": hw_probe,
         "specialty_requested": norm_spec,
         "allow_noncommercial": allow_noncommercial,
+        "accept_gated_terms": accept_gated_terms,
         "case_inspection": inspection,
         "recommended_packs": recommended,
         "optional_gpu_upgrades": optional_gpu_upgrades,
+        "pipeline_slot_plan": slot_plan,
         "shared_model_root_instructions": (
             f"Mount a shared read-only model directory (e.g. {SHARED_MODEL_ROOT_EXAMPLE}) containing a verified "
             f"{MODELS_MANIFEST_FILENAME} checksum manifest, pass --model-root {shlex.quote(SHARED_MODEL_ROOT_EXAMPLE)} "
@@ -1889,6 +2224,28 @@ def format_recommendations(res: dict) -> str:
             lines.append(f"  - {item['id']}{gap}: {cmd_desc}")
             if item.get("license_warning"):
                 lines.append(f"    License warning: {item['license_warning']}")
+    if res.get("pipeline_slot_plan"):
+        sp = res["pipeline_slot_plan"]
+        lines.append(
+            f"Pipeline Capability-Slot Plan ({sp['model_option_slots_count']}/{sp['slot_count']} model-backed, "
+            f"{sp['cpu_fallback_slots_count']}/{sp['slot_count']} pure-CPU fallback):"
+        )
+        for sl in sp["slots"]:
+            if sl["selected_mode"] == "cpu_fallback":
+                sel_txt = f"cpu_fallback -> {sl['cpu_fallback']['label']}"
+            elif sl["selection_policy"] == "dual_sub_role":
+                parts = []
+                for sr in sl["sub_roles"]:
+                    if sr["selected_option"] is not None:
+                        parts.append(f"{sr['sub_role']}={','.join(sr['selected_option']['model_ids'])}")
+                    else:
+                        parts.append(f"{sr['sub_role']}=cpu_fallback")
+                sel_txt = f"model_option ({'; '.join(parts)})"
+            else:
+                opt = sl["selected_option"]
+                pr = f" [preset={opt['execution_preset']}]" if opt.get("execution_preset") else ""
+                sel_txt = f"model_option -> {' + '.join(opt['model_ids'])}{pr}"
+            lines.append(f"  [{sl['slot_id']} | {sl['stage']}] {sl['title']}: {sel_txt}")
     lines.append(f"Shared Model Library: {res['shared_model_root_instructions']}")
     return "\n".join(lines)
 

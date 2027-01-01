@@ -1005,7 +1005,7 @@ def main(argv=None):
     pk_rc = pck_sub.add_parser("recommend", help="Inspect a case workspace & hardware tier to recommend CPU-first + specialty GPU packs")
     pk_rc.add_argument("case_dir", nargs="?", default="", help="Optional patient case workspace directory to inspect")
     pk_rc.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
-    pk_rc.add_argument("--hardware", choices=["auto", "cpu", "gpu-16g", "gpu-24g", "uma-128g"], default="auto", help="Target hardware tier")
+    pk_rc.add_argument("--hardware", choices=list(packs.VALID_HARDWARE_TIERS), default="auto", help="Target hardware tier")
     pk_rc.add_argument("--specialty", default="", help="Optional explicit clinical specialty hint (hepatobiliary|spine|dental|voice|research|general)")
     pk_rc.add_argument("--allow-noncommercial", action="store_true", help="Mark non-commercial research packs ready for research activation")
     pk_rc.add_argument("--accept-gated-terms", action="store_true", help="Mark gated-terms packs ready after accepting upstream terms")
