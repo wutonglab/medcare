@@ -7,20 +7,20 @@
 ## 项目宗旨（Project Mission）
 
 MedCare 立足三大工程与科研准则：
-1. **充分致谢与零权重捆绑尊重上游医疗 AI**：本仓**不打包分发任何第三方模型权重**。全部 `N=24` 款外部模型（横跨 `N=7` 个专科包，完整出处与文献引用见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）均由用户从上游官方源按需拉取或经哈希校验通过（checksum-verified）的只读模型根挂载，严格区分并执行开放商用/署名、独立 `LGPL-3.0-only` CLI 子进程、非商用科研双门禁（`--allow-noncommercial` + Worker `MEDCARE_ALLOW_NONCOMMERCIAL=1`）及具约束力的 `LicenseRef-Google-HAI-DEF` 门控条款。
+1. **充分致谢与零权重捆绑尊重上游医疗 AI**：本仓**不打包分发任何第三方模型权重**。全部 `N=24` 款外部模型（横跨 `N=7` 个专科包，完整出处与文献引用见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）均由用户从上游官方源按需拉取或经哈希校验通过（checksum-verified）的只读模型根挂载，完整透明保留上游 SPDX 许可证分类（面向个人/家庭照护默认直选硬件匹配的最高精度临床模型 `personal_noncommercial_default`，同时提供显式 `--commercial-only` / `MEDCARE_COMMERCIAL_ONLY=1` 纯商用过滤、独立 `LGPL-3.0-only` CLI 子进程及 `LicenseRef-Google-HAI-DEF` 条款披露）。
 2. **自主构建确定性临床计算与零隐私工程底座**：本仓全部临床公式、16-bit 物理测绘、配准、隔离与对账均为自主编写的 `Apache-2.0` 确定性工程代码——含 **36 项纯 CPU 核心 MCP 工具**（`0` GPU 依赖，`check2` 静态严禁 `import torch`）、**Zero-PHI 三层解耦隔离**（纯 CPU 控制面 + 只读 `NFSv4.1 ro,root_squash` DICOM 与哈希校验模型根 + 无状态 GPU 节点）、**`check1..check6` 六原则密码学对账链**及**医患双轨零层平铺报告**。
 3. **Agent 优先开箱即用与 Skill 化工作流**：任何人克隆本仓后只需将一句话交给 **Devin、Cursor、Claude Code、Codex 或 Orca Bot**，`medcare up --agent <devin|cursor|claude|codex|orca>` 无损合并写入工作区 MCP 配置（含 Codex `.codex/config.toml` 与 Orca `orca-bot/` 配置脚手架），并在锁定工作区 `root_fd` 下以单文件级 `O_NOFOLLOW` 替换将 `templates/skills/` 下全部 **5 个内置 Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`）安装至各 CLI 原生发现目录（`.devin/skills/`、`.cursor/skills/`、`.claude/skills/`、`.codex/skills/` 及 `orca-bot/` 脚手架）。
 
 | 维度 | 我们致谢引用的上游成果（零捆绑分发权重） | 我们自主构建的确定性底座（`wutonglab/medcare` · `Apache-2.0`） |
 |---|---|---|
 | **临床与三维核心** | 同行评议临床公式（`CKD-EPI 2021`、`MELD-Na`、`ALBI`、`ARISCAT`、`RCRI`、`Caprini`、`NRS-2002`、`ISGPS`、`IBSI`）与开源标准库（`SimpleITK`、`pydicom`、`highdicom`、`OpenCV`、`mcp`）。 | **36 项纯 CPU MCP 工具**：`check1` 守恒对账（`4` 类生化恒等式 + 独立引流非负校验 + 可选缓存肝段和校验，须核对适用计数非零）、慢病药洗脱冲突、16-bit `HU/ADC/PDFF` 物理值、`SimpleITK` 三维弹性配准、360° 血管接触角、MPR/CPR、离线 WebGL、`DICOM-SEG` 及 `medcare ward` `0700` 多床位隔离看板。 |
-| **跨专科模型（`N=24`）** | **7 大包共 24 款独立外部模型**（`TotalSegmentator`、`PANORAMA`*、`PANTHER`、`MONAI DiNTS`、`Merlin`、`TorchXRayVision`、`Qwen2.5-VL-3B`*、`RapidOCR`、`TotalSpineSeg`、`SpineNet`*、`DentalSegmentator`、`ToothFairy2`、`MedSAM`、`MedSAM2`*、`BiomedCLIP`、`SenseVoiceSmall`、`faster-whisper` `small`/`large-v3-turbo`、`MedCPT` 双编码器、`bge-m3`、`MedSigLIP-448`、`MedGemma` `4B`/`27B`）。 | **`medcare pack` 声明式注册与硬件适配引擎**（`26` 条目录项）、`O_NOFOLLOW` 无软链 `medcare_models_manifest.json`/`LEDGER.json` 哈希校验、非商用双层门禁、受限 `OpenSSH ForceCommand`（`exit 126`）与 **+6 项无状态 GPU MCP 工具**（合计 `42` 项）。 |
+| **跨专科模型（`N=24`）** | **7 大包共 24 款独立外部模型**（`TotalSegmentator`、`PANORAMA`*、`PANTHER`、`MONAI DiNTS`、`Merlin`、`TorchXRayVision`、`Qwen2.5-VL-3B`*、`RapidOCR`、`TotalSpineSeg`、`SpineNet`*、`DentalSegmentator`、`ToothFairy2`、`MedSAM`、`MedSAM2`*、`BiomedCLIP`、`SenseVoiceSmall`、`faster-whisper` `small`/`large-v3-turbo`、`MedCPT` 双编码器、`bge-m3`、`MedSigLIP-448`、`MedGemma` `4B`/`27B`）。 | **`medcare pack` 声明式注册与硬件适配引擎**（`26` 条目录项）、`O_NOFOLLOW` 无软链 `medcare_models_manifest.json`/`LEDGER.json` 哈希校验、个人/家庭默认最优模型 + 可选 `--commercial-only` 过滤、受限 `OpenSSH ForceCommand`（`exit 126`）与 **+6 项无状态 GPU MCP 工具**（合计 `42` 项）。 |
 | **Agent 与报告交付** | 主流 Agent CLI 运行时（`Devin`、`Cursor`、`Claude Code`、`Codex`、`Orca`）。 | `setup.sh` + 合成零隐私 `demo`、`medcare up` 离线归集（含扫描件 PDF 本地光栅化 OCR 兜底）、`medcare plan` ↔ `medcare check`（`C0`–`C9`）闭环审计、**5 大内置 Skill**、`check1..check6`（`tol=0.0` 化验零误差对账 + 时序因果/急变守卫）及**《临床医生 MDT 参考简报》+《家属门诊沟通单》+《Zero-PHI 手机看诊/照护卡》**三轨交付（`build-papers`、`verify-all`、`build-cards`）。 |
 
 ### 端到端四步工作流（连接临床一线与 AI 工程团队）
 1. **数字病历与云胶片/光盘统一归集**：将医院电子/扫描版 PDF 报告（`pdftotext` 仅提取内嵌文本层、不对扫描件做 OCR，扫描件自动走本地 `pdftoppm`/`sips` + `RapidOCR`/`Tesseract` 分页光栅化并标 `needs_human_review`）、化验单拍图、门诊录音、云胶片 `.dcm` 目录或 DICOM 光盘放入代码仓外的本地隔离目录（`inbox/` 与 `raw/`）。
 2. **Agent 驱动纯 CPU 零门槛建库与问题规划**：`medcare up` 离线解析草稿、构建去标识 16-bit 三维空间索引，零 GPU 启用 **36 项确定性核心工具（`core-cpu`）**；`medcare plan` 自动巡检 `P1`–`P8` 状态。
-3. **`medcare pack` 专科与算力按需登记**：`medcare pack recommend` 检测病例模态与硬件档位（`auto | cpu | gpu-16g | gpu-24g | gpu-32g | gpu-64g | uma-128g`）输出模型包建议与 12 槽位硬件自适应管线方案 `pipeline_slot_plan`（不绕过许可证门禁、不自动加载权重）；`medcare pack enable` 写入 `state/packs.json` 状态（可选 `--model-root` 哈希清单预检，非商用包强制 `--allow-noncommercial`）。
+3. **`medcare pack` 专科与算力按需登记**：`medcare pack recommend` 检测病例模态与硬件档位（`auto | cpu | gpu-16g | gpu-24g | gpu-32g | gpu-64g | uma-128g`），面向个人/家庭照护默认选定 12 槽位（`S1`–`S12`）硬件可承载的最优临床模型（不自动下载权重；需纯商用合规时传 `--commercial-only` 或设 `MEDCARE_COMMERCIAL_ONLY=1`）；`medcare pack enable` 写入 `state/packs.json` 状态（可选 `--model-root` 哈希清单预检）。
 4. **三轨交付与明确审计边界**：输出经 `check1..check6`（`tol=0.0` 精确验账）核验的**《临床医生 MDT 参考简报》**与**《患者及家属门诊沟通单》**（`verify-all`，连同工作区入库/MCP/模型包由 `medcare check` `C0`–`C9` 审计）；同时支持独立生成 **`0700`/`0600` 私有手机看诊/照护卡**（`medcare build-cards` -> `cards/`，由编译器自带的确定性启发式正则初筛 `clinical_humility_heuristic_check` + 强制人工/医师临床签核边界 `requires_human_clinical_signoff: true`、固定枚举 `scene_preset` 外发提示词白名单、默认 `<= 2` 项请示防过载及 `medcare check-layout --zero-layer` 独立把关；当前 `medcare check` 不审计 `cards/` 目录）。
 
 ![MedCare v2.0 三层解耦拓扑与 7 包按需架构图](docs/assets/medcare-architecture-zh.png)
@@ -67,9 +67,9 @@ bash scripts/setup.sh && ./bin/medcare demo
 ./bin/medcare pack recommend ~/medcare-cases/case-01
 ./bin/medcare pack list --tier all
 ./bin/medcare pack enable ~/medcare-cases/case-01 voice-clinic-cpu
-./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu --allow-noncommercial      # 可选：--model-root <dir>
-./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu --allow-noncommercial          # 完整命令见 docs/ARCHITECTURE.md
-./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu --allow-noncommercial --accept-gated-terms   # 仅在已接受上游门控条款后使用
+./bin/medcare pack enable ~/medcare-cases/case-01 hepatobiliary-gpu                             # 可选：--model-root <dir> | --commercial-only
+./bin/medcare pack enable ~/medcare-cases/case-01 spine-mri-gpu                                 # 完整命令见 docs/ARCHITECTURE.md
+./bin/medcare pack enable ~/medcare-cases/case-01 general-multimodal-gpu                        # 个人/家庭默认开箱即用，上游 HAI-DEF 条款仍适用
 
 # 5. 一键生成零层平铺《家属门诊沟通单》与《临床医生 MDT 参考简报》、手机看诊卡包及 C0-C9 闭环审计：
 ./bin/medcare build-papers ~/medcare-cases/case-01 --out-dir ~/medcare-cases/case-01/reports --age 70 --sex F
@@ -91,7 +91,7 @@ bash scripts/setup.sh && ./bin/medcare demo
 | `dental-cbct-gpu` | GPU | `12.0` / `12.0` / `12.0 GiB` | `attribution_required` | 口腔颌面 CBCT/全景片（`SlicerDentalSegmentator` + `TotalSegmentator` 77 类牙位/颅颌面骨 + 可选 `ToothFairy2`） |
 | `general-multimodal-gpu` | GPU | `6.0` / `10.0` / `58.5 GiB` | `gated_terms_required`* | 交互分割 `MedSAM` + `BiomedCLIP` + 可选科研权重 *`MedSAM2` + 可选受控条款 `MedSigLIP-448` / `MedGemma`（`4B` / `27B`） |
 
-*目录对账与门禁契约：`packs_catalog.json` 共 `26` 条目录项，扣除内置 `core-cpu` 工具底座并将 `TotalSegmentator` 三包分任务合并去重得 `23` 款目录模型，加内置 `RapidOCR` 合计 **`24` 款独立模型**（`#1–#8` 已接入 `worker.py` 在线 MCP 与 `medcare up`；`#9–#24` 登记工作区状态后经外部独立 CLI/脚本 + `import-nifti`/`inbox/` 回流，在线 `box_guided_2d` 实为纯 CPU `OpenCV GrabCut`）。`medcare pack enable` 仅写入病例状态 `state/packs.json`、不自动下载或挂载权重，`--model-root <dir>` 为可选项（传入时 CLI 预检要求无软链目录内含非全局可写的 `medcare_models_manifest.json` 或 `LEDGER.json`，仅含 `SHA256SUMS` 会被拒绝）；启用含非商用项的 3 个包（`hepatobiliary-gpu`、`spine-mri-gpu`、`general-multimodal-gpu`）必传 `--allow-noncommercial`，GPU Worker 以 `MEDCARE_ALLOW_NONCOMMERCIAL=1` 强制拦截在线动作 `nnunet_panorama`（#2）与 `vlm_dual_ocr`（#7），外部脚本（`#10 SpineNet`、`#14 MedSAM2`）由调用方封装守门。*
+*目录对账与门禁契约：`packs_catalog.json` 共 `26` 条目录项，扣除内置 `core-cpu` 工具底座并将 `TotalSegmentator` 三包分任务合并去重得 `23` 款目录模型，加内置 `RapidOCR` 合计 **`24` 款独立模型**（`#1–#8` 已接入 `worker.py` 在线 MCP 与 `medcare up`；`#9–#24` 登记工作区状态后经外部独立 CLI/脚本 + `import-nifti`/`inbox/` 回流，在线 `box_guided_2d` 实为纯 CPU `OpenCV GrabCut`）。`medcare pack enable` 仅写入病例状态 `state/packs.json`、不自动下载或挂载权重，`--model-root <dir>` 为可选项（传入时 CLI 预检要求无软链目录内含非全局可写的 `medcare_models_manifest.json` 或 `LEDGER.json`，仅含 `SHA256SUMS` 会被拒绝）；个人/家庭非商用模式在 `recommend`/`enable`/`run` 与 GPU Worker 中默认开启并完整披露上游 SPDX 许可证（保留 `--allow-noncommercial` 与 `--accept-gated-terms` 向后兼容），显式传入 `--commercial-only` 或设置 `MEDCARE_COMMERCIAL_ONLY=1`（或 `MEDCARE_ALLOW_NONCOMMERCIAL=0`）时严格拦截非商用模型（`PANORAMA`、`Qwen2.5-VL-3B`、`SpineNet`、`MedSAM2`）并平滑回退至商用/署名替代项。*
 
 ### 十二槽位能力归并与硬件自适应管线（`pipeline_slots` · 同类项零重复并发）
 

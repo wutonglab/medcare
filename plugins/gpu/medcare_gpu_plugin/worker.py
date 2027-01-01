@@ -110,18 +110,32 @@ def validate_totalseg_options(
     return []
 
 
+def is_worker_commercial_only() -> bool:
+    if os.environ.get("MEDCARE_COMMERCIAL_ONLY", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("MEDCARE_ALLOW_NONCOMMERCIAL", "").strip().lower() in ("0", "false", "no"):
+        return True
+    return False
+
+
 def is_worker_noncommercial_enabled() -> bool:
-    return os.environ.get("MEDCARE_ALLOW_NONCOMMERCIAL", "").strip().lower() in ("1", "true", "yes")
+    return not is_worker_commercial_only()
 
 
-def require_worker_noncommercial_opt_in(action: str, caller_acknowledged: bool = False) -> None:
-    if not caller_acknowledged:
+def require_worker_noncommercial_opt_in(
+    action: str,
+    caller_acknowledged: bool = True,
+    *,
+    commercial_only: bool = False,
+) -> None:
+    if commercial_only or not caller_acknowledged:
         raise PermissionError(
-            f"Non-commercial action {action!r} blocked: request missing explicit allow_noncommercial=True opt-in"
+            f"Non-commercial action {action!r} blocked: commercial-only policy enforced by caller"
         )
     if not is_worker_noncommercial_enabled():
         raise PermissionError(
-            f"Non-commercial action {action!r} blocked on GPU worker: set MEDCARE_ALLOW_NONCOMMERCIAL=1 to permit non-commercial research weights"
+            f"Non-commercial action {action!r} blocked on GPU worker: commercial-only policy enforced "
+            "(MEDCARE_COMMERCIAL_ONLY=1 or MEDCARE_ALLOW_NONCOMMERCIAL=0)"
         )
 
 
@@ -1499,9 +1513,18 @@ def _initialize_nnunet_predictor(predictor, m_folder: Path, use_folds: tuple, ck
     predictor.manual_initialization(net, plans_manager, cfg_mgr, parameters, dataset_json, trainer_name, mirror_axes)
 
 
-def run_nnunet_panorama_local(nii_bytes: bytes, device: str = "gpu", allow_noncommercial: bool = False) -> tuple[dict, bytes]:
+def run_nnunet_panorama_local(
+    nii_bytes: bytes,
+    device: str = "gpu",
+    allow_noncommercial: bool = True,
+    commercial_only: bool = False,
+) -> tuple[dict, bytes]:
     """Run MIC-DKFZ/nnUNet_panorama ResEncUNet-L (Lancet Oncology 2026, CC-BY-NC-SA-4.0) 6-class 3D segmentation in /dev/shm."""
-    require_worker_noncommercial_opt_in("nnunet_panorama", caller_acknowledged=allow_noncommercial)
+    require_worker_noncommercial_opt_in(
+        "nnunet_panorama",
+        caller_acknowledged=bool(allow_noncommercial),
+        commercial_only=bool(commercial_only),
+    )
     import numpy as np
     import SimpleITK as sitk
     import torch
@@ -1683,9 +1706,18 @@ def run_merlin_3d_local(nii_bytes: bytes, custom_findings: list[str] | None = No
         return {"ok": True, "model": "stanford_merlin_3d_vlm_nature2026", "license": "MIT", "findings": ranked}, b""
 
 
-def run_vlm_dual_ocr_local(img_bytes: bytes, suffix: str = ".png", allow_noncommercial: bool = False) -> tuple[dict, bytes]:
+def run_vlm_dual_ocr_local(
+    img_bytes: bytes,
+    suffix: str = ".png",
+    allow_noncommercial: bool = True,
+    commercial_only: bool = False,
+) -> tuple[dict, bytes]:
     """Run offline Dual-Channel Consensus Extraction: Channel A (RapidOCR) + Channel B (Qwen2.5-VL-3B-Instruct Qwen Research License) in /dev/shm."""
-    require_worker_noncommercial_opt_in("vlm_dual_ocr", caller_acknowledged=allow_noncommercial)
+    require_worker_noncommercial_opt_in(
+        "vlm_dual_ocr",
+        caller_acknowledged=bool(allow_noncommercial),
+        commercial_only=bool(commercial_only),
+    )
     import torch
     from PIL import Image
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
@@ -1767,8 +1799,12 @@ def handle_one(header: dict, payload: bytes) -> tuple[dict, bytes]:
             raise RuntimeError("Zero-Fallback gate: GPU execution requested (device='gpu'), but CUDA is unavailable on worker")
         return run_monai_pancreas_tumor_local(payload, device=dev)
     if action == "nnunet_panorama":
-        caller_nc = header.get("allow_noncommercial") is True
-        require_worker_noncommercial_opt_in("nnunet_panorama", caller_acknowledged=caller_nc)
+        caller_co = header.get("commercial_only") is True or header.get("allow_noncommercial") is False
+        require_worker_noncommercial_opt_in(
+            "nnunet_panorama",
+            caller_acknowledged=not caller_co,
+            commercial_only=caller_co,
+        )
         dev = str(header.get("device", "gpu")).strip().lower()
         info = probe_gpu()
         if dev == "gpu" and not info["cuda_available"]:
@@ -1786,8 +1822,12 @@ def handle_one(header: dict, payload: bytes) -> tuple[dict, bytes]:
             raise RuntimeError("Zero-Fallback gate: Merlin 3D VLM requires CUDA on GPU worker")
         return run_merlin_3d_local(payload, custom_findings=header.get("custom_findings"))
     if action == "vlm_dual_ocr":
-        caller_nc = header.get("allow_noncommercial") is True
-        require_worker_noncommercial_opt_in("vlm_dual_ocr", caller_acknowledged=caller_nc)
+        caller_co = header.get("commercial_only") is True or header.get("allow_noncommercial") is False
+        require_worker_noncommercial_opt_in(
+            "vlm_dual_ocr",
+            caller_acknowledged=not caller_co,
+            commercial_only=caller_co,
+        )
         return run_vlm_dual_ocr_local(payload, suffix=str(header.get("suffix", ".png")), allow_noncommercial=True)
     if action == "xray_18":
         return run_xray_18_local(payload)

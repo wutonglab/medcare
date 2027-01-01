@@ -433,14 +433,50 @@ class PlannerCheckerLoopTests(unittest.TestCase):
         self.assertTrue(any("forged noncommercial_required" in e for e in c6_forged["evidence"]))
         forged_rcpt.unlink()
 
-        # 2) Remote gpu_worker pack with SSH configured -> unverified_remote_target (NOT local find_spec unavailable)
-        packs.enable_pack(ws, "hepatobiliary-gpu", allow_noncommercial=True)
+        # 2) Personal-mode SUCCEEDED receipt without MEDCARE_ALLOW_NONCOMMERCIAL=1 passes, while commercial_only=true / allow_noncommercial=false fails;
+        #    and remote gpu_worker pack with SSH configured -> unverified_remote_target (NOT local find_spec unavailable)
+        packs.enable_pack(ws, "hepatobiliary-gpu")
         plugin_loader.set_workspace_plugin(ws / "state", "gpu", True, {"ssh": "medcare-gpu@gpu-worker.example"})
+        valid_nc_rcpt = ws / "state/panorama_personal_receipt.json"
+        valid_nc_rcpt.write_text(
+            json.dumps({
+                "schema": packs.RUN_RECEIPT_SCHEMA,
+                "pack_id": "hepatobiliary-gpu",
+                "model_id": "MIC-DKFZ/nnUNet_panorama",
+                "pinned_revision": "d348a65ed375e28cde517514bcfc117fcc41f485",
+                "spdx_license": "CC-BY-NC-SA-4.0",
+                "license_classification": "non_commercial_research_only",
+                "dispatch_mode": "gpu_worker",
+                "action": "nnunet_panorama",
+                "status": "SUCCEEDED",
+                "license_gate": {
+                    "policy_mode": "personal_noncommercial_default",
+                    "personal_noncommercial_default": True,
+                    "commercial_only": False,
+                    "noncommercial_required": True,
+                    "gated_terms_required": False,
+                    "local_host_noncommercial_env_set": False,
+                },
+            }),
+            encoding="utf-8",
+        )
         chk_rem = checker.run_check(ws)
         c6_rem = next(c for c in chk_rem["checks"] if c["id"] == "C6_license_and_capability_honesty")
         self.assertEqual(c6_rem["status"], "WARN")
         self.assertTrue(any("unverified_remote_target" in e for e in c6_rem["evidence"]))
         self.assertTrue(any(nr["id"] == "C6_remote_gpu_worker_runtime" for nr in chk_rem["not_run_checks"]))
+
+        pf_path = ws / "state/packs.json"
+        orig_pf = pf_path.read_text(encoding="utf-8")
+        for co_cfg in ({"commercial_only": True, "allow_noncommercial": False}, {"allow_noncommercial": False}):
+            pf_doc = json.loads(orig_pf)
+            pf_doc["pack_configs"]["hepatobiliary-gpu"].update(co_cfg)
+            pf_path.write_text(json.dumps(pf_doc), encoding="utf-8")
+            c6_co = next(c for c in checker.run_check(ws)["checks"] if c["id"] == "C6_license_and_capability_honesty")
+            self.assertEqual(c6_co["status"], "FAIL")
+            self.assertTrue(any("commercial_only/allow_noncommercial=false" in e for e in c6_co["evidence"]))
+        pf_path.write_text(orig_pf, encoding="utf-8")
+        valid_nc_rcpt.unlink()
 
     def test_p3_spacing_c9_full_recompute_and_cli_clean_error_exit(self):
         ws = self.base / "case-p3c9"
