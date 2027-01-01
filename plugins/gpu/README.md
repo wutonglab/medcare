@@ -76,5 +76,5 @@ bash plugins/gpu/scripts/dgx-spark-setup.sh --user-mode <MEDCARE_VM_IP> /path/to
 
 - **高隔离生产服务模式（`/etc/medcare.json`）**：
   在 `/etc/medcare.json` 中按需加入 `"plugins": ["gpu"]` 与 `"plugin_configs": {"gpu": {"ssh": "...", "ssh_key": "...", "known_hosts": "..."}}` 即可动态挂载；移除 `"plugins"` 字段即恢复纯 VM 模式。
-- **共享只读模型库（`MEDCARE_MODEL_ROOT`）、权重哈希清单与非商用双层门禁**：
-  模型目录（含本机与共享只读盘如 `/mnt/models/medcare`）中的全部 PyTorch/nnU-Net `.pth`/`.pt` 权重在送入下游加载器前均强制校验非全局可写的 `medcare_models_manifest.json` SHA-256 清单；Worker 自动分离可写配置目录 `TOTALSEG_HOME_DIR` 与只读权重目录 `TOTALSEG_WEIGHTS_PATH`（校验 `Dataset*/<trainer>__<plans>__<model>/fold_*/checkpoint_final.pth` 及嵌套裁剪依赖），不完整时平滑回退。非商用科研模型（`nnunet_panorama`、`vlm_dual_ocr`）对本机、远端及本地掩膜缓存统一执行双门禁：病例侧 `medcare pack enable ... --allow-noncommercial`（绑定活动档案）且 Worker 显式设置 `MEDCARE_ALLOW_NONCOMMERCIAL=1`（默认关闭）。
+- **共享只读模型库（`MEDCARE_MODEL_ROOT`）、权重哈希清单与个人默认 / 商用过滤策略**：
+  模型目录（含本机与共享只读盘如 `/mnt/models/medcare`）中的全部 PyTorch/nnU-Net `.pth`/`.pt` 权重在送入下游加载器前均强制校验非全局可写的 `medcare_models_manifest.json` SHA-256 清单；Worker 自动分离可写配置目录 `TOTALSEG_HOME_DIR` 与只读权重目录 `TOTALSEG_WEIGHTS_PATH`（校验 `Dataset*/<trainer>__<plans>__<model>/fold_*/checkpoint_final.pth` 及嵌套裁剪依赖），不完整时平滑回退。面向个人/家庭照护默认启用非商用科研权重（`nnunet_panorama`、`vlm_dual_ocr` 等，须先在病例侧执行 `medcare pack enable <case> hepatobiliary-gpu`）；如需强制纯商用过滤，可在 CLI 传 `--commercial-only` 或在主机/Worker 设置 `MEDCARE_COMMERCIAL_ONLY=1`（或 `MEDCARE_ALLOW_NONCOMMERCIAL=0`）。
