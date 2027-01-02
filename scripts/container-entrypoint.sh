@@ -35,6 +35,8 @@ MEDCARE_CHROME_NO_SANDBOX="${MEDCARE_CHROME_NO_SANDBOX:-0}"
 MEDCARE_ALLOW_PRIVATE_NET="${MEDCARE_ALLOW_PRIVATE_NET:-0}"
 MEDCARE_CASES_DIR="${MEDCARE_CASES_DIR:-/data/cases}"
 MEDCARE_REPORTS_DIR="${MEDCARE_REPORTS_DIR:-/data/reports}"
+MEDCARE_AUTO_INDEX="${MEDCARE_AUTO_INDEX:-1}"
+MEDCARE_REPORTS_MANIFEST="${MEDCARE_REPORTS_MANIFEST:-}"
 MEDCARE_LAN_REPORTS_BIND="${MEDCARE_LAN_REPORTS_BIND:-0.0.0.0}"
 MEDCARE_LAN_REPORTS_PORT="${MEDCARE_LAN_REPORTS_PORT:-8088}"
 MEDCARE_CONTAINER_RDP_PORT="${MEDCARE_CONTAINER_RDP_PORT:-3389}"
@@ -397,6 +399,23 @@ PY
 trap 'graceful_shutdown; exit 0' SIGTERM SIGINT
 
 if [[ "${ENABLE_REPORTS}" == "1" ]]; then
+    if [[ "${MEDCARE_AUTO_INDEX}" != "0" ]]; then
+        INDEX_ARGS=("build-index" "--reports-dir" "${MEDCARE_REPORTS_DIR}")
+        if [[ -n "${MEDCARE_REPORTS_MANIFEST}" ]]; then
+            if run_as_medcare test -e "${MEDCARE_REPORTS_MANIFEST}" || run_as_medcare test -L "${MEDCARE_REPORTS_MANIFEST}"; then
+                INDEX_ARGS+=("--manifest" "${MEDCARE_REPORTS_MANIFEST}")
+            fi
+        fi
+        if [[ -n "${MEDCARE_LAN_REPORTS_ALIASES:-}" ]]; then
+            if run_as_medcare test -e "${MEDCARE_LAN_REPORTS_ALIASES}" || run_as_medcare test -L "${MEDCARE_LAN_REPORTS_ALIASES}"; then
+                INDEX_ARGS+=("--aliases-file" "${MEDCARE_LAN_REPORTS_ALIASES}")
+            fi
+        fi
+        if ! HOME="${USER_HOME}" MEDCARE_PYTHON="${PY}" run_as_medcare "${MEDCARE_BIN}" "${INDEX_ARGS[@]}" >"${LOG_DIR}/portal-index.log" 2>&1; then
+            echo "medcare-container: non-fatal portal auto-index skipped (see ${LOG_DIR}/portal-index.log)" >&2
+        fi
+    fi
+
     HOME="${USER_HOME}" run_as_medcare \
         "${PY}" "${ROOT}/scripts/medcare-lan-reports.py" \
         --reports-dir "${MEDCARE_REPORTS_DIR}" \

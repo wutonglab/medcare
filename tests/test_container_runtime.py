@@ -364,6 +364,9 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                 self.assertTrue(ready_ok, "lite container entrypoint did not reach READY")
                 with urllib.request.urlopen(f"http://127.0.0.1:{rep_port}/", timeout=2.0) as resp:
                     self.assertEqual(resp.status, 200)
+                    root_portal = resp.read().decode("utf-8")
+                self.assertIn("<!-- medcare-portal-index:generated -->", root_portal)
+                self.assertEqual((t / "ep-reports/index.html").stat().st_uid, os.geteuid())
                 lite_proc.send_signal(signal.SIGTERM)
                 rc_lite = lite_proc.wait(timeout=8.0)
                 self.assertEqual(rc_lite, 0)
@@ -377,6 +380,49 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                     lite_proc.stderr.close()
             self.assertEqual(json.loads(ep_status_file.read_text(encoding="utf-8"))["state"], "STOPPED")
             self.assertEqual(sentinel_file.read_text(encoding="utf-8"), "must-survive\n")
+
+            # Non-MedCare custom index.html is preserved (non-fatal auto-index skip) and served on '/'
+            custom_landing = "<!doctype html><html><body>Custom Operator Landing</body></html>\n"
+            (t / "ep-reports/index.html").write_text(custom_landing, encoding="utf-8")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_ep2:
+                s_ep2.bind(("127.0.0.1", 0))
+                rep_port2 = s_ep2.getsockname()[1]
+            custom_proc = subprocess.Popen(
+                ["bash", ep_script, "serve-container"],
+                env={
+                    **base_ep_env,
+                    "MEDCARE_PROFILE": "lite",
+                    "MEDCARE_ENABLE_BROWSER": "0",
+                    "MEDCARE_LAN_REPORTS_BIND": "127.0.0.1",
+                    "MEDCARE_LAN_REPORTS_PORT": str(rep_port2),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline2 = time.monotonic() + 8.0
+                while time.monotonic() < deadline2:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{rep_port2}/", timeout=1.0) as resp2:
+                            if resp2.status == 200:
+                                self.assertEqual(resp2.read().decode("utf-8"), custom_landing)
+                                break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    self.fail("custom index.html container entrypoint did not serve /")
+                custom_proc.send_signal(signal.SIGTERM)
+                self.assertEqual(custom_proc.wait(timeout=8.0), 0)
+            finally:
+                if custom_proc.poll() is None:
+                    custom_proc.kill()
+                    custom_proc.wait(timeout=3.0)
+                if custom_proc.stdout:
+                    custom_proc.stdout.close()
+                if custom_proc.stderr:
+                    custom_proc.stderr.close()
+            self.assertEqual((t / "ep-reports/index.html").read_text(encoding="utf-8"), custom_landing)
 
             # Remote GPU configured -> full
             plan_full = container_runtime.resolve_runtime_plan(

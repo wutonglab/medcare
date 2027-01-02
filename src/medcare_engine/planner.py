@@ -1443,8 +1443,10 @@ def inspect_reports_dual_track(
             if low_rel.endswith(".html"):
                 raw_h = read_rel_bytes_at_fd(rfd, r_safe, rel)
                 if raw_h is not None:
-                    html_names.append(rel)
-                    html_texts[rel] = raw_h.decode("utf-8", errors="replace")
+                    dec_h = raw_h.decode("utf-8", errors="replace")
+                    if "<!-- medcare-portal-index:generated -->" not in dec_h:
+                        html_names.append(rel)
+                        html_texts[rel] = dec_h
             elif low_rel.endswith(".pdf"):
                 raw_p = read_rel_bytes_at_fd(rfd, r_safe, rel, max_bytes=32_000_000)
                 if raw_p is not None:

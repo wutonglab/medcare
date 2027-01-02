@@ -1289,6 +1289,7 @@ def main(argv=None):
     s_bpr.add_argument("--age", type=float, default=None)
     s_bpr.add_argument("--sex", default="")
     s_bpr.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
+    s_bpr.add_argument("--build-index", action="store_true", help="Also generate/refresh v2 index.html portal in --out-dir")
 
     s_crd = sub.add_parser("build-cards", help="Compile declarative JSON spec into v4 3-tier mobile clinic/care HTML cards, gallery & optional @2x PNGs")
     s_crd.add_argument("spec", help="Path to declarative card-deck JSON specification")
@@ -1298,6 +1299,19 @@ def main(argv=None):
     s_crd.add_argument("--image-studio", default="", help="Optional path or command for image-studio CLI renderer")
     s_crd.add_argument("--allow-extra-exams", action="store_true", help="Explicitly allow > 2 exam items on kind='exams' cards")
     s_crd.add_argument("--json", action="store_true", help="Emit machine-readable JSON manifest to stdout")
+
+    s_idx = sub.add_parser("build-index", help="Build Zero-PHI Report Portal v2 (index.html + isolated per-case pages) from manifest or auto-discovery")
+    s_idx.add_argument("reports_dir_pos", nargs="?", default="", metavar="reports_dir", help="Directory containing report deliverables (or pass --reports-dir)")
+    s_idx.add_argument("--reports-dir", default="", help="Directory containing report deliverables")
+    s_idx.add_argument("--manifest", default="", help="Optional JSON manifest path (schema_version 1 or 2)")
+    s_idx.add_argument("--aliases-file", default="", help="Optional JSON alias map (alias -> filename)")
+    s_idx.add_argument("--output", "-o", default="", help="Output portal HTML filename or path (default: index.html inside reports_dir)")
+    s_idx.add_argument("--mode", choices=["auto", "manifest", "discover"], default="auto", help="Input resolution mode (default: auto)")
+    s_idx.add_argument("--standalone", action=argparse.BooleanOptionalAction, default=True, help="Generate isolated per-case <slug>.html pages (default: enabled)")
+    s_idx.add_argument("--title", default="", help="Optional custom portal title")
+    s_idx.add_argument("--subtitle", default="", help="Optional custom portal subtitle")
+    s_idx.add_argument("--force", action="store_true", help="Overwrite existing non-MedCare HTML at output path")
+    s_idx.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     s_val = sub.add_parser("verify-all", help="Programmatic full-stack gate: Six-Principles (check1..check6 claim/body audit) + Zero-Layer HTML layout audit")
     s_val.add_argument("patient_dir")
@@ -1825,6 +1839,8 @@ def main(argv=None):
         e_head = reconcile.engine_git_head()
         stamped = []
         for hp in sorted(rdir.glob("*.html")):
+            if "<!-- medcare-portal-index:generated -->" in hp.read_text(encoding="utf-8", errors="replace"):
+                continue
             mf = reconcile.stamp_html_report_manifest(
                 hp, report_id=hp.stem, records_commit=commit,
                 imaging_token=args.imaging_token, engine_head=e_head,
@@ -1855,6 +1871,34 @@ def main(argv=None):
             imaging_token=args.imaging_token, clinic_date=args.clinic_date, state_dir=st_dir or None,
             profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
         )
+        if getattr(args, "build_index", False):
+            from . import portal_index
+            res["portal_index"] = portal_index.build_portal_index(args.out_dir)
+    elif args.cmd == "build-index":
+        from . import portal_index
+        if args.reports_dir and args.reports_dir_pos and args.reports_dir != args.reports_dir_pos:
+            p.error("conflicting positional reports_dir and --reports-dir")
+        eff_rdir = args.reports_dir or args.reports_dir_pos
+        if not eff_rdir:
+            p.error("reports_dir or --reports-dir is required")
+        try:
+            res = portal_index.build_portal_index(
+                eff_rdir,
+                manifest_path=args.manifest or None,
+                aliases_file=args.aliases_file or None,
+                output=args.output or None,
+                mode=args.mode,
+                standalone=args.standalone,
+                force=args.force,
+                title=args.title,
+                subtitle=args.subtitle,
+            )
+        except (ValueError, TypeError, KeyError, FileNotFoundError, FileExistsError, PermissionError, RuntimeError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"schema": portal_index.PORTAL_SCHEMA, "ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"medcare build-index: error: {exc}", file=sys.stderr)
+            sys.exit(1)
     elif args.cmd == "build-cards":
         from . import cards
         try:
@@ -2004,6 +2048,8 @@ def main(argv=None):
             rdir = Path(args.reports_dir).resolve(strict=True)
             e_head = reconcile.engine_git_head()
             for hp in sorted(rdir.glob("*.html")):
+                if "<!-- medcare-portal-index:generated -->" in hp.read_text(encoding="utf-8", errors="replace"):
+                    continue
                 reconcile.stamp_html_report_manifest(
                     hp, report_id=hp.stem, records_commit=commit,
                     imaging_token=args.imaging_token, engine_head=e_head,

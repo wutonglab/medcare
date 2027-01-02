@@ -336,6 +336,38 @@ class LANReportsServerTests(unittest.TestCase):
         ):
             self.assertIn(directive, unit_txt)
 
+    def test_root_serves_regular_index_html_and_rejects_symlink_index(self) -> None:
+        portal_bytes = b"<!doctype html>\n<!-- medcare-portal-index:generated -->\n<h1>Portal v2</h1>\n"
+        idx_file = self.reports_dir / "index.html"
+        idx_file.write_bytes(portal_bytes)
+
+        srv, _ = self._start_server()
+        port = srv.server_address[1]
+
+        st_get, hdr_get, body_get = self._request(port, "GET", "/")
+        self.assertEqual(st_get, 200)
+        self.assertEqual(body_get, portal_bytes)
+        self.assertEqual(hdr_get["content-type"], "text/html; charset=utf-8")
+        self.assertEqual(int(hdr_get["content-length"]), len(portal_bytes))
+        self._assert_sec_headers(hdr_get)
+
+        st_head, hdr_head, body_head = self._request(port, "HEAD", "/")
+        self.assertEqual(st_head, 200)
+        self.assertEqual(body_head, b"")
+        self.assertEqual(int(hdr_head["content-length"]), len(portal_bytes))
+        self._assert_sec_headers(hdr_head)
+
+        # Symlink index.html must never be followed; '/' falls back to safe listing and '/index.html' returns 404
+        idx_file.unlink()
+        idx_file.symlink_to(self.base / "outside.html")
+        st_fb, hdr_fb, body_fb = self._request(port, "GET", "/")
+        self.assertEqual(st_fb, 200)
+        self._assert_sec_headers(hdr_fb)
+        self.assertNotIn(b"outside", body_fb)
+        self.assertIn(b"01-clinician-summary.html", body_fb)
+        st_direct, _, _ = self._request(port, "GET", "/index.html")
+        self.assertEqual(st_direct, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -250,6 +250,9 @@ def _resolve_from_fd(
     if not unquoted.startswith("/") or "\x00" in unquoted or "\\" in unquoted:
         return None
     if unquoted == "/":
+        st_idx, res_idx = _open_from_root_fd(root_fd, ["index.html"], head_only=head_only)
+        if st_idx == "ok" and res_idx is not None:
+            return res_idx
         body = _render_safe_index(root_fd)
         return (b"" if head_only else body), len(body), "text/html; charset=utf-8"
     parts = unquoted[1:].split("/")

@@ -1,6 +1,6 @@
 # Unified CPU Container Deployment Guide (`core` & `all-in-one`)
 
-MedCare provides a Zero-PHI, multi-stage Ubuntu 24.04 + Python 3.12 container (`Dockerfile` + `docker-compose.yml`) alongside existing Linux/macOS VM deployment (`scripts/setup.sh` / [`docs/DEPLOY-VM.md`](DEPLOY-VM.md)). One single container image runs the **36 pure-CPU MCP tools**, `:8088` read-only LAN report server, local headless Chrome CJK layout/PDF gate (`check-layout --browser-cjk`), and in-container **TigerVNC `Xvnc` + `Openbox` + `xrdp` (`:3389`) + headed official Google Chrome + localhost CDP proxy (`127.0.0.1:9223`)** with **zero `docker.sock` or Docker-in-Docker**.
+MedCare provides a Zero-PHI, multi-stage Ubuntu 24.04 + Python 3.12 container (`Dockerfile` + `docker-compose.yml`) alongside existing Linux/macOS VM deployment (`scripts/setup.sh` / [`docs/DEPLOY-VM.md`](DEPLOY-VM.md)). One single container image runs the **36 pure-CPU MCP tools**, `:8088` read-only LAN **Report Portal v2** (`/`), local headless Chrome CJK layout/PDF gate (`check-layout --browser-cjk`), and in-container **TigerVNC `Xvnc` + `Openbox` + `xrdp` (`:3389`) + headed official Google Chrome + localhost CDP proxy (`127.0.0.1:9223`)** with **zero `docker.sock` or Docker-in-Docker**.
 
 ---
 
@@ -88,9 +88,10 @@ Pass `--user "$(id -u):$(id -g)"` (matching `HOST_UID:HOST_GID`) on all case- an
 # Initialize & ingest a patient case on the mounted /data/cases volume as the mapped host UID/GID:
 docker exec --user "$(id -u):$(id -g)" medcare medcare up /data/cases/case-01 --agent devin
 
-# Build dual-track Zero-Layer HTML papers into /data/reports & run headless Chrome CJK layout gate:
+# Build dual-track Zero-Layer HTML papers into /data/reports, run CJK layout gate, and refresh the :8088/ Report Portal v2:
 docker exec --user "$(id -u):$(id -g)" medcare medcare build-papers /data/cases/case-01 --out-dir /data/reports/case-01 --age 70 --sex F
 docker exec --user "$(id -u):$(id -g)" medcare medcare check-layout /data/reports/case-01 --zero-layer --browser-cjk
+docker exec --user "$(id -u):$(id -g)" medcare medcare build-index --reports-dir /data/reports
 
 # Optional remote GPU worker attach (zero local GPU needed inside container):
 docker run -d --name medcare-gpu-linked \
@@ -104,3 +105,8 @@ docker run -d --name medcare-gpu-linked \
   -v ~/medcare-data/reports:/data/reports:rw \
   medcare/all-in-one:latest
 ```
+
+### Unified Report Portal v2 (`http://<host>:8088/` & `medcare build-index`)
+
+- **Out-of-the-Box `/` Root Portal**: On startup (when `MEDCARE_ENABLE_REPORTS` is active and `MEDCARE_AUTO_INDEX!=0`), `container-entrypoint.sh` runs `medcare build-index --reports-dir "$MEDCARE_REPORTS_DIR"` as `HOST_UID:HOST_GID` before launching `medcare-lan-reports.py`. Opening `http://127.0.0.1:8088/` (or `http://medcare-host.example.org:8088/` on your private LAN) serves the offline, Zero-PHI v2 portal (`index.html`) plus isolated single-case `<slug>.html` pages (`/<slug>.html`) with zero cross-case data or `localStorage` sharing.
+- **Manifest vs. Auto-Discovery & Non-Clobber Safety**: Set `MEDCARE_REPORTS_MANIFEST=/data/reports/reports-manifest.json` (or place `reports-manifest.json` inside `/data/reports`) for curated 3-tier + chronological stage manifests (`schema_version` `1` or `2`); otherwise `medcare build-index` auto-discovers `.html`/`.pdf`/`.ics` deliverables and pairs companion `*-pdf.html`/`.pdf` files. Existing custom `index.html` files without the `<!-- medcare-portal-index:generated -->` marker are never overwritten unless `--force` is passed (`MEDCARE_AUTO_INDEX=0` disables startup auto-indexing; if `index.html` is absent or a symlink, `:8088/` falls back to a safe read-only file listing).
