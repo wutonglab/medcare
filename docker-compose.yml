@@ -1,0 +1,38 @@
+# Default RDP_BIND=127.0.0.1 enables out-of-the-box medcare/medcare login on loopback (or via SSH tunnel).
+# Non-loopback RDP publication MUST mount a read-only 0600 non-default 6-8 char secret file:
+#   - ./medcare-data/rdp-password:/run/medcare-browser/rdp-password:ro
+# Run case-facing CLI commands inside the container as the mapped host user:
+#   docker exec --user "$(id -u):$(id -g)" medcare medcare up /data/cases/case-01 --agent devin
+services:
+  medcare:
+    build:
+      context: .
+      target: all-in-one
+    image: medcare/all-in-one:latest
+    container_name: medcare
+    restart: unless-stopped
+    shm_size: "${MEDCARE_SHM_SIZE:-2g}"
+    cap_add:
+      - SYS_ADMIN
+    ports:
+      - "${MEDCARE_REPORTS_HOST_BIND:-127.0.0.1}:${MEDCARE_REPORTS_HOST_PORT:-8088}:8088"
+      - "${MEDCARE_RDP_HOST_BIND:-${MEDCARE_RDP_BIND:-${RDP_BIND:-127.0.0.1}}}:${MEDCARE_RDP_HOST_PORT:-13389}:3389"
+    environment:
+      MEDCARE_PROFILE: "${MEDCARE_RUNTIME_PROFILE:-auto}"
+      MEDCARE_ENABLE_REPORTS: "${MEDCARE_ENABLE_REPORTS:-auto}"
+      MEDCARE_ENABLE_BROWSER: "${MEDCARE_ENABLE_BROWSER:-auto}"
+      MEDCARE_RDP_BIND: "${MEDCARE_RDP_HOST_BIND:-${MEDCARE_RDP_BIND:-${RDP_BIND:-127.0.0.1}}}"
+      MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD: "${MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD:-1}"
+      HOST_UID: "${HOST_UID:-1000}"
+      HOST_GID: "${HOST_GID:-1000}"
+      SCREEN_RES: "${SCREEN_RES:-1920x1080}"
+      INITIAL_URL: "${INITIAL_URL:-about:blank}"
+      MEDCARE_GPU_HOST: "${MEDCARE_GPU_HOST:-}"
+    volumes:
+      - "${MEDCARE_CASES_HOST_DIR:-./medcare-data/cases}:/data/cases:rw"
+      - "${MEDCARE_REPORTS_HOST_DIR:-./medcare-data/reports}:/data/reports:rw"
+    deploy:
+      resources:
+        limits:
+          cpus: "${MEDCARE_CPUS:-4.0}"
+          memory: "${MEDCARE_MEMORY:-8g}"

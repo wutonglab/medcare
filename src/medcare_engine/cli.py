@@ -1027,7 +1027,9 @@ def main(argv=None):
     pt_st.add_argument("--image", default="medcare/browser-session:latest", help="Container image tag")
     pt_st.add_argument("--cpus", type=float, default=2.0, help="Container CPU limit")
     pt_st.add_argument("--memory", default="4g", help="Container memory limit (e.g. 4g)")
-    pt_st.add_argument("--reuse-password", action="store_true", help="Reuse existing 0600 rdp-password file if valid")
+    pt_st.add_argument("--rdp-password-file", default="", help="Optional 0600 file containing custom 6..8 char RDP password (or set MEDCARE_RDP_PASSWORD)")
+    pt_st.add_argument("--random-password", action="store_true", help="Generate an 8-character random RDP password instead of loopback-only default medcare/medcare")
+    pt_st.add_argument("--reuse-password", action="store_true", help="Reuse existing 0600 rdp-password file (including legacy >8-char files on upgraded workspaces)")
     pt_st.add_argument("--recreate", action="store_true", help="Gracefully stop and recreate if session container already exists")
     pt_st.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
     pt_ss = ptl_sub.add_parser("status", help="List managed browser containers and session metadata")
@@ -1314,9 +1316,18 @@ def main(argv=None):
 
     s_chk = sub.add_parser("check-layout", help="Audit HTML reports for Zero-Layer Paper rules, SVG/CSS defects & real-CJK layout compliance")
     s_chk.add_argument("target_path", help="Single .html file or directory of .html deliverables")
-    s_chk.add_argument("--browser-cjk", action="store_true", help="Run real-CJK headless browser DOM/SVG getBBox/overflow audit")
+    s_chk.add_argument("--browser-cjk", action="store_true", help="Run real-CJK headless browser DOM/SVG getBBox/overflow audit (Orca tab or local headless Chrome)")
     s_chk.add_argument("--zero-layer", action="store_true", help="Enforce Zero-Layer Flat Paper rule (forbid modals, tabs, onclick, collapsibles & hidden elements)")
     s_chk.add_argument("--max-printable-px", type=int, default=1054)
+    s_chk.add_argument("--export-pdf-dir", default="", help="Optional directory to export print-ready A4 PDFs via local headless Chrome")
+
+    s_rt = sub.add_parser("runtime", help="Inspect container/VM cgroup resources, adaptive runtime profile (lite|standard|full), and active endpoints")
+    s_rt.add_argument("--probe-gpu", action="store_true", help="Probe configured remote GPU worker over SSH if MEDCARE_GPU_HOST / MEDCARE_GPU_SSH is set")
+    s_rt.add_argument("--probe-live", "--recompute", dest="probe_live", action="store_true", help="Recompute runtime plan live instead of reading persisted /run/medcare/runtime-status.json")
+    s_rt.add_argument("--status-file", default="", help="Optional path to persisted runtime-status.json")
+    s_rt.add_argument("--write-status", default="", help="Optional path to atomically write medcare.container_runtime.v1 status JSON")
+    s_rt.add_argument("--state", default=None, help="Lifecycle state tag when computing/writing status JSON (default: READY)")
+    s_rt.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead of startup banner")
 
     s_inc = sub.add_parser("intake-commit", help="Closed-loop intake: merge labs/vitals/events/meds -> check1 conservation -> publish/sync -> stamp reports")
     s_inc.add_argument("patient_dir")
@@ -1465,6 +1476,8 @@ def main(argv=None):
                     cpus=args.cpus,
                     memory=args.memory,
                     reuse_password=args.reuse_password,
+                    random_password=args.random_password,
+                    rdp_password_file=args.rdp_password_file or None,
                     recreate=args.recreate,
                     profile=args.profile,
                 )
@@ -1906,10 +1919,38 @@ def main(argv=None):
             browser_cjk=args.browser_cjk,
             max_printable_px=args.max_printable_px,
             zero_layer=args.zero_layer,
+            export_pdf_dir=args.export_pdf_dir or None,
         )
         if res["verdict"] != "PASS":
             print(json.dumps(res, ensure_ascii=False, indent=2))
             sys.exit(1)
+    elif args.cmd == "runtime":
+        from . import container_runtime
+        try:
+            if args.write_status:
+                plan_rt = container_runtime.resolve_runtime_plan(
+                    probe_gpu=args.probe_gpu,
+                    state=args.state or "READY",
+                )
+                container_runtime.write_runtime_status(args.write_status, plan_rt)
+            else:
+                plan_rt = container_runtime.inspect_runtime(
+                    status_path=args.status_file or None,
+                    probe_gpu=args.probe_gpu,
+                    probe_live=args.probe_live,
+                    state=args.state,
+                )
+        except (ValueError, RuntimeError, PermissionError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"schema": container_runtime.SCHEMA, "ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"medcare runtime: error: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if args.json:
+            res = plan_rt
+        else:
+            print(container_runtime.format_startup_banner(plan_rt))
+            res = None
     elif args.cmd == "intake-commit":
         import csv, io, subprocess
         from . import interop, reconcile

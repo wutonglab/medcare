@@ -4,6 +4,7 @@ Core MedCare runs 100% on CPU virtual machines with zero GPU dependencies.
 Optional compute plugins (such as `plugins/gpu`) are loaded ONLY when explicitly enabled.
 """
 import importlib, json, os, re, sys, tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from . import viewer
 
@@ -30,14 +31,28 @@ def discover_plugins() -> dict[str, dict]:
     return found
 
 
-def resolve_gpu_config(plugin_cfg: dict | None = None) -> dict:
+def resolve_gpu_config(plugin_cfg: dict | None = None, *, env: Mapping[str, str] | None = None) -> dict:
+    environ = os.environ if env is None else env
     p = dict(plugin_cfg or {})
+    ssh_target = environ.get("MEDCARE_GPU_SSH", p.get("ssh", "")).strip()
+    if not ssh_target:
+        gpu_host = environ.get("MEDCARE_GPU_HOST", "").strip()
+        if gpu_host:
+            gpu_user = environ.get("MEDCARE_GPU_USER", "medcare-gpu").strip() or "medcare-gpu"
+            ssh_target = gpu_host if "@" in gpu_host else f"{gpu_user}@{gpu_host}"
+    ssh_key = environ.get("MEDCARE_GPU_SSH_KEY", p.get("ssh_key", "")).strip()
+    if not ssh_key and ssh_target:
+        for default_key in ("/run/medcare/gpu_id_ed25519", "/data/config/gpu_id_ed25519"):
+            kp = Path(default_key)
+            if kp.is_file() and not kp.is_symlink():
+                ssh_key = default_key
+                break
     return {
-        "ssh": os.environ.get("MEDCARE_GPU_SSH", p.get("ssh", "")).strip(),
-        "ssh_key": os.environ.get("MEDCARE_GPU_SSH_KEY", p.get("ssh_key", "")).strip(),
-        "known_hosts": os.environ.get("MEDCARE_GPU_KNOWN_HOSTS", p.get("known_hosts", "")).strip(),
-        "ssh_port": str(os.environ.get("MEDCARE_GPU_SSH_PORT", p.get("ssh_port", ""))).strip(),
-        "remote_cmd": os.environ.get("MEDCARE_GPU_REMOTE_CMD", p.get("remote_cmd", "")).strip(),
+        "ssh": ssh_target,
+        "ssh_key": ssh_key,
+        "known_hosts": environ.get("MEDCARE_GPU_KNOWN_HOSTS", p.get("known_hosts", "")).strip(),
+        "ssh_port": str(environ.get("MEDCARE_GPU_SSH_PORT", p.get("ssh_port", ""))).strip(),
+        "remote_cmd": environ.get("MEDCARE_GPU_REMOTE_CMD", p.get("remote_cmd", "")).strip(),
     }
 
 

@@ -4621,12 +4621,293 @@ def check5_empirical_ground_truth(
     )
 
 
+def _find_local_chrome_binary(which_fn=shutil.which) -> str | None:
+    explicit = os.environ.get("MEDCARE_CHROME_BIN", "").strip()
+    if explicit:
+        if "/" in explicit:
+            return explicit if os.access(explicit, os.X_OK) else None
+        return which_fn(explicit)
+    for cand in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
+        resolved = which_fn(cand)
+        if resolved:
+            return resolved
+    return None
+
+
+def _chrome_needs_no_sandbox() -> bool:
+    if os.geteuid() == 0 or os.environ.get("MEDCARE_CHROME_NO_SANDBOX", "").strip() == "1":
+        return True
+    unshare_bin = shutil.which("unshare")
+    if unshare_bin:
+        proc = subprocess.run([unshare_bin, "-Urn", "true"], capture_output=True, timeout=2, check=False)
+        if proc.returncode != 0:
+            return True
+    return False
+
+
+class _LoopbackCdpClient:
+    """Minimal pure-stdlib RFC 6455 loopback WebSocket client for headless Chrome layout/PDF evaluation."""
+
+    _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    def __init__(self, ws_url: str, *, timeout: float = 20.0) -> None:
+        import base64, socket, struct, urllib.parse
+        self._struct = struct
+        sp = urllib.parse.urlsplit(ws_url)
+        if sp.scheme != "ws" or sp.hostname not in ("127.0.0.1", "localhost") or not sp.port:
+            raise ValueError(f"unsupported non-loopback CDP WebSocket URL: {ws_url}")
+        self._sock = socket.create_connection(("127.0.0.1", int(sp.port)), timeout=timeout)
+        self._sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        exp_acc = base64.b64encode(hashlib.sha1((key + self._WS_GUID).encode("ascii")).digest()).decode("ascii")
+        path_q = (sp.path or "/") + (f"?{sp.query}" if sp.query else "")
+        req = (
+            f"GET {path_q} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{sp.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._sock.sendall(req)
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                self.close()
+                raise ConnectionError("EOF during headless Chrome WebSocket handshake")
+            buf.extend(chunk)
+        hdr_raw, rest = bytes(buf).split(b"\r\n\r\n", 1)
+        hdr_txt = hdr_raw.decode("latin1")
+        if " 101 " not in hdr_txt.splitlines()[0] or exp_acc not in hdr_txt:
+            self.close()
+            raise ConnectionError("invalid WebSocket 101 upgrade from headless Chrome")
+        self._rx_buf = bytearray(rest)
+        self._seq = 0
+        self._events: list[dict] = []
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._rx_buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._rx_buf)))
+            if not chunk:
+                raise EOFError("unexpected EOF from headless Chrome WebSocket")
+            self._rx_buf.extend(chunk)
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mkey = os.urandom(4)
+        plen = len(payload)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        if plen < 126:
+            hdr.append(0x80 | plen)
+        elif plen < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(self._struct.pack("!H", plen))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(self._struct.pack("!Q", plen))
+        hdr.extend(mkey)
+        masked = bytearray(payload)
+        for i in range(plen):
+            masked[i] ^= mkey[i & 3]
+        self._sock.sendall(hdr + masked)
+
+    def _recv_json(self) -> dict:
+        fragments: list[bytes] = []
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin = bool(b0 & 0x80)
+            op = b0 & 0x0F
+            masked = bool(b1 & 0x80)
+            plen = b1 & 0x7F
+            if plen == 126:
+                plen = self._struct.unpack("!H", self._read_exact(2))[0]
+            elif plen == 127:
+                plen = self._struct.unpack("!Q", self._read_exact(8))[0]
+            mkey = self._read_exact(4) if masked else b""
+            data = bytearray(self._read_exact(plen))
+            if masked:
+                for i in range(plen):
+                    data[i] ^= mkey[i & 3]
+            if op == 0x8:
+                raise EOFError("headless Chrome closed WebSocket")
+            if op == 0x9:
+                self._send_frame(0xA, bytes(data))
+                continue
+            if op == 0xA:
+                continue
+            fragments.append(bytes(data))
+            if fin:
+                return json.loads(b"".join(fragments).decode("utf-8"))
+
+    def call(self, method: str, params: dict | None = None, *, timeout: float = 30.0) -> dict:
+        self._seq += 1
+        req_id = self._seq
+        self._sock.settimeout(timeout)
+        self._send_frame(0x1, json.dumps({"id": req_id, "method": method, "params": params or {}}).encode("utf-8"))
+        while True:
+            msg = self._recv_json()
+            if msg.get("id") == req_id:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                return msg.get("result") or {}
+            if "method" in msg:
+                self._events.append(msg)
+
+    def wait_event(self, event_name: str, *, timeout: float = 15.0) -> dict:
+        for idx, ev in enumerate(self._events):
+            if ev.get("method") == event_name:
+                return self._events.pop(idx)
+        self._sock.settimeout(timeout)
+        while True:
+            msg = self._recv_json()
+            if msg.get("method") == event_name:
+                return msg
+            if "method" in msg:
+                self._events.append(msg)
+
+
+def _eval_a4_files_via_headless_chrome(
+    chrome_bin: str,
+    a4_files: list[Path],
+    http_port: int,
+    eval_js: str,
+    tdir: Path,
+    *,
+    export_pdf_dir: Path | None = None,
+) -> tuple[dict[str, dict], list[str]]:
+    import base64, contextlib, signal, socket, time, urllib.request
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        cdp_port = s.getsockname()[1]
+
+    prof_dir = tdir / "headless-profile"
+    prof_dir.mkdir(mode=0o700, exist_ok=True)
+    chrome_tmp = tdir / "chrome-tmp"
+    chrome_tmp.mkdir(mode=0o700, exist_ok=True)
+    chrome_env = dict(os.environ)
+    chrome_env.pop("MEDCARE_RDP_PASSWORD", None)
+    chrome_env["TMPDIR"] = str(chrome_tmp)
+    chrome_env["TEMP"] = str(chrome_tmp)
+    chrome_env["TMP"] = str(chrome_tmp)
+    cmd = [
+        chrome_bin,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-extensions",
+        "--disable-dev-shm-usage",
+        "--window-size=1280,1600",
+        "--remote-debugging-address=127.0.0.1",
+        f"--remote-debugging-port={cdp_port}",
+        f"--user-data-dir={prof_dir}",
+    ]
+    if _chrome_needs_no_sandbox():
+        cmd.extend(["--no-sandbox", "--test-type"])
+    cmd.append("about:blank")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=chrome_env,
+        start_new_session=True,
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    page_ws_url = ""
+    try:
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                err_tail = (proc.stderr.read() if proc.stderr else b"").decode("utf-8", errors="replace")[-300:]
+                raise RuntimeError(f"headless Chrome exited prematurely (code {proc.returncode}): {err_tail}")
+            try:
+                with opener.open(f"http://127.0.0.1:{cdp_port}/json/list", timeout=1.0) as resp:
+                    tabs = json.loads(resp.read().decode("utf-8"))
+                if isinstance(tabs, list):
+                    for tab in tabs:
+                        if isinstance(tab, dict) and tab.get("type") == "page" and tab.get("webSocketDebuggerUrl"):
+                            page_ws_url = str(tab["webSocketDebuggerUrl"])
+                            break
+                if page_ws_url:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.15)
+        if not page_ws_url:
+            raise RuntimeError("timed out waiting for local headless Chrome CDP target")
+
+        results: dict[str, dict] = {}
+        exported_pdfs: list[str] = []
+        if export_pdf_dir is not None:
+            export_pdf_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        ws = _LoopbackCdpClient(page_ws_url, timeout=20.0)
+        try:
+            ws.call("Page.enable")
+            for hp in a4_files:
+                ws._events.clear()
+                ws.call("Page.navigate", {"url": f"http://127.0.0.1:{http_port}/{hp.name}"})
+                ws.wait_event("Page.loadEventFired", timeout=15.0)
+                ev_res = ws.call(
+                    "Runtime.evaluate",
+                    {"expression": eval_js, "awaitPromise": True, "returnByValue": True},
+                    timeout=30.0,
+                )
+                val = (ev_res.get("result") or {}).get("value")
+                if not isinstance(val, dict):
+                    raise RuntimeError(f"unexpected Runtime.evaluate payload for {hp.name}: {ev_res!r}")
+                results[hp.name] = val
+                if export_pdf_dir is not None:
+                    pdf_res = ws.call(
+                        "Page.printToPDF",
+                        {"printBackground": True, "preferCSSPageSize": True},
+                        timeout=30.0,
+                    )
+                    pdf_bytes = base64.b64decode(str(pdf_res.get("data") or ""))
+                    out_pdf = export_pdf_dir / f"{hp.stem}.pdf"
+                    out_pdf.write_bytes(pdf_bytes)
+                    os.chmod(out_pdf, 0o600)
+                    exported_pdfs.append(str(out_pdf))
+        finally:
+            ws.close()
+        return results, exported_pdfs
+    finally:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=3)
+        else:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
 # ==================== HTML LAYOUT & TYPESETTING AUDIT ====================
 def audit_html_layout(
     target_path: str | Path,
     browser_cjk: bool = False,
     max_printable_px: int = 1054,
     zero_layer: bool = False,
+    export_pdf_dir: str | Path | None = None,
 ) -> dict:
     """Audit medical HTML deliverables for Zero-Layer Flat Paper compliance (no modals,
     lightboxes, tabs, collapsibles, or click-to-reveal handlers), SVG XML validity,
@@ -4702,14 +4983,21 @@ def audit_html_layout(
             violations.append(f"{hp.name}: {fi}")
         reports.append(dict(file=hp.name, svgs_checked=len(svgs), static_issues=file_issues))
 
-    if browser_cjk and html_files:
-        import http.server, shutil, socketserver, tempfile, threading
+    browser_backend_used: str | None = None
+    exported_pdfs: list[str] = []
+    if (browser_cjk or export_pdf_dir) and html_files:
+        import http.server, socketserver, tempfile, threading
         cjk_reg = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc")
         cjk_bold = Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")
         orca_bin = os.environ.get("ORCA_CLI_COMMAND", "orca")
+        pref_backend = (os.environ.get("MEDCARE_BROWSER_CJK_BACKEND", "auto").strip().lower() or "auto")
+        if pref_backend not in ("auto", "orca", "chrome"):
+            raise ValueError(f"invalid MEDCARE_BROWSER_CJK_BACKEND={pref_backend!r}; expected auto|orca|chrome")
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             a4_files = [hp for hp in html_files if any(k in hp.read_text(encoding="utf-8") for k in ('class="sheet"', 'class="paper"'))]
+            if export_pdf_dir and not a4_files:
+                a4_files = list(html_files)
             for hp in a4_files:
                 shutil.copy(hp, tdir / hp.name)
             has_font = cjk_reg.is_file()
@@ -4724,81 +5012,130 @@ def audit_html_layout(
                     pass
 
             if a4_files:
+                font_js = (
+                    "const f1=new FontFace('CJKCheck','url(/cjk-reg.ttc)',{weight:'400'});"
+                    "const f2=new FontFace('CJKCheck','url(/cjk-bold.ttc)',{weight:'700'});"
+                    "await f1.load();await f2.load();document.fonts.add(f1);document.fonts.add(f2);"
+                    "const st=document.createElement('style');"
+                    "st.textContent='*,svg text{font-family:CJKCheck,sans-serif!important;}';"
+                    "document.head.appendChild(st);await document.fonts.ready;"
+                ) if has_font else ""
+                eval_js = f"""(async()=>{{
+                  {font_js}
+                  const iss=[];
+                  const sheets=Array.from(document.querySelectorAll('.sheet')).map((el,i)=>{{
+                    const ih=Math.round(el.firstElementChild.getBoundingClientRect().height+el.lastElementChild.getBoundingClientRect().height+10);
+                    if(ih>{max_printable_px}) iss.push(`page ${{i+1}} innerPrintH=${{ih}}px > {max_printable_px}px`);
+                    return {{page:i+1,innerPrintH:ih}};
+                  }});
+                  document.querySelectorAll('svg').forEach((svg,si)=>{{
+                    const vb=svg.viewBox.baseVal; if(!vb||!vb.width) return;
+                    const bxs=Array.from(svg.querySelectorAll('text')).map(t=>{{const b=t.getBBox();return {{t:t.textContent.trim(),x:b.x,y:b.y,r:b.x+b.width,btm:b.y+b.height}};}});
+                    bxs.forEach(b=>{{if(b.x<-1||b.y<-1||b.r>vb.width+1||b.btm>vb.height+1) iss.push(`svg[${{si}}] out-of-viewBox: ${{b.t}}`);}});
+                    for(let i=0;i<bxs.length;i++) for(let j=i+1;j<bxs.length;j++){{
+                      const a=bxs[i],b=bxs[j];
+                      if(a.x<b.r-1&&a.r>b.x+1&&a.y<b.btm-1&&a.btm>b.y+1) iss.push(`svg[${{si}}] bbox overlap: '${{a.t}}' vs '${{b.t}}'`);
+                    }}
+                  }});
+                  document.querySelectorAll('*').forEach(el=>{{
+                    if(!el.ownerSVGElement&&el.tagName.toLowerCase()!=='svg'&&el.scrollWidth>el.clientWidth+2&&getComputedStyle(el).overflowX!=='hidden'&&el.tagName!=='HTML'&&el.tagName!=='BODY')
+                      iss.push(`horiz_overflow on ${{el.tagName}}.${{el.className}} (${{el.scrollWidth}}>${{el.clientWidth}})`);
+                  }});
+                  document.querySelectorAll('.doc-header,.doc-head,.paper-head,.step-head,.sec-bar,.sec-head,.q-top,.sum-head,.page-foot,.foot,.paper-foot').forEach(bar=>{{
+                    const ch=Array.from(bar.children);
+                    if(ch.length===2){{
+                      const g=Math.round(ch[1].getBoundingClientRect().left-ch[0].getBoundingClientRect().right);
+                      if(g<8) iss.push(`flex_collision on .${{bar.className}} (gap=${{g}}px)`);
+                    }}
+                  }});
+                  if({1 if zero_layer else 0}){{
+                    document.querySelectorAll('*').forEach(el=>{{
+                      const cs=getComputedStyle(el);
+                      if(cs.display==='none'&&el.tagName!=='SCRIPT'&&el.tagName!=='STYLE'&&el.tagName!=='HEAD'&&el.tagName!=='META'&&el.tagName!=='TITLE')
+                        iss.push(`zero_layer hidden element ${{el.tagName}}.${{el.className}}`);
+                    }});
+                  }}
+                  return {{sheets,iss}};
+                }})()"""
+
                 srv = socketserver.TCPServer(("127.0.0.1", 0), _Quiet)
                 port = srv.server_address[1]
                 threading.Thread(target=srv.serve_forever, daemon=True).start()
                 tab_id = None
                 try:
-                    cr = json.loads(subprocess.check_output([orca_bin, "tab", "create", "--headless", "--url", "about:blank", "--json"], text=True, timeout=15))
-                    tab_id = cr["result"]["browserPageId"]
-                    font_js = (
-                        "const f1=new FontFace('CJKCheck','url(/cjk-reg.ttc)',{weight:'400'});"
-                        "const f2=new FontFace('CJKCheck','url(/cjk-bold.ttc)',{weight:'700'});"
-                        "await f1.load();await f2.load();document.fonts.add(f1);document.fonts.add(f2);"
-                        "const st=document.createElement('style');"
-                        "st.textContent='*,svg text{font-family:CJKCheck,sans-serif!important;}';"
-                        "document.head.appendChild(st);await document.fonts.ready;"
-                    ) if has_font else ""
-                    eval_js = f"""(async()=>{{
-                      {font_js}
-                      const iss=[];
-                      const sheets=Array.from(document.querySelectorAll('.sheet')).map((el,i)=>{{
-                        const ih=Math.round(el.firstElementChild.getBoundingClientRect().height+el.lastElementChild.getBoundingClientRect().height+10);
-                        if(ih>{max_printable_px}) iss.push(`page ${{i+1}} innerPrintH=${{ih}}px > {max_printable_px}px`);
-                        return {{page:i+1,innerPrintH:ih}};
-                      }});
-                      document.querySelectorAll('svg').forEach((svg,si)=>{{
-                        const vb=svg.viewBox.baseVal; if(!vb||!vb.width) return;
-                        const bxs=Array.from(svg.querySelectorAll('text')).map(t=>{{const b=t.getBBox();return {{t:t.textContent.trim(),x:b.x,y:b.y,r:b.x+b.width,btm:b.y+b.height}};}});
-                        bxs.forEach(b=>{{if(b.x<-1||b.y<-1||b.r>vb.width+1||b.btm>vb.height+1) iss.push(`svg[${{si}}] out-of-viewBox: ${{b.t}}`);}});
-                        for(let i=0;i<bxs.length;i++) for(let j=i+1;j<bxs.length;j++){{
-                          const a=bxs[i],b=bxs[j];
-                          if(a.x<b.r-1&&a.r>b.x+1&&a.y<b.btm-1&&a.btm>b.y+1) iss.push(`svg[${{si}}] bbox overlap: '${{a.t}}' vs '${{b.t}}'`);
-                        }}
-                      }});
-                      document.querySelectorAll('*').forEach(el=>{{
-                        if(!el.ownerSVGElement&&el.tagName.toLowerCase()!=='svg'&&el.scrollWidth>el.clientWidth+2&&getComputedStyle(el).overflowX!=='hidden'&&el.tagName!=='HTML'&&el.tagName!=='BODY')
-                          iss.push(`horiz_overflow on ${{el.tagName}}.${{el.className}} (${{el.scrollWidth}}>${{el.clientWidth}})`);
-                      }});
-                      document.querySelectorAll('.doc-header,.doc-head,.paper-head,.step-head,.sec-bar,.sec-head,.q-top,.sum-head,.page-foot,.foot,.paper-foot').forEach(bar=>{{
-                        const ch=Array.from(bar.children);
-                        if(ch.length===2){{
-                          const g=Math.round(ch[1].getBoundingClientRect().left-ch[0].getBoundingClientRect().right);
-                          if(g<8) iss.push(`flex_collision on .${{bar.className}} (gap=${{g}}px)`);
-                        }}
-                      }});
-                      if({1 if zero_layer else 0}){{
-                        document.querySelectorAll('*').forEach(el=>{{
-                          const cs=getComputedStyle(el);
-                          if(cs.display==='none'&&el.tagName!=='SCRIPT'&&el.tagName!=='STYLE'&&el.tagName!=='HEAD'&&el.tagName!=='META'&&el.tagName!=='TITLE')
-                            iss.push(`zero_layer hidden element ${{el.tagName}}.${{el.className}}`);
-                        }});
-                      }}
-                      return {{sheets,iss}};
-                    }})()"""
-                    for hp in a4_files:
-                        subprocess.check_output([orca_bin, "goto", "--page", tab_id, "--url", f"http://127.0.0.1:{port}/{hp.name}"], text=True, timeout=15)
-                        raw_ev = subprocess.check_output([orca_bin, "eval", "--page", tab_id, "--expression", eval_js], text=True, timeout=30).strip()
-                        ev = json.loads(raw_ev)
-                        for bi in ev["iss"]:
-                            violations.append(f"{hp.name} [browser-cjk]: {bi}")
-                        for r in reports:
-                            if r["file"] == hp.name:
-                                r["browser_sheets"] = ev["sheets"]
-                                r["browser_issues"] = ev["iss"]
+                    orca_resolved = (
+                        (orca_bin if os.access(orca_bin, os.X_OK) else None)
+                        if "/" in orca_bin
+                        else shutil.which(orca_bin)
+                    )
+                    chrome_resolved = _find_local_chrome_binary()
+                    use_orca = False
+                    if pref_backend in ("auto", "orca") and not export_pdf_dir and orca_resolved:
+                        try:
+                            cr = json.loads(subprocess.check_output(
+                                [orca_resolved, "tab", "create", "--headless", "--url", "about:blank", "--json"],
+                                text=True,
+                                stderr=subprocess.DEVNULL,
+                                timeout=15,
+                            ))
+                            tab_id = cr["result"]["browserPageId"]
+                            use_orca = True
+                        except Exception:
+                            if pref_backend == "orca" or not chrome_resolved:
+                                raise
+                    elif pref_backend == "orca":
+                        raise RuntimeError(f"Orca CLI ({orca_bin!r}) not found in PATH")
+
+                    if use_orca:
+                        browser_backend_used = "orca"
+                        for hp in a4_files:
+                            subprocess.check_output([orca_resolved, "goto", "--page", tab_id, "--url", f"http://127.0.0.1:{port}/{hp.name}"], text=True, timeout=15)
+                            raw_ev = subprocess.check_output([orca_resolved, "eval", "--page", tab_id, "--expression", eval_js], text=True, timeout=30).strip()
+                            ev = json.loads(raw_ev)
+                            if browser_cjk:
+                                for bi in ev["iss"]:
+                                    violations.append(f"{hp.name} [browser-cjk]: {bi}")
+                                for r in reports:
+                                    if r["file"] == hp.name:
+                                        r["browser_sheets"] = ev["sheets"]
+                                        r["browser_issues"] = ev["iss"]
+                    else:
+                        if not chrome_resolved:
+                            raise RuntimeError(
+                                "neither Orca CLI nor local Chrome/Chromium (google-chrome-stable / chromium) is available for --browser-cjk"
+                            )
+                        browser_backend_used = "headless_chrome"
+                        pdf_out = Path(export_pdf_dir).resolve() if export_pdf_dir else None
+                        ev_map, exported_pdfs = _eval_a4_files_via_headless_chrome(
+                            chrome_resolved, a4_files, port, eval_js, tdir, export_pdf_dir=pdf_out
+                        )
+                        if browser_cjk:
+                            for hp in a4_files:
+                                ev = ev_map[hp.name]
+                                for bi in ev["iss"]:
+                                    violations.append(f"{hp.name} [browser-cjk]: {bi}")
+                                for r in reports:
+                                    if r["file"] == hp.name:
+                                        r["browser_sheets"] = ev["sheets"]
+                                        r["browser_issues"] = ev["iss"]
                 finally:
                     if tab_id:
-                        subprocess.run([orca_bin, "tab", "close", "--page", tab_id], capture_output=True, timeout=10)
+                        subprocess.run([orca_resolved or orca_bin, "tab", "close", "--page", tab_id], capture_output=True, timeout=10)
                     srv.shutdown()
+                    srv.server_close()
 
-    return dict(
+    out_res = dict(
         verdict="PASS" if not violations else "FAIL",
         files_checked=len(html_files),
         browser_cjk_enabled=browser_cjk,
+        browser_cjk_backend=browser_backend_used,
         max_printable_px=max_printable_px,
         reports=reports,
         violations=violations,
     )
+    if export_pdf_dir:
+        out_res["exported_pdfs"] = exported_pdfs
+    return out_res
 
 
 def audit_html_layout_map(
