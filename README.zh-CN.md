@@ -148,6 +148,6 @@ bash scripts/setup.sh && ./bin/medcare demo
 
 ## 深入文档、上游开源致谢与许可证
 
-- **使用与部署指南**：[5 分钟快速上手（`docs/QUICKSTART.md`）](docs/QUICKSTART.md) · [系统总体架构（`docs/ARCHITECTURE.md`）](docs/ARCHITECTURE.md) · [DGX Spark GB10 部署指南（`docs/DEPLOY-DGX-SPARK.md`）](docs/DEPLOY-DGX-SPARK.md) · [GPU 插件手册（`plugins/gpu/README.md`）](plugins/gpu/README.md) · [双 VM 高隔离部署（`docs/DEPLOY-VM.md`）](docs/DEPLOY-VM.md) · [Agent 运行手册（`AGENTS.md`）](AGENTS.md) · [版本更新日志（`CHANGELOG.md`）](CHANGELOG.md)
+- **使用与部署指南**：[5 分钟快速上手（`docs/QUICKSTART.md`）](docs/QUICKSTART.md) · [统一容器化部署（`docs/DEPLOY-CONTAINER.md`）](docs/DEPLOY-CONTAINER.md) · [系统总体架构（`docs/ARCHITECTURE.md`）](docs/ARCHITECTURE.md) · [DGX Spark GB10 部署指南（`docs/DEPLOY-DGX-SPARK.md`）](docs/DEPLOY-DGX-SPARK.md) · [GPU 插件手册（`plugins/gpu/README.md`）](plugins/gpu/README.md) · [双 VM 高隔离部署（`docs/DEPLOY-VM.md`）](docs/DEPLOY-VM.md) · [Agent 运行手册（`AGENTS.md`）](AGENTS.md) · [版本更新日志（`CHANGELOG.md`）](CHANGELOG.md)
 - **开源致谢与学术引用**：[第三方组件与论文引用清单（`THIRD_PARTY_NOTICES.md`）](THIRD_PARTY_NOTICES.md) · [`CITATION.cff`](CITATION.cff) —— 完整列出全部 `24` 款外部医学模型及核心库（`SimpleITK`, `pydicom`, `highdicom`, `OpenCV`, `mcp`）的上游仓库、SPDX 许可证、代码/权重边界与同行评议论文。本仓不分发任何第三方模型权重。
 - **许可证与社区治理**：[Apache License 2.0（`LICENSE`）](LICENSE) · [贡献指南（`CONTRIBUTING.md`）](CONTRIBUTING.md) · [安全策略（`SECURITY.md`）](SECURITY.md)

@@ -49,36 +49,40 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
-    if getent passwd 1000 >/dev/null 2>&1; then \
-        existing_user="$(getent passwd 1000 | cut -d: -f1)"; \
-        if [ "${existing_user}" != "browser" ]; then \
-            usermod -l browser -d /home/browser -m "${existing_user}"; \
-        fi; \
-    else \
-        useradd -m -u 1000 -s /bin/bash browser; \
-    fi; \
     if getent group 1000 >/dev/null 2>&1; then \
         existing_grp="$(getent group 1000 | cut -d: -f1)"; \
-        if [ "${existing_grp}" != "browser" ]; then \
-            groupmod -n browser "${existing_grp}"; \
+        if [ "${existing_grp}" != "medcare" ]; then \
+            groupmod -n medcare "${existing_grp}"; \
         fi; \
     else \
-        groupadd -g 1000 browser; \
+        groupadd -g 1000 medcare; \
     fi; \
-    usermod -g 1000 browser; \
-    install -d -m 0755 -o 0 -g 0 /data; \
+    if getent passwd 1000 >/dev/null 2>&1; then \
+        existing_user="$(getent passwd 1000 | cut -d: -f1)"; \
+        if [ "${existing_user}" != "medcare" ]; then \
+            usermod -l medcare -d /home/medcare -m "${existing_user}"; \
+        fi; \
+    else \
+        useradd -m -u 1000 -g 1000 -s /bin/bash medcare; \
+    fi; \
+    usermod -g 1000 -G "" medcare; \
+    if ! id -u browser >/dev/null 2>&1; then \
+        useradd -o -u 1000 -g 1000 -M -d /home/medcare -s /bin/bash browser; \
+    fi; \
+    install -d -m 0755 -o 0 -g 0 /data /run/medcare-browser; \
     install -d -m 0700 -o 1000 -g 1000 \
         /data/profile /data/inbox /data/raw \
-        /home/browser \
-        /home/browser/.config \
-        /home/browser/.config/openbox \
-        /home/browser/.config/google-chrome \
-        "/home/browser/.config/google-chrome/Crash Reports" \
-        /home/browser/.cache \
-        /home/browser/.local \
-        /home/browser/.local/share \
-        /home/browser/.pki; \
-    chown -hR 1000:1000 /home/browser; \
+        /home/medcare \
+        /home/medcare/.config \
+        /home/medcare/.config/openbox \
+        /home/medcare/.config/google-chrome \
+        "/home/medcare/.config/google-chrome/Crash Reports" \
+        /home/medcare/.cache \
+        /home/medcare/.local \
+        /home/medcare/.local/share \
+        /home/medcare/.pki; \
+    ln -sfn /home/medcare /home/browser; \
+    chown -hR 1000:1000 /home/medcare /home/browser; \
     install -d -m 0755 /var/run/dbus /var/run/xrdp /usr/local/lib/medcare-browser; \
     if [ ! -f /etc/xrdp/rsakeys.ini ]; then \
         xrdp-keygen xrdp /etc/xrdp/rsakeys.ini; \
@@ -86,19 +90,19 @@ RUN set -eux; \
 
 COPY xrdp.ini /etc/xrdp/xrdp.ini
 COPY openbox-rc.xml /etc/xdg/openbox/rc.xml
-COPY openbox-rc.xml /home/browser/.config/openbox/rc.xml
+COPY openbox-rc.xml /home/medcare/.config/openbox/rc.xml
 COPY cdp_proxy.py /usr/local/lib/medcare-browser/cdp_proxy.py
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 
-RUN chown -hR 1000:1000 /home/browser && \
-    chmod 0644 /etc/xrdp/xrdp.ini /etc/xdg/openbox/rc.xml /home/browser/.config/openbox/rc.xml /usr/local/lib/medcare-browser/cdp_proxy.py && \
+RUN chown -hR 1000:1000 /home/medcare /home/browser && \
+    chmod 0644 /etc/xrdp/xrdp.ini /etc/xdg/openbox/rc.xml /home/medcare/.config/openbox/rc.xml /usr/local/lib/medcare-browser/cdp_proxy.py && \
     chmod 0755 /usr/local/bin/entrypoint.sh
 
 ENV LANG=zh_CN.UTF-8 \
     LC_ALL=zh_CN.UTF-8 \
-    HOME=/home/browser \
-    XDG_CONFIG_HOME=/home/browser/.config \
-    XDG_CACHE_HOME=/home/browser/.cache \
+    HOME=/home/medcare \
+    XDG_CONFIG_HOME=/home/medcare/.config \
+    XDG_CACHE_HOME=/home/medcare/.cache \
     DISPLAY=:99 \
     SCREEN_RES=1920x1080 \
     RDP_PASS_FILE=/run/medcare-browser/rdp-password

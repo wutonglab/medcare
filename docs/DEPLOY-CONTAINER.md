@@ -1,0 +1,82 @@
+# Unified CPU Container Deployment Guide (`core` & `all-in-one`)
+
+MedCare provides a Zero-PHI, multi-stage Ubuntu 24.04 + Python 3.12 container (`Dockerfile` + `docker-compose.yml`) alongside existing Linux/macOS VM deployment (`scripts/setup.sh` / [`docs/DEPLOY-VM.md`](DEPLOY-VM.md)). One single container image runs the **36 pure-CPU MCP tools**, `:8088` read-only LAN report server, local headless Chrome CJK layout/PDF gate (`check-layout --browser-cjk`), and in-container **TigerVNC `Xvnc` + `Openbox` + `xrdp` (`:3389`) + headed official Google Chrome + localhost CDP proxy (`127.0.0.1:9223`)** with **zero `docker.sock` or Docker-in-Docker**.
+
+---
+
+## 1. One-Click Startup (`docker compose` or `docker run`)
+
+All patient cases, generated reports, and persistent browser profiles stay on external host volumes (`/data/cases`, `/data/reports`)—never inside the image:
+
+```bash
+mkdir -p ~/medcare-data/cases ~/medcare-data/reports
+chmod 700 ~/medcare-data/cases ~/medcare-data/reports
+
+# Option A: Docker Compose (4 vCPU / 8 GiB RAM / 2 GiB /dev/shm sweet spot)
+MEDCARE_CASES_HOST_DIR=~/medcare-data/cases \
+MEDCARE_REPORTS_HOST_DIR=~/medcare-data/reports \
+HOST_UID="$(id -u)" HOST_GID="$(id -g)" \
+docker compose up -d --build
+
+# Option B: Direct docker run
+docker build -t medcare/all-in-one:latest .
+docker run -d --name medcare \
+  --cpus 4 --memory 8g --shm-size 2g --cap-add SYS_ADMIN \
+  -p 127.0.0.1:8088:8088 -p 127.0.0.1:13389:3389 \
+  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+  -v ~/medcare-data/cases:/data/cases:rw \
+  -v ~/medcare-data/reports:/data/reports:rw \
+  medcare/all-in-one:latest
+```
+
+Build the lightweight pure-CPU engine-only target (`~250 MB` runtime RSS, no Chrome/xrdp) when browser portal intake is not needed:
+```bash
+docker build --target core -t medcare/core:latest .
+```
+
+---
+
+## 2. Resource-Adaptive Profiles (`MEDCARE_PROFILE=auto|lite|standard|full`)
+
+At startup, `scripts/container-entrypoint.sh` and `medcare runtime` inspect cgroup v2/v1 CPU quota, cgroup/host RAM, `/dev/shm` capacity, image target, and optional remote GPU SSH settings, writing `/run/medcare/runtime-status.json`:
+
+| Profile | Auto-Selection Condition | Active Services | Recommended Host Spec |
+|---|---|---|---|
+| `lite` | RAM `< 4 GiB`, `/dev/shm < 512 MiB`, or `--target core` | 36 CPU MCP/CLI + `:8088` LAN reports (browser off, prevents OOM) | `2 vCPU / 2–4 GiB RAM` |
+| `standard` | RAM `>= 4 GiB` & `/dev/shm >= 512 MiB` on `all-in-one` | 36 CPU MCP/CLI + `:8088` reports + `:3389` RDP + `127.0.0.1:9223` CDP | `4 vCPU / 8 GiB RAM / 2g shm` |
+| `full` | `MEDCARE_GPU_HOST` or `MEDCARE_GPU_SSH` configured | `standard` (or `lite` if `< 4 GiB`) + stateless remote GPU SSH probe (+6 GPU tools) | CPU container + remote DGX Spark / GPU node |
+
+Explicit overrides: `MEDCARE_ENABLE_REPORTS=auto|1|0` and `MEDCARE_ENABLE_BROWSER=auto|1|0`. Inspect live status anytime with:
+```bash
+docker exec medcare medcare runtime
+```
+
+---
+
+## 3. Default RDP Credentials (`medcare` / `medcare`) & Custom Overrides
+
+- **Out-of-the-Box Login**: Connect **Microsoft Windows App** (macOS/iOS) or **`mstsc.exe`** (Windows) to `127.0.0.1:13389` (or SSH tunnel `ssh -L 13389:127.0.0.1:13389 operator@medcare-host.example.org`) using default username **`medcare`** and default password **`medcare`** (`7` ASCII chars—fits classic 8-char VNC auth cleanly with zero truncation; `browser` username alias remains supported).
+- **Custom Password Override (Zero-Argv)**: Mount a `0600` file via `-v /path/to/rdp-pass:/run/medcare/rdp-pass:ro -e RDP_PASS_FILE=/run/medcare/rdp-pass` (recommended, zero secret in `docker inspect`) or pass `-e MEDCARE_RDP_PASSWORD=...` (consumed into a `0600` temp file under `umask 077` and unset before spawning child processes). Startup banners report only the credential source when overridden.
+- **Strict Localhost CDP**: `cdp_proxy.py` inside the container binds strictly to `127.0.0.1:9223` and rejects non-loopback `Host` or mismatched `Origin` headers with `HTTP 403`.
+
+---
+
+## 4. Running Case Intake, Reports & Headless CJK Layout Checks Inside the Container
+
+```bash
+# Initialize & ingest a patient case on the mounted /data/cases volume:
+docker exec medcare medcare up /data/cases/case-01 --agent devin
+
+# Build dual-track Zero-Layer HTML papers into /data/reports & run headless Chrome CJK layout gate:
+docker exec medcare medcare build-papers /data/cases/case-01 --out-dir /data/reports/case-01 --age 70 --sex F
+docker exec medcare medcare check-layout /data/reports/case-01 --zero-layer --browser-cjk
+
+# Optional remote GPU worker attach (zero local GPU needed inside container):
+docker run -d --name medcare-gpu-linked \
+  --cpus 4 --memory 8g --shm-size 2g --cap-add SYS_ADMIN \
+  -e MEDCARE_GPU_HOST=dgx-spark.example.org \
+  -v ~/.ssh/medcare_gpu_ed25519:/run/medcare/gpu_id_ed25519:ro \
+  -v ~/medcare-data/cases:/data/cases:rw \
+  -v ~/medcare-data/reports:/data/reports:rw \
+  medcare/all-in-one:latest
+```

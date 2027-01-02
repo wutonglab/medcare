@@ -5,8 +5,10 @@ Security invariants:
   - CDP binds to `127.0.0.1` by default and NEVER permits wildcard `0.0.0.0` / `::`
   - Dedicated ICC-disabled Docker bridge network (`medcare-browser-isolated`, `enable_icc=false`)
     so sibling containers cannot cross-connect to another case's CDP proxy
-  - Auto-generated per-session RDP password written via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`)
-    and mounted read-only at `/run/medcare-browser/rdp-password` (NEVER in argv, env, or logs)
+  - Predictable default RDP credentials (`medcare` / `medcare`, 7 ASCII chars fitting VNC auth cleanly)
+    with overrides via `MEDCARE_RDP_PASSWORD`, `--rdp-password-file`, existing `0600` `rdp-password`,
+    or `--random-password`, written via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) and mounted read-only
+    at `/run/medcare-browser/rdp-password` (NEVER in argv, docker-inspect env, or logs)
   - Pinned `O_DIRECTORY | O_NOFOLLOW` directory descriptors held open across `docker run`,
     passing `MEDCARE_EXPECTED_MOUNTS` (`st_dev:st_ino` for all 4 mounts) verified inside
     `entrypoint.sh` BEFORE `Xvnc`, `xrdp`, or `google-chrome-stable` can touch any mount
@@ -28,14 +30,25 @@ IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 BUILD_ARG_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 MEMORY_LIMIT_RE = re.compile(r"^[1-9][0-9]{0,5}[mMgG]$")
 SCREEN_RES_RE = re.compile(r"^[0-9]{3,4}x[0-9]{3,4}$")
-ASCII_SECRET_RE = re.compile(r"^[!-~]{16,128}$")
+RDP_PASSWORD_RE = re.compile(r"^[!-~]{6,128}$")
+ASCII_SECRET_RE = RDP_PASSWORD_RE
 
 DEFAULT_IMAGE = "medcare/browser-session:latest"
 ISOLATED_NETWORK_NAME = "medcare-browser-isolated"
+DEFAULT_RDP_USERNAME = "medcare"
+DEFAULT_RDP_PASSWORD = "medcare"
 DEFAULT_RDP_BIND = "127.0.0.1"
 DEFAULT_CDP_BIND = "127.0.0.1"
 DEFAULT_RDP_PORT = 13389
 DEFAULT_CDP_PORT = 19222
+CONTAINER_RUNTIME_STATUS_PATH = Path("/run/medcare/runtime-status.json")
+ALLOWED_PASSWORD_SOURCES = frozenset({
+    "default",
+    "env:MEDCARE_RDP_PASSWORD",
+    "password_file",
+    "existing_password_file",
+    "random_generated",
+})
 
 # MS-RDPBCGR 2.2.1.1 Client X.224 Connection Request PDU (TPKT v3, len=19, CR=0xE0, RDP_NEG_REQ SSL|HYBRID)
 X224_CONNECTION_REQUEST = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x01\x00\x01\x00\x08\x00\x03\x00\x00\x00"
@@ -421,6 +434,9 @@ def _pinned_session_mounts(
     *,
     profile: str | None = None,
     reuse_password: bool = False,
+    random_password: bool = False,
+    rdp_password: str = "",
+    rdp_password_file: str | Path | None = None,
 ):
     """Hold all directory & secret FDs open across `docker run` and emit exact `(st_dev, st_ino)` identities."""
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
@@ -461,7 +477,14 @@ def _pinned_session_mounts(
             opened_fds.append(sess_fd)
 
             _scrub_profile_crash_marker_at_fd(bprof_fd)
-            _ensure_rdp_password_file(sess_fd, sess_p, reuse_password=reuse_password)
+            _, pw_source, is_default_creds = _ensure_rdp_password_file(
+                sess_fd,
+                sess_p,
+                reuse_password=reuse_password,
+                random_password=random_password,
+                rdp_password=rdp_password,
+                rdp_password_file=rdp_password_file,
+            )
 
             pass_fd = os.open("rdp-password", os.O_RDONLY | o_nofollow, dir_fd=sess_fd)
             opened_fds.append(pass_fd)
@@ -492,6 +515,8 @@ def _pinned_session_mounts(
                 "state_dir": snap["state"][0],
                 "browser_profile_dir": snap["browser_profile"][0],
                 "pass_file": snap["pass_file"][0],
+                "rdp_password_source": pw_source,
+                "rdp_default_credentials": is_default_creds,
                 "sess_fd": sess_fd,
                 "case_id": case_sha256[:10],
                 "case_sha256": case_sha256,
@@ -581,23 +606,106 @@ def _ensure_isolated_docker_network(docker: str, network_name: str = ISOLATED_NE
     return network_name
 
 
-def _ensure_rdp_password_file(sess_fd: int, sess_dir: Path, *, reuse_password: bool = False) -> Path:
+def validate_rdp_password(raw_pw: str, *, label: str = "RDP password") -> str:
+    pw = (raw_pw or "").strip("\r\n")
+    if not RDP_PASSWORD_RE.fullmatch(pw):
+        raise ValueError(f"invalid {label}; must be 6..128 printable ASCII characters without spaces")
+    return pw
+
+
+def read_password_file_nofollow(raw_path: str | Path) -> str:
+    p = Path(str(raw_path)).expanduser()
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(p), os.O_RDONLY | o_nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"symlink forbidden for --rdp-password-file: {p}") from None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"--rdp-password-file must be a regular file: {p}")
+        if st.st_size == 0 or st.st_size > 512:
+            raise ValueError(f"--rdp-password-file size invalid (must be 1..512 bytes): {p}")
+        raw = os.read(fd, 513)
+    finally:
+        os.close(fd)
+    try:
+        decoded = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError("--rdp-password-file must contain printable ASCII characters") from None
+    return validate_rdp_password(decoded, label="--rdp-password-file")
+
+
+def format_rdp_login_hint(
+    rdp_endpoint: str,
+    *,
+    password_source: str,
+    default_credentials: bool,
+    rdp_password_file: str | Path | None = None,
+) -> str:
+    if default_credentials:
+        return (
+            f"Connect via Microsoft Remote Desktop to {rdp_endpoint} "
+            f"— default login: {DEFAULT_RDP_USERNAME} / {DEFAULT_RDP_PASSWORD}"
+        )
+    loc = f" (stored in 0600 file {rdp_password_file})" if rdp_password_file else ""
+    return (
+        f"Connect via Microsoft Remote Desktop to {rdp_endpoint} "
+        f"— username: {DEFAULT_RDP_USERNAME}, password source: {password_source}{loc}"
+    )
+
+
+def _ensure_rdp_password_file(
+    sess_fd: int,
+    sess_dir: Path,
+    *,
+    reuse_password: bool = False,
+    random_password: bool = False,
+    rdp_password: str = "",
+    rdp_password_file: str | Path | None = None,
+) -> tuple[Path, str, bool]:
     pw_path = sess_dir / "rdp-password"
-    if reuse_password:
-        existing = read_regular_at_fd(sess_fd, "rdp-password", max_bytes=512)
-        if existing is not None:
-            st = os.stat("rdp-password", dir_fd=sess_fd, follow_symlinks=False)
-            if stat.S_IMODE(st.st_mode) in (0o600, 0o400):
-                try:
-                    decoded = existing.decode("ascii").strip("\r\n")
-                except UnicodeDecodeError:
-                    decoded = ""
-                if ASCII_SECRET_RE.fullmatch(decoded):
-                    return pw_path
-    fresh_secret = secrets.token_urlsafe(18)
-    atomic_write_secret_at_fd(sess_fd, "rdp-password", (fresh_secret + "\n").encode("ascii"), mode=0o600)
-    del fresh_secret
-    return pw_path
+    if random_password and (rdp_password or rdp_password_file):
+        raise ValueError("--random-password cannot be combined with custom RDP password overrides")
+
+    if random_password:
+        fresh_secret = secrets.token_urlsafe(18)
+        atomic_write_secret_at_fd(sess_fd, "rdp-password", (fresh_secret + "\n").encode("ascii"), mode=0o600)
+        del fresh_secret
+        return pw_path, "random_generated", False
+
+    if rdp_password_file is not None and str(rdp_password_file).strip():
+        custom_pw = read_password_file_nofollow(rdp_password_file)
+        atomic_write_secret_at_fd(sess_fd, "rdp-password", (custom_pw + "\n").encode("ascii"), mode=0o600)
+        del custom_pw
+        return pw_path, "password_file", False
+
+    env_or_explicit = rdp_password if rdp_password else os.environ.get("MEDCARE_RDP_PASSWORD", "")
+    if env_or_explicit:
+        clean_pw = validate_rdp_password(env_or_explicit, label="MEDCARE_RDP_PASSWORD")
+        atomic_write_secret_at_fd(sess_fd, "rdp-password", (clean_pw + "\n").encode("ascii"), mode=0o600)
+        del clean_pw
+        return pw_path, "env:MEDCARE_RDP_PASSWORD", False
+
+    existing = read_regular_at_fd(sess_fd, "rdp-password", max_bytes=512)
+    if existing is not None:
+        st = os.stat("rdp-password", dir_fd=sess_fd, follow_symlinks=False)
+        if stat.S_IMODE(st.st_mode) in (0o600, 0o400):
+            try:
+                decoded = existing.decode("ascii").strip("\r\n")
+            except UnicodeDecodeError:
+                decoded = ""
+            if RDP_PASSWORD_RE.fullmatch(decoded):
+                if decoded == DEFAULT_RDP_PASSWORD:
+                    return pw_path, "default", True
+                return pw_path, "existing_password_file", False
+        if reuse_password:
+            raise PermissionError("existing rdp-password file has invalid mode or contents")
+
+    atomic_write_secret_at_fd(sess_fd, "rdp-password", (DEFAULT_RDP_PASSWORD + "\n").encode("ascii"), mode=0o600)
+    return pw_path, "default", True
 
 
 def _scrub_profile_crash_marker_at_fd(prof_fd: int) -> None:
@@ -855,7 +963,9 @@ def build_docker_run_argv(
     memory: str = "4g",
     shm_size: str = "2g",
     screen_res: str = "1920x1080",
+    rdp_password_source: str = "default",
 ) -> list[str]:
+    src_label = rdp_password_source if rdp_password_source in ALLOWED_PASSWORD_SOURCES else "password_file"
     cmd = [
         docker_bin,
         "run",
@@ -881,6 +991,7 @@ def build_docker_run_argv(
         "-v", f"{raw_dir}:/data/raw:rw",
         "-v", f"{pass_file}:/run/medcare-browser/rdp-password:ro",
         "-e", "RDP_PASS_FILE=/run/medcare-browser/rdp-password",
+        "-e", f"MEDCARE_RDP_PASSWORD_SOURCE={src_label}",
         "-e", f"MEDCARE_EXPECTED_MOUNTS={expected_mounts_env}",
         "-e", f"HOST_UID={host_uid}",
         "-e", f"HOST_GID={host_gid}",
@@ -933,6 +1044,9 @@ def start_session(
     shm_size: str = "2g",
     screen_res: str = "1920x1080",
     reuse_password: bool = False,
+    random_password: bool = False,
+    rdp_password: str = "",
+    rdp_password_file: str | Path | None = None,
     recreate: bool = False,
     profile: str | None = None,
     allow_nonloopback_cdp: bool = False,
@@ -980,7 +1094,15 @@ def start_session(
         stop_session(case_dir, session=sess, ephemeral=False, profile=profile, docker_bin=docker)
 
     host_uid, host_gid = _effective_browser_ugid()
-    with _pinned_session_mounts(case_dir, sess, profile=profile, reuse_password=reuse_password) as pinned:
+    with _pinned_session_mounts(
+        case_dir,
+        sess,
+        profile=profile,
+        reuse_password=reuse_password,
+        random_password=random_password,
+        rdp_password=rdp_password,
+        rdp_password_file=rdp_password_file,
+    ) as pinned:
         if pinned["case_id"] != pre_layout["case_id"]:
             raise RuntimeError("case workspace identity changed before container launch")
         argv = build_docker_run_argv(
@@ -1011,6 +1133,7 @@ def start_session(
             memory=memory,
             shm_size=shm_size,
             screen_res=screen_res,
+            rdp_password_source=pinned["rdp_password_source"],
         )
 
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
@@ -1055,6 +1178,13 @@ def start_session(
                         os.close(bp_fd)
             raise RuntimeError(f"browser session {cname} failed readiness probe (fail-closed): {last_probe}")
 
+        rdp_ep_str = _format_host_port(eff_rdp_bind, rdp_port)
+        login_hint = format_rdp_login_hint(
+            rdp_ep_str,
+            password_source=pinned["rdp_password_source"],
+            default_credentials=pinned["rdp_default_credentials"],
+            rdp_password_file=pinned["pass_file"],
+        )
         meta = {
             "schema": "medcare.browser_session.v1",
             "session": sess,
@@ -1072,7 +1202,11 @@ def start_session(
             "profile_dir": str(pinned["browser_profile_dir"]),
             "rdp_bind": eff_rdp_bind,
             "rdp_port": rdp_port,
-            "rdp_endpoint": _format_host_port(eff_rdp_bind, rdp_port),
+            "rdp_endpoint": rdp_ep_str,
+            "rdp_username": DEFAULT_RDP_USERNAME,
+            "rdp_password_source": pinned["rdp_password_source"],
+            "rdp_default_credentials": bool(pinned["rdp_default_credentials"]),
+            "rdp_login_hint": login_hint,
             "rdp_password_file": str(pinned["pass_file"]),
             "cdp_bind": eff_cdp_bind,
             "cdp_port": cdp_port,
@@ -1147,6 +1281,31 @@ def _reconcile_inspected_ports(cname: str, ins: dict, meta: dict) -> tuple[str, 
     return derived_rdp_host, derived_rdp_port, derived_cdp_url
 
 
+def _read_in_container_browser_status(status_path: Path = CONTAINER_RUNTIME_STATUS_PATH) -> dict | None:
+    """Read root-owned `/run/medcare/runtime-status.json` when executing inside the unified all-in-one container."""
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(status_path), os.O_RDONLY | o_nofollow)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or st.st_size > 262144:
+            return None
+        if st.st_uid not in (0, os.geteuid()):
+            return None
+        raw = os.read(fd, 262144)
+    finally:
+        os.close(fd)
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or obj.get("schema") != "medcare.container_runtime.v1":
+        return None
+    return obj
+
+
 def verify_bound_case_session(
     case_dir: str | Path,
     *,
@@ -1162,6 +1321,40 @@ def verify_bound_case_session(
     layout = resolve_case_layout(case_dir, profile=profile, create=False)
     expected_bprof = layout["state_dir"] / "browser-profile" / sess
     expected_bprof_sha = hashlib.sha256(str(expected_bprof).encode("utf-8")).hexdigest()
+
+    rt_status = _read_in_container_browser_status()
+    if rt_status is not None and sess == "default":
+        b_svc = (rt_status.get("services") or {}).get("rdp_browser") or {}
+        if (
+            b_svc.get("enabled")
+            and rt_status.get("state") == "READY"
+            and rt_status.get("bound_case_sha256") == layout["case_sha256"]
+            and rt_status.get("bound_case_dir") == str(layout["profile_dir"])
+        ):
+            in_cdp_url = str(b_svc.get("cdp_url") or "http://127.0.0.1:9223")
+            in_rdp_host = "127.0.0.1"
+            in_rdp_port = int(b_svc.get("rdp_port") or 3389)
+            cdp.validate_cdp_endpoint(in_cdp_url)
+            if expected_cdp_url:
+                req_base, _, _ = cdp.validate_cdp_endpoint(expected_cdp_url, allow_nonloopback_cdp=True)
+                if req_base != in_cdp_url:
+                    raise PermissionError(
+                        f"requested cdp_url {req_base!r} does not match active case bound session {in_cdp_url!r}"
+                    )
+            if expected_rdp_port and int(expected_rdp_port) != in_rdp_port:
+                raise PermissionError(f"requested rdp_port {expected_rdp_port} != active case bound rdp_port {in_rdp_port}")
+            if expected_rdp_host and expected_rdp_host.strip().strip("[]") != in_rdp_host:
+                raise PermissionError(f"requested rdp_host {expected_rdp_host!r} != active case bound rdp_host {in_rdp_host!r}")
+            return {
+                "session": sess,
+                "container_name": "in-container",
+                "case_dir": layout["profile_dir"],
+                "profile": layout["profile"],
+                "rdp_host": in_rdp_host,
+                "rdp_port": in_rdp_port,
+                "cdp_url": in_cdp_url,
+                "meta": {"mode": "in_container", "case_sha256": layout["case_sha256"]},
+            }
 
     try:
         with open_pinned_case_dir(layout["state_dir"], create=False) as (st_p, st_fd):
@@ -1412,6 +1605,10 @@ def status_sessions(
                                 if bound_info is not None
                                 else meta.get("rdp_endpoint")
                             ),
+                            "rdp_username": meta.get("rdp_username", DEFAULT_RDP_USERNAME),
+                            "rdp_password_source": meta.get("rdp_password_source", "existing_password_file"),
+                            "rdp_default_credentials": bool(meta.get("rdp_default_credentials", False)),
+                            "rdp_login_hint": meta.get("rdp_login_hint"),
                             "rdp_password_file": meta.get("rdp_password_file"),
                             "cdp_url": bound_info["cdp_url"] if bound_info is not None else meta.get("cdp_url"),
                             "ephemeral": bool(meta.get("ephemeral")),
@@ -1419,6 +1616,31 @@ def status_sessions(
                         })
                 finally:
                     os.close(bs_fd)
+
+    rt_status = _read_in_container_browser_status()
+    if rt_status is not None and (not sess_filter or sess_filter == "default"):
+        b_svc = (rt_status.get("services") or {}).get("rdp_browser") or {}
+        if b_svc.get("enabled"):
+            bound_match = bool(
+                layout is not None
+                and rt_status.get("bound_case_sha256") == layout["case_sha256"]
+            )
+            if layout is None or bound_match:
+                sessions_out.append({
+                    "session": "default",
+                    "container_name": "in-container",
+                    "mode": "in_container",
+                    "running": rt_status.get("state") == "READY",
+                    "bound_verified": bound_match,
+                    "container_state": str(rt_status.get("state") or "unknown").lower(),
+                    "rdp_endpoint": f"127.0.0.1:{int(b_svc.get('rdp_port') or 3389)}",
+                    "rdp_username": b_svc.get("rdp_username", DEFAULT_RDP_USERNAME),
+                    "rdp_password_source": b_svc.get("rdp_password_source", "default"),
+                    "rdp_default_credentials": bool(b_svc.get("rdp_default_credentials", False)),
+                    "rdp_login_hint": b_svc.get("rdp_login_hint"),
+                    "cdp_url": str(b_svc.get("cdp_url") or "http://127.0.0.1:9223"),
+                    "profile_dir": b_svc.get("profile_dir"),
+                })
 
     for cname, cinfo in sorted(containers_by_name.items()):
         if cname not in seen_containers:

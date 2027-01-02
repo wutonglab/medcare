@@ -22,8 +22,8 @@ Use this workflow when a patient or authorized family operator wants to retrieve
      --rdp-bind 127.0.0.1 --rdp-port 13389 \
      --cdp-port 19222
    ```
-   *(Pass `--ephemeral` when the user wants cookies, profile storage, and the RDP password file wiped automatically on `stop`.)*
-3. Direct the user to open **Microsoft Windows App** (macOS / iOS) or **`mstsc.exe`** (Windows), tunnel `13389` over SSH if remote (`ssh -L 13389:127.0.0.1:13389 operator@medcare-host.example.org`), read the local `0600` password file at `<case>/state/browser-sessions/<session>/rdp-password` (never echo raw passwords into chat or logs), and complete SMS OTP / QR sign-in. Closing the RDP window leaves `Xvnc :99` and Chrome running.
+   *(Pass `--ephemeral` when the user wants cookies, profile storage, and the RDP password file wiped automatically on `stop`; pass `--random-password`, `--rdp-password-file <file>`, or `MEDCARE_RDP_PASSWORD` to override the default `medcare` / `medcare` login.)*
+3. Direct the user to open **Microsoft Windows App** (macOS / iOS) or **`mstsc.exe`** (Windows), tunnel `13389` over SSH if remote (`ssh -L 13389:127.0.0.1:13389 operator@medcare-host.example.org`), sign in with default credentials **`medcare` / `medcare`** (or read `<case>/state/browser-sessions/<session>/rdp-password` if overridden—never echo custom passwords into chat or logs), and complete SMS OTP / QR sign-in. Closing the RDP window leaves `Xvnc :99` and Chrome running.
 
 ## Step 2 — Verify Readiness & Explore Structure (`L4` -> `L2`, No-More-Than-Twice Rule)
 1. Confirm both MS-RDPBCGR X.224 and non-headless desktop Chrome CDP are healthy:

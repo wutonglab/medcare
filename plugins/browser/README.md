@@ -38,7 +38,7 @@ To expose the 5 MCP tools inside an Agent session:
 
 ## 2. Patient / Operator Sign-In via Microsoft Remote Desktop (Mac / Windows / iPhone)
 
-1. Read the per-session `0600` password file path returned by `medcare portal start` (`<case>/state/browser-sessions/<session>/rdp-password`).
+1. Connect immediately using the default credentials **`medcare` / `medcare`** (`7` ASCII chars—fits classic 8-char VNC auth cleanly; `browser` username alias remains supported). To override the default password without exposing secrets in CLI `argv` or `docker inspect`, set `MEDCARE_RDP_PASSWORD`, pass `--rdp-password-file <0600_file>`, edit `<case>/state/browser-sessions/<session>/rdp-password` (`0600`), or pass `--random-password`.
 2. If connecting from a remote laptop/phone while `--rdp-bind 127.0.0.1` is active (recommended default), open an SSH tunnel:
    ```bash
    ssh -L 13389:127.0.0.1:13389 operator@medcare-host.example.org
@@ -88,6 +88,6 @@ Follow the **No-More-Than-Twice** rule: use L4 (`a11y` + `capture`) only to unde
 ## 4. Security & Medical Privacy Boundaries
 
 - **Localhost-Only & Bridge-Isolated CDP**: `--cdp-bind` defaults to `127.0.0.1` (rejecting `0.0.0.0`/`::`), containers attach to an ICC-disabled bridge (`medcare-browser-isolated`, `enable_icc=false`), `cdp_proxy.py` rejects non-loopback `Host` and cross-origin `Origin` headers (`HTTP 403`), and MCP tools fail closed unless cryptographically bound to the active case/profile/container.
-- **Zero-Argv Secret Delivery & Host UID Preservation**: Auto-generated `0600` RDP passwords are mounted read-only at `/run/medcare-browser/rdp-password` (never via `-e` or logs), and container browser processes adopt the caller's `HOST_UID:HOST_GID` without altering host `0700` case directory ownership.
+- **Zero-Argv Secret Delivery & Host UID Preservation**: Default `medcare` or custom `0600` RDP passwords (`MEDCARE_RDP_PASSWORD`, `--rdp-password-file`, or `--random-password`) are mounted read-only at `/run/medcare-browser/rdp-password` (never via `docker run` `-e` or logs), and container `medcare` processes adopt the caller's `HOST_UID:HOST_GID` without altering host `0700` case directory ownership.
 - **Strict Case-Scoped Mounts (`O_NOFOLLOW`) & Zero-Overwrite Downloads**: Keeps directory descriptors pinned across `docker run` (`/data/inbox`, `/data/raw`, `/data/profile`), blocks symlink/`..` traversal, deduplicates or suffixes colliding download filenames atomically (`os.link`), and serializes `0600` SHA-256 manifests under `flock`.
 - **Pre-Request SSRF & Declarative Schema Allowlist**: Disables control-plane redirects, pins `webSocketDebuggerUrl`, enforces pre-request DNS/IP SSRF + same-origin guards (`Fetch.enable` / `page.route`), and omits raw `page_url` / undeclared keys (`--allow-segment` / `--allow-key`) in `capture`.

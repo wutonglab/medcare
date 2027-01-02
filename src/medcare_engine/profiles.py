@@ -32,12 +32,20 @@ def validate_slug(slug: str) -> str:
     return slug
 
 
+_CONTAINER_TIER_ENV_VALUES = frozenset({"auto", "lite", "standard", "full"})
+
+
 def effective_selector(explicit_profile: str | None = None, *, use_env: bool = True) -> str | None:
     if explicit_profile is not None and explicit_profile != "":
         return validate_slug(explicit_profile)
     if use_env:
+        pat_prof = os.environ.get("MEDCARE_PATIENT_PROFILE")
+        if pat_prof is not None and pat_prof != "":
+            return validate_slug(pat_prof)
         env_val = os.environ.get("MEDCARE_PROFILE")
         if env_val is not None and env_val != "":
+            if os.environ.get("MEDCARE_CONTAINER", "").strip() == "1" and env_val.strip().lower() in _CONTAINER_TIER_ENV_VALUES:
+                return None
             return validate_slug(env_val)
     return None
 

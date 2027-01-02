@@ -1,0 +1,506 @@
+#!/usr/bin/env bash
+# Resource-adaptive entrypoint for unified MedCare CPU containers (`core` & `all-in-one`).
+set -euo pipefail
+set +x
+
+ROOT="/opt/medcare"
+if [[ ! -d "${ROOT}/src/medcare_engine" ]]; then
+    ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+fi
+PY="${MEDCARE_PYTHON:-${ROOT}/.venv/bin/python}"
+[[ -x "${PY}" ]] || PY="python3"
+MEDCARE_BIN="${ROOT}/bin/medcare"
+
+# Preserve MEDCARE_PROFILE=auto|lite|standard|full for container runtime selection
+# without colliding with multi-profile patient `profiles.json` slugs in subcommands.
+if [[ -z "${MEDCARE_RUNTIME_PROFILE:-}" && -n "${MEDCARE_PROFILE:-}" ]]; then
+    case "${MEDCARE_PROFILE,,}" in
+        auto|lite|standard|full)
+            export MEDCARE_RUNTIME_PROFILE="${MEDCARE_PROFILE,,}"
+            unset MEDCARE_PROFILE
+            ;;
+    esac
+fi
+
+if [[ $# -gt 0 && "${1}" != "serve-container" ]]; then
+    exec "$@"
+fi
+
+SCREEN_RES="${SCREEN_RES:-1920x1080}"
+CHROME_SCALE_FACTOR="${CHROME_SCALE_FACTOR:-}"
+INITIAL_URL="${INITIAL_URL:-about:blank}"
+XRDP_DYNAMIC_RESIZE="${XRDP_DYNAMIC_RESIZE:-true}"
+BROWSER_PROXY="${BROWSER_PROXY:-}"
+MEDCARE_CHROME_NO_SANDBOX="${MEDCARE_CHROME_NO_SANDBOX:-0}"
+MEDCARE_ALLOW_PRIVATE_NET="${MEDCARE_ALLOW_PRIVATE_NET:-0}"
+MEDCARE_CASES_DIR="${MEDCARE_CASES_DIR:-/data/cases}"
+MEDCARE_REPORTS_DIR="${MEDCARE_REPORTS_DIR:-/data/reports}"
+MEDCARE_LAN_REPORTS_BIND="${MEDCARE_LAN_REPORTS_BIND:-0.0.0.0}"
+MEDCARE_LAN_REPORTS_PORT="${MEDCARE_LAN_REPORTS_PORT:-8088}"
+MEDCARE_CONTAINER_RDP_PORT="${MEDCARE_CONTAINER_RDP_PORT:-3389}"
+MEDCARE_CONTAINER_CDP_PORT="${MEDCARE_CONTAINER_CDP_PORT:-9223}"
+HOST_UID="${HOST_UID:-1000}"
+HOST_GID="${HOST_GID:-1000}"
+
+if ! [[ "${SCREEN_RES}" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]]; then
+    echo "medcare-container: invalid SCREEN_RES=${SCREEN_RES}" >&2
+    exit 2
+fi
+if [[ -n "${CHROME_SCALE_FACTOR}" ]] && ! [[ "${CHROME_SCALE_FACTOR}" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "medcare-container: invalid CHROME_SCALE_FACTOR=${CHROME_SCALE_FACTOR}" >&2
+    exit 2
+fi
+if ! [[ "${HOST_UID}" =~ ^[1-9][0-9]{0,8}$ ]] || ! [[ "${HOST_GID}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "medcare-container: invalid non-zero HOST_UID/HOST_GID (${HOST_UID}:${HOST_GID})" >&2
+    exit 2
+fi
+if [[ -n "${BROWSER_PROXY}" ]] && ! [[ "${BROWSER_PROXY}" =~ ^http://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):[1-9][0-9]{0,4}/?$ ]]; then
+    echo "medcare-container: unsupported BROWSER_PROXY (only http://host:port without credentials is allowed)" >&2
+    exit 2
+fi
+
+IS_ROOT=0
+if [[ "${EUID}" -eq 0 ]]; then
+    IS_ROOT=1
+fi
+
+run_as_medcare() {
+    if [[ "${IS_ROOT}" -eq 1 ]]; then
+        setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- "$@"
+    else
+        "$@"
+    fi
+}
+
+USER_HOME="/home/medcare"
+if [[ "${IS_ROOT}" -eq 1 ]]; then
+    if [[ "$(id -g medcare)" != "${HOST_GID}" ]]; then
+        groupmod -o -g "${HOST_GID}" medcare
+    fi
+    if [[ "$(id -u medcare)" != "${HOST_UID}" ]]; then
+        usermod -o -u "${HOST_UID}" -g "${HOST_GID}" medcare
+    fi
+    if id -u browser >/dev/null 2>&1; then
+        usermod -o -u "${HOST_UID}" -g "${HOST_GID}" browser >/dev/null 2>&1 || true
+    fi
+    install -d -m 0755 -o 0 -g 0 /run/medcare /var/log/medcare
+    STATUS_FILE="${MEDCARE_RUNTIME_STATUS:-/run/medcare/runtime-status.json}"
+    LOG_DIR="/var/log/medcare"
+else
+    HOST_UID="$(id -u)"
+    HOST_GID="$(id -g)"
+    USER_HOME="${HOME:-/tmp}"
+    mkdir -p /tmp/.medcare-run /tmp/.medcare-logs
+    chmod 0700 /tmp/.medcare-run /tmp/.medcare-logs
+    STATUS_FILE="${MEDCARE_RUNTIME_STATUS:-/tmp/.medcare-run/runtime-status.json}"
+    LOG_DIR="/tmp/.medcare-logs"
+fi
+
+XDG_RUNTIME_DIR="/tmp/.medcare-runtime"
+rm -rf "${XDG_RUNTIME_DIR}"
+mkdir -p "${XDG_RUNTIME_DIR}"
+chmod 0700 "${XDG_RUNTIME_DIR}"
+if [[ "${IS_ROOT}" -eq 1 ]]; then
+    install -d -m 0700 -o "${HOST_UID}" -g "${HOST_GID}" \
+        "${XDG_RUNTIME_DIR}" \
+        "${USER_HOME}" \
+        "${USER_HOME}/.config" \
+        "${USER_HOME}/.config/openbox" \
+        "${USER_HOME}/.config/google-chrome" \
+        "${USER_HOME}/.config/google-chrome/Crash Reports" \
+        "${USER_HOME}/.cache" \
+        "${USER_HOME}/.local/share" \
+        "${USER_HOME}/.pki"
+    if [[ ! -f "${USER_HOME}/.config/openbox/rc.xml" && -f /etc/xdg/openbox/rc.xml ]]; then
+        cp /etc/xdg/openbox/rc.xml "${USER_HOME}/.config/openbox/rc.xml"
+    fi
+    chown -hR "${HOST_UID}:${HOST_GID}" "${USER_HOME}"
+fi
+
+# Ensure external volume mount directories exist without recursive chown on patient trees.
+for vol_dir in "${MEDCARE_CASES_DIR}" "${MEDCARE_REPORTS_DIR}"; do
+    mkdir -p "${vol_dir}"
+    if [[ "${IS_ROOT}" -eq 1 ]]; then
+        vol_uid="$(stat -c '%u' "${vol_dir}")"
+        if [[ "${vol_uid}" == "0" ]] && [[ -z "$(ls -A "${vol_dir}" 2>/dev/null)" ]]; then
+            chown "${HOST_UID}:${HOST_GID}" "${vol_dir}"
+            chmod 0700 "${vol_dir}"
+        fi
+    fi
+done
+
+# Resolve RDP credential source BEFORE writing runtime status; never expose raw secrets in argv/logs.
+umask 077
+VNC_PASSWD_RUNTIME="/tmp/.medcare-vncpasswd"
+RUNTIME_PLAIN_PASS="/tmp/.medcare-rdp-pass"
+rm -f "${VNC_PASSWD_RUNTIME}" "${RUNTIME_PLAIN_PASS}"
+
+EFF_PASS_FILE_IN="${RDP_PASS_FILE:-${MEDCARE_RDP_PASSWORD_FILE:-}}"
+if [[ -n "${EFF_PASS_FILE_IN}" && -f "${EFF_PASS_FILE_IN}" && ! -L "${EFF_PASS_FILE_IN}" && -s "${EFF_PASS_FILE_IN}" ]]; then
+    export MEDCARE_RDP_PASSWORD_SOURCE="${MEDCARE_RDP_PASSWORD_SOURCE:-password_file}"
+elif [[ -n "${MEDCARE_RDP_PASSWORD:-}" ]]; then
+    MEDCARE_RDP_PASSWORD="${MEDCARE_RDP_PASSWORD}" RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" "${PY}" - <<'PY'
+import os, re, sys
+pw = os.environ["MEDCARE_RDP_PASSWORD"].strip("\r\n")
+if not re.fullmatch(r"[!-~]{6,128}", pw):
+    print("medcare-container: invalid MEDCARE_RDP_PASSWORD (expected 6..128 printable ASCII chars)", file=sys.stderr)
+    sys.exit(2)
+fd = os.open(os.environ["RUNTIME_PLAIN_PASS"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    os.write(fd, (pw + "\n").encode("ascii"))
+finally:
+    os.close(fd)
+PY
+    EFF_PASS_FILE_IN="${RUNTIME_PLAIN_PASS}"
+    export MEDCARE_RDP_PASSWORD_SOURCE="env:MEDCARE_RDP_PASSWORD"
+else
+    export MEDCARE_RDP_PASSWORD_SOURCE="default"
+fi
+unset MEDCARE_RDP_PASSWORD
+
+PROBE_GPU_FLAG=()
+if [[ "${MEDCARE_GPU_PROBE:-1}" != "0" ]]; then
+    PROBE_GPU_FLAG+=("--probe-gpu")
+fi
+
+"${MEDCARE_BIN}" runtime --json --state STARTING --write-status "${STATUS_FILE}" "${PROBE_GPU_FLAG[@]}" >/dev/null
+
+read -r ENABLE_REPORTS ENABLE_BROWSER BROWSER_PROFILE_DIR < <(
+    STATUS_FILE="${STATUS_FILE}" "${PY}" - <<'PY'
+import json, os
+with open(os.environ["STATUS_FILE"], "r", encoding="utf-8") as fh:
+    st = json.load(fh)
+svcs = st["services"]
+rep = "1" if svcs["lan_reports"]["enabled"] else "0"
+brw = "1" if svcs["rdp_browser"]["enabled"] else "0"
+pdir = svcs["rdp_browser"].get("profile_dir") or ""
+print(f"{rep} {brw} {pdir}")
+PY
+)
+
+REPORTS_PID=""
+XVNC_PID=""
+OPENBOX_PID=""
+CHANSRV_PID=""
+XRDP_PID=""
+CHROME_PID=""
+PROXY_PID=""
+SHUTTING_DOWN=0
+
+graceful_shutdown() {
+    if [[ "${SHUTTING_DOWN}" -eq 1 ]]; then
+        return
+    fi
+    SHUTTING_DOWN=1
+
+    if [[ -n "${CHROME_PID}" ]] && kill -0 "${CHROME_PID}" 2>/dev/null; then
+        kill -TERM "${CHROME_PID}" 2>/dev/null || true
+        for _ in $(seq 1 40); do
+            if ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.25
+        done
+    fi
+
+    if [[ "${ENABLE_BROWSER}" == "1" ]]; then
+        EFF_BROWSER_UID="${HOST_UID}" "${PY}" - <<'PY' || true
+import os, signal, time
+from pathlib import Path
+
+target_uid = int(os.environ["EFF_BROWSER_UID"])
+
+def chrome_pids():
+    found = []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            st = p.stat()
+            if st.st_uid != target_uid:
+                continue
+            raw = (p / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"chrome" in raw and b"cdp_proxy" not in raw:
+            found.append(int(p.name))
+    return found
+
+for pid in chrome_pids():
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+deadline = time.monotonic() + 2.5
+while time.monotonic() < deadline and chrome_pids():
+    time.sleep(0.2)
+for pid in chrome_pids():
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+PY
+    fi
+
+    for pid_var in "${PROXY_PID}" "${XRDP_PID}" "${CHANSRV_PID}" "${OPENBOX_PID}" "${XVNC_PID}" "${REPORTS_PID}"; do
+        if [[ -n "${pid_var}" ]] && kill -0 "${pid_var}" 2>/dev/null; then
+            kill -TERM "${pid_var}" 2>/dev/null || true
+        fi
+    done
+    wait 2>/dev/null || true
+    rm -f "${VNC_PASSWD_RUNTIME}" "${RUNTIME_PLAIN_PASS}"
+    "${MEDCARE_BIN}" runtime --json --state STOPPED --write-status "${STATUS_FILE}" >/dev/null 2>&1 || true
+}
+
+trap 'graceful_shutdown; exit 0' SIGTERM SIGINT
+
+if [[ "${ENABLE_REPORTS}" == "1" ]]; then
+    HOME="${USER_HOME}" run_as_medcare \
+        "${PY}" "${ROOT}/scripts/medcare-lan-reports.py" \
+        --reports-dir "${MEDCARE_REPORTS_DIR}" \
+        --bind "${MEDCARE_LAN_REPORTS_BIND}" \
+        --port "${MEDCARE_LAN_REPORTS_PORT}" \
+        >"${LOG_DIR}/lan-reports.log" 2>&1 &
+    REPORTS_PID=$!
+
+    REPORTS_PORT="${MEDCARE_LAN_REPORTS_PORT}" "${PY}" - <<'PY'
+import os, socket, sys, time
+port = int(os.environ["REPORTS_PORT"])
+deadline = time.monotonic() + 6.0
+while time.monotonic() < deadline:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.1)
+print(f"medcare-container: LAN reports server failed to listen on port {port}", file=sys.stderr)
+sys.exit(1)
+PY
+fi
+
+if [[ "${ENABLE_BROWSER}" == "1" ]]; then
+    if [[ "${IS_ROOT}" -ne 1 ]]; then
+        echo "medcare-container: standard/full in-container xrdp requires container root startup (drops privileges to HOST_UID=${HOST_UID} for Chrome/Xvnc)" >&2
+        graceful_shutdown
+        exit 2
+    fi
+
+    if [[ -z "${EFF_PASS_FILE_IN}" ]]; then
+        printf 'medcare\n' > "${RUNTIME_PLAIN_PASS}"
+        chmod 0600 "${RUNTIME_PLAIN_PASS}"
+        EFF_PASS_FILE_IN="${RUNTIME_PLAIN_PASS}"
+    fi
+    if command -v chpasswd >/dev/null 2>&1; then
+        { printf 'medcare:'; tr -d '\r\n' < "${EFF_PASS_FILE_IN}"; printf '\n'; } | chpasswd 2>/dev/null || true
+    fi
+    tr -d '\r\n' < "${EFF_PASS_FILE_IN}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
+    rm -f "${RUNTIME_PLAIN_PASS}"
+    chown "${HOST_UID}:${HOST_GID}" "${VNC_PASSWD_RUNTIME}"
+    chmod 0600 "${VNC_PASSWD_RUNTIME}"
+
+    BROWSER_DOWNLOAD_DIR="${MEDCARE_CASES_DIR%/}/.browser-downloads"
+    if [[ -n "${MEDCARE_CASE_DIR:-}" ]]; then
+        BROWSER_DOWNLOAD_DIR="${MEDCARE_CASE_DIR%/}/inbox"
+    fi
+
+    BROWSER_PROFILE_DIR="${BROWSER_PROFILE_DIR}" BROWSER_DOWNLOAD_DIR="${BROWSER_DOWNLOAD_DIR}" \
+    run_as_medcare "${PY}" - <<'PY'
+import contextlib, json, os, pathlib, secrets
+
+prof_p = pathlib.Path(os.environ["BROWSER_PROFILE_DIR"])
+dl_p = pathlib.Path(os.environ["BROWSER_DOWNLOAD_DIR"])
+prof_p.mkdir(mode=0o700, parents=True, exist_ok=True)
+dl_p.mkdir(mode=0o700, parents=True, exist_ok=True)
+for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+    with contextlib.suppress(FileNotFoundError):
+        (prof_p / lock_name).unlink()
+def_dir = prof_p / "Default"
+def_dir.mkdir(mode=0o700, exist_ok=True)
+prefs_file = def_dir / "Preferences"
+prefs = {}
+if prefs_file.is_file() and not prefs_file.is_symlink():
+    with contextlib.suppress(Exception):
+        loaded = json.loads(prefs_file.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            prefs = loaded
+p_sec = prefs.setdefault("profile", {})
+if isinstance(p_sec, dict):
+    p_sec["exit_type"] = "Normal"
+    p_sec["exited_cleanly"] = True
+d_sec = prefs.setdefault("download", {})
+if isinstance(d_sec, dict):
+    d_sec["default_directory"] = str(dl_p)
+    d_sec["prompt_for_download"] = False
+    d_sec["directory_upgrade"] = True
+next_f = def_dir / f".Preferences.next.{os.getpid()}.{secrets.token_hex(6)}"
+next_f.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
+os.chmod(next_f, 0o600)
+os.replace(next_f, prefs_file)
+PY
+
+    rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 /var/run/xrdp/xrdp.pid /var/run/xrdp/xrdp-chansrv.pid
+    mkdir -p /var/run/dbus /var/run/xrdp /tmp/.X11-unix
+    chmod 1777 /tmp/.X11-unix
+    if [[ ! -e /var/run/dbus/system_bus_socket ]]; then
+        dbus-daemon --system --fork
+    fi
+
+    PROXY_ARGS=(
+        "--listen-host" "127.0.0.1"
+        "--listen-port" "${MEDCARE_CONTAINER_CDP_PORT}"
+        "--target-host" "127.0.0.1"
+        "--target-port" "9222"
+        "--egress-host" "127.0.0.1"
+        "--egress-port" "9224"
+    )
+    if [[ -n "${BROWSER_PROXY}" ]]; then
+        PROXY_ARGS+=("--upstream-proxy" "${BROWSER_PROXY%/}")
+    fi
+    if [[ "${MEDCARE_ALLOW_PRIVATE_NET}" == "1" ]]; then
+        PROXY_ARGS+=("--allow-private-net")
+    fi
+
+    HOME="${USER_HOME}" run_as_medcare \
+        /usr/bin/python3 /usr/local/lib/medcare-browser/cdp_proxy.py "${PROXY_ARGS[@]}" \
+        >"${LOG_DIR}/cdp-proxy.log" 2>&1 &
+    PROXY_PID=$!
+
+    CDP_PORT="${MEDCARE_CONTAINER_CDP_PORT}" "${PY}" - <<'PY'
+import os, socket, sys, time
+cdp_port = int(os.environ["CDP_PORT"])
+deadline = time.monotonic() + 8.0
+while time.monotonic() < deadline:
+    ok_egress = False
+    ok_cdp = False
+    with socket.socket() as s1:
+        s1.settimeout(0.5)
+        ok_egress = (s1.connect_ex(("127.0.0.1", 9224)) == 0)
+    with socket.socket() as s2:
+        s2.settimeout(0.5)
+        ok_cdp = (s2.connect_ex(("127.0.0.1", cdp_port)) == 0)
+    if ok_egress and ok_cdp:
+        sys.exit(0)
+    time.sleep(0.1)
+print("medcare-container: cdp_proxy / egress guard failed to start on 127.0.0.1", file=sys.stderr)
+sys.exit(1)
+PY
+
+    ACCEPT_RESIZE="1"
+    if [[ "${XRDP_DYNAMIC_RESIZE}" == "false" || "${XRDP_DYNAMIC_RESIZE}" == "0" ]]; then
+        ACCEPT_RESIZE="0"
+    fi
+
+    HOME="${USER_HOME}" \
+    XDG_CONFIG_HOME="${USER_HOME}/.config" \
+    XDG_CACHE_HOME="${USER_HOME}/.cache" \
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
+    run_as_medcare \
+        Xvnc :99 \
+        -localhost \
+        -rfbport 5900 \
+        -geometry "${SCREEN_RES}" \
+        -depth 24 \
+        -dpi 96 \
+        -PasswordFile "${VNC_PASSWD_RUNTIME}" \
+        -SecurityTypes VncAuth \
+        -AcceptSetDesktopSize="${ACCEPT_RESIZE}" \
+        -AlwaysShared \
+        -nolisten tcp >"${LOG_DIR}/xvnc.log" 2>&1 &
+    XVNC_PID=$!
+
+    for _ in $(seq 1 40); do
+        if [[ -S /tmp/.X11-unix/X99 ]]; then
+            break
+        fi
+        sleep 0.2
+    done
+    if [[ ! -S /tmp/.X11-unix/X99 ]]; then
+        echo "medcare-container: Xvnc :99 failed to create X11 socket" >&2
+        graceful_shutdown
+        exit 1
+    fi
+
+    DISPLAY=:99 \
+    HOME="${USER_HOME}" \
+    XDG_CONFIG_HOME="${USER_HOME}/.config" \
+    XDG_CACHE_HOME="${USER_HOME}/.cache" \
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
+    run_as_medcare \
+        openbox --config-file "${USER_HOME}/.config/openbox/rc.xml" >"${LOG_DIR}/openbox.log" 2>&1 &
+    OPENBOX_PID=$!
+
+    DISPLAY=:99 xrdp-chansrv >"${LOG_DIR}/xrdp-chansrv.log" 2>&1 &
+    CHANSRV_PID=$!
+
+    xrdp --nodaemon >"${LOG_DIR}/xrdp.log" 2>&1 &
+    XRDP_PID=$!
+
+    CHROME_ARGS=(
+        "--user-data-dir=${BROWSER_PROFILE_DIR}"
+        "--remote-debugging-address=127.0.0.1"
+        "--remote-debugging-port=9222"
+        "--lang=zh-CN"
+        "--no-first-run"
+        "--no-default-browser-check"
+        "--disable-background-networking"
+        "--disable-sync"
+        "--window-position=0,0"
+        "--proxy-bypass-list=<-loopback>"
+        "--proxy-server=http://127.0.0.1:9224"
+    )
+    if [[ -n "${CHROME_SCALE_FACTOR}" ]]; then
+        CHROME_ARGS+=("--force-device-scale-factor=${CHROME_SCALE_FACTOR}")
+    fi
+    if [[ "${MEDCARE_CHROME_NO_SANDBOX}" == "1" ]] || ! run_as_medcare unshare -Urn true >/dev/null 2>&1; then
+        CHROME_ARGS+=("--no-sandbox" "--test-type")
+    fi
+    CHROME_ARGS+=("${INITIAL_URL}")
+
+    DISPLAY=:99 \
+    HOME="${USER_HOME}" \
+    XDG_CONFIG_HOME="${USER_HOME}/.config" \
+    XDG_CACHE_HOME="${USER_HOME}/.cache" \
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
+    run_as_medcare \
+        google-chrome-stable "${CHROME_ARGS[@]}" >"${LOG_DIR}/chrome.log" 2>&1 &
+    CHROME_PID=$!
+
+    RDP_P="${MEDCARE_CONTAINER_RDP_PORT}" CDP_P="${MEDCARE_CONTAINER_CDP_PORT}" "${PY}" - <<'PY'
+import os, sys, time
+sys.path.insert(0, "/opt/medcare/plugins/browser")
+from medcare_browser_plugin import session as sess_mod
+
+rdp_port = int(os.environ["RDP_P"])
+cdp_url = f"http://127.0.0.1:{int(os.environ['CDP_P'])}"
+deadline = time.monotonic() + 15.0
+last = {}
+while time.monotonic() < deadline:
+    last = sess_mod.probe_session("127.0.0.1", rdp_port, cdp_url, timeout=1.5)
+    if last.get("ok"):
+        sys.exit(0)
+    time.sleep(0.3)
+print(f"medcare-container: browser/RDP readiness probe failed: {last}", file=sys.stderr)
+sys.exit(1)
+PY
+fi
+
+"${MEDCARE_BIN}" runtime --state READY --write-status "${STATUS_FILE}"
+
+ACTIVE_PIDS=()
+[[ -n "${REPORTS_PID}" ]] && ACTIVE_PIDS+=("${REPORTS_PID}")
+if [[ "${ENABLE_BROWSER}" == "1" ]]; then
+    ACTIVE_PIDS+=("${XVNC_PID}" "${OPENBOX_PID}" "${CHANSRV_PID}" "${XRDP_PID}" "${CHROME_PID}" "${PROXY_PID}")
+fi
+
+while true; do
+    for critical_pid in "${ACTIVE_PIDS[@]}"; do
+        if ! kill -0 "${critical_pid}" 2>/dev/null; then
+            echo "medcare-container: critical process ${critical_pid} exited unexpectedly" >&2
+            graceful_shutdown
+            exit 1
+        fi
+    done
+    sleep 1 &
+    SLEEP_PID=$!
+    wait "${SLEEP_PID}" 2>/dev/null || true
+done

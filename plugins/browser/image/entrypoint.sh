@@ -34,9 +34,11 @@ if [[ -n "${BROWSER_PROXY}" ]] && ! [[ "${BROWSER_PROXY}" =~ ^http://(\[[0-9a-fA
     exit 2
 fi
 
-if [[ ! -f "${RDP_PASS_FILE}" ]] || [[ -L "${RDP_PASS_FILE}" ]] || [[ ! -s "${RDP_PASS_FILE}" ]]; then
-    echo "medcare-browser: missing or invalid mounted RDP_PASS_FILE (${RDP_PASS_FILE})" >&2
-    exit 2
+if [[ -n "${MEDCARE_EXPECTED_MOUNTS}" ]]; then
+    if [[ ! -f "${RDP_PASS_FILE}" ]] || [[ -L "${RDP_PASS_FILE}" ]] || [[ ! -s "${RDP_PASS_FILE}" ]]; then
+        echo "medcare-browser: missing or invalid mounted RDP_PASS_FILE (${RDP_PASS_FILE})" >&2
+        exit 2
+    fi
 fi
 
 # Verify exact mounted (st_dev, st_ino) identity BEFORE reading RDP_PASS_FILE or launching Xvnc/xrdp/Chrome!
@@ -100,32 +102,82 @@ for key, (path, is_dir) in mount_targets.items():
 PY
 fi
 
-if [[ "$(id -g browser)" != "${HOST_GID}" ]]; then
-    groupmod -o -g "${HOST_GID}" browser
+PRIMARY_USER="medcare"
+if ! id -u "${PRIMARY_USER}" >/dev/null 2>&1; then
+    PRIMARY_USER="browser"
 fi
-if [[ "$(id -u browser)" != "${HOST_UID}" ]]; then
-    usermod -o -u "${HOST_UID}" -g "${HOST_GID}" browser
+if [[ "$(id -g "${PRIMARY_USER}")" != "${HOST_GID}" ]]; then
+    groupmod -o -g "${HOST_GID}" "${PRIMARY_USER}"
+fi
+if [[ "$(id -u "${PRIMARY_USER}")" != "${HOST_UID}" ]]; then
+    usermod -o -u "${HOST_UID}" -g "${HOST_GID}" "${PRIMARY_USER}"
+fi
+if id -u browser >/dev/null 2>&1 && [[ "${PRIMARY_USER}" != "browser" ]]; then
+    usermod -o -u "${HOST_UID}" -g "${HOST_GID}" browser >/dev/null 2>&1 || true
+fi
+
+USER_HOME="/home/medcare"
+if [[ ! -d "${USER_HOME}" && -d "/home/browser" && ! -L "/home/browser" ]]; then
+    USER_HOME="/home/browser"
 fi
 
 XDG_RUNTIME_DIR="/tmp/.medcare-runtime"
 rm -rf "${XDG_RUNTIME_DIR}"
 install -d -m 0700 -o "${HOST_UID}" -g "${HOST_GID}" \
     "${XDG_RUNTIME_DIR}" \
-    /home/browser \
-    /home/browser/.config \
-    /home/browser/.config/openbox \
-    /home/browser/.config/google-chrome \
-    "/home/browser/.config/google-chrome/Crash Reports" \
-    /home/browser/.cache \
-    /home/browser/.local \
-    /home/browser/.local/share \
-    /home/browser/.pki
-chown -hR "${HOST_UID}:${HOST_GID}" /home/browser
+    "${USER_HOME}" \
+    "${USER_HOME}/.config" \
+    "${USER_HOME}/.config/openbox" \
+    "${USER_HOME}/.config/google-chrome" \
+    "${USER_HOME}/.config/google-chrome/Crash Reports" \
+    "${USER_HOME}/.cache" \
+    "${USER_HOME}/.local" \
+    "${USER_HOME}/.local/share" \
+    "${USER_HOME}/.pki"
+if [[ ! -f "${USER_HOME}/.config/openbox/rc.xml" && -f /etc/xdg/openbox/rc.xml ]]; then
+    cp /etc/xdg/openbox/rc.xml "${USER_HOME}/.config/openbox/rc.xml"
+fi
+chown -hR "${HOST_UID}:${HOST_GID}" "${USER_HOME}"
 
 umask 077
 VNC_PASSWD_RUNTIME="/tmp/.medcare-vncpasswd"
-rm -f "${VNC_PASSWD_RUNTIME}"
-tr -d '\r\n' < "${RDP_PASS_FILE}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
+RUNTIME_PLAIN_PASS="/tmp/.medcare-rdp-pass"
+rm -f "${VNC_PASSWD_RUNTIME}" "${RUNTIME_PLAIN_PASS}"
+
+RDP_PASSWORD_SOURCE="${MEDCARE_RDP_PASSWORD_SOURCE:-}"
+if [[ -f "${RDP_PASS_FILE}" && ! -L "${RDP_PASS_FILE}" && -s "${RDP_PASS_FILE}" ]]; then
+    EFF_PASS_INPUT="${RDP_PASS_FILE}"
+    if [[ -z "${RDP_PASSWORD_SOURCE}" ]]; then
+        RDP_PASSWORD_SOURCE="password_file"
+    fi
+elif [[ -n "${MEDCARE_RDP_PASSWORD:-}" ]]; then
+    MEDCARE_RDP_PASSWORD="${MEDCARE_RDP_PASSWORD}" RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" python3 - <<'PY'
+import os, re, sys
+pw = os.environ["MEDCARE_RDP_PASSWORD"].strip("\r\n")
+if not re.fullmatch(r"[!-~]{6,128}", pw):
+    print("medcare-browser: invalid MEDCARE_RDP_PASSWORD (expected 6..128 printable ASCII chars)", file=sys.stderr)
+    sys.exit(2)
+fd = os.open(os.environ["RUNTIME_PLAIN_PASS"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    os.write(fd, (pw + "\n").encode("ascii"))
+finally:
+    os.close(fd)
+PY
+    EFF_PASS_INPUT="${RUNTIME_PLAIN_PASS}"
+    RDP_PASSWORD_SOURCE="env:MEDCARE_RDP_PASSWORD"
+else
+    printf 'medcare\n' > "${RUNTIME_PLAIN_PASS}"
+    chmod 0600 "${RUNTIME_PLAIN_PASS}"
+    EFF_PASS_INPUT="${RUNTIME_PLAIN_PASS}"
+    RDP_PASSWORD_SOURCE="default"
+fi
+unset MEDCARE_RDP_PASSWORD
+
+if command -v chpasswd >/dev/null 2>&1; then
+    { printf '%s:' "${PRIMARY_USER}"; tr -d '\r\n' < "${EFF_PASS_INPUT}"; printf '\n'; } | chpasswd 2>/dev/null || true
+fi
+tr -d '\r\n' < "${EFF_PASS_INPUT}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
+rm -f "${RUNTIME_PLAIN_PASS}"
 chown "${HOST_UID}:${HOST_GID}" "${VNC_PASSWD_RUNTIME}"
 chmod 0600 "${VNC_PASSWD_RUNTIME}"
 
@@ -332,7 +384,7 @@ if [[ "${MEDCARE_ALLOW_PRIVATE_NET}" == "1" ]]; then
     PROXY_ARGS+=("--allow-private-net")
 fi
 
-HOME=/home/browser \
+HOME="${USER_HOME}" \
 setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
     python3 /usr/local/lib/medcare-browser/cdp_proxy.py "${PROXY_ARGS[@]}" >/var/log/cdp-proxy.log 2>&1 &
 PROXY_PID=$!
@@ -350,9 +402,9 @@ print("medcare-browser: egress guard 127.0.0.1:9224 failed to start", file=sys.s
 sys.exit(1)
 PY
 
-HOME=/home/browser \
-XDG_CONFIG_HOME=/home/browser/.config \
-XDG_CACHE_HOME=/home/browser/.cache \
+HOME="${USER_HOME}" \
+XDG_CONFIG_HOME="${USER_HOME}/.config" \
+XDG_CACHE_HOME="${USER_HOME}/.cache" \
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
 setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
     Xvnc :99 \
@@ -381,12 +433,12 @@ if [[ ! -S /tmp/.X11-unix/X99 ]]; then
 fi
 
 DISPLAY=:99 \
-HOME=/home/browser \
-XDG_CONFIG_HOME=/home/browser/.config \
-XDG_CACHE_HOME=/home/browser/.cache \
+HOME="${USER_HOME}" \
+XDG_CONFIG_HOME="${USER_HOME}/.config" \
+XDG_CACHE_HOME="${USER_HOME}/.cache" \
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
 setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
-    openbox --config-file /home/browser/.config/openbox/rc.xml >/var/log/openbox.log 2>&1 &
+    openbox --config-file "${USER_HOME}/.config/openbox/rc.xml" >/var/log/openbox.log 2>&1 &
 OPENBOX_PID=$!
 
 DISPLAY=:99 xrdp-chansrv >/var/log/xrdp-chansrv.log 2>&1 &
@@ -411,19 +463,25 @@ CHROME_ARGS=(
 if [[ -n "${CHROME_SCALE_FACTOR}" ]]; then
     CHROME_ARGS+=("--force-device-scale-factor=${CHROME_SCALE_FACTOR}")
 fi
-if [[ "${MEDCARE_CHROME_NO_SANDBOX}" == "1" ]]; then
-    CHROME_ARGS+=("--no-sandbox")
+if [[ "${MEDCARE_CHROME_NO_SANDBOX}" == "1" ]] || ! setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- unshare -Urn true >/dev/null 2>&1; then
+    CHROME_ARGS+=("--no-sandbox" "--test-type")
 fi
 CHROME_ARGS+=("${INITIAL_URL}")
 
 DISPLAY=:99 \
-HOME=/home/browser \
-XDG_CONFIG_HOME=/home/browser/.config \
-XDG_CACHE_HOME=/home/browser/.cache \
+HOME="${USER_HOME}" \
+XDG_CONFIG_HOME="${USER_HOME}/.config" \
+XDG_CACHE_HOME="${USER_HOME}/.cache" \
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR}" \
 setpriv --reuid="${HOST_UID}" --regid="${HOST_GID}" --init-groups -- \
     google-chrome-stable "${CHROME_ARGS[@]}" >/var/log/chrome.log 2>&1 &
 CHROME_PID=$!
+
+if [[ "${RDP_PASSWORD_SOURCE}" == "default" ]]; then
+    echo "medcare-browser: READY | rdp=:3389 (default login: medcare / medcare) | cdp=:9223 (loopback-only)"
+else
+    echo "medcare-browser: READY | rdp=:3389 (username: medcare, password_source: ${RDP_PASSWORD_SOURCE}) | cdp=:9223 (loopback-only)"
+fi
 
 while true; do
     for critical_pid in "${XVNC_PID}" "${OPENBOX_PID}" "${CHANSRV_PID}" "${XRDP_PID}" "${CHROME_PID}" "${PROXY_PID}"; do
@@ -433,5 +491,7 @@ while true; do
             exit 1
         fi
     done
-    sleep 1
+    sleep 1 &
+    SLEEP_PID=$!
+    wait "${SLEEP_PID}" 2>/dev/null || true
 done
