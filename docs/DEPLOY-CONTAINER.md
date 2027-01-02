@@ -1,6 +1,6 @@
 # Unified CPU Container Deployment Guide (`core` & `all-in-one`)
 
-MedCare provides a Zero-PHI, multi-stage Ubuntu 24.04 + Python 3.12 container (`Dockerfile` + `docker-compose.yml`) alongside existing Linux/macOS VM deployment (`scripts/setup.sh` / [`docs/DEPLOY-VM.md`](DEPLOY-VM.md)). One single container image runs the **36 pure-CPU MCP tools**, `:8088` read-only LAN report server, local headless Chrome CJK layout/PDF gate (`check-layout --browser-cjk`), and in-container **TigerVNC `Xvnc` + `Openbox` + `xrdp` (`:3389`) + headed official Google Chrome + localhost CDP proxy (`127.0.0.1:9223`)** with **zero `docker.sock` or Docker-in-Docker**.
+MedCare provides a Zero-PHI, multi-stage Ubuntu 24.04 + Python 3.12 container (`Dockerfile` + `docker-compose.yml`) alongside existing Linux/macOS VM deployment (`scripts/setup.sh` / [`docs/DEPLOY-VM.md`](DEPLOY-VM.md)). One single container image runs the **36 pure-CPU MCP tools**, `:8088` read-only LAN **Report Portal v2** (`/`), local headless Chrome CJK layout/PDF gate (`check-layout --browser-cjk`), and in-container **TigerVNC `Xvnc` + `Openbox` + `xrdp` (`:3389`) + headed official Google Chrome + localhost CDP proxy (`127.0.0.1:9223`)** with **zero `docker.sock` or Docker-in-Docker**.
 
 ---
 
@@ -88,9 +88,10 @@ Pass `--user "$(id -u):$(id -g)"` (matching `HOST_UID:HOST_GID`) on all case- an
 # Initialize & ingest a patient case on the mounted /data/cases volume as the mapped host UID/GID:
 docker exec --user "$(id -u):$(id -g)" medcare medcare up /data/cases/case-01 --agent devin
 
-# Build dual-track Zero-Layer HTML papers into /data/reports & run headless Chrome CJK layout gate:
+# Build dual-track Zero-Layer HTML papers into /data/reports, run CJK layout gate, and refresh the :8088/ Report Portal v2:
 docker exec --user "$(id -u):$(id -g)" medcare medcare build-papers /data/cases/case-01 --out-dir /data/reports/case-01 --age 70 --sex F
 docker exec --user "$(id -u):$(id -g)" medcare medcare check-layout /data/reports/case-01 --zero-layer --browser-cjk
+docker exec --user "$(id -u):$(id -g)" medcare medcare build-index --reports-dir /data/reports --out-dir /run/medcare/portal
 
 # Optional remote GPU worker attach (zero local GPU needed inside container):
 docker run -d --name medcare-gpu-linked \
@@ -104,3 +105,8 @@ docker run -d --name medcare-gpu-linked \
   -v ~/medcare-data/reports:/data/reports:rw \
   medcare/all-in-one:latest
 ```
+
+### Unified Report Portal v2 (`http://<host>:8088/` & `medcare build-index`)
+
+- **Clean `--out-dir` / `--portal-dir` Namespace Separation**: On startup (when `MEDCARE_ENABLE_REPORTS` is active and `MEDCARE_AUTO_INDEX!=0`), `container-entrypoint.sh` creates an owned runtime portal directory at `/run/medcare/portal` (`0700`, `HOST_UID:HOST_GID`), runs `medcare build-index --reports-dir "$MEDCARE_REPORTS_DIR" --out-dir /run/medcare/portal`, and starts `medcare-lan-reports.py --reports-dir "$MEDCARE_REPORTS_DIR" --portal-dir /run/medcare/portal`. Clinical `/data/reports` remains 100% pure for fail-closed `medcare verify-all` / `check-layout --zero-layer` auditing, and even read-only (`:ro`) `/data/reports` mounts serve the full v2 portal (`/` and `/<slug>.html`) from `/run/medcare/portal` without writing into `/data/reports`. With `--standalone` enabled (default), `<slug>.html` convenience views (`/<slug>.html`, scoped `localStorage` key) are generated for every manifest patient case and every explicitly identified auto-discovered case (`<slug>/` folder or `<slug>-*` prefix); flat unprefixed files in the anonymous `"default"` bucket use root `index.html` only. *(Note: static `<slug>.html` pages are single-case convenience views over the shared `/data/reports` HTTP root—not cryptographic or server-side access control.)*
+- **Manifest Fail-Closed, Precedence & Non-Clobber Safety**: Real deliverables and user-authored custom `index.html` files in `/data/reports` always take precedence over `/run/medcare/portal` and are never shadowed or clobbered (standalone CLI `medcare build-index --reports-dir <dir>` without `--out-dir` writes directly into `<dir>`, refusing to overwrite non-MedCare HTML unless `--force`). Set `MEDCARE_REPORTS_MANIFEST=/data/reports/reports-manifest.json` (or place `reports-manifest.json` inside `/data/reports`) for curated 3-tier + chronological stage manifests (`schema_version` `1` or `2`); both manifest and auto-discovery modes enforce disjoint `(st_dev, st_ino)` file-identity ownership across cases. If `MEDCARE_REPORTS_MANIFEST` is explicitly set to a missing or invalid file, startup logs a warning, clears `/run/medcare/portal`, and falls back to the safe read-only file listing rather than silently auto-discovering (`MEDCARE_AUTO_INDEX=0` disables startup auto-indexing).

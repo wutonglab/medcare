@@ -244,12 +244,21 @@ def _resolve_from_fd(
     req_path: str,
     aliases: Mapping[str, str],
     head_only: bool,
+    *,
+    portal_fd: int | None = None,
 ) -> tuple[bytes, int, str] | None:
     raw_path = req_path.split("?", 1)[0].split("#", 1)[0]
     unquoted = urllib.parse.unquote(raw_path)
     if not unquoted.startswith("/") or "\x00" in unquoted or "\\" in unquoted:
         return None
     if unquoted == "/":
+        st_idx, res_idx = _open_from_root_fd(root_fd, ["index.html"], head_only=head_only)
+        if st_idx == "ok" and res_idx is not None:
+            return res_idx
+        if st_idx == "absent" and portal_fd is not None and portal_fd >= 0:
+            st_pidx, res_pidx = _open_from_root_fd(portal_fd, ["index.html"], head_only=head_only)
+            if st_pidx == "ok" and res_pidx is not None:
+                return res_pidx
         body = _render_safe_index(root_fd)
         return (b"" if head_only else body), len(body), "text/html; charset=utf-8"
     parts = unquoted[1:].split("/")
@@ -279,6 +288,17 @@ def _resolve_from_fd(
             return None
         else:
             return None
+    if (
+        portal_fd is not None
+        and portal_fd >= 0
+        and len(parts) == 1
+        and req_ext == ".html"
+    ):
+        st_portal, res_portal = _open_from_root_fd(portal_fd, [parts[0]], head_only=head_only)
+        if st_portal == "ok":
+            return res_portal
+        if st_portal != "absent":
+            return None
     if len(parts) == 1 and len(parts[0]) >= 3 and parts[0][:2].isdigit() and parts[0][2] == "-":
         prefix = parts[0][:3]
         cands = [
@@ -301,14 +321,26 @@ def resolve_response(
     req_path: str,
     aliases: Mapping[str, str],
     head_only: bool = False,
+    *,
+    portal_root: int | str | Path | None = None,
 ) -> tuple[bytes, int, str] | None:
-    if isinstance(reports_root, int):
-        return _resolve_from_fd(reports_root, req_path, aliases, head_only=head_only)
-    _, rfd = open_reports_root(reports_root)
+    owns_rfd = not isinstance(reports_root, int)
+    rfd = reports_root if isinstance(reports_root, int) else open_reports_root(reports_root)[1]
+    owns_pfd = False
+    pfd: int | None = None
     try:
-        return _resolve_from_fd(rfd, req_path, aliases, head_only=head_only)
+        if portal_root is not None:
+            if isinstance(portal_root, int):
+                pfd = portal_root
+            else:
+                _, pfd = open_reports_root(portal_root)
+                owns_pfd = True
+        return _resolve_from_fd(rfd, req_path, aliases, head_only=head_only, portal_fd=pfd)
     finally:
-        os.close(rfd)
+        if owns_pfd and pfd is not None:
+            os.close(pfd)
+        if owns_rfd:
+            os.close(rfd)
 
 
 class LANReportsServer(ThreadingHTTPServer):
@@ -321,9 +353,14 @@ class LANReportsServer(ThreadingHTTPServer):
         aliases: Mapping[str, str] | None = None,
         *,
         aliases_file: str | Path | None = None,
+        portal_dir: str | Path | None = None,
     ):
+        self.portal_dir: Path | None = None
+        self.portal_fd = -1
         self.reports_dir, self.root_fd = open_reports_root(reports_dir)
         try:
+            if portal_dir:
+                self.portal_dir, self.portal_fd = open_reports_root(portal_dir)
             loaded = load_aliases(aliases_file, root_fd=self.root_fd) if aliases_file else {}
             if aliases:
                 loaded.update(aliases)
@@ -334,6 +371,10 @@ class LANReportsServer(ThreadingHTTPServer):
             raise
 
     def _close_root_fd(self) -> None:
+        pfd = getattr(self, "portal_fd", -1)
+        if pfd >= 0:
+            self.portal_fd = -1
+            os.close(pfd)
         fd = getattr(self, "root_fd", -1)
         if fd >= 0:
             self.root_fd = -1
@@ -412,7 +453,13 @@ class LANReportsHandler(BaseHTTPRequestHandler):
         srv: LANReportsServer = self.server  # type: ignore[assignment]
         parts = self.requestline.split()
         req_target = parts[1] if len(parts) >= 2 else self.path
-        res = _resolve_from_fd(srv.root_fd, req_target, srv.aliases, head_only=head_only)
+        res = _resolve_from_fd(
+            srv.root_fd,
+            req_target,
+            srv.aliases,
+            head_only=head_only,
+            portal_fd=srv.portal_fd if srv.portal_fd >= 0 else None,
+        )
         if res is None:
             self.send_error(404, "Report not found")
             return
@@ -443,13 +490,20 @@ def create_server(
     aliases: Mapping[str, str] | None = None,
     *,
     aliases_file: str | Path | None = None,
+    portal_dir: str | Path | None = None,
 ) -> LANReportsServer:
     cls: type[LANReportsServer] = LANReportsServer
     if ":" in bind:
         class _IPv6LANReportsServer(LANReportsServer):
             address_family = socket.AF_INET6
         cls = _IPv6LANReportsServer
-    return cls((bind, port), reports_dir, aliases=aliases, aliases_file=aliases_file)
+    return cls(
+        (bind, port),
+        reports_dir,
+        aliases=aliases,
+        aliases_file=aliases_file,
+        portal_dir=portal_dir,
+    )
 
 
 def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> argparse.Namespace:
@@ -459,6 +513,11 @@ def parse_config(argv: list[str] | None = None, env: Mapping[str, str] | None = 
         "--reports-dir",
         default=environ.get("MEDCARE_LAN_REPORTS_DIR", "").strip(),
         help="Directory containing report files (or set MEDCARE_LAN_REPORTS_DIR).",
+    )
+    parser.add_argument(
+        "--portal-dir",
+        default=environ.get("MEDCARE_LAN_PORTAL_DIR", "").strip() or None,
+        help="Optional directory containing generated portal HTML files (or set MEDCARE_LAN_PORTAL_DIR).",
     )
     parser.add_argument(
         "--bind",
@@ -496,6 +555,7 @@ def main(argv: list[str] | None = None) -> int:
         bind=args.bind,
         port=args.port,
         aliases_file=args.aliases_file,
+        portal_dir=args.portal_dir,
     ) as srv:
         srv.serve_forever()
     return 0
