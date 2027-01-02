@@ -1054,19 +1054,53 @@ JS_TEMPLATE = r"""
 
   const recentBar = document.getElementById('recent-bar');
   const recentLinks = document.getElementById('recent-links');
+  const VALID_TRACKED_HREFS = new Set(Array.from(document.querySelectorAll('a[data-track-title]')).map((a) => a.getAttribute('href')).filter(Boolean));
   function isSafeHref(h) {
-    return typeof h === 'string' && h.startsWith('/') && !h.startsWith('//');
+    return typeof h === 'string' && h.startsWith('/') && !h.startsWith('//') && VALID_TRACKED_HREFS.has(h);
   }
   function loadRecent() {
     try {
-      const raw = JSON.parse(localStorage.getItem(SCOPE_KEY) || '[]');
-      if (!Array.isArray(raw)) return [];
-      return raw.filter((x) => x && typeof x.title === 'string' && isSafeHref(x.href)).slice(0, 3);
-    } catch { return []; }
+      const stored = localStorage.getItem(SCOPE_KEY);
+      if (!stored) return [];
+      const raw = JSON.parse(stored);
+      if (!Array.isArray(raw)) {
+        try { localStorage.removeItem(SCOPE_KEY); } catch {}
+        return [];
+      }
+      const seen = new Set();
+      const filtered = raw.filter((item) => {
+        if (
+          !item
+          || typeof item.title !== 'string'
+          || !item.title
+          || typeof item.href !== 'string'
+          || !VALID_TRACKED_HREFS.has(item.href)
+          || !isSafeHref(item.href)
+          || seen.has(item.href)
+        ) {
+          return false;
+        }
+        seen.add(item.href);
+        return true;
+      }).slice(0, 3).map((item) => ({ title: item.title, href: item.href }));
+      if (filtered.length !== raw.length) {
+        try {
+          if (filtered.length) {
+            localStorage.setItem(SCOPE_KEY, JSON.stringify(filtered));
+          } else {
+            localStorage.removeItem(SCOPE_KEY);
+          }
+        } catch {}
+      }
+      return filtered;
+    } catch {
+      try { localStorage.removeItem(SCOPE_KEY); } catch {}
+      return [];
+    }
   }
   function renderRecent() {
     if (!recentBar || !recentLinks) return;
-    const list = loadRecent();
+    const list = loadRecent().filter((item) => item && typeof item.href === 'string' && VALID_TRACKED_HREFS.has(item.href));
     recentLinks.replaceChildren();
     if (!list.length) {
       recentBar.hidden = true;
@@ -1084,7 +1118,7 @@ JS_TEMPLATE = r"""
     recentBar.hidden = false;
   }
   function recordRecent(title, href) {
-    if (!title || !isSafeHref(href)) return;
+    if (!title || typeof href !== 'string' || !VALID_TRACKED_HREFS.has(href) || !isSafeHref(href)) return;
     const list = loadRecent().filter((x) => x.href !== href);
     list.unshift({ title, href });
     try { localStorage.setItem(SCOPE_KEY, JSON.stringify(list.slice(0, 3))); } catch {}
@@ -2254,12 +2288,107 @@ def _assert_case_links_owned(
                 )
 
 
+def _has_numbered_report_prefix(name: str) -> bool:
+    return len(name) >= 3 and name[:2].isdigit() and name[2] == "-"
+
+
+def _collect_root_collision_state(
+    root_fd: int,
+    *,
+    separate_out_dir: bool,
+    aliases: Mapping[str, str],
+) -> tuple[set[str], set[str]]:
+    reserved_names: set[str] = {"index.html"} | set(aliases.keys())
+    numbered_prefixes: set[str] = set()
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=root_fd)
+    try:
+        with os.scandir(scan_fd) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    finally:
+        os.close(scan_fd)
+
+    for ent in entries:
+        name = ent.name
+        try:
+            is_sym = ent.is_symlink()
+            is_reg = (not is_sym) and ent.is_file(follow_symlinks=False)
+        except OSError:
+            is_sym = False
+            is_reg = False
+
+        is_generated_portal = False
+        if is_reg and _is_safe_segment(name) and Path(name).suffix.lower() in (".html", ".htm"):
+            try:
+                _, head_bytes = _read_rel_file_at_fd(root_fd, [name], max_bytes=65536)
+            except (OSError, ValueError):
+                head_bytes = b""
+            head_txt = head_bytes.decode("utf-8", errors="replace")
+            if PORTAL_GENERATED_MARKER in head_txt and not has_clinical_deliverable_markers(head_bytes):
+                is_generated_portal = True
+
+        if separate_out_dir or not is_generated_portal:
+            reserved_names.add(name)
+
+        if (
+            is_reg
+            and not is_generated_portal
+            and not name.startswith(".")
+            and Path(name).suffix.lower() in ALLOWED_TARGET_EXTENSIONS
+            and _has_numbered_report_prefix(name)
+        ):
+            numbered_prefixes.add(name[:3])
+
+    return reserved_names, numbered_prefixes
+
+
+def _allocate_standalone_filename(
+    slug: str,
+    *,
+    output_leaf: str,
+    reserved_names: set[str],
+    seen_standalones: set[str],
+    peer_default_names: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    blocked_low = {"index.html"} | ({output_leaf.lower()} if output_leaf else set())
+    blocked_low.update(n.lower() for n in reserved_names)
+    blocked_low.update(n.lower() for n in seen_standalones)
+    peer_low = {n.lower() for n in peer_default_names} - {f"{slug}.html".lower()}
+
+    primary_cands = [f"{slug}.html"]
+    if not slug.startswith("case-"):
+        primary_cands.append(f"case-{slug}.html")
+    primary_cands.append(f"{slug}-portal.html")
+    primary_cands.append(f"portal-{slug}.html")
+
+    def _usable(cand: str) -> bool:
+        cl = cand.lower()
+        return (
+            _is_safe_segment(cand)
+            and cl.endswith(".html")
+            and not _has_numbered_report_prefix(cand)
+            and cl not in blocked_low
+            and cl not in peer_low
+        )
+
+    for cand in primary_cands:
+        if _usable(cand):
+            return cand
+    idx = 2
+    while True:
+        cand = f"portal-{slug}-{idx}.html"
+        if _usable(cand):
+            return cand
+        idx += 1
+
+
 def _discover_portal_model(
     root_fd: int,
     *,
     output_leaf: str,
     standalone_enabled: bool,
-    existing_root_files: set[str],
+    reserved_root_names: set[str],
     title_override: str = "",
     subtitle_override: str = "",
 ) -> dict[str, Any]:
@@ -2292,6 +2421,12 @@ def _discover_portal_model(
             owner_by_inode[ino_key] = (slug, f["rel"])
 
     discovered_root_rels = {d["rel"] for d in discovered if len(d["parts"]) == 1}
+    effective_reserved = reserved_root_names | discovered_root_rels
+    peer_default_names = {
+        f"{s}.html"
+        for s in ordered_slugs
+        if s != "default" and not _has_numbered_report_prefix(f"{s}.html")
+    }
     seen_standalones: set[str] = set()
 
     cases: list[dict[str, Any]] = []
@@ -2310,16 +2445,14 @@ def _discover_portal_model(
 
         standalone_file = ""
         if standalone_enabled and slug != "default":
-            for cand_sfile in (f"{slug}.html", f"portal-{slug}.html"):
-                if (
-                    cand_sfile not in discovered_root_rels
-                    and cand_sfile != output_leaf
-                    and cand_sfile != "index.html"
-                    and cand_sfile not in seen_standalones
-                ):
-                    standalone_file = cand_sfile
-                    seen_standalones.add(cand_sfile)
-                    break
+            standalone_file = _allocate_standalone_filename(
+                slug,
+                output_leaf=output_leaf,
+                reserved_names=effective_reserved,
+                seen_standalones=seen_standalones,
+                peer_default_names=peer_default_names,
+            )
+            seen_standalones.add(standalone_file)
 
         pdf_count = sum(1 for it in items if it.get("pdf_href") or it["href"].lower().endswith(".pdf"))
         badge = f"含 {pdf_count} 份 PDF 伴侣" if pdf_count else "本地离线归档"
@@ -2403,6 +2536,8 @@ def _load_validated_manifest_model(
     aliases: Mapping[str, str],
     output_leaf: str,
     standalone_enabled: bool,
+    reserved_root_names: set[str],
+    root_numbered_prefixes: set[str],
     title_override: str = "",
     subtitle_override: str = "",
 ) -> dict[str, Any]:
@@ -2424,9 +2559,28 @@ def _load_validated_manifest_model(
         3: ("T3", "多学科专家深读", "主诊与多学科医师参考"),
     }
 
+    reserved_low = {n.lower() for n in reserved_root_names} | set(k.lower() for k in aliases)
+    portal_out_low = {"index.html"} | ({output_leaf.lower()} if output_leaf else set())
+    peer_default_names: set[str] = set()
+    peer_explicit_by_idx: dict[int, str] = {}
+    for idx_pre, rc_pre in enumerate(raw_cases):
+        if isinstance(rc_pre, dict):
+            s_pre = str(rc_pre.get("slug") or rc_pre.get("id") or "").strip().lower()
+            raw_sf_pre = rc_pre.get("standalone_file")
+            if isinstance(raw_sf_pre, str) and raw_sf_pre.strip():
+                peer_explicit_by_idx[idx_pre] = raw_sf_pre.strip()
+            elif (
+                ("standalone_file" not in rc_pre or raw_sf_pre == "")
+                and rc_pre.get("is_patient") is not False
+                and _SAFE_SLUG_RE.fullmatch(s_pre)
+                and not _has_numbered_report_prefix(f"{s_pre}.html")
+            ):
+                peer_default_names.add(f"{s_pre}.html")
+
     seen_ids: set[str] = set()
     seen_slugs: set[str] = set()
     seen_standalones: set[str] = set()
+    seen_standalones_low: set[str] = set()
     case_specs: list[dict[str, Any]] = []
 
     for case_idx, rc in enumerate(raw_cases):
@@ -2482,17 +2636,43 @@ def _load_validated_manifest_model(
                 sfile = ""
             elif not is_patient and "standalone_file" not in rc:
                 sfile = ""
+            elif "standalone_file" in rc and str(rc.get("standalone_file") or "").strip():
+                if not isinstance(rc["standalone_file"], str):
+                    raise ValueError(f"unsafe standalone_file {rc['standalone_file']!r} in case {slug!r}")
+                raw_sf = rc["standalone_file"].strip()
+                raw_sf_low = raw_sf.lower()
+                if not _is_safe_segment(raw_sf) or Path(raw_sf).suffix.lower() != ".html":
+                    raise ValueError(f"unsafe standalone_file {raw_sf!r} in case {slug!r}")
+                if raw_sf_low in portal_out_low:
+                    raise ValueError(f"standalone_file {raw_sf!r} collides with portal output {output_leaf!r}")
+                if raw_sf_low in seen_standalones_low or raw_sf_low in (
+                    {n.lower() for n in peer_default_names} - {f"{slug}.html".lower()}
+                ):
+                    raise ValueError(f"duplicate standalone_file {raw_sf!r} across cases")
+                if raw_sf_low in reserved_low:
+                    raise ValueError(
+                        f"standalone_file {raw_sf!r} in case {slug!r} collides with existing report or alias"
+                    )
+                if _has_numbered_report_prefix(raw_sf) and raw_sf[:3] in root_numbered_prefixes:
+                    raise ValueError(
+                        f"standalone_file {raw_sf!r} in case {slug!r} collides with numbered report prefix {raw_sf[:3]!r}"
+                    )
+                seen_standalones.add(raw_sf)
+                seen_standalones_low.add(raw_sf_low)
+                sfile = raw_sf
             else:
-                raw_sf = str(rc.get("standalone_file") or f"{slug}.html").strip()
-                if raw_sf:
-                    if not _is_safe_segment(raw_sf) or Path(raw_sf).suffix.lower() != ".html":
-                        raise ValueError(f"unsafe standalone_file {raw_sf!r} in case {slug!r}")
-                    if raw_sf == output_leaf:
-                        raise ValueError(f"standalone_file {raw_sf!r} collides with portal output {output_leaf!r}")
-                    if raw_sf in seen_standalones:
-                        raise ValueError(f"duplicate standalone_file {raw_sf!r} across cases")
-                    seen_standalones.add(raw_sf)
-                    sfile = raw_sf
+                if "standalone_file" in rc and not isinstance(rc["standalone_file"], str):
+                    raise ValueError(f"unsafe standalone_file {rc['standalone_file']!r} in case {slug!r}")
+                other_explicit = {v for k, v in peer_explicit_by_idx.items() if k != case_idx}
+                sfile = _allocate_standalone_filename(
+                    slug,
+                    output_leaf=output_leaf,
+                    reserved_names=reserved_root_names,
+                    seen_standalones=seen_standalones,
+                    peer_default_names=peer_default_names | other_explicit,
+                )
+                seen_standalones.add(sfile)
+                seen_standalones_low.add(sfile.lower())
 
         dir_tokens, prefix_tokens = _derive_case_tokens(slug, cid)
         if case_dir:
@@ -3264,14 +3444,11 @@ def build_portal_index(
                 manifest_source = str(canon_rdir / "reports-manifest.json")
                 eff_mode = "manifest"
 
-        o_dir = getattr(os, "O_DIRECTORY", 0)
-        o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-        scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=root_fd)
-        try:
-            with os.scandir(scan_fd) as it:
-                existing_root_files = {e.name for e in it if e.is_file(follow_symlinks=False)}
-        finally:
-            os.close(scan_fd)
+        reserved_root_names, root_numbered_prefixes = _collect_root_collision_state(
+            root_fd,
+            separate_out_dir=owns_out_fd,
+            aliases=aliases,
+        )
 
         if eff_mode == "manifest":
             model = _load_validated_manifest_model(
@@ -3280,6 +3457,8 @@ def build_portal_index(
                 aliases=aliases,
                 output_leaf=out_leaf,
                 standalone_enabled=standalone,
+                reserved_root_names=reserved_root_names,
+                root_numbered_prefixes=root_numbered_prefixes,
                 title_override=title,
                 subtitle_override=subtitle,
             )
@@ -3288,7 +3467,7 @@ def build_portal_index(
                 root_fd,
                 output_leaf=out_leaf,
                 standalone_enabled=standalone,
-                existing_root_files=existing_root_files,
+                reserved_root_names=reserved_root_names,
                 title_override=title,
                 subtitle_override=subtitle,
             )

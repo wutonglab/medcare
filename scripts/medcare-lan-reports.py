@@ -288,6 +288,17 @@ def _resolve_from_fd(
             return None
         else:
             return None
+    if (
+        portal_fd is not None
+        and portal_fd >= 0
+        and len(parts) == 1
+        and req_ext == ".html"
+    ):
+        st_portal, res_portal = _open_from_root_fd(portal_fd, [parts[0]], head_only=head_only)
+        if st_portal == "ok":
+            return res_portal
+        if st_portal != "absent":
+            return None
     if len(parts) == 1 and len(parts[0]) >= 3 and parts[0][:2].isdigit() and parts[0][2] == "-":
         prefix = parts[0][:3]
         cands = [
@@ -302,15 +313,6 @@ def _resolve_from_fd(
         if len(cands) == 1:
             st_fb, res_fb = _open_from_root_fd(root_fd, [cands[0]], head_only=head_only)
             return res_fb if st_fb == "ok" else None
-    if (
-        portal_fd is not None
-        and portal_fd >= 0
-        and len(parts) == 1
-        and req_ext == ".html"
-    ):
-        st_portal, res_portal = _open_from_root_fd(portal_fd, [parts[0]], head_only=head_only)
-        if st_portal == "ok":
-            return res_portal
     return None
 
 

@@ -427,6 +427,25 @@ class LANReportsServerTests(unittest.TestCase):
             st_den, _, _ = self._request(port, "GET", denied_portal)
             self.assertEqual(st_den, 404, denied_portal)
 
+        # 5) Exact portal_dir .html wins over fuzzy NN- prefix fallback while preserving unique NN- fallback for absent pages
+        portal_01_alpha = b"<!doctype html>\n<!-- medcare-portal-index:generated -->\n<h1>Case 01-Alpha</h1>\n"
+        portal_case_01_alpha = b"<!doctype html>\n<!-- medcare-portal-index:generated -->\n<h1>Safe Case 01-Alpha</h1>\n"
+        (pdir / "01-alpha.html").write_bytes(portal_01_alpha)
+        (pdir / "case-01-alpha.html").write_bytes(portal_case_01_alpha)
+        (pdir / "01-sym-portal.html").symlink_to(self.base / "outside.html")
+
+        for p_path, expected_bytes in (("/01-alpha.html", portal_01_alpha), ("/case-01-alpha.html", portal_case_01_alpha)):
+            st_num_p, _, b_num_p = self._request(port, "GET", p_path)
+            self.assertEqual((st_num_p, b_num_p), (200, expected_bytes), p_path)
+            st_num_h, h_num_h, b_num_h = self._request(port, "HEAD", p_path)
+            self.assertEqual((st_num_h, int(h_num_h["content-length"]), b_num_h), (200, len(expected_bytes), b""))
+
+        st_sym_01, _, _ = self._request(port, "GET", "/01-sym-portal.html")
+        self.assertEqual(st_sym_01, 404)
+
+        st_other_01, _, b_other_01 = self._request(port, "GET", "/01-other.html")
+        self.assertEqual((st_other_01, b_other_01), (200, b"<h1>Synthetic Report</h1>\n"))
+
         srv.shutdown()
         srv.server_close()
         self.assertEqual(srv.portal_fd, -1)

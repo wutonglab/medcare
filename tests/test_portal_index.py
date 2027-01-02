@@ -2,6 +2,9 @@ import contextlib
 import io
 import json
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -504,6 +507,179 @@ class PortalIndexTests(unittest.TestCase):
         c6_portal_in_clinical = reconcile.check6_report_manifests(ws_rep, expected_commit="deadbeef")
         self.assertEqual(c6_portal_in_clinical["verdict"], "FAIL")
         self.assertTrue(any("index.html" in v for v in c6_portal_in_clinical["violations"]))
+
+    def test_recent_history_filtering_and_non_colliding_standalone_allocation(self) -> None:
+        # 1) Stale Recently Viewed hrefs from a reassigned/removed report are dropped and pruned on reload
+        rdir = self.base / "repub-reports"
+        rdir.mkdir(mode=0o700)
+        (rdir / "alpha-own.html").write_text("<title>Alpha Own</title>", encoding="utf-8")
+        (rdir / "reassigned.html").write_text("<title>Reassigned Report</title>", encoding="utf-8")
+        (rdir / "beta-own.html").write_text("<title>Beta Own</title>", encoding="utf-8")
+
+        mf_p = self.base / "repub-manifest.json"
+        mf_v2 = {
+            "schema_version": 2,
+            "cases": [
+                {
+                    "slug": "case-alpha",
+                    "name": "合成病例 Alpha",
+                    "allowed_files": ["alpha-own.html"],
+                    "tiers": [{"tier": 1, "title": "Alpha 当前指南", "primary_href": "alpha-own.html"}],
+                    "stages": [{"stage_title": "S1", "items": [{"href": "alpha-own.html", "title": "Alpha 当前指南"}]}],
+                },
+                {
+                    "slug": "case-beta",
+                    "name": "合成病例 Beta",
+                    "allowed_files": ["beta-own.html", "reassigned.html"],
+                    "tiers": [{"tier": 1, "title": "Beta 当前指南", "primary_href": "reassigned.html"}],
+                    "stages": [
+                        {
+                            "stage_title": "S1",
+                            "items": [
+                                {"href": "reassigned.html", "title": "Reassigned Report"},
+                                {"href": "beta-own.html", "title": "Beta Own"},
+                            ],
+                        }
+                    ],
+                },
+            ],
+        }
+        mf_p.write_text(json.dumps(mf_v2, ensure_ascii=False), encoding="utf-8")
+        portal_index.build_portal_index(rdir, manifest_path=mf_p)
+        alpha_html = (rdir / "case-alpha.html").read_text(encoding="utf-8")
+        self.assertIn("VALID_TRACKED_HREFS", alpha_html)
+        self.assertNotIn("reassigned.html", alpha_html)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            m_script = re.search(r"<script>(.*)</script>", alpha_html, re.DOTALL)
+            self.assertIsNotNone(m_script)
+            tracked_hrefs = re.findall(r'<a\b[^>]*\bhref="([^"]+)"[^>]*\bdata-track-title="([^"]+)"', alpha_html)
+            self.assertTrue(tracked_hrefs)
+            harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const payload = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+function runScenario(initialStore, clickFakeHref) {
+  const store = Object.assign({}, initialStore);
+  const anchors = payload.anchors.map(([href, title]) => ({
+    getAttribute: (k) => (k === 'href' ? href : (k === 'data-track-title' ? title : null)),
+  }));
+  const recentBar = { hidden: false };
+  const rendered = [];
+  const recentLinks = {
+    replaceChildren() { rendered.length = 0; },
+    appendChild(el) { rendered.push({ href: el.href, text: el.textContent }); },
+  };
+  let clickHandler = null;
+  const ctx = {
+    window: { location: { hash: '', origin: 'http://127.0.0.1:8088', href: 'http://127.0.0.1:8088/case-alpha.html' }, addEventListener() {}, matchMedia: () => ({ matches: false }) },
+    history: { replaceState() {} },
+    navigator: {},
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
+    },
+    document: {
+      documentElement: { getAttribute: () => null, setAttribute() {} },
+      getElementById: (id) => (id === 'recent-bar' ? recentBar : (id === 'recent-links' ? recentLinks : null)),
+      querySelectorAll: (sel) => (sel === 'a[data-track-title]' ? anchors : []),
+      createElement: () => ({ style: {}, setAttribute() {}, focus() {}, select() {} }),
+      addEventListener: (ev, fn) => { if (ev === 'click') clickHandler = fn; },
+      body: { appendChild() {}, removeChild() {} },
+    },
+    URL,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  };
+  vm.runInNewContext(payload.script, ctx);
+  if (clickFakeHref && clickHandler) {
+    clickHandler({
+      target: {
+        closest: (sel) => sel === 'a[data-track-title]' ? {
+          getAttribute: (k) => (k === 'data-track-title' ? 'Injected Stale' : clickFakeHref),
+        } : null,
+      },
+    });
+  }
+  return { hidden: recentBar.hidden, rendered, stored: store['medcare-recent-case-alpha'] ?? null };
+}
+const staleOnly = runScenario({
+  'medcare-recent-case-alpha': JSON.stringify([{ title: 'Reassigned Report', href: '/reassigned.html' }]),
+}, '/reassigned.html');
+const mixed = runScenario({
+  'medcare-recent-case-alpha': JSON.stringify([
+    { title: 'Reassigned Report', href: '/reassigned.html' },
+    { title: 'Alpha 当前指南', href: '/alpha-own.html' },
+  ]),
+}, null);
+console.log(JSON.stringify({ staleOnly, mixed }));
+"""
+            js_in = self.base / "portal-js-payload.json"
+            js_runner = self.base / "portal-js-runner.js"
+            js_in.write_text(json.dumps({"script": m_script.group(1), "anchors": tracked_hrefs}), encoding="utf-8")
+            js_runner.write_text(harness, encoding="utf-8")
+            proc = subprocess.run([node_bin, str(js_runner), str(js_in)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            js_res = json.loads(proc.stdout)
+            self.assertTrue(js_res["staleOnly"]["hidden"])
+            self.assertEqual(js_res["staleOnly"]["rendered"], [])
+            self.assertIsNone(js_res["staleOnly"]["stored"])
+            self.assertFalse(js_res["mixed"]["hidden"])
+            self.assertEqual([x["href"] for x in js_res["mixed"]["rendered"]], ["/alpha-own.html"])
+            self.assertEqual(json.loads(js_res["mixed"]["stored"]), [{"title": "Alpha 当前指南", "href": "/alpha-own.html"}])
+
+        # 2) Numbered discovery slug (01-alpha) & report/alias collisions allocate safe standalone filenames
+        ndir = self.base / "numbered-disc"
+        pout = self.base / "numbered-portal-out"
+        (ndir / "01-alpha").mkdir(parents=True)
+        (ndir / "case-alpha").mkdir(parents=True)
+        (ndir / "case-beta").mkdir(parents=True)
+        (ndir / "case-gamma").mkdir(parents=True)
+        (ndir / "01-summary.html").write_text("<title>Flat Summary</title>", encoding="utf-8")
+        (ndir / "case-beta.html").write_text("<title>Flat Beta Collision</title>", encoding="utf-8")
+        (ndir / "01-alpha/01-family-2027-01-02.html").write_text("<title>01 Alpha Family</title>", encoding="utf-8")
+        (ndir / "case-alpha/01-mdt-2027-01-02.html").write_text("<title>Case Alpha MDT</title>", encoding="utf-8")
+        (ndir / "case-beta/01-family-2027-01-02.html").write_text("<title>Case Beta Family</title>", encoding="utf-8")
+        (ndir / "case-gamma/01-family-2027-01-02.html").write_text("<title>Case Gamma Family</title>", encoding="utf-8")
+        aliases_f = self.base / "num-aliases.json"
+        aliases_f.write_text(json.dumps({"case-gamma.html": "01-summary.html"}), encoding="utf-8")
+
+        res_num = portal_index.build_portal_index(ndir, out_dir=pout, aliases_file=aliases_f)
+        sp_names = {Path(p).name for p in res_num["standalone_pages"]}
+        self.assertEqual(
+            sp_names,
+            {"case-01-alpha.html", "case-alpha.html", "case-beta-portal.html", "case-gamma-portal.html"},
+        )
+        self.assertFalse((pout / "01-alpha.html").exists())
+        root_idx = (pout / "index.html").read_text(encoding="utf-8")
+        self.assertIn("/case-01-alpha.html", root_idx)
+        self.assertNotIn('href="/01-alpha.html"', root_idx)
+
+        # Manifest validation rejects explicit standalone_file colliding with report, alias, index.html, or NN- prefix
+        for bad_sf in ("01-summary.html", "case-gamma.html", "index.html", "01-custom.html"):
+            bad_mf = self.base / "bad-sf-mf.json"
+            bad_mf.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "cases": [
+                            {
+                                "slug": "case-alpha",
+                                "name": "Alpha",
+                                "case_dir": "case-alpha",
+                                "standalone_file": bad_sf,
+                                "tiers": [{"tier": 1, "title": "T1", "primary_href": "case-alpha/01-mdt-2027-01-02.html"}],
+                                "stages": [{"stage_title": "S1", "items": [{"href": "case-alpha/01-mdt-2027-01-02.html", "title": "T1"}]}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError, msg=bad_sf):
+                portal_index.build_portal_index(ndir, out_dir=pout, manifest_path=bad_mf, aliases_file=aliases_f)
 
 
 if __name__ == "__main__":
