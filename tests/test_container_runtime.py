@@ -652,6 +652,130 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             self.assertTrue((pdf_dir / "sample-paper.pdf").read_bytes().startswith(b"%PDF-1.4"))
             self.assertEqual(list(caller_tmp.iterdir()), [])
 
+    def test_container_key_hygiene_skill_mirror_and_release_workflow_invariants(self):
+        import configparser, textwrap
+
+        df_txt = (ENGINE_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        core_stage, aio_stage = df_txt.split("FROM core AS all-in-one", 1)
+        self.assertIn("COPY .devin/skills /opt/medcare/.devin/skills", core_stage)
+        self.assertIn("/opt/medcare/.devin", core_stage)
+        self.assertNotIn("xrdp-keygen", df_txt)
+        self.assertNotIn("xrdp-keygen", (ENGINE_ROOT / "plugins/browser/image/Dockerfile").read_text(encoding="utf-8"))
+        for scrubbed in (
+            "/etc/xrdp/rsakeys.ini",
+            "/etc/xrdp/key.pem",
+            "/etc/xrdp/cert.pem",
+            "/etc/ssl/private/ssl-cert-snakeoil.key",
+            "/etc/ssl/certs/ssl-cert-snakeoil.pem",
+        ):
+            self.assertIn(scrubbed, aio_stage)
+
+        xrdp_cfg = configparser.ConfigParser()
+        xrdp_cfg.read_string((ENGINE_ROOT / "plugins/browser/image/xrdp.ini").read_text(encoding="utf-8"))
+        self.assertEqual(xrdp_cfg.get("Globals", "certificate"), "/run/medcare/xrdp/cert.pem")
+        self.assertEqual(xrdp_cfg.get("Globals", "key_file"), "/run/medcare/xrdp/key.pem")
+
+        for rel_ep in ("scripts/container-entrypoint.sh", "plugins/browser/image/entrypoint.sh"):
+            ep_p = ENGINE_ROOT / rel_ep
+            ep_txt = ep_p.read_text(encoding="utf-8")
+            self.assertEqual(subprocess.run(["bash", "-n", str(ep_p)], capture_output=True).returncode, 0)
+            self.assertIn('XRDP_RUNTIME_DIR="/run/medcare/xrdp"', ep_txt)
+            self.assertIn("xrdp-keygen", ep_txt)
+            self.assertIn('"key.pem", 0o600', ep_txt)
+            self.assertIn('"rsakeys.ini", 0o600', ep_txt)
+            self.assertNotIn("snakeoil", ep_txt)
+
+        wf_txt = (ENGINE_ROOT / ".github/workflows/release-container.yml").read_text(encoding="utf-8")
+        for req_line in (
+            "group: release-container",
+            "cancel-in-progress: false",
+            "required: true",
+            "ref: ${{ github.sha }}",
+            "ref: refs/tags/${{ steps.preflight.outputs.tag }}",
+            "if: github.event_name == 'push' && steps.meta.outputs.is_stable == 'true'",
+            'docker buildx imagetools create -t "${GHCR_REPO}:core" "${GHCR_REPO}@${CORE_DIGEST}"',
+            'docker buildx imagetools create -t "${GHCR_REPO}:latest" "${GHCR_REPO}@${AIO_DIGEST}"',
+        ):
+            self.assertIn(req_line, wf_txt)
+        self.assertNotIn('default: "main"', wf_txt)
+
+        run_blocks: list[str] = []
+        lines = wf_txt.splitlines()
+        idx = 0
+        while idx < len(lines):
+            stripped = lines[idx].lstrip(" ")
+            indent = len(lines[idx]) - len(stripped)
+            if stripped == "run: |":
+                body: list[str] = []
+                idx += 1
+                while idx < len(lines):
+                    cur = lines[idx]
+                    if cur.strip() and (len(cur) - len(cur.lstrip(" "))) <= indent:
+                        break
+                    body.append(cur)
+                    idx += 1
+                run_blocks.append(textwrap.dedent("\n".join(body)))
+                continue
+            idx += 1
+        self.assertEqual(len(run_blocks), 3)
+        preflight_sh, meta_sh, promote_sh = run_blocks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            bin_d = t / "bin"
+            bin_d.mkdir(mode=0o700)
+            (bin_d / "gh").write_text('#!/usr/bin/env bash\n[[ "$*" == *"tags/v2."* ]] && exit 0 || exit 1\n', encoding="utf-8")
+            docker_log = t / "imagetools.log"
+            (bin_d / "docker").write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{docker_log}"\n', encoding="utf-8")
+            os.chmod(bin_d / "gh", 0o700)
+            os.chmod(bin_d / "docker", 0o700)
+
+            repo = t / "repo"
+            origin = t / "origin.git"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            (repo / "pyproject.toml").write_text('[project]\nname = "medcare"\nversion = "2.2.0"\n', encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "pyproject.toml"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-m", "init"],
+                check=True, capture_output=True,
+            )
+            head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            max_rc_tag = "v2.2.0-" + ("r" * 113)
+            self.assertEqual(len(max_rc_tag), 120)
+            for tg in ("v2.2.0", max_rc_tag, "v2.3.0-rc.1"):
+                subprocess.run(["git", "-C", str(repo), "tag", tg], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "push", "--tags", "origin", "HEAD:main"], check=True, capture_output=True)
+
+            base_env = {"PATH": f"{bin_d}:{os.environ.get('PATH', '/usr/bin:/bin')}", "REPO_SLUG": "wutonglab/medcare", "GH_TOKEN": "tok", "DH_USERNAME": "", "DH_TOKEN": ""}
+            for bad_tag in ("main", "refs/heads/main", "2.2.0", "v2.2", "v2.2.0..1", "v2.2.0.", "v2.2.0-", "v2.2.0-" + ("x" * 114), "v9.9.9"):
+                out_f = t / "bad.out"
+                r_bad = subprocess.run(["bash", "-c", preflight_sh], cwd=repo, env={**base_env, "EVENT_NAME": "workflow_dispatch", "INPUT_TAG": bad_tag, "REF_NAME": "", "FULL_REF": "", "GITHUB_OUTPUT": str(out_f)}, capture_output=True, text=True)
+                self.assertNotEqual(r_bad.returncode, 0, f"expected preflight rejection for {bad_tag}")
+
+            for tg, exp_stable in (("v2.2.0", "true"), (max_rc_tag, "false")):
+                pf_out, mt_out = t / f"pf-{exp_stable}.out", t / f"mt-{exp_stable}.out"
+                subprocess.run(["bash", "-c", preflight_sh], cwd=repo, check=True, env={**base_env, "EVENT_NAME": "push", "REF_NAME": tg, "FULL_REF": f"refs/tags/{tg}", "INPUT_TAG": "", "GITHUB_OUTPUT": str(pf_out)}, capture_output=True, text=True)
+                subprocess.run(["bash", "-c", meta_sh], cwd=repo, check=True, env={**base_env, "EVENT_NAME": "push", "EXPECTED_SHA": head_sha, "TAG": tg, "GHCR_REPO": "ghcr.io/wutonglab/medcare", "DOCKERHUB_ENABLED": "false", "DH_IMAGE_REPO": "", "GITHUB_OUTPUT": str(mt_out)}, capture_output=True, text=True)
+                mt_txt = mt_out.read_text(encoding="utf-8")
+                self.assertIn(f"is_stable={exp_stable}\n", mt_txt)
+                self.assertNotIn(":latest\n", mt_txt)
+                self.assertNotIn(":core\n", mt_txt)
+
+            d_core = "sha256:" + ("a" * 64)
+            d_aio = "sha256:" + ("b" * 64)
+            prom_env = {**base_env, "TAG": "v2.2.0", "GHCR_REPO": "ghcr.io/wutonglab/medcare", "DOCKERHUB_ENABLED": "true", "DH_IMAGE_REPO": "docker.io/wutonglab/medcare", "CORE_DIGEST": d_core, "AIO_DIGEST": d_aio}
+            subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+            self.assertEqual(len(docker_log.read_text(encoding="utf-8").splitlines()), 4)
+
+            docker_log.write_text("", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "tag", "v2.10.0"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "push", "--tags", "origin"], check=True, capture_output=True)
+            r_skip = subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+            self.assertIn("higher stable tag v2.10.0 exists", r_skip.stdout)
+            self.assertEqual(docker_log.read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

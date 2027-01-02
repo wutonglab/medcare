@@ -7,9 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release git tag (e.g. v2.2.0) or branch ref (default: main) to build and push"
-        required: false
-        default: "main"
+        description: "Existing release tag to build/backfill, e.g. v2.2.0"
+        required: true
         type: string
 
 permissions:
@@ -17,7 +16,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: release-container-${{ inputs.tag || github.ref }}
+  group: release-container
   cancel-in-progress: false
 
 jobs:
@@ -26,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Validate target ref & check optional Docker Hub credentials
+      - name: Validate release tag & check optional Docker Hub credentials
         id: preflight
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -34,33 +33,40 @@ jobs:
           FULL_REF: ${{ github.ref }}
           INPUT_TAG: ${{ inputs.tag }}
           REPO_SLUG: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DH_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
 
           if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            target_ref="${INPUT_TAG:-main}"
+            tag="${INPUT_TAG}"
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            tag="${REF_NAME}"
+            if [[ "${FULL_REF}" != "refs/tags/${tag}" ]]; then
+              echo "::error::Push event ref '${FULL_REF}' is not a qualified release tag ref 'refs/tags/${tag}'." >&2
+              exit 1
+            fi
           else
-            target_ref="${REF_NAME}"
-          fi
-
-          if [[ ! "${target_ref}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || [[ "${target_ref}" == *".."* ]] || [[ "${target_ref}" == *. ]]; then
-            echo "::error::Invalid tag/ref '${target_ref}': must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ without '..' or trailing '.'." >&2
+            echo "::error::Unsupported triggering event '${EVENT_NAME}'." >&2
             exit 1
           fi
 
-          if [[ "${target_ref}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
-            echo "::error::Bare semver '${target_ref}' is ambiguous; pass the 'v'-prefixed release tag 'v${target_ref}'." >&2
+          if (( ${#tag} == 0 || ${#tag} > 120 )); then
+            echo "::error::Invalid release tag '${tag}': length ${#tag} exceeds max 120 chars (keeps 'core-${tag}' <= 128 registry limit)." >&2
             exit 1
           fi
 
-          if [[ "${EVENT_NAME}" == "push" ]]; then
-            checkout_ref="${FULL_REF}"
-          elif [[ "${target_ref}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
-            checkout_ref="refs/tags/${target_ref}"
-          else
-            checkout_ref="${target_ref}"
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?$ ]] || [[ "${tag}" == *".."* ]] || [[ "${tag}" == *. ]] || [[ "${tag}" == *- ]]; then
+            echo "::error::Invalid release tag '${tag}': must match strict SemVer tag ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z._-]+)?$ without '..' or trailing '.'/'-'." >&2
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if ! gh api "repos/${REPO_SLUG}/git/ref/tags/${tag}" >/dev/null; then
+              echo "::error::Release tag 'refs/tags/${tag}' does not exist on origin (${REPO_SLUG})." >&2
+              exit 1
+            fi
           fi
 
           dockerhub_enabled="false"
@@ -79,83 +85,126 @@ jobs:
           fi
 
           repo_lc="$(printf '%s' "${REPO_SLUG}" | tr '[:upper:]' '[:lower:]')"
-          echo "DH_IMAGE_REPO=${dh_image_repo}" >> "${GITHUB_ENV}"
           {
-            echo "target_ref=${target_ref}"
-            echo "checkout_ref=${checkout_ref}"
+            echo "tag=${tag}"
             echo "ghcr_repo=ghcr.io/${repo_lc}"
             echo "dockerhub_enabled=${dockerhub_enabled}"
+            echo "dh_image_repo=${dh_image_repo}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Checkout validated target ref
+      - name: Checkout exact event commit SHA (tag push)
+        if: github.event_name == 'push'
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.preflight.outputs.checkout_ref }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: true
 
-      - name: Compute image tags & OCI metadata from checked-out tree
+      - name: Checkout qualified release tag (manual backfill)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.preflight.outputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute versioned image tags & OCI metadata from checked-out tree
         id: meta
         env:
-          TARGET_REF: ${{ steps.preflight.outputs.target_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          TAG: ${{ steps.preflight.outputs.tag }}
           GHCR_REPO: ${{ steps.preflight.outputs.ghcr_repo }}
+          DOCKERHUB_ENABLED: ${{ steps.preflight.outputs.dockerhub_enabled }}
+          DH_IMAGE_REPO: ${{ steps.preflight.outputs.dh_image_repo }}
           REPO_SLUG: ${{ github.repository }}
         run: |
           set -euo pipefail
 
           revision="$(git rev-parse HEAD)"
-          short_sha="$(git rev-parse --short=12 HEAD)"
+          if [[ "${EVENT_NAME}" == "push" && "${revision}" != "${EXPECTED_SHA}" ]]; then
+            echo "::error::Checked-out HEAD (${revision}) does not match triggering push SHA (${EXPECTED_SHA})." >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            git ls-remote --exit-code --refs origin "refs/tags/${TAG}" >/dev/null
+            if ! git show-ref --verify --quiet "refs/tags/${TAG}"; then
+              echo "::error::Tag 'refs/tags/${TAG}' missing after checkout." >&2
+              exit 1
+            fi
+            tag_commit="$(git rev-list -n 1 "refs/tags/${TAG}")"
+            if [[ "${revision}" != "${tag_commit}" ]]; then
+              echo "::error::Checked-out HEAD (${revision}) does not match refs/tags/${TAG} commit (${tag_commit})." >&2
+              exit 1
+            fi
+          fi
+
           created_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           engine_ver="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')"
 
-          primary_tag="${TARGET_REF}"
-          semver_tag=""
-          is_stable="false"
-
-          if [[ "${TARGET_REF}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [[ "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             semver_tag="${BASH_REMATCH[1]}"
             if [[ "${engine_ver}" != "${semver_tag}" ]]; then
-              echo "::error::Tag '${TARGET_REF}' does not match pyproject.toml version '${engine_ver}'." >&2
+              echo "::error::Tag '${TAG}' does not match pyproject.toml version '${engine_ver}'." >&2
               exit 1
             fi
-            oci_version="${semver_tag}"
             is_stable="true"
-          elif [[ "${TARGET_REF}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9._-]+)$ ]]; then
+          elif [[ "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z._-]+)$ ]]; then
             semver_tag="${BASH_REMATCH[1]}"
             base_ver="${semver_tag%%-*}"
             if [[ "${engine_ver}" != "${semver_tag}" && "${engine_ver}" != "${base_ver}" ]]; then
-              echo "::error::Prerelease tag '${TARGET_REF}' does not match pyproject.toml version '${engine_ver}'." >&2
+              echo "::error::Prerelease tag '${TAG}' does not match pyproject.toml version '${engine_ver}'." >&2
               exit 1
             fi
-            oci_version="${semver_tag}"
             is_stable="false"
           else
-            oci_version="${engine_ver}-${short_sha}"
-            is_stable="false"
+            echo "::error::Tag '${TAG}' failed SemVer parsing." >&2
+            exit 1
           fi
 
-          ghcr_aio=("${GHCR_REPO}:${primary_tag}")
-          ghcr_core=("${GHCR_REPO}:core-${primary_tag}")
-          if [[ -n "${semver_tag}" ]]; then
-            ghcr_aio+=("${GHCR_REPO}:${semver_tag}")
-            ghcr_core+=("${GHCR_REPO}:core-${semver_tag}")
-          fi
-          if [[ "${is_stable}" == "true" ]]; then
-            ghcr_aio+=("${GHCR_REPO}:latest")
-            ghcr_core+=("${GHCR_REPO}:core")
-          fi
+          # Phase 1 builds & pushes immutable versioned tags ONLY (never :latest or :core).
+          aio_suffixes=("${TAG}" "${semver_tag}")
+          core_suffixes=("core-${TAG}" "core-${semver_tag}")
+
+          for sfx in "${aio_suffixes[@]}" "${core_suffixes[@]}"; do
+            if (( ${#sfx} == 0 || ${#sfx} > 128 )) || [[ ! "${sfx}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "::error::Generated tag suffix '${sfx}' violates OCI/Docker 128-character tag rules." >&2
+              exit 1
+            fi
+            if [[ "${sfx}" == "latest" || "${sfx}" == "core" ]]; then
+              echo "::error::Phase 1 versioned tag list must not include floating alias '${sfx}'." >&2
+              exit 1
+            fi
+          done
+
+          aio_tags=()
+          core_tags=()
+          for sfx in "${aio_suffixes[@]}"; do
+            aio_tags+=("${GHCR_REPO}:${sfx}")
+            if [[ "${DOCKERHUB_ENABLED}" == "true" && -n "${DH_IMAGE_REPO}" ]]; then
+              aio_tags+=("${DH_IMAGE_REPO}:${sfx}")
+            fi
+          done
+          for sfx in "${core_suffixes[@]}"; do
+            core_tags+=("${GHCR_REPO}:${sfx}")
+            if [[ "${DOCKERHUB_ENABLED}" == "true" && -n "${DH_IMAGE_REPO}" ]]; then
+              core_tags+=("${DH_IMAGE_REPO}:${sfx}")
+            fi
+          done
 
           {
-            echo "revision=${revision}"
-            echo "created_utc=${created_utc}"
-            echo "oci_version=${oci_version}"
-            echo "oci_source=https://github.com/${REPO_SLUG}"
-            echo "primary_tag=${primary_tag}"
+            echo "tag=${TAG}"
             echo "semver_tag=${semver_tag}"
             echo "is_stable=${is_stable}"
-            echo "ghcr_aio_tags<<EOF"
-            printf '%s\n' "${ghcr_aio[@]}"
+            echo "revision=${revision}"
+            echo "created_utc=${created_utc}"
+            echo "oci_version=${semver_tag}"
+            echo "oci_source=https://github.com/${REPO_SLUG}"
+            echo "aio_tags<<EOF"
+            printf '%s\n' "${aio_tags[@]}"
             echo "EOF"
-            echo "ghcr_core_tags<<EOF"
-            printf '%s\n' "${ghcr_core[@]}"
+            echo "core_tags<<EOF"
+            printf '%s\n' "${core_tags[@]}"
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
 
@@ -177,7 +226,8 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push pure-CPU core target (linux/amd64)
+      - name: Build and push versioned pure-CPU core target (linux/amd64)
+        id: build_core
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -185,11 +235,7 @@ jobs:
           target: core
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ steps.meta.outputs.ghcr_core_tags }}
-            ${{ (steps.preflight.outputs.dockerhub_enabled == 'true' && env.DH_IMAGE_REPO != '') && format('{0}:core-{1}', env.DH_IMAGE_REPO, steps.meta.outputs.primary_tag) || '' }}
-            ${{ (steps.preflight.outputs.dockerhub_enabled == 'true' && env.DH_IMAGE_REPO != '' && steps.meta.outputs.semver_tag != '') && format('{0}:core-{1}', env.DH_IMAGE_REPO, steps.meta.outputs.semver_tag) || '' }}
-            ${{ (steps.preflight.outputs.dockerhub_enabled == 'true' && env.DH_IMAGE_REPO != '' && steps.meta.outputs.is_stable == 'true') && format('{0}:core', env.DH_IMAGE_REPO) || '' }}
+          tags: ${{ steps.meta.outputs.core_tags }}
           labels: |
             org.opencontainers.image.title=MedCare (core)
             org.opencontainers.image.description=Zero-PHI single-patient clinical record governance & quantitative 3D DICOM MCP engine (pure-CPU core target)
@@ -201,7 +247,8 @@ jobs:
           cache-from: type=gha,scope=core
           cache-to: type=gha,mode=max,scope=core
 
-      - name: Build and push unified all-in-one target (linux/amd64)
+      - name: Build and push versioned unified all-in-one target (linux/amd64)
+        id: build_aio
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -209,11 +256,7 @@ jobs:
           target: all-in-one
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ steps.meta.outputs.ghcr_aio_tags }}
-            ${{ (steps.preflight.outputs.dockerhub_enabled == 'true' && env.DH_IMAGE_REPO != '') && format('{0}:{1}', env.DH_IMAGE_REPO, steps.meta.outputs.primary_tag) || '' }}
-            ${{ (steps.preflight.outputs.dockerhub_enabled == 'true' && env.DH_IMAGE_REPO != '' && steps.meta.outputs.semver_tag != '') && format('{0}:{1}', env.DH_IMAGE_REPO, steps.meta.outputs.semver_tag) || '' }}
-            ${{ (steps.preflight.outputs.dockerhub_enabled == 'true' && env.DH_IMAGE_REPO != '' && steps.meta.outputs.is_stable == 'true') && format('{0}:latest', env.DH_IMAGE_REPO) || '' }}
+          tags: ${{ steps.meta.outputs.aio_tags }}
           labels: |
             org.opencontainers.image.title=MedCare (all-in-one)
             org.opencontainers.image.description=Unified Zero-PHI MedCare CPU container (36 MCP tools + Report Portal v2 + headed-Chrome RDP/CDP intake)
@@ -226,3 +269,62 @@ jobs:
             type=gha,scope=all-in-one
             type=gha,scope=core
           cache-to: type=gha,mode=max,scope=all-in-one
+
+      - name: Promote floating :core and :latest aliases (push of highest stable SemVer tag only)
+        if: github.event_name == 'push' && steps.meta.outputs.is_stable == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          GHCR_REPO: ${{ steps.preflight.outputs.ghcr_repo }}
+          DOCKERHUB_ENABLED: ${{ steps.preflight.outputs.dockerhub_enabled }}
+          DH_IMAGE_REPO: ${{ steps.preflight.outputs.dh_image_repo }}
+          CORE_DIGEST: ${{ steps.build_core.outputs.digest }}
+          AIO_DIGEST: ${{ steps.build_aio.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${CORE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || [[ ! "${AIO_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid published image digests (core='${CORE_DIGEST}', all-in-one='${AIO_DIGEST}')." >&2
+            exit 1
+          fi
+
+          git fetch --tags --force origin
+
+          should_promote="$(
+            TAG="${TAG}" python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          stable_re = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+          cur_tag = os.environ["TAG"]
+          m_cur = stable_re.fullmatch(cur_tag)
+          if not m_cur:
+              print(f"current tag {cur_tag!r} is not a stable SemVer tag", file=sys.stderr)
+              sys.exit(1)
+          cur_ver = tuple(int(x) for x in m_cur.groups())
+
+          raw_tags = subprocess.check_output(["git", "tag", "--list", "v*"], text=True).splitlines()
+          stable_versions = [cur_ver]
+          for t in raw_tags:
+              m = stable_re.fullmatch(t.strip())
+              if m:
+                  stable_versions.append(tuple(int(x) for x in m.groups()))
+
+          highest = max(stable_versions)
+          if cur_ver >= highest:
+              print("true")
+          else:
+              print(f"false:v{highest[0]}.{highest[1]}.{highest[2]}")
+          PY
+          )"
+
+          if [[ "${should_promote}" != "true" ]]; then
+            highest_tag="${should_promote#false:}"
+            echo "Skipping :core and :latest alias promotion for ${TAG}: higher stable tag ${highest_tag} exists."
+            exit 0
+          fi
+
+          docker buildx imagetools create -t "${GHCR_REPO}:core" "${GHCR_REPO}@${CORE_DIGEST}"
+          docker buildx imagetools create -t "${GHCR_REPO}:latest" "${GHCR_REPO}@${AIO_DIGEST}"
+          if [[ "${DOCKERHUB_ENABLED}" == "true" && -n "${DH_IMAGE_REPO}" ]]; then
+            docker buildx imagetools create -t "${DH_IMAGE_REPO}:core" "${DH_IMAGE_REPO}@${CORE_DIGEST}"
+            docker buildx imagetools create -t "${DH_IMAGE_REPO}:latest" "${DH_IMAGE_REPO}@${AIO_DIGEST}"
+          fi

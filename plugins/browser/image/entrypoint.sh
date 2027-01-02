@@ -538,6 +538,91 @@ OPENBOX_PID=$!
 DISPLAY=:99 xrdp-chansrv >/var/log/xrdp-chansrv.log 2>&1 &
 CHANSRV_PID=$!
 
+XRDP_RUNTIME_DIR="/run/medcare/xrdp"
+if [[ -L "${XRDP_RUNTIME_DIR}" ]]; then
+    echo "medcare-browser: symlink forbidden at ${XRDP_RUNTIME_DIR}" >&2
+    graceful_shutdown
+    exit 2
+fi
+install -d -m 0700 -o 0 -g 0 "${XRDP_RUNTIME_DIR}"
+if ! XRDP_RUNTIME_DIR="${XRDP_RUNTIME_DIR}" python3 - <<'PY'
+import os, stat, subprocess
+
+rt_dir = os.environ["XRDP_RUNTIME_DIR"]
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_dir = getattr(os, "O_DIRECTORY", 0)
+
+def enforce_mode_nofollow(dir_fd: int, name: str, mode: int) -> None:
+    fd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            raise RuntimeError(f"generated xrdp runtime file {name} is empty or non-regular")
+        os.fchmod(fd, mode)
+        os.fchown(fd, 0, 0)
+    finally:
+        os.close(fd)
+
+def valid_existing(dir_fd: int, name: str, *, require_private: bool) -> bool:
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        return False
+    if require_private and (st.st_mode & 0o077) != 0:
+        return False
+    return True
+
+rt_fd = os.open(rt_dir, os.O_RDONLY | o_dir | o_nofollow)
+try:
+    os.umask(0o077)
+    if not (valid_existing(rt_fd, "key.pem", require_private=True) and valid_existing(rt_fd, "cert.pem", require_private=False)):
+        for fn in ("key.pem", "cert.pem"):
+            try:
+                os.unlink(fn, dir_fd=rt_fd)
+            except FileNotFoundError:
+                pass
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+                "-days", "365", "-nodes", "-subj", "/CN=medcare-rdp",
+                "-keyout", f"{rt_dir}/key.pem", "-out", f"{rt_dir}/cert.pem",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        enforce_mode_nofollow(rt_fd, "key.pem", 0o600)
+        enforce_mode_nofollow(rt_fd, "cert.pem", 0o644)
+    if not valid_existing(rt_fd, "rsakeys.ini", require_private=True):
+        try:
+            os.unlink("rsakeys.ini", dir_fd=rt_fd)
+        except FileNotFoundError:
+            pass
+        subprocess.run(
+            ["xrdp-keygen", "xrdp", f"{rt_dir}/rsakeys.ini", "2048"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        enforce_mode_nofollow(rt_fd, "rsakeys.ini", 0o600)
+finally:
+    os.close(rt_fd)
+
+etc_rsa = "/etc/xrdp/rsakeys.ini"
+if os.path.lexists(etc_rsa):
+    os.unlink(etc_rsa)
+os.symlink(f"{rt_dir}/rsakeys.ini", etc_rsa)
+PY
+then
+    echo "medcare-browser: failed to initialize runtime xrdp key material" >&2
+    graceful_shutdown
+    exit 2
+fi
+
 xrdp --nodaemon >/var/log/xrdp-fg.log 2>&1 &
 XRDP_PID=$!
 

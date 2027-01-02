@@ -24,6 +24,7 @@ RUN set -eux; \
         fonts-noto-cjk \
         locales \
         openbox \
+        openssl \
         procps \
         python3 \
         python3-aiohttp \
@@ -46,7 +47,14 @@ RUN set -eux; \
     fi; \
     apt-get install -y --no-install-recommends /tmp/google-chrome.deb; \
     rm -f /tmp/google-chrome.deb; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/*; \
+    rm -f \
+        /etc/xrdp/rsakeys.ini \
+        /etc/xrdp/key.pem \
+        /etc/xrdp/cert.pem \
+        /etc/ssl/private/ssl-cert-snakeoil.key \
+        /etc/ssl/certs/ssl-cert-snakeoil.pem; \
+    find /etc/ssl/certs -maxdepth 1 -lname '*snakeoil*' -delete
 
 RUN set -eux; \
     if getent group 1000 >/dev/null 2>&1; then \
@@ -69,7 +77,7 @@ RUN set -eux; \
     if ! id -u browser >/dev/null 2>&1; then \
         useradd -o -u 1000 -g 1000 -M -d /home/medcare -s /bin/bash browser; \
     fi; \
-    install -d -m 0755 -o 0 -g 0 /data /run/medcare-browser; \
+    install -d -m 0755 -o 0 -g 0 /data /run/medcare /run/medcare-browser; \
     install -d -m 0700 -o 1000 -g 1000 \
         /data/profile /data/inbox /data/raw \
         /home/medcare \
@@ -83,10 +91,7 @@ RUN set -eux; \
         /home/medcare/.pki; \
     ln -sfn /home/medcare /home/browser; \
     chown -hR 1000:1000 /home/medcare /home/browser; \
-    install -d -m 0755 /var/run/dbus /var/run/xrdp /usr/local/lib/medcare-browser; \
-    if [ ! -f /etc/xrdp/rsakeys.ini ]; then \
-        xrdp-keygen xrdp /etc/xrdp/rsakeys.ini; \
-    fi
+    install -d -m 0755 /var/run/dbus /var/run/xrdp /usr/local/lib/medcare-browser
 
 COPY xrdp.ini /etc/xrdp/xrdp.ini
 COPY openbox-rc.xml /etc/xdg/openbox/rc.xml

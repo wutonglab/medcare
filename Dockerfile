@@ -79,6 +79,7 @@ COPY src /opt/medcare/src
 COPY plugins /opt/medcare/plugins
 COPY scripts /opt/medcare/scripts
 COPY templates /opt/medcare/templates
+COPY .devin/skills /opt/medcare/.devin/skills
 COPY pyproject.toml LICENSE THIRD_PARTY_NOTICES.md AGENTS.md CHANGELOG.md README.md README.zh-CN.md /opt/medcare/
 
 RUN set -eux; \
@@ -88,6 +89,7 @@ RUN set -eux; \
         /opt/medcare/plugins \
         /opt/medcare/scripts \
         /opt/medcare/templates \
+        /opt/medcare/.devin \
         /opt/medcare/pyproject.toml \
         /opt/medcare/requirements.txt \
         /opt/medcare/LICENSE \
@@ -139,6 +141,7 @@ RUN set -eux; \
         dbus-x11 \
         fonts-liberation \
         openbox \
+        openssl \
         python3-aiohttp \
         tigervnc-common \
         tigervnc-standalone-server \
@@ -173,8 +176,16 @@ RUN set -eux; \
     cp /opt/medcare/plugins/browser/image/cdp_proxy.py /usr/local/lib/medcare-browser/cdp_proxy.py; \
     chmod 0644 /etc/xrdp/xrdp.ini /etc/xdg/openbox/rc.xml /home/medcare/.config/openbox/rc.xml /usr/local/lib/medcare-browser/cdp_proxy.py; \
     chown -hR 1000:1000 /home/medcare /home/browser; \
-    if [ ! -f /etc/xrdp/rsakeys.ini ]; then \
-        xrdp-keygen xrdp /etc/xrdp/rsakeys.ini; \
+    rm -f \
+        /etc/xrdp/rsakeys.ini \
+        /etc/xrdp/key.pem \
+        /etc/xrdp/cert.pem \
+        /etc/ssl/private/ssl-cert-snakeoil.key \
+        /etc/ssl/certs/ssl-cert-snakeoil.pem; \
+    find /etc/ssl/certs -maxdepth 1 -lname '*snakeoil*' -delete; \
+    if find /etc/xrdp /etc/ssl/private \( -type f -o -type l \) \( -name 'rsakeys.ini' -o -name '*.key' -o -name 'key.pem' -o -name 'cert.pem' \) | grep -q .; then \
+        echo "FATAL: baked RDP/TLS private key or certificate artifact remained in image layer" >&2; \
+        exit 1; \
     fi; \
     printf 'all-in-one\n' > /etc/medcare-image-target; \
     chmod 0644 /etc/medcare-image-target

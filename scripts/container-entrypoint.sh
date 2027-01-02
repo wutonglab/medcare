@@ -637,6 +637,149 @@ PY
     DISPLAY=:99 xrdp-chansrv >"${LOG_DIR}/xrdp-chansrv.log" 2>&1 &
     CHANSRV_PID=$!
 
+    XRDP_RUNTIME_DIR="/run/medcare/xrdp"
+    if [[ -L "${XRDP_RUNTIME_DIR}" ]]; then
+        echo "medcare-container: symlink forbidden at ${XRDP_RUNTIME_DIR}" >&2
+        graceful_shutdown
+        exit 2
+    fi
+    install -d -m 0700 -o 0 -g 0 "${XRDP_RUNTIME_DIR}"
+
+    if ! XRDP_RUNTIME_DIR="${XRDP_RUNTIME_DIR}" "${PY}" - <<'PY'
+import os, stat, subprocess, sys
+
+rt_dir = os.environ["XRDP_RUNTIME_DIR"]
+custom_dir = "/etc/xrdp/custom"
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_dir = getattr(os, "O_DIRECTORY", 0)
+
+
+def read_regular_nofollow(path: str, *, require_private: bool) -> bytes:
+    lst = os.lstat(path)
+    if stat.S_ISLNK(lst.st_mode):
+        raise ValueError(f"symlink forbidden at {path}")
+    fd = os.open(path, os.O_RDONLY | o_nofollow)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0 or st.st_size > 65536:
+            raise ValueError(f"invalid regular file at {path}")
+        if require_private and (st.st_mode & 0o077) != 0:
+            raise PermissionError(f"private key {path} must have 0600 or 0400 permissions")
+        return os.read(fd, 65537)
+    finally:
+        os.close(fd)
+
+
+def write_runtime_file(dir_fd: int, name: str, data: bytes, mode: int) -> None:
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, mode, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, mode)
+        os.fchown(fd, 0, 0)
+        mv = memoryview(data)
+        while mv:
+            mv = mv[os.write(fd, mv):]
+    finally:
+        os.close(fd)
+
+
+def enforce_mode_nofollow(dir_fd: int, name: str, mode: int) -> None:
+    fd = os.open(name, os.O_RDONLY | o_nofollow, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            raise RuntimeError(f"generated xrdp runtime file {name} is empty or non-regular")
+        os.fchmod(fd, mode)
+        os.fchown(fd, 0, 0)
+    finally:
+        os.close(fd)
+
+
+def valid_existing(dir_fd: int, name: str, *, require_private: bool) -> bool:
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        return False
+    if require_private and (st.st_mode & 0o077) != 0:
+        return False
+    return True
+
+
+rt_fd = os.open(rt_dir, os.O_RDONLY | o_dir | o_nofollow)
+try:
+    os.umask(0o077)
+    custom_cert = f"{custom_dir}/cert.pem"
+    custom_key = f"{custom_dir}/key.pem"
+    has_cert = os.path.lexists(custom_cert)
+    has_key = os.path.lexists(custom_key)
+    if has_cert != has_key:
+        raise ValueError("both /etc/xrdp/custom/cert.pem and /etc/xrdp/custom/key.pem must be mounted together")
+    if has_cert and has_key:
+        cert_b = read_regular_nofollow(custom_cert, require_private=False)
+        key_b = read_regular_nofollow(custom_key, require_private=True)
+        write_runtime_file(rt_fd, "key.pem", key_b, 0o600)
+        write_runtime_file(rt_fd, "cert.pem", cert_b, 0o644)
+    elif not (valid_existing(rt_fd, "key.pem", require_private=True) and valid_existing(rt_fd, "cert.pem", require_private=False)):
+        for fn in ("key.pem", "cert.pem"):
+            try:
+                os.unlink(fn, dir_fd=rt_fd)
+            except FileNotFoundError:
+                pass
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256",
+                "-days", "365", "-nodes", "-subj", "/CN=medcare-rdp",
+                "-keyout", f"{rt_dir}/key.pem", "-out", f"{rt_dir}/cert.pem",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        enforce_mode_nofollow(rt_fd, "key.pem", 0o600)
+        enforce_mode_nofollow(rt_fd, "cert.pem", 0o644)
+
+    custom_rsa = f"{custom_dir}/rsakeys.ini"
+    if os.path.lexists(custom_rsa):
+        rsa_b = read_regular_nofollow(custom_rsa, require_private=True)
+        write_runtime_file(rt_fd, "rsakeys.ini", rsa_b, 0o600)
+    elif not valid_existing(rt_fd, "rsakeys.ini", require_private=True):
+        try:
+            os.unlink("rsakeys.ini", dir_fd=rt_fd)
+        except FileNotFoundError:
+            pass
+        subprocess.run(
+            ["xrdp-keygen", "xrdp", f"{rt_dir}/rsakeys.ini", "2048"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        enforce_mode_nofollow(rt_fd, "rsakeys.ini", 0o600)
+
+    for req_fn, req_priv in (("rsakeys.ini", True), ("key.pem", True), ("cert.pem", False)):
+        if not valid_existing(rt_fd, req_fn, require_private=req_priv):
+            raise RuntimeError(f"runtime xrdp key verification failed for {rt_dir}/{req_fn}")
+finally:
+    os.close(rt_fd)
+
+etc_rsa = "/etc/xrdp/rsakeys.ini"
+target_rsa = f"{rt_dir}/rsakeys.ini"
+if os.path.lexists(etc_rsa):
+    os.unlink(etc_rsa)
+os.symlink(target_rsa, etc_rsa)
+PY
+    then
+        echo "medcare-container: failed to initialize runtime xrdp key material" >&2
+        graceful_shutdown
+        exit 2
+    fi
+
     xrdp --nodaemon >"${LOG_DIR}/xrdp.log" 2>&1 &
     XRDP_PID=$!
 

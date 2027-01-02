@@ -96,13 +96,13 @@ bash scripts/setup.sh && ./bin/medcare demo
 `medcare up` extracts `inbox/` drafts offline (`pdftotext` reads embedded PDF text layers only and does not OCR scanned PDF pages; scanned PDFs require Poppler `pdftoppm` + local `RapidOCR`/`Tesseract` for bounded offline page OCR flagged `needs_human_review`, and without `pdftoppm` or an OCR backend they are skipped and surfaced in `inbox_skipped` separately from MCP `READY`), indexes raw 16-bit DICOMs, merges workspace MCP config, installs all **6 built-in Agent Skills** (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`, `hospital-portal-intake`) via per-file `O_NOFOLLOW` under a pinned `root_fd`, and runs `probe` (verifying 36- or 42-tool registration, representative core read/frame calls, and `gpu_status` only when the GPU plugin is enabled—without running `#1–#8` GPU model inference).
 
 ### Option C: Unified All-in-One Container & Report Portal (`docker compose` / GHCR)
-Run all **36 pure-CPU MCP tools**, the **Unified Report Portal v2** (`http://<host>:8088/`, bound to `127.0.0.1:8088` by default in stock Compose and isolated in `/run/medcare/portal` so `/data/reports` stays pure for fail-closed verification), headless Chrome CJK layout checks (`check-layout --browser-cjk`), and isolated headed-Chrome + loopback `medcare/medcare` RDP (`127.0.0.1:13389`) + localhost CDP (`127.0.0.1:9223`) inside one resource-adaptive container (`auto | lite | standard | full`; release images published on `v*` tags to `ghcr.io/wutonglab/medcare:latest` and `:core`—see [`docs/DEPLOY-CONTAINER.md`](docs/DEPLOY-CONTAINER.md)):
+Run all **36 pure-CPU MCP tools**, the **Unified Report Portal v2** (`http://<host>:8088/`, bound to `127.0.0.1:8088` by default in stock Compose and isolated in `/run/medcare/portal` so `/data/reports` stays pure for fail-closed verification), headless Chrome CJK layout checks (`check-layout --browser-cjk`), and isolated headed-Chrome + loopback `medcare/medcare` RDP (`127.0.0.1:13389`) + localhost CDP (`127.0.0.1:9223`) inside one resource-adaptive container (`auto | lite | standard | full`; release images published on `v*` tags to `ghcr.io/wutonglab/medcare:<tag>` and `:core-<tag>`, with `:latest` and `:core` tracking stable releases only—see [`docs/DEPLOY-CONTAINER.md`](docs/DEPLOY-CONTAINER.md)):
 
 ```bash
 mkdir -p ~/medcare-data/cases ~/medcare-data/reports && chmod 700 ~/medcare-data/cases ~/medcare-data/reports
 MEDCARE_CASES_HOST_DIR=~/medcare-data/cases MEDCARE_REPORTS_HOST_DIR=~/medcare-data/reports \
   HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose up -d
-# Tagged releases are also published to ghcr.io/wutonglab/medcare:latest (and :core).
+# Versioned tags publish to ghcr.io/wutonglab/medcare:<tag> (:latest and :core track stable releases only).
 # Non-loopback RDP or raw `docker run` requires a 0600 6–8 char custom secret mount; see docs/DEPLOY-CONTAINER.md.
 ```
 
