@@ -5,7 +5,7 @@ unified Docker containers (`core` and `all-in-one` targets) and Linux/macOS VMs.
 """
 from __future__ import annotations
 
-import contextlib, datetime, hashlib, json, os, re, secrets, shutil, stat
+import contextlib, datetime, hashlib, ipaddress, json, os, re, secrets, shutil, stat
 from collections.abc import Mapping
 from pathlib import Path
 from . import __version__, plugin_loader
@@ -375,6 +375,24 @@ def resolve_runtime_plan(
     )
 
     pw_source, is_default_pw = _resolve_password_source_hint(environ)
+    raw_rdp_bind = (
+        environ.get("MEDCARE_RDP_BIND", "").strip()
+        or environ.get("RDP_BIND", "").strip()
+        or environ.get("MEDCARE_RDP_HOST_BIND", "").strip()
+    )
+    if raw_rdp_bind:
+        clean_rdp_bind = raw_rdp_bind.strip("[]")
+        try:
+            rdp_bind_ip = ipaddress.ip_address(clean_rdp_bind)
+        except ValueError as exc:
+            raise ValueError(f"invalid MEDCARE_RDP_BIND/RDP_BIND address: {raw_rdp_bind!r}") from exc
+        if rdp_bind_ip.is_multicast:
+            raise ValueError(f"multicast MEDCARE_RDP_BIND/RDP_BIND forbidden: {clean_rdp_bind!r}")
+        if enable_browser and not rdp_bind_ip.is_loopback and is_default_pw:
+            raise PermissionError(
+                f"public default RDP preset {DEFAULT_RDP_PASSWORD!r} is forbidden on non-loopback RDP bind {rdp_bind_ip}; "
+                "mount a 0600 password file with a non-default 6..8 character credential"
+            )
     if is_default_pw:
         rdp_hint = f"RDP port :{rdp_port} ready — default login: {DEFAULT_RDP_USERNAME} / {DEFAULT_RDP_PASSWORD}"
     else:
@@ -413,7 +431,7 @@ def resolve_runtime_plan(
             "mcp_cli": {
                 "enabled": True,
                 "core_tools": 36,
-                "command": "medcare up /data/cases/<case-id> --agent devin",
+                "command": "docker exec --user \"$(id -u):$(id -g)\" medcare medcare up /data/cases/<case-id> --agent devin",
             },
             "lan_reports": {
                 "enabled": enable_reports,

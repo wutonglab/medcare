@@ -4784,7 +4784,7 @@ def _eval_a4_files_via_headless_chrome(
     *,
     export_pdf_dir: Path | None = None,
 ) -> tuple[dict[str, dict], list[str]]:
-    import base64, socket, time, urllib.request
+    import base64, contextlib, signal, socket, time, urllib.request
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -4792,6 +4792,13 @@ def _eval_a4_files_via_headless_chrome(
 
     prof_dir = tdir / "headless-profile"
     prof_dir.mkdir(mode=0o700, exist_ok=True)
+    chrome_tmp = tdir / "chrome-tmp"
+    chrome_tmp.mkdir(mode=0o700, exist_ok=True)
+    chrome_env = dict(os.environ)
+    chrome_env.pop("MEDCARE_RDP_PASSWORD", None)
+    chrome_env["TMPDIR"] = str(chrome_tmp)
+    chrome_env["TEMP"] = str(chrome_tmp)
+    chrome_env["TMP"] = str(chrome_tmp)
     cmd = [
         chrome_bin,
         "--headless=new",
@@ -4810,7 +4817,14 @@ def _eval_a4_files_via_headless_chrome(
         cmd.extend(["--no-sandbox", "--test-type"])
     cmd.append("about:blank")
 
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        env=chrome_env,
+        start_new_session=True,
+    )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     page_ws_url = ""
     try:
@@ -4872,12 +4886,17 @@ def _eval_a4_files_via_headless_chrome(
         return results, exported_pdfs
     finally:
         if proc.poll() is None:
-            proc.terminate()
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=3)
+        else:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
         if proc.stderr is not None:
             proc.stderr.close()
 

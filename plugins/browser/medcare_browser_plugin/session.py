@@ -5,10 +5,11 @@ Security invariants:
   - CDP binds to `127.0.0.1` by default and NEVER permits wildcard `0.0.0.0` / `::`
   - Dedicated ICC-disabled Docker bridge network (`medcare-browser-isolated`, `enable_icc=false`)
     so sibling containers cannot cross-connect to another case's CDP proxy
-  - Predictable default RDP credentials (`medcare` / `medcare`, 7 ASCII chars fitting VNC auth cleanly)
-    with overrides via `MEDCARE_RDP_PASSWORD`, `--rdp-password-file`, existing `0600` `rdp-password`,
-    or `--random-password`, written via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) and mounted read-only
-    at `/run/medcare-browser/rdp-password` (NEVER in argv, docker-inspect env, or logs)
+  - Loopback-only default RDP credentials (`medcare` / `medcare`, 7 ASCII chars within TigerVNC VncAuth's
+    8-char limit; refused on non-loopback `--rdp-bind`) with 6..8 char overrides via `MEDCARE_RDP_PASSWORD`,
+    `--rdp-password-file`, existing `0600` `rdp-password` (`--reuse-password` retains legacy >8-char files),
+    or `--random-password` (8 chars via `secrets.choice`), written via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`),
+    stripped from child Docker CLI env, and mounted read-only at `/run/medcare-browser/rdp-password`
   - Pinned `O_DIRECTORY | O_NOFOLLOW` directory descriptors held open across `docker run`,
     passing `MEDCARE_EXPECTED_MOUNTS` (`st_dev:st_ino` for all 4 mounts) verified inside
     `entrypoint.sh` BEFORE `Xvnc`, `xrdp`, or `google-chrome-stable` can touch any mount
@@ -30,8 +31,11 @@ IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 BUILD_ARG_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 MEMORY_LIMIT_RE = re.compile(r"^[1-9][0-9]{0,5}[mMgG]$")
 SCREEN_RES_RE = re.compile(r"^[0-9]{3,4}x[0-9]{3,4}$")
-RDP_PASSWORD_RE = re.compile(r"^[!-~]{6,128}$")
+RDP_PASSWORD_RE = re.compile(r"^[!-~]{6,8}$")
+LEGACY_RDP_PASSWORD_RE = re.compile(r"^[!-~]{6,128}$")
 ASCII_SECRET_RE = RDP_PASSWORD_RE
+RDP_RANDOM_PASSWORD_LENGTH = 8
+RDP_RANDOM_CHARSET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#$%&*+-=@_^~"
 
 DEFAULT_IMAGE = "medcare/browser-session:latest"
 ISOLATED_NETWORK_NAME = "medcare-browser-isolated"
@@ -93,6 +97,20 @@ def validate_rdp_bind(bind_addr: str) -> str:
     if ip.is_multicast:
         raise ValueError(f"multicast --rdp-bind {raw!r} forbidden")
     return str(ip)
+
+
+def is_loopback_rdp_bind(bind_addr: str) -> bool:
+    eff = validate_rdp_bind(bind_addr)
+    return ipaddress.ip_address(eff).is_loopback
+
+
+def _enforce_nonloopback_password_policy(rdp_bind: str, effective_password: str) -> None:
+    eff = validate_rdp_bind(rdp_bind)
+    if not ipaddress.ip_address(eff).is_loopback and effective_password == DEFAULT_RDP_PASSWORD:
+        raise PermissionError(
+            f"public default RDP preset {DEFAULT_RDP_PASSWORD!r} is forbidden on non-loopback --rdp-bind {eff!r}; "
+            "supply a non-default 6..8 character credential via --rdp-password-file, MEDCARE_RDP_PASSWORD, or --random-password"
+        )
 
 
 def _format_host_port(host_ip: str, port: int) -> str:
@@ -433,6 +451,7 @@ def _pinned_session_mounts(
     sess: str,
     *,
     profile: str | None = None,
+    rdp_bind: str = DEFAULT_RDP_BIND,
     reuse_password: bool = False,
     random_password: bool = False,
     rdp_password: str = "",
@@ -480,6 +499,7 @@ def _pinned_session_mounts(
             _, pw_source, is_default_creds = _ensure_rdp_password_file(
                 sess_fd,
                 sess_p,
+                rdp_bind=rdp_bind,
                 reuse_password=reuse_password,
                 random_password=random_password,
                 rdp_password=rdp_password,
@@ -549,6 +569,28 @@ def container_name_for(case_id: str, session: str) -> str:
     return f"medcare-browser-{case_id}-{session}"
 
 
+def _sanitized_docker_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("MEDCARE_RDP_PASSWORD", None)
+    return env
+
+
+def _run_docker(
+    cmd: list[str],
+    *,
+    timeout: int | float = 15,
+    text: bool = True,
+) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=text,
+        timeout=timeout,
+        check=False,
+        env=_sanitized_docker_env(),
+    )
+
+
 def _require_docker_binary(docker_bin: str = "docker") -> str:
     resolved = shutil.which(docker_bin) if "/" not in docker_bin else (docker_bin if os.access(docker_bin, os.X_OK) else None)
     if not resolved:
@@ -560,13 +602,7 @@ def _require_docker_binary(docker_bin: str = "docker") -> str:
 
 
 def _ensure_isolated_docker_network(docker: str, network_name: str = ISOLATED_NETWORK_NAME) -> str:
-    insp = subprocess.run(
-        [docker, "network", "inspect", network_name],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    insp = _run_docker([docker, "network", "inspect", network_name], timeout=15)
     if insp.returncode == 0:
         arr = json.loads(insp.stdout or "[]")
         if not isinstance(arr, list) or not arr:
@@ -579,7 +615,7 @@ def _ensure_isolated_docker_network(docker: str, network_name: str = ISOLATED_NE
             )
         return network_name
 
-    create_proc = subprocess.run(
+    create_proc = _run_docker(
         [
             docker,
             "network",
@@ -589,13 +625,10 @@ def _ensure_isolated_docker_network(docker: str, network_name: str = ISOLATED_NE
             "--label", "medcare.plugin=browser",
             network_name,
         ],
-        capture_output=True,
-        text=True,
         timeout=20,
-        check=False,
     )
     if create_proc.returncode != 0:
-        insp2 = subprocess.run([docker, "network", "inspect", network_name], capture_output=True, text=True, timeout=10, check=False)
+        insp2 = _run_docker([docker, "network", "inspect", network_name], timeout=10)
         if insp2.returncode == 0:
             arr2 = json.loads(insp2.stdout or "[]")
             opts2 = (arr2[0].get("Options") or {}) if (isinstance(arr2, list) and arr2) else {}
@@ -606,10 +639,17 @@ def _ensure_isolated_docker_network(docker: str, network_name: str = ISOLATED_NE
     return network_name
 
 
+def generate_random_rdp_password() -> str:
+    return "".join(secrets.choice(RDP_RANDOM_CHARSET) for _ in range(RDP_RANDOM_PASSWORD_LENGTH))
+
+
 def validate_rdp_password(raw_pw: str, *, label: str = "RDP password") -> str:
     pw = (raw_pw or "").strip("\r\n")
     if not RDP_PASSWORD_RE.fullmatch(pw):
-        raise ValueError(f"invalid {label}; must be 6..128 printable ASCII characters without spaces")
+        raise ValueError(
+            f"invalid {label}; must be 6..8 printable ASCII non-whitespace characters "
+            "(TigerVNC VncAuth honors at most 8 characters)"
+        )
     return pw
 
 
@@ -626,6 +666,8 @@ def read_password_file_nofollow(raw_path: str | Path) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"--rdp-password-file must be a regular file: {p}")
+        if (st.st_mode & 0o077) != 0:
+            raise PermissionError(f"--rdp-password-file must not be group/world accessible (expected 0600 or 0400): {p}")
         if st.st_size == 0 or st.st_size > 512:
             raise ValueError(f"--rdp-password-file size invalid (must be 1..512 bytes): {p}")
         raw = os.read(fd, 513)
@@ -661,23 +703,27 @@ def _ensure_rdp_password_file(
     sess_fd: int,
     sess_dir: Path,
     *,
+    rdp_bind: str = DEFAULT_RDP_BIND,
     reuse_password: bool = False,
     random_password: bool = False,
     rdp_password: str = "",
     rdp_password_file: str | Path | None = None,
 ) -> tuple[Path, str, bool]:
+    eff_rdp_bind = validate_rdp_bind(rdp_bind)
     pw_path = sess_dir / "rdp-password"
-    if random_password and (rdp_password or rdp_password_file):
+    if random_password and (rdp_password or (rdp_password_file is not None and str(rdp_password_file).strip())):
         raise ValueError("--random-password cannot be combined with custom RDP password overrides")
 
     if random_password:
-        fresh_secret = secrets.token_urlsafe(18)
+        fresh_secret = generate_random_rdp_password()
+        _enforce_nonloopback_password_policy(eff_rdp_bind, fresh_secret)
         atomic_write_secret_at_fd(sess_fd, "rdp-password", (fresh_secret + "\n").encode("ascii"), mode=0o600)
         del fresh_secret
         return pw_path, "random_generated", False
 
     if rdp_password_file is not None and str(rdp_password_file).strip():
         custom_pw = read_password_file_nofollow(rdp_password_file)
+        _enforce_nonloopback_password_policy(eff_rdp_bind, custom_pw)
         atomic_write_secret_at_fd(sess_fd, "rdp-password", (custom_pw + "\n").encode("ascii"), mode=0o600)
         del custom_pw
         return pw_path, "password_file", False
@@ -685,6 +731,7 @@ def _ensure_rdp_password_file(
     env_or_explicit = rdp_password if rdp_password else os.environ.get("MEDCARE_RDP_PASSWORD", "")
     if env_or_explicit:
         clean_pw = validate_rdp_password(env_or_explicit, label="MEDCARE_RDP_PASSWORD")
+        _enforce_nonloopback_password_policy(eff_rdp_bind, clean_pw)
         atomic_write_secret_at_fd(sess_fd, "rdp-password", (clean_pw + "\n").encode("ascii"), mode=0o600)
         del clean_pw
         return pw_path, "env:MEDCARE_RDP_PASSWORD", False
@@ -698,12 +745,21 @@ def _ensure_rdp_password_file(
             except UnicodeDecodeError:
                 decoded = ""
             if RDP_PASSWORD_RE.fullmatch(decoded):
-                if decoded == DEFAULT_RDP_PASSWORD:
-                    return pw_path, "default", True
-                return pw_path, "existing_password_file", False
-        if reuse_password:
-            raise PermissionError("existing rdp-password file has invalid mode or contents")
+                is_def = decoded == DEFAULT_RDP_PASSWORD
+                _enforce_nonloopback_password_policy(eff_rdp_bind, decoded)
+                return pw_path, ("default" if is_def else "existing_password_file"), is_def
+            if LEGACY_RDP_PASSWORD_RE.fullmatch(decoded):
+                if reuse_password:
+                    is_def = decoded == DEFAULT_RDP_PASSWORD
+                    _enforce_nonloopback_password_policy(eff_rdp_bind, decoded)
+                    return pw_path, ("default" if is_def else "existing_password_file"), is_def
+                raise ValueError(
+                    "existing rdp-password exceeds 8-character TigerVNC VncAuth limit; "
+                    "pass --reuse-password to retain legacy file or supply a 6..8 character password"
+                )
+        raise PermissionError("existing rdp-password file has invalid mode or contents")
 
+    _enforce_nonloopback_password_policy(eff_rdp_bind, DEFAULT_RDP_PASSWORD)
     atomic_write_secret_at_fd(sess_fd, "rdp-password", (DEFAULT_RDP_PASSWORD + "\n").encode("ascii"), mode=0o600)
     return pw_path, "default", True
 
@@ -875,7 +931,7 @@ def build_image(
         cmd.extend(["--build-arg", f"{k}={v}"])
     cmd.append(str(image_dir))
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    proc = _run_docker(cmd, timeout=timeout)
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-600:]
         raise RuntimeError(f"docker build failed (exit {proc.returncode}): {tail}")
@@ -883,13 +939,7 @@ def build_image(
 
 
 def _inspect_container(docker: str, cname: str) -> dict | None:
-    proc = subprocess.run(
-        [docker, "inspect", cname],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    proc = _run_docker([docker, "inspect", cname], timeout=15)
     if proc.returncode != 0:
         err = (proc.stderr or "").strip()
         err_low = err.lower()
@@ -925,13 +975,7 @@ def _graceful_flush_root_chrome(docker: str, cname: str) -> None:
         "while time.monotonic() < deadline and roots():\n"
         "  time.sleep(0.2)\n"
     )
-    subprocess.run(
-        [docker, "exec", "--user", f"{b_uid}:{b_gid}", cname, "python3", "-c", flush_py],
-        capture_output=True,
-        text=True,
-        timeout=12,
-        check=False,
-    )
+    _run_docker([docker, "exec", "--user", f"{b_uid}:{b_gid}", cname, "python3", "-c", flush_py], timeout=12)
 
 
 def build_docker_run_argv(
@@ -992,6 +1036,7 @@ def build_docker_run_argv(
         "-v", f"{pass_file}:/run/medcare-browser/rdp-password:ro",
         "-e", "RDP_PASS_FILE=/run/medcare-browser/rdp-password",
         "-e", f"MEDCARE_RDP_PASSWORD_SOURCE={src_label}",
+        "-e", f"MEDCARE_RDP_BIND={rdp_bind}",
         "-e", f"MEDCARE_EXPECTED_MOUNTS={expected_mounts_env}",
         "-e", f"HOST_UID={host_uid}",
         "-e", f"HOST_GID={host_gid}",
@@ -1078,7 +1123,23 @@ def start_session(
     if url != "about:blank":
         cdp.validate_navigation_url(url, cdp_url=cdp_url, resolve_dns=False, allow_private_network=allow_private_network)
 
+    if random_password and (rdp_password or (rdp_password_file is not None and str(rdp_password_file).strip())):
+        raise ValueError("--random-password cannot be combined with custom RDP password overrides")
+    if rdp_password_file is not None and str(rdp_password_file).strip():
+        _enforce_nonloopback_password_policy(eff_rdp_bind, read_password_file_nofollow(rdp_password_file))
+    else:
+        preflight_pw = rdp_password if rdp_password else os.environ.get("MEDCARE_RDP_PASSWORD", "")
+        if preflight_pw:
+            _enforce_nonloopback_password_policy(
+                eff_rdp_bind, validate_rdp_password(preflight_pw, label="MEDCARE_RDP_PASSWORD")
+            )
+
     pre_layout = resolve_case_layout(case_dir, profile=profile, create=True)
+    if not random_password and not (rdp_password_file is not None and str(rdp_password_file).strip()) and not (rdp_password or os.environ.get("MEDCARE_RDP_PASSWORD", "")):
+        cand_existing = pre_layout["state_dir"] / "browser-sessions" / sess / "rdp-password"
+        if not cand_existing.exists() and not is_loopback_rdp_bind(eff_rdp_bind):
+            _enforce_nonloopback_password_policy(eff_rdp_bind, DEFAULT_RDP_PASSWORD)
+
     docker = _require_docker_binary(docker_bin)
     net_name = _ensure_isolated_docker_network(docker)
     cname = container_name_for(pre_layout["case_id"], sess)
@@ -1098,6 +1159,7 @@ def start_session(
         case_dir,
         sess,
         profile=profile,
+        rdp_bind=eff_rdp_bind,
         reuse_password=reuse_password,
         random_password=random_password,
         rdp_password=rdp_password,
@@ -1136,7 +1198,7 @@ def start_session(
             rdp_password_source=pinned["rdp_password_source"],
         )
 
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        proc = _run_docker(argv, timeout=30)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()[-400:]
             raise RuntimeError(f"docker run failed for {cname} (exit {proc.returncode}): {err}")
@@ -1148,8 +1210,8 @@ def start_session(
         try:
             _verify_container_mounts_against_pinned(ins_initial, pinned)
         except BaseException:
-            subprocess.run([docker, "kill", cname], capture_output=True, timeout=10, check=False)
-            subprocess.run([docker, "rm", cname], capture_output=True, timeout=10, check=False)
+            _run_docker([docker, "kill", cname], timeout=10, text=False)
+            _run_docker([docker, "rm", cname], timeout=10, text=False)
             raise
 
         rdp_probe_host = _derive_probe_host(eff_rdp_bind)
@@ -1167,8 +1229,8 @@ def start_session(
             time.sleep(0.35)
 
         if not ready:
-            subprocess.run([docker, "stop", "-t", "5", cname], capture_output=True, timeout=15, check=False)
-            subprocess.run([docker, "rm", cname], capture_output=True, timeout=15, check=False)
+            _run_docker([docker, "stop", "-t", "5", cname], timeout=15, text=False)
+            _run_docker([docker, "rm", cname], timeout=15, text=False)
             if ephemeral:
                 with open_pinned_case_dir(pinned["state_dir"], create=False) as (st_p2, st_fd2):
                     _, bp_fd = walk_subdir_nofollow(st_fd2, st_p2, ["browser-profile"], create=True, mode=0o700)
@@ -1476,16 +1538,10 @@ def stop_session(
         if ins is not None:
             if (ins.get("State") or {}).get("Running"):
                 _graceful_flush_root_chrome(resolved_docker, cname)
-                stop_proc = subprocess.run(
-                    [resolved_docker, "stop", "-t", "15", cname],
-                    capture_output=True, text=True, timeout=25, check=False,
-                )
+                stop_proc = _run_docker([resolved_docker, "stop", "-t", "15", cname], timeout=25)
                 if stop_proc.returncode != 0:
                     raise RuntimeError(f"docker stop failed for {cname}: {(stop_proc.stderr or '').strip()[:300]}")
-            rm_proc = subprocess.run(
-                [resolved_docker, "rm", cname],
-                capture_output=True, text=True, timeout=15, check=False,
-            )
+            rm_proc = _run_docker([resolved_docker, "rm", cname], timeout=15)
             rm_err = (rm_proc.stderr or "").lower()
             if rm_proc.returncode != 0 and f"no such container: {cname.lower()}" not in rm_err and f"no such object: {cname.lower()}" not in rm_err:
                 raise RuntimeError(f"docker rm failed for {cname}: {(rm_proc.stderr or '').strip()[:300]}")
@@ -1538,7 +1594,7 @@ def status_sessions(
         if sess_filter:
             ps_cmd.extend(["--filter", f"label=medcare.session={sess_filter}"])
         ps_cmd.extend(["--format", "{{json .}}"])
-        proc = subprocess.run(ps_cmd, capture_output=True, text=True, timeout=15, check=False)
+        proc = _run_docker(ps_cmd, timeout=15)
         if proc.returncode == 0:
             for ln in (proc.stdout or "").splitlines():
                 ln = ln.strip()

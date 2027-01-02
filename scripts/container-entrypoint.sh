@@ -90,13 +90,14 @@ else
     HOST_UID="$(id -u)"
     HOST_GID="$(id -g)"
     USER_HOME="${HOME:-/tmp}"
-    mkdir -p /tmp/.medcare-run /tmp/.medcare-logs
-    chmod 0700 /tmp/.medcare-run /tmp/.medcare-logs
-    STATUS_FILE="${MEDCARE_RUNTIME_STATUS:-/tmp/.medcare-run/runtime-status.json}"
-    LOG_DIR="/tmp/.medcare-logs"
+    RUN_STATE_DIR="${MEDCARE_RUN_DIR:-/tmp/.medcare-run}"
+    LOG_DIR="${MEDCARE_LOG_DIR:-/tmp/.medcare-logs}"
+    mkdir -p "${RUN_STATE_DIR}" "${LOG_DIR}"
+    chmod 0700 "${RUN_STATE_DIR}" "${LOG_DIR}"
+    STATUS_FILE="${MEDCARE_RUNTIME_STATUS:-${RUN_STATE_DIR}/runtime-status.json}"
 fi
 
-XDG_RUNTIME_DIR="/tmp/.medcare-runtime"
+XDG_RUNTIME_DIR="${MEDCARE_XDG_RUNTIME_DIR:-/tmp/.medcare-runtime}"
 rm -rf "${XDG_RUNTIME_DIR}"
 mkdir -p "${XDG_RUNTIME_DIR}"
 chmod 0700 "${XDG_RUNTIME_DIR}"
@@ -129,33 +130,129 @@ for vol_dir in "${MEDCARE_CASES_DIR}" "${MEDCARE_REPORTS_DIR}"; do
     fi
 done
 
-# Resolve RDP credential source BEFORE writing runtime status; never expose raw secrets in argv/logs.
+# Resolve & validate RDP credential source + bind policy BEFORE writing runtime status or starting services.
 umask 077
-VNC_PASSWD_RUNTIME="/tmp/.medcare-vncpasswd"
-RUNTIME_PLAIN_PASS="/tmp/.medcare-rdp-pass"
+VNC_PASSWD_RUNTIME="${XDG_RUNTIME_DIR}/.medcare-vncpasswd"
+RUNTIME_PLAIN_PASS="${XDG_RUNTIME_DIR}/.medcare-rdp-pass"
 rm -f "${VNC_PASSWD_RUNTIME}" "${RUNTIME_PLAIN_PASS}"
 
-EFF_PASS_FILE_IN="${RDP_PASS_FILE:-${MEDCARE_RDP_PASSWORD_FILE:-}}"
-if [[ -n "${EFF_PASS_FILE_IN}" && -f "${EFF_PASS_FILE_IN}" && ! -L "${EFF_PASS_FILE_IN}" && -s "${EFF_PASS_FILE_IN}" ]]; then
-    export MEDCARE_RDP_PASSWORD_SOURCE="${MEDCARE_RDP_PASSWORD_SOURCE:-password_file}"
-elif [[ -n "${MEDCARE_RDP_PASSWORD:-}" ]]; then
-    MEDCARE_RDP_PASSWORD="${MEDCARE_RDP_PASSWORD}" RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" "${PY}" - <<'PY'
-import os, re, sys
-pw = os.environ["MEDCARE_RDP_PASSWORD"].strip("\r\n")
-if not re.fullmatch(r"[!-~]{6,128}", pw):
-    print("medcare-container: invalid MEDCARE_RDP_PASSWORD (expected 6..128 printable ASCII chars)", file=sys.stderr)
+RESOLVED_CRED_META="$(RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" "${PY}" - <<'PY'
+import errno, ipaddress, os, re, stat, sys
+
+DEFAULT_MOUNT_PASS_FILE = "/run/medcare-browser/rdp-password"
+ALLOWED_SOURCES = frozenset({"default", "env:MEDCARE_RDP_PASSWORD", "password_file", "existing_password_file", "random_generated"})
+
+raw_pf1 = os.environ.get("RDP_PASS_FILE", "")
+raw_pf2 = os.environ.get("MEDCARE_RDP_PASSWORD_FILE", "")
+if (raw_pf1 and not raw_pf1.strip()) or (raw_pf2 and not raw_pf2.strip()):
+    print("medcare-container: whitespace-only RDP_PASS_FILE / MEDCARE_RDP_PASSWORD_FILE is invalid", file=sys.stderr)
     sys.exit(2)
-fd = os.open(os.environ["RUNTIME_PLAIN_PASS"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+pass_file = raw_pf1.strip() or raw_pf2.strip()
+if not pass_file and os.path.lexists(DEFAULT_MOUNT_PASS_FILE):
+    pass_file = DEFAULT_MOUNT_PASS_FILE
+
+src_hint = os.environ.get("MEDCARE_RDP_PASSWORD_SOURCE", "").strip()
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+if pass_file:
+    try:
+        lst = os.lstat(pass_file)
+    except OSError as exc:
+        print(f"medcare-container: configured RDP password file missing or inaccessible ({pass_file}): {exc}", file=sys.stderr)
+        sys.exit(2)
+    if stat.S_ISLNK(lst.st_mode):
+        print(f"medcare-container: symlink forbidden for RDP password file ({pass_file})", file=sys.stderr)
+        sys.exit(2)
+    try:
+        fd = os.open(pass_file, os.O_RDONLY | o_nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            print(f"medcare-container: symlink forbidden for RDP password file ({pass_file})", file=sys.stderr)
+        else:
+            print(f"medcare-container: cannot open RDP password file ({pass_file}): {exc}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            print(f"medcare-container: RDP password file must be a regular file ({pass_file})", file=sys.stderr)
+            sys.exit(2)
+        if (fst.st_mode & 0o077) != 0:
+            print(f"medcare-container: RDP password file has insecure permissions; expected 0600 or 0400 ({pass_file})", file=sys.stderr)
+            sys.exit(2)
+        if fst.st_size == 0 or fst.st_size > 512:
+            print(f"medcare-container: RDP password file is empty or exceeds 512 bytes ({pass_file})", file=sys.stderr)
+            sys.exit(2)
+        raw_bytes = os.read(fd, 513)
+    finally:
+        os.close(fd)
+    try:
+        pw = raw_bytes.decode("ascii").strip("\r\n")
+    except UnicodeDecodeError:
+        print(f"medcare-container: RDP password file must contain printable ASCII characters ({pass_file})", file=sys.stderr)
+        sys.exit(2)
+    pat = r"[!-~]{6,128}" if src_hint == "existing_password_file" else r"[!-~]{6,8}"
+    if not re.fullmatch(pat, pw):
+        print(
+            "medcare-container: invalid password in RDP password file "
+            "(must be 6..8 printable ASCII non-whitespace characters; TigerVNC VncAuth honors at most 8 characters)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if pw == "medcare" and src_hint == "default":
+        src = "default"
+    elif src_hint in ALLOWED_SOURCES and src_hint != "default":
+        src = src_hint
+    else:
+        src = "password_file"
+elif os.environ.get("MEDCARE_RDP_PASSWORD", "") != "":
+    pw = os.environ["MEDCARE_RDP_PASSWORD"].strip("\r\n")
+    if not re.fullmatch(r"[!-~]{6,8}", pw):
+        print(
+            "medcare-container: invalid MEDCARE_RDP_PASSWORD "
+            "(must be 6..8 printable ASCII non-whitespace characters; TigerVNC VncAuth honors at most 8 characters)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    src = "env:MEDCARE_RDP_PASSWORD"
+else:
+    pw = "medcare"
+    src = "default"
+
+raw_bind = (
+    os.environ.get("MEDCARE_RDP_BIND", "").strip()
+    or os.environ.get("RDP_BIND", "").strip()
+    or os.environ.get("MEDCARE_RDP_HOST_BIND", "").strip()
+)
+if raw_bind:
+    clean_bind = raw_bind.strip("[]")
+    try:
+        bind_ip = ipaddress.ip_address(clean_bind)
+    except ValueError:
+        print(f"medcare-container: invalid MEDCARE_RDP_BIND/RDP_BIND address: {raw_bind!r}", file=sys.stderr)
+        sys.exit(2)
+    if bind_ip.is_multicast:
+        print(f"medcare-container: multicast MEDCARE_RDP_BIND/RDP_BIND forbidden: {clean_bind!r}", file=sys.stderr)
+        sys.exit(2)
+    if not bind_ip.is_loopback and pw == "medcare":
+        print(
+            f"medcare-container: public default RDP preset 'medcare' is forbidden on non-loopback RDP bind ({bind_ip}); "
+            "mount a 0600 password file with a non-default 6..8 character credential at /run/medcare-browser/rdp-password:ro",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+out_fd = os.open(os.environ["RUNTIME_PLAIN_PASS"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)
 try:
-    os.write(fd, (pw + "\n").encode("ascii"))
+    os.fchmod(out_fd, 0o600)
+    os.write(out_fd, (pw + "\n").encode("ascii"))
 finally:
-    os.close(fd)
+    os.close(out_fd)
+
+print(src)
 PY
-    EFF_PASS_FILE_IN="${RUNTIME_PLAIN_PASS}"
-    export MEDCARE_RDP_PASSWORD_SOURCE="env:MEDCARE_RDP_PASSWORD"
-else
-    export MEDCARE_RDP_PASSWORD_SOURCE="default"
-fi
+)"
+export MEDCARE_RDP_PASSWORD_SOURCE="${RESOLVED_CRED_META}"
 unset MEDCARE_RDP_PASSWORD
 
 PROBE_GPU_FLAG=()
@@ -165,8 +262,7 @@ fi
 
 "${MEDCARE_BIN}" runtime --json --state STARTING --write-status "${STATUS_FILE}" "${PROBE_GPU_FLAG[@]}" >/dev/null
 
-read -r ENABLE_REPORTS ENABLE_BROWSER BROWSER_PROFILE_DIR < <(
-    STATUS_FILE="${STATUS_FILE}" "${PY}" - <<'PY'
+SVC_META="$(STATUS_FILE="${STATUS_FILE}" "${PY}" - <<'PY'
 import json, os
 with open(os.environ["STATUS_FILE"], "r", encoding="utf-8") as fh:
     st = json.load(fh)
@@ -176,7 +272,11 @@ brw = "1" if svcs["rdp_browser"]["enabled"] else "0"
 pdir = svcs["rdp_browser"].get("profile_dir") or ""
 print(f"{rep} {brw} {pdir}")
 PY
-)
+)"
+read -r ENABLE_REPORTS ENABLE_BROWSER BROWSER_PROFILE_DIR <<< "${SVC_META}"
+if [[ "${ENABLE_BROWSER}" != "1" ]]; then
+    rm -f "${RUNTIME_PLAIN_PASS}"
+fi
 
 REPORTS_PID=""
 XVNC_PID=""
@@ -285,15 +385,15 @@ if [[ "${ENABLE_BROWSER}" == "1" ]]; then
         exit 2
     fi
 
-    if [[ -z "${EFF_PASS_FILE_IN}" ]]; then
-        printf 'medcare\n' > "${RUNTIME_PLAIN_PASS}"
-        chmod 0600 "${RUNTIME_PLAIN_PASS}"
-        EFF_PASS_FILE_IN="${RUNTIME_PLAIN_PASS}"
+    if [[ ! -f "${RUNTIME_PLAIN_PASS}" || -L "${RUNTIME_PLAIN_PASS}" || ! -s "${RUNTIME_PLAIN_PASS}" ]]; then
+        echo "medcare-container: missing validated runtime RDP credential file" >&2
+        graceful_shutdown
+        exit 2
     fi
     if command -v chpasswd >/dev/null 2>&1; then
-        { printf 'medcare:'; tr -d '\r\n' < "${EFF_PASS_FILE_IN}"; printf '\n'; } | chpasswd 2>/dev/null || true
+        { printf 'medcare:'; tr -d '\r\n' < "${RUNTIME_PLAIN_PASS}"; printf '\n'; } | chpasswd 2>/dev/null || true
     fi
-    tr -d '\r\n' < "${EFF_PASS_FILE_IN}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
+    tr -d '\r\n' < "${RUNTIME_PLAIN_PASS}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
     rm -f "${RUNTIME_PLAIN_PASS}"
     chown "${HOST_UID}:${HOST_GID}" "${VNC_PASSWD_RUNTIME}"
     chmod 0600 "${VNC_PASSWD_RUNTIME}"

@@ -703,7 +703,11 @@ class BrowserPluginTests(unittest.TestCase):
                 patch("medcare_browser_plugin.session.subprocess.run", side_effect=_fake_v6_run),
                 patch("medcare_browser_plugin.session.probe_session", side_effect=_spy_probe),
             ):
-                session.start_session(case_dir, session="default", rdp_bind="::", cdp_bind="::1", url="about:blank", ephemeral=True)
+                with self.assertRaises(PermissionError):
+                    session.start_session(case_dir, session="default", rdp_bind="::", cdp_bind="::1", url="about:blank", ephemeral=True)
+                session.start_session(
+                    case_dir, session="default", rdp_bind="::", cdp_bind="::1", url="about:blank", random_password=True, ephemeral=True
+                )
                 self.assertEqual(probed_targets[0], ("::1", 13389, "http://[::1]:19222"))
                 bound_v6 = session.verify_bound_case_session(case_dir, session="default")
                 self.assertEqual(bound_v6["rdp_host"], "::1")

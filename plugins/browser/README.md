@@ -38,12 +38,12 @@ To expose the 5 MCP tools inside an Agent session:
 
 ## 2. Patient / Operator Sign-In via Microsoft Remote Desktop (Mac / Windows / iPhone)
 
-1. Connect immediately using the default credentials **`medcare` / `medcare`** (`7` ASCII chars—fits classic 8-char VNC auth cleanly; `browser` username alias remains supported). To override the default password without exposing secrets in CLI `argv` or `docker inspect`, set `MEDCARE_RDP_PASSWORD`, pass `--rdp-password-file <0600_file>`, edit `<case>/state/browser-sessions/<session>/rdp-password` (`0600`), or pass `--random-password`.
+1. On loopback (`--rdp-bind 127.0.0.1` or `::1`, the default), connect immediately using **`medcare` / `medcare`** (`7` ASCII chars within TigerVNC `VncAuth`'s `8`-character limit; `browser` username alias remains supported). Custom overrides and `--random-password` (generated as `8` printable ASCII chars via `secrets.choice`) must be **`6–8` printable ASCII non-whitespace characters** (`--rdp-password-file <0600_file>`, `MEDCARE_RDP_PASSWORD`, or `--random-password`; `--reuse-password` retains existing legacy `0600` `rdp-password` files on upgraded workspaces).
 2. If connecting from a remote laptop/phone while `--rdp-bind 127.0.0.1` is active (recommended default), open an SSH tunnel:
    ```bash
    ssh -L 13389:127.0.0.1:13389 operator@medcare-host.example.org
    ```
-   *(Or bind to a trusted Tailscale/host interface IP via `--rdp-bind <host_ip>`.)*
+   *(If publishing directly to a trusted Tailnet/LAN IP via `--rdp-bind <host_ip>`, the public `'medcare'` preset is refused fail-closed—you must supply a non-default `6–8` char credential via `--rdp-password-file <0600_file>`, `MEDCARE_RDP_PASSWORD`, or `--random-password`.)*
 3. Open **Windows App** (macOS / iOS) or **`mstsc.exe`** (Windows) and connect to `127.0.0.1:13389`:
    - **Dynamic Viewport Resize**: Enable *Fit session to window* + *Update session resolution on resize* (`drdynvc` + RANDR resizes Chrome live without restarting or dropping cookies; initial baseline is `1920x1080` 96 DPI). On macOS Retina displays, uncheck *Optimize for Retina displays* for natural 1x scaling, or zoom Chrome (`Ctrl`+`+` to `150%`).
    - **Bidirectional Unicode Clipboard**: `xrdp-chansrv` (`CLIPRDR` / `CF_UNICODETEXT`) syncs Chinese text and SMS OTP codes natively (`Cmd+C`/`Cmd+V` on Mac <-> `Ctrl+C`/`Ctrl+V` inside Linux Chrome).
@@ -88,6 +88,6 @@ Follow the **No-More-Than-Twice** rule: use L4 (`a11y` + `capture`) only to unde
 ## 4. Security & Medical Privacy Boundaries
 
 - **Localhost-Only & Bridge-Isolated CDP**: `--cdp-bind` defaults to `127.0.0.1` (rejecting `0.0.0.0`/`::`), containers attach to an ICC-disabled bridge (`medcare-browser-isolated`, `enable_icc=false`), `cdp_proxy.py` rejects non-loopback `Host` and cross-origin `Origin` headers (`HTTP 403`), and MCP tools fail closed unless cryptographically bound to the active case/profile/container.
-- **Zero-Argv Secret Delivery & Host UID Preservation**: Default `medcare` or custom `0600` RDP passwords (`MEDCARE_RDP_PASSWORD`, `--rdp-password-file`, or `--random-password`) are mounted read-only at `/run/medcare-browser/rdp-password` (never via `docker run` `-e` or logs), and container `medcare` processes adopt the caller's `HOST_UID:HOST_GID` without altering host `0700` case directory ownership.
+- **Zero-Argv / Zero-Inspect Secret Delivery & Host UID Preservation**: Loopback default `medcare` or custom `6–8` char `0600` RDP passwords (`--rdp-password-file`, `MEDCARE_RDP_PASSWORD` stripped from child Docker CLI environments, or `8`-char `--random-password`; public `'medcare'` preset refused on non-loopback `--rdp-bind`) are mounted read-only at `/run/medcare-browser/rdp-password:ro` (never via `docker run` `-e`, `docker inspect`, or logs), and container `medcare` processes adopt the caller's `HOST_UID:HOST_GID` without altering host `0700` case directory ownership.
 - **Strict Case-Scoped Mounts (`O_NOFOLLOW`) & Zero-Overwrite Downloads**: Keeps directory descriptors pinned across `docker run` (`/data/inbox`, `/data/raw`, `/data/profile`), blocks symlink/`..` traversal, deduplicates or suffixes colliding download filenames atomically (`os.link`), and serializes `0600` SHA-256 manifests under `flock`.
 - **Pre-Request SSRF & Declarative Schema Allowlist**: Disables control-plane redirects, pins `webSocketDebuggerUrl`, enforces pre-request DNS/IP SSRF + same-origin guards (`Fetch.enable` / `page.route`), and omits raw `page_url` / undeclared keys (`--allow-segment` / `--allow-key`) in `capture`.

@@ -140,43 +140,137 @@ fi
 chown -hR "${HOST_UID}:${HOST_GID}" "${USER_HOME}"
 
 umask 077
-VNC_PASSWD_RUNTIME="/tmp/.medcare-vncpasswd"
-RUNTIME_PLAIN_PASS="/tmp/.medcare-rdp-pass"
+VNC_PASSWD_RUNTIME="${XDG_RUNTIME_DIR}/.medcare-vncpasswd"
+RUNTIME_PLAIN_PASS="${XDG_RUNTIME_DIR}/.medcare-rdp-pass"
 rm -f "${VNC_PASSWD_RUNTIME}" "${RUNTIME_PLAIN_PASS}"
 
-RDP_PASSWORD_SOURCE="${MEDCARE_RDP_PASSWORD_SOURCE:-}"
-if [[ -f "${RDP_PASS_FILE}" && ! -L "${RDP_PASS_FILE}" && -s "${RDP_PASS_FILE}" ]]; then
-    EFF_PASS_INPUT="${RDP_PASS_FILE}"
-    if [[ -z "${RDP_PASSWORD_SOURCE}" ]]; then
-        RDP_PASSWORD_SOURCE="password_file"
-    fi
-elif [[ -n "${MEDCARE_RDP_PASSWORD:-}" ]]; then
-    MEDCARE_RDP_PASSWORD="${MEDCARE_RDP_PASSWORD}" RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" python3 - <<'PY'
-import os, re, sys
-pw = os.environ["MEDCARE_RDP_PASSWORD"].strip("\r\n")
-if not re.fullmatch(r"[!-~]{6,128}", pw):
-    print("medcare-browser: invalid MEDCARE_RDP_PASSWORD (expected 6..128 printable ASCII chars)", file=sys.stderr)
+RDP_PASSWORD_SOURCE="$(RDP_PASS_FILE="${RDP_PASS_FILE}" RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" python3 - <<'PY'
+import errno, ipaddress, os, re, stat, sys
+
+DEFAULT_PASS_PATH = "/run/medcare-browser/rdp-password"
+ALLOWED_SOURCES = frozenset({"default", "env:MEDCARE_RDP_PASSWORD", "password_file", "existing_password_file", "random_generated"})
+
+raw_pf = os.environ.get("RDP_PASS_FILE", "")
+raw_pf_alt = os.environ.get("MEDCARE_RDP_PASSWORD_FILE", "")
+if (raw_pf and not raw_pf.strip()) or (raw_pf_alt and not raw_pf_alt.strip()):
+    print("medcare-browser: whitespace-only RDP_PASS_FILE / MEDCARE_RDP_PASSWORD_FILE is invalid", file=sys.stderr)
     sys.exit(2)
-fd = os.open(os.environ["RUNTIME_PLAIN_PASS"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+eff_pf = raw_pf_alt.strip() or raw_pf.strip()
+has_expected_mounts = bool(os.environ.get("MEDCARE_EXPECTED_MOUNTS", "").strip())
+file_required = bool(
+    has_expected_mounts
+    or raw_pf_alt.strip()
+    or (eff_pf and eff_pf != DEFAULT_PASS_PATH)
+    or (eff_pf and os.path.lexists(eff_pf))
+)
+
+src_hint = os.environ.get("MEDCARE_RDP_PASSWORD_SOURCE", "").strip()
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+if file_required:
+    try:
+        lst = os.lstat(eff_pf)
+    except OSError as exc:
+        print(f"medcare-browser: configured RDP password file missing or inaccessible ({eff_pf}): {exc}", file=sys.stderr)
+        sys.exit(2)
+    if stat.S_ISLNK(lst.st_mode):
+        print(f"medcare-browser: symlink forbidden for RDP password file ({eff_pf})", file=sys.stderr)
+        sys.exit(2)
+    try:
+        fd = os.open(eff_pf, os.O_RDONLY | o_nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            print(f"medcare-browser: symlink forbidden for RDP password file ({eff_pf})", file=sys.stderr)
+        else:
+            print(f"medcare-browser: cannot open RDP password file ({eff_pf}): {exc}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            print(f"medcare-browser: RDP password file must be a regular file ({eff_pf})", file=sys.stderr)
+            sys.exit(2)
+        if (fst.st_mode & 0o077) != 0:
+            print(f"medcare-browser: RDP password file has insecure permissions; expected 0600 or 0400 ({eff_pf})", file=sys.stderr)
+            sys.exit(2)
+        if fst.st_size == 0 or fst.st_size > 512:
+            print(f"medcare-browser: RDP password file is empty or exceeds 512 bytes ({eff_pf})", file=sys.stderr)
+            sys.exit(2)
+        raw_bytes = os.read(fd, 513)
+    finally:
+        os.close(fd)
+    try:
+        pw = raw_bytes.decode("ascii").strip("\r\n")
+    except UnicodeDecodeError:
+        print(f"medcare-browser: RDP password file must contain printable ASCII characters ({eff_pf})", file=sys.stderr)
+        sys.exit(2)
+    pat = r"[!-~]{6,128}" if src_hint == "existing_password_file" else r"[!-~]{6,8}"
+    if not re.fullmatch(pat, pw):
+        print(
+            "medcare-browser: invalid password in RDP password file "
+            "(must be 6..8 printable ASCII non-whitespace characters; TigerVNC VncAuth honors at most 8 characters)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if pw == "medcare" and src_hint == "default":
+        src = "default"
+    elif src_hint in ALLOWED_SOURCES and src_hint != "default":
+        src = src_hint
+    else:
+        src = "password_file"
+elif os.environ.get("MEDCARE_RDP_PASSWORD", "") != "":
+    pw = os.environ["MEDCARE_RDP_PASSWORD"].strip("\r\n")
+    if not re.fullmatch(r"[!-~]{6,8}", pw):
+        print(
+            "medcare-browser: invalid MEDCARE_RDP_PASSWORD "
+            "(must be 6..8 printable ASCII non-whitespace characters; TigerVNC VncAuth honors at most 8 characters)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    src = "env:MEDCARE_RDP_PASSWORD"
+else:
+    pw = "medcare"
+    src = "default"
+
+raw_bind = (
+    os.environ.get("MEDCARE_RDP_BIND", "").strip()
+    or os.environ.get("RDP_BIND", "").strip()
+    or os.environ.get("MEDCARE_RDP_HOST_BIND", "").strip()
+)
+if raw_bind:
+    clean_bind = raw_bind.strip("[]")
+    try:
+        bind_ip = ipaddress.ip_address(clean_bind)
+    except ValueError:
+        print(f"medcare-browser: invalid MEDCARE_RDP_BIND/RDP_BIND address: {raw_bind!r}", file=sys.stderr)
+        sys.exit(2)
+    if bind_ip.is_multicast:
+        print(f"medcare-browser: multicast MEDCARE_RDP_BIND/RDP_BIND forbidden: {clean_bind!r}", file=sys.stderr)
+        sys.exit(2)
+    if not bind_ip.is_loopback and pw == "medcare":
+        print(
+            f"medcare-browser: public default RDP preset 'medcare' is forbidden on non-loopback RDP bind ({bind_ip}); "
+            "supply a non-default 6..8 character credential",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+out_fd = os.open(os.environ["RUNTIME_PLAIN_PASS"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, 0o600)
 try:
-    os.write(fd, (pw + "\n").encode("ascii"))
+    os.fchmod(out_fd, 0o600)
+    os.write(out_fd, (pw + "\n").encode("ascii"))
 finally:
-    os.close(fd)
+    os.close(out_fd)
+
+print(src)
 PY
-    EFF_PASS_INPUT="${RUNTIME_PLAIN_PASS}"
-    RDP_PASSWORD_SOURCE="env:MEDCARE_RDP_PASSWORD"
-else
-    printf 'medcare\n' > "${RUNTIME_PLAIN_PASS}"
-    chmod 0600 "${RUNTIME_PLAIN_PASS}"
-    EFF_PASS_INPUT="${RUNTIME_PLAIN_PASS}"
-    RDP_PASSWORD_SOURCE="default"
-fi
+)"
 unset MEDCARE_RDP_PASSWORD
 
 if command -v chpasswd >/dev/null 2>&1; then
-    { printf '%s:' "${PRIMARY_USER}"; tr -d '\r\n' < "${EFF_PASS_INPUT}"; printf '\n'; } | chpasswd 2>/dev/null || true
+    { printf '%s:' "${PRIMARY_USER}"; tr -d '\r\n' < "${RUNTIME_PLAIN_PASS}"; printf '\n'; } | chpasswd 2>/dev/null || true
 fi
-tr -d '\r\n' < "${EFF_PASS_INPUT}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
+tr -d '\r\n' < "${RUNTIME_PLAIN_PASS}" | vncpasswd -f > "${VNC_PASSWD_RUNTIME}"
 rm -f "${RUNTIME_PLAIN_PASS}"
 chown "${HOST_UID}:${HOST_GID}" "${VNC_PASSWD_RUNTIME}"
 chmod 0600 "${VNC_PASSWD_RUNTIME}"

@@ -161,7 +161,7 @@ RUN set -eux; \
         /opt/medcare/.venv/bin/python -m pip install --no-cache-dir -r /opt/medcare/plugins/browser/requirements-browser-client.txt; \
         /opt/medcare/.venv/bin/python -m pip check; \
     fi; \
-    install -d -m 0755 /var/run/dbus /var/run/xrdp /usr/local/lib/medcare-browser; \
+    install -d -m 0755 /var/run/dbus /var/run/xrdp /run/medcare-browser /usr/local/lib/medcare-browser; \
     install -d -m 0700 -o 1000 -g 1000 \
         /home/medcare/.config/openbox \
         /home/medcare/.config/google-chrome \

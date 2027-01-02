@@ -30,9 +30,12 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             case_dir = Path(tmp) / "case-creds"
             captured_argvs: list[list[str]] = []
+            captured_envs: list[dict[str, str] | None] = []
+            active_rdp_bind = {"ip": "127.0.0.1"}
             running = {"up": False}
 
             def _fake_docker(cmd, *a, **kw):
+                captured_envs.append(kw.get("env"))
                 sub = cmd[1] if len(cmd) > 1 else ""
                 if sub == "network":
                     return subprocess.CompletedProcess(
@@ -70,7 +73,7 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                             ],
                             "NetworkSettings": {"Ports": {
                                 "9223/tcp": [{"HostIp": "127.0.0.1", "HostPort": "19222"}],
-                                "3389/tcp": [{"HostIp": "127.0.0.1", "HostPort": "13389"}],
+                                "3389/tcp": [{"HostIp": active_rdp_bind["ip"], "HostPort": "13389"}],
                             }},
                         }]),
                         "",
@@ -87,7 +90,10 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                 patch.dict(os.environ, {}, clear=False),
             ):
                 os.environ.pop("MEDCARE_RDP_PASSWORD", None)
-                # 1) Default predictable medcare / medcare login
+                # 1) Default medcare/medcare allowed on loopback ONLY; refused on non-loopback
+                for non_lb in ("0.0.0.0", "::", "198.51.100.25"):
+                    with self.assertRaises(PermissionError):
+                        session.start_session(case_dir, url="about:blank", rdp_bind=non_lb)
                 res_def = session.start_session(case_dir, url="about:blank")
                 self.assertEqual(res_def["rdp_username"], "medcare")
                 self.assertTrue(res_def["rdp_default_credentials"])
@@ -96,42 +102,77 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                 pw_path = Path(res_def["rdp_password_file"])
                 self.assertEqual(pw_path.read_text(encoding="ascii"), "medcare\n")
                 self.assertIn("MEDCARE_RDP_PASSWORD_SOURCE=default", " ".join(captured_argvs[-1]))
+                # Existing 'medcare' preset file or explicit 'medcare' env also refused on non-loopback
+                with self.assertRaises(PermissionError):
+                    session.start_session(case_dir, url="about:blank", rdp_bind="0.0.0.0", recreate=True)
+                with patch.dict(os.environ, {"MEDCARE_RDP_PASSWORD": "medcare"}):
+                    with self.assertRaises(PermissionError):
+                        session.start_session(case_dir, url="about:blank", rdp_bind="198.51.100.25", recreate=True)
 
-                # 2) Override via MEDCARE_RDP_PASSWORD (never echoed in argv, session.json, or hint)
-                custom_env_pw = "MyOverride#2027"
+                # 2) 6-8 char VncAuth validation (reject <6, >8, whitespace)
+                for bad_pw in ("Abc!2", "TooLong99", "MyOverride#2027", "Abc 123"):
+                    with self.assertRaises(ValueError) as cm_pw:
+                        session.validate_rdp_password(bad_pw)
+                    self.assertIn("VncAuth", str(cm_pw.exception))
+
+                # 3) Override via MEDCARE_RDP_PASSWORD (6-8 chars; stripped from ALL child Docker CLI envs!)
+                custom_env_pw = "Sec#2027"
+                captured_envs.clear()
                 with patch.dict(os.environ, {"MEDCARE_RDP_PASSWORD": custom_env_pw}):
                     res_env = session.start_session(case_dir, url="about:blank", recreate=True)
+                    session.status_sessions(case_dir)
                 self.assertFalse(res_env["rdp_default_credentials"])
                 self.assertEqual(res_env["rdp_password_source"], "env:MEDCARE_RDP_PASSWORD")
                 self.assertEqual(pw_path.read_text(encoding="ascii"), f"{custom_env_pw}\n")
                 self.assertNotIn(custom_env_pw, " ".join(captured_argvs[-1]))
                 self.assertNotIn(custom_env_pw, json.dumps(res_env))
+                self.assertTrue(captured_envs)
+                for child_env in captured_envs:
+                    self.assertIsNotNone(child_env)
+                    self.assertNotIn("MEDCARE_RDP_PASSWORD", child_env)
 
-                # 3) Existing 0600 rdp-password preserved when env var unset
-                res_exist = session.start_session(case_dir, url="about:blank", recreate=True)
+                # 4) Existing 0600 6-8 char rdp-password preserved & allowed on non-loopback
+                active_rdp_bind["ip"] = "198.51.100.25"
+                res_exist = session.start_session(case_dir, url="about:blank", rdp_bind="198.51.100.25", recreate=True)
                 self.assertEqual(res_exist["rdp_password_source"], "existing_password_file")
                 self.assertEqual(pw_path.read_text(encoding="ascii"), f"{custom_env_pw}\n")
+                active_rdp_bind["ip"] = "127.0.0.1"
 
-                # 4) --rdp-password-file override + symlink rejection
+                # 5) --rdp-password-file override (6-8 chars, 0600) + symlink/mode rejection
                 ext_pw_file = Path(tmp) / "custom-pass.txt"
-                ext_pw_file.write_text("FilePass!88\n", encoding="ascii")
+                ext_pw_file.write_text("File!88\n", encoding="ascii")
+                os.chmod(ext_pw_file, 0o644)
+                with self.assertRaises(PermissionError):
+                    session.read_password_file_nofollow(ext_pw_file)
                 os.chmod(ext_pw_file, 0o600)
                 res_file = session.start_session(case_dir, url="about:blank", rdp_password_file=ext_pw_file, recreate=True)
                 self.assertEqual(res_file["rdp_password_source"], "password_file")
-                self.assertEqual(pw_path.read_text(encoding="ascii"), "FilePass!88\n")
-                self.assertNotIn("FilePass!88", " ".join(captured_argvs[-1]))
-                self.assertNotIn("FilePass!88", json.dumps(res_file))
+                self.assertEqual(pw_path.read_text(encoding="ascii"), "File!88\n")
+                self.assertNotIn("File!88", " ".join(captured_argvs[-1]))
+                self.assertNotIn("File!88", json.dumps(res_file))
 
                 sym_pw = Path(tmp) / "sym-pass.txt"
                 sym_pw.symlink_to(ext_pw_file)
                 with self.assertRaises(ValueError):
                     session.read_password_file_nofollow(sym_pw)
 
-                # 5) --random-password opt-in
+                # 6) --random-password generates exact 8-char VncAuth-compatible secret
                 res_rand = session.start_session(case_dir, url="about:blank", random_password=True, recreate=True)
                 self.assertEqual(res_rand["rdp_password_source"], "random_generated")
                 self.assertFalse(res_rand["rdp_default_credentials"])
-                self.assertGreaterEqual(len(pw_path.read_text(encoding="ascii").strip()), 16)
+                gen_pw = pw_path.read_text(encoding="ascii").strip()
+                self.assertEqual(len(gen_pw), 8)
+                self.assertRegex(gen_pw, session.RDP_PASSWORD_RE)
+
+                # 7) Legacy >8-char 0600 rdp-password on disk requires --reuse-password (backward-compat preserved)
+                legacy_pw = "Legacy24CharSecret_AbCdEf"
+                pw_path.write_text(f"{legacy_pw}\n", encoding="ascii")
+                os.chmod(pw_path, 0o600)
+                with self.assertRaises(ValueError):
+                    session.start_session(case_dir, url="about:blank", recreate=True)
+                res_legacy = session.start_session(case_dir, url="about:blank", reuse_password=True, recreate=True)
+                self.assertEqual(res_legacy["rdp_password_source"], "existing_password_file")
+                self.assertEqual(pw_path.read_text(encoding="ascii"), f"{legacy_pw}\n")
 
     def test_resource_adaptive_profiles_cgroup_parsing_and_in_container_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,7 +222,7 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
 
             # >= 4 GiB RAM & >= 512 MiB /dev/shm on all-in-one -> standard (CDP strictly 127.0.0.1:9223, secret never leaked)
             plan_std = container_runtime.resolve_runtime_plan(
-                env={"MEDCARE_PROFILE": "auto", "MEDCARE_RDP_PASSWORD": "HiddenCustomPassword99"},
+                env={"MEDCARE_PROFILE": "auto", "MEDCARE_RDP_PASSWORD": "Hide#99"},
                 cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
             )
             self.assertEqual(plan_std["selected_profile"], "standard")
@@ -189,8 +230,60 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             self.assertEqual(plan_std["services"]["rdp_browser"]["cdp_bind"], "127.0.0.1")
             self.assertEqual(plan_std["services"]["rdp_browser"]["cdp_url"], "http://127.0.0.1:9223")
             banner_std = container_runtime.format_startup_banner(plan_std)
-            self.assertNotIn("HiddenCustomPassword99", banner_std)
-            self.assertNotIn("HiddenCustomPassword99", json.dumps(plan_std))
+            self.assertNotIn("Hide#99", banner_std)
+            self.assertNotIn("Hide#99", json.dumps(plan_std))
+            with self.assertRaises(PermissionError):
+                container_runtime.resolve_runtime_plan(
+                    env={"MEDCARE_PROFILE": "standard", "MEDCARE_RDP_BIND": "0.0.0.0"},
+                    cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
+                )
+
+            # Entrypoint fail-closed validation on invalid/empty/symlink/0644/>8-char password files & non-loopback preset
+            ep_script = str((ENGINE_ROOT / "scripts/container-entrypoint.sh").resolve())
+            empty_pw = t / "empty-pw"
+            empty_pw.write_text("", encoding="ascii")
+            os.chmod(empty_pw, 0o600)
+            perm_pw = t / "perm-pw"
+            perm_pw.write_text("Sec#2027\n", encoding="ascii")
+            os.chmod(perm_pw, 0o644)
+            long_pw = t / "long-pw"
+            long_pw.write_text("TooLongPass99\n", encoding="ascii")
+            os.chmod(long_pw, 0o600)
+            valid_pw = t / "valid-pw"
+            valid_pw.write_text("Sec#2027\n", encoding="ascii")
+            os.chmod(valid_pw, 0o600)
+            sym_ep = t / "sym-pw"
+            sym_ep.symlink_to(valid_pw)
+            base_ep_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(t / "ep-home"),
+                "MEDCARE_PYTHON": sys.executable,
+                "PYTHONPATH": str((ENGINE_ROOT / "src").resolve()),
+                "MEDCARE_CASES_DIR": str(t / "ep-cases"),
+                "MEDCARE_REPORTS_DIR": str(t / "ep-reports"),
+                "MEDCARE_RUN_DIR": str(t / "ep-run"),
+                "MEDCARE_LOG_DIR": str(t / "ep-logs"),
+                "MEDCARE_XDG_RUNTIME_DIR": str(t / "ep-xdg"),
+                "MEDCARE_GPU_PROBE": "0",
+            }
+            for bad_ep_overrides in (
+                {"RDP_PASS_FILE": str(t / "does-not-exist")},
+                {"RDP_PASS_FILE": str(empty_pw)},
+                {"RDP_PASS_FILE": str(perm_pw)},
+                {"RDP_PASS_FILE": str(long_pw)},
+                {"RDP_PASS_FILE": str(sym_ep)},
+                {"RDP_PASS_FILE": str(t)},
+                {"MEDCARE_RDP_PASSWORD": "TooLongPassword99"},
+                {"MEDCARE_RDP_BIND": "0.0.0.0"},
+            ):
+                ep_res = subprocess.run(
+                    ["bash", ep_script, "serve-container"],
+                    env={**base_ep_env, **bad_ep_overrides},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(ep_res.returncode, 2, f"expected exit 2 for {bad_ep_overrides}: {ep_res.stderr}")
 
             # Remote GPU configured -> full
             plan_full = container_runtime.resolve_runtime_plan(
@@ -237,10 +330,14 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             )
 
             # Build a pure-stdlib mock headless Chrome script that serves /json/list + CDP WS on --remote-debugging-port
+            # and writes a scratch marker into its TMPDIR to verify TemporaryDirectory scoping.
+            caller_tmp = t / "caller-tmp"
+            caller_tmp.mkdir(mode=0o700)
             mock_chrome = t / "mock-chrome"
             mock_chrome.write_text(
                 "#!/usr/bin/env python3\n"
-                "import base64, hashlib, http.server, json, socketserver, struct, sys, time\n"
+                "import base64, hashlib, http.server, json, os, pathlib, socketserver, struct, sys\n"
+                "pathlib.Path(os.environ['TMPDIR'], '.org.chromium.Chromium.scratch').mkdir(exist_ok=True)\n"
                 f"WS_GUID = {WS_GUID!r}\n"
                 "port = int([a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--remote-debugging-port=')][0])\n"
                 "class H(http.server.BaseHTTPRequestHandler):\n"
@@ -291,11 +388,13 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                 "ORCA_CLI_COMMAND": "/nonexistent/orca",
                 "MEDCARE_CHROME_BIN": str(mock_chrome),
                 "MEDCARE_BROWSER_CJK_BACKEND": "auto",
+                "TMPDIR": str(caller_tmp),
             }):
                 out = reconcile.audit_html_layout(html_file, browser_cjk=True, zero_layer=True, export_pdf_dir=pdf_dir)
             self.assertEqual(out["verdict"], "PASS", out["violations"])
             self.assertEqual(out["browser_cjk_backend"], "headless_chrome")
             self.assertTrue((pdf_dir / "sample-paper.pdf").read_bytes().startswith(b"%PDF-1.4"))
+            self.assertEqual(list(caller_tmp.iterdir()), [])
 
 
 if __name__ == "__main__":
