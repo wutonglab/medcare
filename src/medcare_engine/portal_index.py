@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import datetime
 import errno
-import hashlib
 import html
 import html.parser
 import json
@@ -18,12 +17,9 @@ from pathlib import Path
 from typing import Any
 
 PORTAL_SCHEMA = "medcare.portal_index.v2"
-PORTAL_OUTPUTS_SCHEMA = "medcare.portal_outputs.v1"
-PORTAL_OUTPUTS_FILENAME = ".medcare-portal-outputs.json"
 PORTAL_GENERATED_MARKER = "<!-- medcare-portal-index:generated -->"
 SUPPORTED_MANIFEST_VERSIONS = (1, 2)
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _CLINICAL_DELIVERABLE_RE = re.compile(
     r'(?:<meta\b[^>]*\bname\s*=\s*["\']medcare-track["\']'
     r'|id\s*=\s*["\']medcare-reconcile-manifest["\']'
@@ -1555,243 +1551,29 @@ def _verify_target_at_fd(
     return st, resolved_rel
 
 
-def _read_portal_outputs_raw_at_fd(
-    dir_fd: int,
-    *,
-    dir_label: Path,
-) -> tuple[dict[str, str], list[str]]:
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    o_nonblock = getattr(os, "O_NONBLOCK", 0)
-    meta_label = dir_label / PORTAL_OUTPUTS_FILENAME
-    ffd = -1
+def _ensure_out_dir_nofollow(raw_dir: str | Path) -> tuple[Path, int, os.stat_result]:
     try:
-        try:
-            ffd = os.open(PORTAL_OUTPUTS_FILENAME, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
-        except FileNotFoundError:
-            return {}, []
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                return {}, [f"symlink forbidden for portal metadata: {meta_label}"]
-            return {}, [f"unable to open portal metadata {meta_label}: {exc}"]
-        st = os.fstat(ffd)
-        if not stat.S_ISREG(st.st_mode):
-            return {}, [f"non-regular file forbidden for portal metadata: {meta_label}"]
-        if st.st_mode & 0o002:
-            return {}, [f"world-writable portal metadata forbidden: {meta_label}"]
-        if os.geteuid() != 0 and st.st_uid not in (os.geteuid(), 0):
-            return {}, [f"foreign ownership forbidden for portal metadata: {meta_label}"]
-        if st.st_size > 1_048_576:
-            return {}, [f"portal metadata exceeds size cap: {meta_label}"]
-        os.set_blocking(ffd, True)
-        with os.fdopen(ffd, "rb") as f:
-            ffd = -1
-            raw = f.read(1_048_577)
-    finally:
-        if ffd >= 0:
-            os.close(ffd)
-
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        return {}, [f"malformed portal metadata JSON {meta_label}: {exc}"]
-    if not isinstance(parsed, dict) or parsed.get("schema") != PORTAL_OUTPUTS_SCHEMA:
-        return {}, [f"unsupported portal metadata schema in {meta_label}"]
-    outputs = parsed.get("outputs")
-    if not isinstance(outputs, dict):
-        return {}, [f"invalid 'outputs' map in portal metadata {meta_label}"]
-
-    verified: dict[str, str] = {}
-    for leaf, info in outputs.items():
-        if not isinstance(leaf, str) or not _is_safe_segment(leaf) or Path(leaf).suffix.lower() not in (".html", ".htm"):
-            return {}, [f"invalid portal output filename {leaf!r} in {meta_label}"]
-        if not isinstance(info, dict):
-            return {}, [f"invalid portal output entry for {leaf!r} in {meta_label}"]
-        sha = str(info.get("sha256") or "")
-        if not _SHA256_HEX_RE.fullmatch(sha):
-            return {}, [f"invalid sha256 digest for {leaf!r} in {meta_label}"]
-        try:
-            _, f_bytes = _read_rel_file_at_fd(dir_fd, [leaf], max_bytes=8_388_608)
-        except FileNotFoundError:
-            continue
-        except (ValueError, OSError) as exc:
-            return {}, [f"invalid registered portal file {dir_label / leaf}: {exc}"]
-        if hashlib.sha256(f_bytes).hexdigest() == sha:
-            if has_clinical_deliverable_markers(f_bytes):
-                return {}, [f"clinical deliverable cannot be registered as portal artifact: {dir_label / leaf}"]
-            verified[leaf] = sha
-    return verified, []
-
-
-def is_verified_portal_bytes(rel_path: str, raw_bytes: bytes, verified_map: Mapping[str, str]) -> bool:
-    exp_sha = verified_map.get(rel_path)
-    if not exp_sha:
-        return False
-    if hashlib.sha256(raw_bytes).hexdigest() != exp_sha:
-        return False
-    if has_clinical_deliverable_markers(raw_bytes):
-        return False
-    return True
-
-
-def load_verified_portal_outputs_in_dir(
-    target_dir: str | Path,
-    *,
-    recursive: bool = False,
-) -> tuple[dict[str, str], list[str]]:
-    try:
-        canon_dir, root_fd, _ = _open_dir_nofollow(target_dir)
+        return _open_dir_nofollow(raw_dir)
     except FileNotFoundError:
-        return {}, []
-    except (ValueError, PermissionError, OSError) as exc:
-        return {}, [str(exc)]
-
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    out_map: dict[str, str] = {}
-    errors: list[str] = []
-
-    def _walk(cur_fd: int, rel_prefix: str, cur_label: Path, depth: int) -> None:
-        sub_map, sub_errs = _read_portal_outputs_raw_at_fd(cur_fd, dir_label=cur_label)
-        if sub_errs:
-            errors.extend(sub_errs)
-            return
-        for leaf, sha in sub_map.items():
-            key = f"{rel_prefix}/{leaf}" if rel_prefix else leaf
-            out_map[key] = sha
-        if not recursive or depth >= 4:
-            return
-        scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+        raw_s = "" if raw_dir is None else str(raw_dir)
+        if not raw_s.strip() or "\\" in raw_s or "\x00" in raw_s or any(ord(c) < 32 or ord(c) == 127 for c in raw_s):
+            raise ValueError(f"invalid directory path: {raw_dir!r}") from None
+        p = Path(raw_s).expanduser()
+        if ".." in p.parts:
+            raise ValueError(f"unsafe parent traversal '..' forbidden: {raw_dir!r}") from None
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        if ".." in p.parts or not _is_safe_segment(p.name):
+            raise ValueError(f"invalid output directory path: {raw_dir!r}") from None
+        _, parent_fd, _ = _open_dir_nofollow(p.parent)
         try:
-            with os.scandir(scan_fd) as it:
-                entries = sorted(it, key=lambda e: e.name)
-        finally:
-            os.close(scan_fd)
-        for ent in entries:
-            if ent.name.startswith(".") or not _is_safe_segment(ent.name):
-                continue
             try:
-                if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
-                    continue
-                sfd = os.open(ent.name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
-            except OSError:
-                continue
-            try:
-                if stat.S_ISDIR(os.fstat(sfd).st_mode):
-                    nxt_rel = f"{rel_prefix}/{ent.name}" if rel_prefix else ent.name
-                    _walk(sfd, nxt_rel, cur_label / ent.name, depth + 1)
-            finally:
-                os.close(sfd)
-
-    try:
-        _walk(root_fd, "", canon_dir, 0)
-    finally:
-        os.close(root_fd)
-    if errors:
-        return {}, errors
-    return out_map, []
-
-
-def load_verified_portal_outputs_tree_at_fd(
-    root_fd: int,
-    root_label: Path,
-    reg_rels: list[str],
-) -> tuple[dict[str, str], list[str]]:
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    out_map: dict[str, str] = {}
-    errors: list[str] = []
-    meta_rels = [r for r in reg_rels if Path(r).name == PORTAL_OUTPUTS_FILENAME]
-    for mrel in meta_rels:
-        parts = [pt for pt in Path(mrel).parts if pt not in ("", ".")]
-        parent_parts = parts[:-1]
-        cur_fd = os.dup(root_fd)
-        cur_label = root_label
-        try:
-            for seg in parent_parts:
-                cur_label = cur_label / seg
-                nfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
-                os.close(cur_fd)
-                cur_fd = nfd
-            sub_map, sub_errs = _read_portal_outputs_raw_at_fd(cur_fd, dir_label=cur_label)
-            if sub_errs:
-                errors.extend(sub_errs)
-                continue
-            rel_prefix = "/".join(parent_parts)
-            for leaf, sha in sub_map.items():
-                key = f"{rel_prefix}/{leaf}" if rel_prefix else leaf
-                out_map[key] = sha
-        except OSError as exc:
-            errors.append(f"unable to inspect portal metadata {root_label / mrel}: {exc}")
+                os.mkdir(p.name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
         finally:
-            os.close(cur_fd)
-    if errors:
-        return {}, errors
-    return out_map, []
-
-
-def _record_portal_outputs_at_fd(
-    dir_fd: int,
-    dir_st: os.stat_result,
-    dir_label: Path,
-    new_entries: Mapping[str, Mapping[str, str]],
-) -> None:
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        lst = os.lstat(PORTAL_OUTPUTS_FILENAME, dir_fd=dir_fd)
-    except FileNotFoundError:
-        lst = None
-    if lst is not None:
-        if not stat.S_ISREG(lst.st_mode):
-            raise ValueError(f"symlink or non-regular file forbidden at {dir_label / PORTAL_OUTPUTS_FILENAME}")
-        if os.geteuid() != 0 and lst.st_uid not in (os.geteuid(), 0):
-            raise PermissionError(f"foreign ownership forbidden at {dir_label / PORTAL_OUTPUTS_FILENAME}")
-
-    existing_map, _ = _read_portal_outputs_raw_at_fd(dir_fd, dir_label=dir_label)
-    merged_outputs: dict[str, dict[str, str]] = {
-        leaf: {"sha256": sha, "role": "portal_html"} for leaf, sha in existing_map.items()
-    }
-    for leaf, meta in new_entries.items():
-        merged_outputs[leaf] = {str(k): str(v) for k, v in meta.items()}
-
-    if (dir_st.st_mode & 0o077) == 0:
-        file_mode = 0o600
-    elif (dir_st.st_mode & 0o007) == 0:
-        file_mode = 0o640
-    else:
-        file_mode = 0o644
-
-    payload = (
-        json.dumps(
-            {"schema": PORTAL_OUTPUTS_SCHEMA, "outputs": dict(sorted(merged_outputs.items()))},
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n"
-    ).encode("utf-8")
-    tmp_name = f"{PORTAL_OUTPUTS_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, file_mode, dir_fd=dir_fd)
-    try:
-        os.fchmod(tfd, file_mode)
-        if os.geteuid() == 0 and dir_st.st_uid != 0:
-            os.fchown(tfd, dir_st.st_uid, dir_st.st_gid)
-        mv = memoryview(payload)
-        while mv:
-            n = os.write(tfd, mv)
-            mv = mv[n:]
-        os.fsync(tfd)
-        os.close(tfd)
-        tfd = -1
-        os.replace(tmp_name, PORTAL_OUTPUTS_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        os.fsync(dir_fd)
-    except BaseException:
-        if tfd >= 0:
-            os.close(tfd)
-        try:
-            os.unlink(tmp_name, dir_fd=dir_fd)
-        except FileNotFoundError:
-            pass
-        raise
+            os.close(parent_fd)
+        return _open_dir_nofollow(p)
 
 
 def _preflight_portal_output_at_fd(
@@ -1816,15 +1598,14 @@ def _preflight_portal_output_at_fd(
         raise PermissionError(f"foreign file ownership forbidden at output path: {dst_path}")
     existing_mode = (lst.st_mode & 0o644) or 0o600
     if not force:
-        verified_map, _ = _read_portal_outputs_raw_at_fd(dir_fd, dir_label=dir_path)
         efd = os.open(leaf_name, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
         try:
             os.set_blocking(efd, True)
-            raw_existing = os.read(efd, 262_144)
+            raw_existing = os.read(efd, 8192)
         finally:
             os.close(efd)
-        head_txt = raw_existing[:8192].decode("utf-8", errors="replace")
-        if not is_verified_portal_bytes(leaf_name, raw_existing, verified_map) and PORTAL_GENERATED_MARKER not in head_txt:
+        head_txt = raw_existing.decode("utf-8", errors="replace")
+        if PORTAL_GENERATED_MARKER not in head_txt:
             raise FileExistsError(
                 f"refusing to overwrite existing non-MedCare HTML without --force: {dst_path}"
             )
@@ -1839,7 +1620,7 @@ def _atomic_write_portal_html_at_fd(
     html_text: str,
     *,
     force: bool,
-) -> tuple[Path, str]:
+) -> Path:
     if PORTAL_GENERATED_MARKER not in html_text:
         raise RuntimeError("internal error: portal HTML missing generated marker")
     existing_mode = _preflight_portal_output_at_fd(dir_fd, dir_path, leaf_name, force=force)
@@ -1856,7 +1637,6 @@ def _atomic_write_portal_html_at_fd(
         file_mode = 0o644
 
     payload = html_text.encode("utf-8")
-    sha256_hex = hashlib.sha256(payload).hexdigest()
     tmp_name = f".{leaf_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
     tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, file_mode, dir_fd=dir_fd)
     try:
@@ -1872,7 +1652,7 @@ def _atomic_write_portal_html_at_fd(
         tfd = -1
         os.replace(tmp_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         os.fsync(dir_fd)
-        return dst_path, sha256_hex
+        return dst_path
     except BaseException:
         if tfd >= 0:
             os.close(tfd)
@@ -1881,6 +1661,30 @@ def _atomic_write_portal_html_at_fd(
         except FileNotFoundError:
             pass
         raise
+
+
+def _prune_stale_portal_html_at_fd(dir_fd: int, keep_leaves: set[str]) -> None:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=dir_fd)
+    try:
+        with os.scandir(scan_fd) as it:
+            entries = [e.name for e in it if not e.is_symlink() and e.is_file(follow_symlinks=False)]
+    finally:
+        os.close(scan_fd)
+    for name in entries:
+        if name in keep_leaves or not _is_safe_segment(name) or Path(name).suffix.lower() not in (".html", ".htm"):
+            continue
+        try:
+            _, head_bytes = _read_rel_file_at_fd(dir_fd, [name], max_bytes=8192)
+        except (OSError, ValueError):
+            continue
+        head_txt = head_bytes.decode("utf-8", errors="replace")
+        if PORTAL_GENERATED_MARKER in head_txt and not has_clinical_deliverable_markers(head_bytes):
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
 
 
 class _TitleMetaExtractor(html.parser.HTMLParser):
@@ -1965,7 +1769,6 @@ def _scan_discoverable_files(
     def _walk_dir(cur_fd: int, prefix_parts: list[str], depth: int) -> None:
         if depth > 2:
             return
-        cur_portal_map, _ = _read_portal_outputs_raw_at_fd(cur_fd, dir_label=Path("."))
         scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
         try:
             with os.scandir(scan_fd) as it:
@@ -2008,9 +1811,7 @@ def _scan_discoverable_files(
             if ext not in DELIVERABLE_EXTENSIONS:
                 continue
             rel_parts = prefix_parts + [name]
-            read_cap = 8_388_608 if (ext in (".html", ".htm") and name in cur_portal_map) else (
-                65536 if ext in (".html", ".htm") else 0
-            )
+            read_cap = 65536 if ext in (".html", ".htm") else 0
             try:
                 st, head_bytes = _read_rel_file_at_fd(root_fd, rel_parts, max_bytes=read_cap)
             except OSError:
@@ -2019,8 +1820,6 @@ def _scan_discoverable_files(
             title = ""
             track_role = ""
             if ext in (".html", ".htm"):
-                if name in cur_portal_map and is_verified_portal_bytes(name, head_bytes, cur_portal_map):
-                    continue
                 head_txt = head_bytes[:65536].decode("utf-8", errors="replace")
                 if PORTAL_GENERATED_MARKER in head_txt and not has_clinical_deliverable_markers(head_bytes):
                     continue
@@ -2042,6 +1841,7 @@ def _scan_discoverable_files(
                     "ext": ext,
                     "size": st.st_size,
                     "mtime": st.st_mtime,
+                    "inode": (int(st.st_dev), int(st.st_ino)),
                     "date": _extract_date(rel_str, st.st_mtime),
                     "raw_title": title,
                     "track_role": track_role,
@@ -2390,7 +2190,9 @@ def _assert_case_links_owned(
     case: Mapping[str, Any],
     *,
     aliases: Mapping[str, str],
+    root_fd: int | None = None,
     forbidden_other_files: frozenset[str] = frozenset(),
+    forbidden_other_inodes: frozenset[tuple[int, int]] = frozenset(),
     require_trusted_inventory: bool = True,
 ) -> None:
     slug = str(case.get("slug") or case.get("id") or "<unknown>")
@@ -2405,8 +2207,30 @@ def _assert_case_links_owned(
         if require_trusted_inventory and href_pairs and not trusted_set:
             raise ValueError(f"case {slug!r} has empty trusted_files inventory")
 
+    raw_inodes = case.get("trusted_inodes")
+    if raw_inodes is not None:
+        trusted_inode_set: set[tuple[int, int]] = {(int(pair[0]), int(pair[1])) for pair in raw_inodes}
+        inode_overlap = trusted_inode_set & forbidden_other_inodes
+        if inode_overlap:
+            raise ValueError(
+                f"case {slug!r} trusted_inodes inventory collides with another case on file identity "
+                f"{sorted(inode_overlap)[0]!r}"
+            )
+    else:
+        trusted_inode_set = set()
+        if root_fd is not None and require_trusted_inventory and href_pairs:
+            raise ValueError(f"case {slug!r} missing validated per-case trusted_inodes inventory")
+
+    if root_fd is not None and require_trusted_inventory and href_pairs and not trusted_inode_set:
+        raise ValueError(f"case {slug!r} has empty trusted_inodes inventory")
+
     for field_lbl, raw_href in href_pairs:
-        _, resolved_rel = _resolve_target_parts(raw_href, aliases)
+        if root_fd is not None:
+            st, resolved_rel = _verify_target_at_fd(root_fd, raw_href, aliases)
+            ino_key = (int(st.st_dev), int(st.st_ino))
+        else:
+            _, resolved_rel = _resolve_target_parts(raw_href, aliases)
+            ino_key = None
         if require_trusted_inventory and resolved_rel not in trusted_set:
             raise ValueError(
                 f"case {slug!r} link {field_lbl}={raw_href!r} (resolved {resolved_rel!r}) "
@@ -2417,6 +2241,17 @@ def _assert_case_links_owned(
                 f"case {slug!r} link {field_lbl}={raw_href!r} (resolved {resolved_rel!r}) "
                 "belongs to another case's report inventory"
             )
+        if ino_key is not None:
+            if require_trusted_inventory and ino_key not in trusted_inode_set:
+                raise ValueError(
+                    f"case {slug!r} link {field_lbl}={raw_href!r} (resolved {resolved_rel!r}, inode={ino_key}) "
+                    "is outside this case's trusted inode inventory"
+                )
+            if ino_key in forbidden_other_inodes:
+                raise ValueError(
+                    f"case {slug!r} link {field_lbl}={raw_href!r} (resolved {resolved_rel!r}, inode={ino_key}) "
+                    "shares file identity with another case's report inventory"
+                )
 
 
 def _discover_portal_model(
@@ -2428,7 +2263,10 @@ def _discover_portal_model(
     title_override: str = "",
     subtitle_override: str = "",
 ) -> dict[str, Any]:
-    discovered = _scan_discoverable_files(root_fd, excluded_root_names={output_leaf})
+    excluded_scan_names = {"index.html"}
+    if output_leaf:
+        excluded_scan_names.add(output_leaf)
+    discovered = _scan_discoverable_files(root_fd, excluded_root_names=excluded_scan_names)
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     if not discovered:
         return {
@@ -2440,6 +2278,19 @@ def _discover_portal_model(
 
     grouped = _assign_case_slugs(discovered)
     ordered_slugs = sorted(grouped.keys(), key=lambda s: (0 if s != "default" else 1, s))
+
+    owner_by_inode: dict[tuple[int, int], tuple[str, str]] = {}
+    for slug in ordered_slugs:
+        for f in grouped[slug]:
+            ino_key = (int(f["inode"][0]), int(f["inode"][1]))
+            prev_owner = owner_by_inode.get(ino_key)
+            if prev_owner is not None and prev_owner[0] != slug:
+                raise ValueError(
+                    f"cross-case report inode conflict in auto-discovery: {f['rel']!r} in case {slug!r} "
+                    f"aliases/hardlinks {prev_owner[1]!r} owned by case {prev_owner[0]!r} (inode={ino_key})"
+                )
+            owner_by_inode[ino_key] = (slug, f["rel"])
+
     discovered_root_rels = {d["rel"] for d in discovered if len(d["parts"]) == 1}
     seen_standalones: set[str] = set()
 
@@ -2448,6 +2299,7 @@ def _discover_portal_model(
     for slug in ordered_slugs:
         group_files = grouped[slug]
         trusted_files = tuple(sorted({f["rel"] for f in group_files}))
+        trusted_inodes = tuple(sorted({(int(f["inode"][0]), int(f["inode"][1])) for f in group_files}))
         items = _pair_case_companions(group_files, slug)
         if not items:
             continue
@@ -2462,6 +2314,7 @@ def _discover_portal_model(
                 if (
                     cand_sfile not in discovered_root_rels
                     and cand_sfile != output_leaf
+                    and cand_sfile != "index.html"
                     and cand_sfile not in seen_standalones
                 ):
                     standalone_file = cand_sfile
@@ -2481,10 +2334,11 @@ def _discover_portal_model(
             "latest_date": latest_date,
             "standalone_file": standalone_file,
             "trusted_files": trusted_files,
+            "trusted_inodes": trusted_inodes,
             "tiers": tiers,
             "stages": stages,
         }
-        _assert_case_links_owned(case_obj, aliases={}, require_trusted_inventory=True)
+        _assert_case_links_owned(case_obj, aliases={}, root_fd=root_fd, require_trusted_inventory=True)
         cases.append(case_obj)
 
     cases.sort(key=lambda c: (c["latest_date"], c["slug"]), reverse=True)
@@ -2659,14 +2513,20 @@ def _load_validated_manifest_model(
                 "prefix_tokens": prefix_tokens,
                 "all_tokens": frozenset(set(dir_tokens) | set(prefix_tokens)),
                 "trusted_files": set(),
+                "trusted_inodes": set(),
             }
         )
 
-    excluded_portal_names = ({output_leaf} if output_leaf else set()) | seen_standalones
+    excluded_portal_names = ({"index.html"} | ({output_leaf} if output_leaf else set())) | seen_standalones
     disk_discovered = _scan_discoverable_files(root_fd, excluded_root_names=excluded_portal_names)
+    raw_disk_grouped = _assign_case_slugs(disk_discovered)
     disk_grouped = {
         d_slug: {entry["rel"] for entry in entries}
-        for d_slug, entries in _assign_case_slugs(disk_discovered).items()
+        for d_slug, entries in raw_disk_grouped.items()
+    }
+    disk_grouped_inodes = {
+        d_slug: {(int(entry["inode"][0]), int(entry["inode"][1])) for entry in entries}
+        for d_slug, entries in raw_disk_grouped.items()
     }
 
     owner_by_resolved: dict[str, dict[str, Any]] = {}
@@ -2683,7 +2543,14 @@ def _load_validated_manifest_model(
             or spec_b["standalone_file"]
         )
 
-    def _check_not_foreign_case(cur_spec: Mapping[str, Any], raw_href: str, resolved_rel: str, field_label: str) -> None:
+    def _check_not_foreign_case(
+        cur_spec: Mapping[str, Any],
+        raw_href: str,
+        resolved_rel: str,
+        field_label: str,
+        *,
+        st: os.stat_result | None = None,
+    ) -> None:
         slug = cur_spec["slug"]
         for chk in (raw_href, resolved_rel):
             if chk in excluded_portal_names:
@@ -2723,12 +2590,14 @@ def _load_validated_manifest_model(
                         f"(resolved {resolved_rel!r}) matches case {other['slug']!r}"
                     )
         if cur_spec["explicit_allowed"] is None:
+            ino_chk = (int(st.st_dev), int(st.st_ino)) if st is not None else None
             for d_slug, d_rels in disk_grouped.items():
-                if d_slug != "default" and d_slug not in cur_spec["all_tokens"] and resolved_rel in d_rels:
-                    raise ValueError(
-                        f"cross-case target forbidden in case {slug!r}: {field_label}={raw_href!r} "
-                        f"(resolved {resolved_rel!r}) belongs to discovered case {d_slug!r}"
-                    )
+                if d_slug != "default" and d_slug not in cur_spec["all_tokens"]:
+                    if resolved_rel in d_rels or (ino_chk is not None and ino_chk in disk_grouped_inodes.get(d_slug, set())):
+                        raise ValueError(
+                            f"cross-case target forbidden in case {slug!r}: {field_label}={raw_href!r} "
+                            f"(resolved {resolved_rel!r}) belongs to discovered case {d_slug!r}"
+                        )
 
     def _register_ownership(
         cur_spec: dict[str, Any],
@@ -2744,7 +2613,7 @@ def _load_validated_manifest_model(
                 f"cross-case report ownership conflict: {field_label}={raw_href!r} "
                 f"(resolved {resolved_rel!r}) in case {slug!r} is already owned by case {prev_res['slug']!r}"
             )
-        ino_key = (st.st_dev, st.st_ino)
+        ino_key = (int(st.st_dev), int(st.st_ino))
         prev_ino = owner_by_inode.get(ino_key)
         if prev_ino is not None and _conflicts_across_cases(cur_spec, prev_ino[0]):
             raise ValueError(
@@ -2761,16 +2630,17 @@ def _load_validated_manifest_model(
         owner_by_inode[ino_key] = (cur_spec, resolved_rel)
         owner_by_raw_href[raw_href] = cur_spec
         cur_spec["trusted_files"].add(resolved_rel)
+        cur_spec["trusted_inodes"].add(ino_key)
 
     for cspec in case_specs:
         for af_idx, (af_raw, af_st, af_res) in enumerate(cspec["explicit_allowed_raw_pairs"]):
-            _check_not_foreign_case(cspec, af_raw, af_res, f"allowed_files[{af_idx}]")
+            _check_not_foreign_case(cspec, af_raw, af_res, f"allowed_files[{af_idx}]", st=af_st)
             _register_ownership(cspec, af_raw, af_st, af_res, f"allowed_files[{af_idx}]")
 
     def _claim_case_target(cur_spec: dict[str, Any], raw_href: str, field_label: str) -> os.stat_result:
         slug = cur_spec["slug"]
         st, resolved_rel = _verify_target_at_fd(root_fd, raw_href, aliases)
-        _check_not_foreign_case(cur_spec, raw_href, resolved_rel, field_label)
+        _check_not_foreign_case(cur_spec, raw_href, resolved_rel, field_label, st=st)
 
         if cur_spec["explicit_allowed"] is not None and resolved_rel not in cur_spec["explicit_allowed"]:
             raise ValueError(
@@ -2944,10 +2814,11 @@ def _load_validated_manifest_model(
             "latest_date": latest_date,
             "standalone_file": cspec["standalone_file"],
             "trusted_files": tuple(sorted(cspec["trusted_files"])),
+            "trusted_inodes": tuple(sorted(cspec["trusted_inodes"])),
             "tiers": norm_tiers,
             "stages": norm_stages,
         }
-        _assert_case_links_owned(case_obj, aliases=aliases, require_trusted_inventory=True)
+        _assert_case_links_owned(case_obj, aliases=aliases, root_fd=root_fd, require_trusted_inventory=True)
         norm_cases.append(case_obj)
 
     updated_at = str(raw_manifest.get("updated_at") or "").strip() or (
@@ -3168,6 +3039,9 @@ def render_portal_html(
     standalone: bool,
     scope_key: str,
     aliases: Mapping[str, str] | None = None,
+    root_fd: int | None = None,
+    forbidden_other_files: frozenset[str] = frozenset(),
+    forbidden_other_inodes: frozenset[tuple[int, int]] = frozenset(),
 ) -> str:
     eff_aliases = aliases or {}
     if standalone:
@@ -3177,7 +3051,9 @@ def render_portal_html(
             _assert_case_links_owned(
                 cases[0],
                 aliases=eff_aliases,
-                forbidden_other_files=frozenset(),
+                root_fd=root_fd,
+                forbidden_other_files=forbidden_other_files,
+                forbidden_other_inodes=forbidden_other_inodes,
                 require_trusted_inventory=True,
             )
 
@@ -3285,32 +3161,61 @@ def _resolve_output_destination(
     reports_dir: Path,
     root_fd: int,
     root_st: os.stat_result,
-    raw_output: str | Path | None,
+    *,
+    raw_out_dir: str | Path | None = None,
+    raw_output: str | Path | None = None,
 ) -> tuple[Path, int, os.stat_result, str, bool]:
-    if not raw_output:
-        return reports_dir, root_fd, root_st, "index.html", False
-    out_s = str(raw_output).strip()
-    if not out_s or "\\" in out_s or "\x00" in out_s:
-        raise ValueError(f"invalid --output path: {raw_output!r}")
-    p = Path(out_s).expanduser()
-    if ".." in p.parts:
-        raise ValueError(f"unsafe parent traversal '..' forbidden in --output: {raw_output!r}")
-    if not p.is_absolute():
-        if len(p.parts) != 1 or not _is_safe_segment(p.name):
-            raise ValueError(f"relative --output must be a safe filename inside reports_dir: {raw_output!r}")
-        return reports_dir, root_fd, root_st, p.name, False
-    if not _is_safe_segment(p.name):
-        raise ValueError(f"unsafe --output filename: {p.name!r}")
-    out_dir, out_fd, out_st = _open_dir_nofollow(p.parent)
-    if (out_st.st_dev, out_st.st_ino) == (root_st.st_dev, root_st.st_ino):
-        os.close(out_fd)
-        return reports_dir, root_fd, root_st, p.name, False
-    return out_dir, out_fd, out_st, p.name, True
+    base_dir = reports_dir
+    base_fd = root_fd
+    base_st = root_st
+    owns_fd = False
+
+    if raw_out_dir is not None and str(raw_out_dir).strip():
+        cand_dir, cand_fd, cand_st = _ensure_out_dir_nofollow(raw_out_dir)
+        if (cand_st.st_dev, cand_st.st_ino) == (root_st.st_dev, root_st.st_ino):
+            os.close(cand_fd)
+        else:
+            base_dir, base_fd, base_st, owns_fd = cand_dir, cand_fd, cand_st, True
+
+    try:
+        if not raw_output:
+            return base_dir, base_fd, base_st, "index.html", owns_fd
+        out_s = str(raw_output).strip()
+        if not out_s or "\\" in out_s or "\x00" in out_s:
+            raise ValueError(f"invalid --output path: {raw_output!r}")
+        p = Path(out_s).expanduser()
+        if ".." in p.parts:
+            raise ValueError(f"unsafe parent traversal '..' forbidden in --output: {raw_output!r}")
+        if not p.is_absolute():
+            if len(p.parts) != 1 or not _is_safe_segment(p.name):
+                raise ValueError(f"relative --output must be a safe filename: {raw_output!r}")
+            return base_dir, base_fd, base_st, p.name, owns_fd
+        if not _is_safe_segment(p.name):
+            raise ValueError(f"unsafe --output filename: {p.name!r}")
+        out_p_dir, out_p_fd, out_p_st = _ensure_out_dir_nofollow(p.parent)
+        try:
+            if raw_out_dir is not None and str(raw_out_dir).strip():
+                if (out_p_st.st_dev, out_p_st.st_ino) != (base_st.st_dev, base_st.st_ino):
+                    raise ValueError(f"conflicting --out-dir ({base_dir}) and --output ({raw_output})")
+                return base_dir, base_fd, base_st, p.name, owns_fd
+            if (out_p_st.st_dev, out_p_st.st_ino) == (root_st.st_dev, root_st.st_ino):
+                return reports_dir, root_fd, root_st, p.name, False
+            out_ret = (out_p_dir, out_p_fd, out_p_st, p.name, True)
+            out_p_fd = -1
+            return out_ret
+        finally:
+            if out_p_fd >= 0:
+                os.close(out_p_fd)
+    except BaseException:
+        if owns_fd and base_fd >= 0:
+            os.close(base_fd)
+        raise
 
 
 def build_portal_index(
     reports_dir: str | Path,
     *,
+    out_dir: str | Path | None = None,
     manifest_path: str | Path | None = None,
     aliases_file: str | Path | None = None,
     output: str | Path | None = None,
@@ -3327,8 +3232,12 @@ def build_portal_index(
     out_fd = -1
     owns_out_fd = False
     try:
-        out_dir, out_fd, out_st, out_leaf, owns_out_fd = _resolve_output_destination(
-            canon_rdir, root_fd, root_st, output
+        resolved_out_dir, out_fd, out_st, out_leaf, owns_out_fd = _resolve_output_destination(
+            canon_rdir,
+            root_fd,
+            root_st,
+            raw_out_dir=out_dir,
+            raw_output=output,
         )
         aliases = load_portal_aliases(aliases_file, root_fd=root_fd)
 
@@ -3364,13 +3273,12 @@ def build_portal_index(
         finally:
             os.close(scan_fd)
 
-        effective_out_leaf_in_rdir = out_leaf if not owns_out_fd else ""
         if eff_mode == "manifest":
             model = _load_validated_manifest_model(
                 raw_manifest,
                 root_fd=root_fd,
                 aliases=aliases,
-                output_leaf=effective_out_leaf_in_rdir,
+                output_leaf=out_leaf,
                 standalone_enabled=standalone,
                 title_override=title,
                 subtitle_override=subtitle,
@@ -3378,7 +3286,7 @@ def build_portal_index(
         else:
             model = _discover_portal_model(
                 root_fd,
-                output_leaf=effective_out_leaf_in_rdir or "index.html",
+                output_leaf=out_leaf,
                 standalone_enabled=standalone,
                 existing_root_files=existing_root_files,
                 title_override=title,
@@ -3386,25 +3294,42 @@ def build_portal_index(
             )
 
         cases = model["cases"]
+        other_files_by_idx: list[frozenset[str]] = []
+        other_inodes_by_idx: list[frozenset[tuple[int, int]]] = []
         for idx, case in enumerate(cases):
             other_trusted: set[str] = set()
+            other_inodes: set[tuple[int, int]] = set()
             for o_idx, other_case in enumerate(cases):
                 if o_idx == idx:
                     continue
-                if case.get("is_patient", True) or other_case.get("is_patient", True) or case.get("standalone_file") or other_case.get("standalone_file"):
+                if (
+                    case.get("is_patient", True)
+                    or other_case.get("is_patient", True)
+                    or case.get("standalone_file")
+                    or other_case.get("standalone_file")
+                ):
                     other_trusted.update(other_case.get("trusted_files") or ())
+                    other_inodes.update(
+                        (int(pair[0]), int(pair[1])) for pair in (other_case.get("trusted_inodes") or ())
+                    )
+            f_files = frozenset(other_trusted)
+            f_inodes = frozenset(other_inodes)
+            other_files_by_idx.append(f_files)
+            other_inodes_by_idx.append(f_inodes)
             _assert_case_links_owned(
                 case,
                 aliases=aliases,
-                forbidden_other_files=frozenset(other_trusted),
+                root_fd=root_fd,
+                forbidden_other_files=f_files,
+                forbidden_other_inodes=f_inodes,
                 require_trusted_inventory=True,
             )
 
-        _preflight_portal_output_at_fd(out_fd, out_dir, out_leaf, force=force)
+        _preflight_portal_output_at_fd(out_fd, resolved_out_dir, out_leaf, force=force)
         for case in cases:
             sfile_chk = case.get("standalone_file") or ""
             if sfile_chk:
-                _preflight_portal_output_at_fd(root_fd, canon_rdir, sfile_chk, force=force)
+                _preflight_portal_output_at_fd(out_fd, resolved_out_dir, sfile_chk, force=force)
 
         portal_html = render_portal_html(
             title=model["portal_title"],
@@ -3414,17 +3339,15 @@ def build_portal_index(
             standalone=False,
             scope_key="medcare-recent-portal",
             aliases=aliases,
+            root_fd=root_fd,
         )
-        written_main, main_sha = _atomic_write_portal_html_at_fd(
-            out_fd, out_dir, out_st, out_leaf, portal_html, force=force
+        written_main = _atomic_write_portal_html_at_fd(
+            out_fd, resolved_out_dir, out_st, out_leaf, portal_html, force=force
         )
 
         standalone_written: list[str] = []
-        rdir_portal_records: dict[str, dict[str, str]] = {}
-        if not owns_out_fd:
-            rdir_portal_records[out_leaf] = {"sha256": main_sha, "role": "root_portal"}
-
-        for case in cases:
+        keep_leaves: set[str] = {out_leaf}
+        for idx, case in enumerate(cases):
             sfile = case.get("standalone_file") or ""
             if not sfile:
                 continue
@@ -3436,23 +3359,18 @@ def build_portal_index(
                 standalone=True,
                 scope_key=f"medcare-recent-{case['slug']}",
                 aliases=aliases,
+                root_fd=root_fd,
+                forbidden_other_files=other_files_by_idx[idx],
+                forbidden_other_inodes=other_inodes_by_idx[idx],
             )
-            sp, s_sha = _atomic_write_portal_html_at_fd(
-                root_fd, canon_rdir, root_st, sfile, single_html, force=force
+            sp = _atomic_write_portal_html_at_fd(
+                out_fd, resolved_out_dir, out_st, sfile, single_html, force=force
             )
             standalone_written.append(str(sp))
-            rdir_portal_records[sfile] = {
-                "sha256": s_sha,
-                "role": "standalone_portal",
-                "case_slug": str(case["slug"]),
-            }
+            keep_leaves.add(sfile)
 
         if owns_out_fd:
-            _record_portal_outputs_at_fd(
-                out_fd, out_st, out_dir, {out_leaf: {"sha256": main_sha, "role": "root_portal"}}
-            )
-        if rdir_portal_records:
-            _record_portal_outputs_at_fd(root_fd, root_st, canon_rdir, rdir_portal_records)
+            _prune_stale_portal_html_at_fd(out_fd, keep_leaves)
 
         total_reports = sum(len(st["items"]) for c in cases for st in c["stages"])
         return {
@@ -3460,6 +3378,7 @@ def build_portal_index(
             "ok": True,
             "mode": eff_mode,
             "reports_dir": str(canon_rdir),
+            "out_dir": str(resolved_out_dir),
             "manifest": manifest_source,
             "output": str(written_main),
             "standalone_pages": standalone_written,

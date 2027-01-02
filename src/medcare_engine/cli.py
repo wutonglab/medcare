@@ -1289,7 +1289,7 @@ def main(argv=None):
     s_bpr.add_argument("--age", type=float, default=None)
     s_bpr.add_argument("--sex", default="")
     s_bpr.add_argument("--profile", default=None, help="Optional profile slug from profiles.json")
-    s_bpr.add_argument("--build-index", action="store_true", help="Also generate/refresh v2 index.html portal in --out-dir")
+    s_bpr.add_argument("--portal-dir", default="", help="Optional separate directory for generated Report Portal v2 HTML")
 
     s_crd = sub.add_parser("build-cards", help="Compile declarative JSON spec into v4 3-tier mobile clinic/care HTML cards, gallery & optional @2x PNGs")
     s_crd.add_argument("spec", help="Path to declarative card-deck JSON specification")
@@ -1303,9 +1303,10 @@ def main(argv=None):
     s_idx = sub.add_parser("build-index", help="Build Zero-PHI Report Portal v2 (index.html + per-case standalone views) from manifest or auto-discovery")
     s_idx.add_argument("reports_dir_pos", nargs="?", default="", metavar="reports_dir", help="Directory containing report deliverables (or pass --reports-dir)")
     s_idx.add_argument("--reports-dir", default="", help="Directory containing report deliverables")
+    s_idx.add_argument("--out-dir", "--portal-dir", dest="out_dir", default="", help="Optional dedicated output directory for generated portal HTML (default: --reports-dir)")
     s_idx.add_argument("--manifest", default="", help="Optional JSON manifest path (schema_version 1 or 2)")
     s_idx.add_argument("--aliases-file", default="", help="Optional JSON alias map (alias -> filename)")
-    s_idx.add_argument("--output", "-o", default="", help="Output portal HTML filename or path (default: index.html inside reports_dir)")
+    s_idx.add_argument("--output", "-o", default="", help="Output portal HTML filename or path (default: index.html inside --out-dir / --reports-dir)")
     s_idx.add_argument("--mode", choices=["auto", "manifest", "discover"], default="auto", help="Input resolution mode (default: auto)")
     s_idx.add_argument("--standalone", action=argparse.BooleanOptionalAction, default=True, help="Generate per-case <slug>.html convenience views for manifest cases and non-default discovered case slugs; anonymous unprefixed 'default' discovery bucket uses root index.html only (default: enabled)")
     s_idx.add_argument("--title", default="", help="Optional custom portal title")
@@ -1836,15 +1837,9 @@ def main(argv=None):
                 records_json=args.records_json, imaging_token=args.imaging_token,
                 profile=eff_prof,
             )
-        from . import portal_index
-        portal_excl, portal_errs = portal_index.load_verified_portal_outputs_in_dir(rdir, recursive=False)
-        if portal_errs:
-            raise RuntimeError(f"invalid portal metadata in {rdir}: {portal_errs}")
         e_head = reconcile.engine_git_head()
         stamped = []
         for hp in sorted(rdir.glob("*.html")):
-            if portal_index.is_verified_portal_bytes(hp.name, hp.read_bytes(), portal_excl):
-                continue
             mf = reconcile.stamp_html_report_manifest(
                 hp, report_id=hp.stem, records_commit=commit,
                 imaging_token=args.imaging_token, engine_head=e_head,
@@ -1875,9 +1870,13 @@ def main(argv=None):
             imaging_token=args.imaging_token, clinic_date=args.clinic_date, state_dir=st_dir or None,
             profile=eff_prof, profile_root=rel_root, workspace_id=ws_id,
         )
-        if getattr(args, "build_index", False):
+        if getattr(args, "portal_dir", ""):
             from . import portal_index
-            res["portal_index"] = portal_index.build_portal_index(args.out_dir)
+            r_resolved = Path(args.out_dir).expanduser().resolve(strict=True)
+            p_resolved = Path(args.portal_dir).expanduser().resolve(strict=False)
+            if p_resolved == r_resolved or p_resolved.is_relative_to(r_resolved):
+                raise ValueError("--portal-dir must be outside clinical --out-dir so clinical verification stays fail-closed")
+            res["portal_index"] = portal_index.build_portal_index(args.out_dir, out_dir=args.portal_dir)
     elif args.cmd == "build-index":
         from . import portal_index
         if args.reports_dir and args.reports_dir_pos and args.reports_dir != args.reports_dir_pos:
@@ -1888,6 +1887,7 @@ def main(argv=None):
         try:
             res = portal_index.build_portal_index(
                 eff_rdir,
+                out_dir=args.out_dir or None,
                 manifest_path=args.manifest or None,
                 aliases_file=args.aliases_file or None,
                 output=args.output or None,
@@ -2050,14 +2050,8 @@ def main(argv=None):
             p_st = profiles.default_state_dir(repo_dir, eff_prof, pdir)
             st_dir = str(p_st) if p_st.is_dir() else None
             rdir = Path(args.reports_dir).resolve(strict=True)
-            from . import portal_index
-            portal_excl, portal_errs = portal_index.load_verified_portal_outputs_in_dir(rdir, recursive=False)
-            if portal_errs:
-                raise RuntimeError(f"invalid portal metadata in {rdir}: {portal_errs}")
             e_head = reconcile.engine_git_head()
             for hp in sorted(rdir.glob("*.html")):
-                if portal_index.is_verified_portal_bytes(hp.name, hp.read_bytes(), portal_excl):
-                    continue
                 reconcile.stamp_html_report_manifest(
                     hp, report_id=hp.stem, records_commit=commit,
                     imaging_token=args.imaging_token, engine_head=e_head,

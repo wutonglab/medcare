@@ -88,6 +88,12 @@ if [[ "${IS_ROOT}" -eq 1 ]]; then
         usermod -o -u "${HOST_UID}" -g "${HOST_GID}" browser >/dev/null 2>&1 || true
     fi
     install -d -m 0755 -o 0 -g 0 /run/medcare /var/log/medcare
+    PORTAL_RUNTIME_DIR="/run/medcare/portal"
+    if [[ -L "${PORTAL_RUNTIME_DIR}" ]]; then
+        echo "medcare-container: symlink forbidden at ${PORTAL_RUNTIME_DIR}" >&2
+        exit 2
+    fi
+    install -d -m 0700 -o "${HOST_UID}" -g "${HOST_GID}" "${PORTAL_RUNTIME_DIR}"
     STATUS_FILE="${MEDCARE_RUNTIME_STATUS:-/run/medcare/runtime-status.json}"
     LOG_DIR="/var/log/medcare"
 else
@@ -98,6 +104,13 @@ else
     LOG_DIR="${MEDCARE_LOG_DIR:-/tmp/.medcare-logs}"
     mkdir -p "${RUN_STATE_DIR}" "${LOG_DIR}"
     chmod 0700 "${RUN_STATE_DIR}" "${LOG_DIR}"
+    PORTAL_RUNTIME_DIR="${RUN_STATE_DIR}/portal"
+    if [[ -L "${PORTAL_RUNTIME_DIR}" ]]; then
+        echo "medcare-container: symlink forbidden at ${PORTAL_RUNTIME_DIR}" >&2
+        exit 2
+    fi
+    mkdir -p "${PORTAL_RUNTIME_DIR}"
+    chmod 0700 "${PORTAL_RUNTIME_DIR}"
     STATUS_FILE="${MEDCARE_RUNTIME_STATUS:-${RUN_STATE_DIR}/runtime-status.json}"
 fi
 
@@ -402,8 +415,25 @@ PY
 trap 'graceful_shutdown; exit 0' SIGTERM SIGINT
 
 if [[ "${ENABLE_REPORTS}" == "1" ]]; then
+    PORTAL_CLEAN_DIR="${PORTAL_RUNTIME_DIR}" run_as_medcare "${PY}" - <<'PY'
+import errno, os, stat
+p = os.environ["PORTAL_CLEAN_DIR"]
+o_dir = getattr(os, "O_DIRECTORY", 0)
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(p, os.O_RDONLY | o_dir | o_nofollow)
+try:
+    with os.scandir(fd) as it:
+        names = [e.name for e in it if not e.is_symlink() and e.is_file(follow_symlinks=False)]
+    for name in names:
+        try:
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+finally:
+    os.close(fd)
+PY
     if [[ "${MEDCARE_AUTO_INDEX}" != "0" ]]; then
-        INDEX_ARGS=("build-index" "--reports-dir" "${MEDCARE_REPORTS_DIR}")
+        INDEX_ARGS=("build-index" "--reports-dir" "${MEDCARE_REPORTS_DIR}" "--out-dir" "${PORTAL_RUNTIME_DIR}")
         if [[ -n "${MEDCARE_REPORTS_MANIFEST}" ]]; then
             INDEX_ARGS+=("--manifest" "${MEDCARE_REPORTS_MANIFEST}")
         fi
@@ -411,6 +441,21 @@ if [[ "${ENABLE_REPORTS}" == "1" ]]; then
             INDEX_ARGS+=("--aliases-file" "${MEDCARE_LAN_REPORTS_ALIASES}")
         fi
         if ! HOME="${USER_HOME}" MEDCARE_PYTHON="${PY}" run_as_medcare "${MEDCARE_BIN}" "${INDEX_ARGS[@]}" >"${LOG_DIR}/portal-index.log" 2>&1; then
+            PORTAL_CLEAN_DIR="${PORTAL_RUNTIME_DIR}" run_as_medcare "${PY}" - <<'PY' || true
+import os
+p = os.environ["PORTAL_CLEAN_DIR"]
+fd = os.open(p, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+try:
+    with os.scandir(fd) as it:
+        names = [e.name for e in it if not e.is_symlink() and e.is_file(follow_symlinks=False)]
+    for name in names:
+        try:
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+finally:
+    os.close(fd)
+PY
             idx_err="$(head -n 1 "${LOG_DIR}/portal-index.log" 2>/dev/null || true)"
             if [[ -n "${MEDCARE_REPORTS_MANIFEST}" ]]; then
                 echo "medcare-container: warning: portal auto-index failed for MEDCARE_REPORTS_MANIFEST=${MEDCARE_REPORTS_MANIFEST}${idx_err:+ (${idx_err})}; skipping discovery fallback (see ${LOG_DIR}/portal-index.log)" >&2
@@ -423,6 +468,7 @@ if [[ "${ENABLE_REPORTS}" == "1" ]]; then
     HOME="${USER_HOME}" run_as_medcare \
         "${PY}" "${ROOT}/scripts/medcare-lan-reports.py" \
         --reports-dir "${MEDCARE_REPORTS_DIR}" \
+        --portal-dir "${PORTAL_RUNTIME_DIR}" \
         --bind "${MEDCARE_LAN_REPORTS_BIND}" \
         --port "${MEDCARE_LAN_REPORTS_PORT}" \
         >"${LOG_DIR}/lan-reports.log" 2>&1 &

@@ -366,7 +366,8 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                     self.assertEqual(resp.status, 200)
                     root_portal = resp.read().decode("utf-8")
                 self.assertIn("<!-- medcare-portal-index:generated -->", root_portal)
-                self.assertEqual((t / "ep-reports/index.html").stat().st_uid, os.geteuid())
+                self.assertFalse((t / "ep-reports/index.html").exists())
+                self.assertEqual((t / "ep-run/portal/index.html").stat().st_uid, os.geteuid())
                 lite_proc.send_signal(signal.SIGTERM)
                 rc_lite = lite_proc.wait(timeout=8.0)
                 self.assertEqual(rc_lite, 0)
@@ -475,7 +476,7 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                 if miss_proc.stderr:
                     miss_proc.stderr.close()
 
-            # Read-only / non-writable empty reports mount starts cleanly and serves fallback 200 without crashing
+            # Read-only / non-writable reports mounts (both empty and populated) start cleanly and serve v2 portal from runtime portal_dir without touching ro_rep_dir
             ro_rep_dir = t / "ep-ro-reports"
             ro_rep_dir.mkdir(mode=0o555)
             os.chmod(ro_rep_dir, 0o555)
@@ -503,12 +504,13 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                     try:
                         with urllib.request.urlopen(f"http://127.0.0.1:{rep_port4}/", timeout=1.0) as resp4:
                             if resp4.status == 200:
-                                self.assertIn("No reports available.", resp4.read().decode("utf-8"))
+                                self.assertIn("<!-- medcare-portal-index:generated -->", resp4.read().decode("utf-8"))
                                 break
                     except OSError:
                         time.sleep(0.1)
                 else:
-                    self.fail("read-only empty reports dir container entrypoint did not serve fallback /")
+                    self.fail("read-only empty reports dir container entrypoint did not serve /")
+                self.assertEqual(list(ro_rep_dir.iterdir()), [])
                 ro_proc.send_signal(signal.SIGTERM)
                 self.assertEqual(ro_proc.wait(timeout=8.0), 0)
             finally:

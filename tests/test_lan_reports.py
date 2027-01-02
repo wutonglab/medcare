@@ -47,8 +47,19 @@ class LANReportsServerTests(unittest.TestCase):
         (ext_dir / "leak.html").write_text("<p>leak</p>\n", encoding="utf-8")
         (self.reports_dir / "symdir").symlink_to(ext_dir)
 
-    def _start_server(self, aliases: dict[str, str] | None = None, reports_dir: Path | None = None):
-        srv = lan_reports.create_server(reports_dir or self.reports_dir, bind="127.0.0.1", port=0, aliases=aliases)
+    def _start_server(
+        self,
+        aliases: dict[str, str] | None = None,
+        reports_dir: Path | None = None,
+        portal_dir: Path | None = None,
+    ):
+        srv = lan_reports.create_server(
+            reports_dir or self.reports_dir,
+            bind="127.0.0.1",
+            port=0,
+            aliases=aliases,
+            portal_dir=portal_dir,
+        )
         client_ip = ["127.0.0.1"]
         orig_finish = srv.finish_request
         srv.finish_request = lambda req, addr: orig_finish(req, (client_ip[0], addr[1]))  # type: ignore[method-assign]
@@ -367,6 +378,58 @@ class LANReportsServerTests(unittest.TestCase):
         self.assertIn(b"01-clinician-summary.html", body_fb)
         st_direct, _, _ = self._request(port, "GET", "/index.html")
         self.assertEqual(st_direct, 404)
+
+    def test_portal_dir_precedence_non_shadowing_and_pinned_fd(self) -> None:
+        pdir = self.base / "portal-out"
+        pdir.mkdir(mode=0o700)
+        portal_root = b"<!doctype html>\n<!-- medcare-portal-index:generated -->\n<h1>Portal Root</h1>\n"
+        portal_alpha = b"<!doctype html>\n<!-- medcare-portal-index:generated -->\n<h1>Case Alpha</h1>\n"
+        (pdir / "index.html").write_bytes(portal_root)
+        (pdir / "case-alpha.html").write_bytes(portal_alpha)
+        (pdir / "01-clinician-summary.html").write_bytes(b"<h1>Shadow Attempt</h1>\n")
+        (pdir / "alias-win.html").write_bytes(b"<h1>Alias Shadow Attempt</h1>\n")
+        (pdir / "not-html.json").write_text('{"secret": 1}\n', encoding="utf-8")
+        (pdir / "sym-portal.html").symlink_to(self.base / "outside.html")
+        (pdir / "sub").mkdir()
+        (pdir / "sub/nested.html").write_bytes(b"<h1>Nested</h1>\n")
+
+        cfg = lan_reports.parse_config(
+            [],
+            env={"MEDCARE_LAN_REPORTS_DIR": str(self.reports_dir), "MEDCARE_LAN_PORTAL_DIR": str(pdir)},
+        )
+        self.assertEqual(cfg.portal_dir, str(pdir))
+
+        srv, _ = self._start_server(aliases={"alias-win.html": "01-clinician-summary.html"}, portal_dir=pdir)
+        self.assertGreaterEqual(srv.portal_fd, 0)
+        port = srv.server_address[1]
+
+        # 1) '/' serves portal_dir/index.html when reports_dir/index.html is absent; '/case-alpha.html' served from portal_dir
+        st_root, _, b_root = self._request(port, "GET", "/")
+        self.assertEqual((st_root, b_root), (200, portal_root))
+        st_alpha, _, b_alpha = self._request(port, "GET", "/case-alpha.html")
+        self.assertEqual((st_alpha, b_alpha), (200, portal_alpha))
+        st_alpha_h, h_alpha, b_alpha_h = self._request(port, "HEAD", "/case-alpha.html")
+        self.assertEqual((st_alpha_h, int(h_alpha["content-length"]), b_alpha_h), (200, len(portal_alpha), b""))
+
+        # 2) Real reports and aliases in reports_dir ALWAYS win and cannot be shadowed by portal_dir
+        for real_req in ("/01-clinician-summary.html", "/alias-win.html"):
+            st_real, _, b_real = self._request(port, "GET", real_req)
+            self.assertEqual((st_real, b_real), (200, b"<h1>Synthetic Report</h1>\n"))
+
+        # 3) Custom reports_dir/index.html wins over portal_dir/index.html
+        custom_bytes = b"<!doctype html><h1>Custom Reports Landing</h1>\n"
+        (self.reports_dir / "index.html").write_bytes(custom_bytes)
+        st_cust, _, b_cust = self._request(port, "GET", "/")
+        self.assertEqual((st_cust, b_cust), (200, custom_bytes))
+
+        # 4) Non-.html, nested paths, and symlinks in portal_dir return 404
+        for denied_portal in ("/not-html.json", "/sym-portal.html", "/sub/nested.html"):
+            st_den, _, _ = self._request(port, "GET", denied_portal)
+            self.assertEqual(st_den, 404, denied_portal)
+
+        srv.shutdown()
+        srv.server_close()
+        self.assertEqual(srv.portal_fd, -1)
 
 
 if __name__ == "__main__":

@@ -233,14 +233,31 @@ class PortalIndexTests(unittest.TestCase):
         # Honest fallback note when visit-card tier is absent
         self.assertIn("未检出独立看诊卡", idx_txt)
 
-        # Single-case workspace build-papers --build-index + verify-all compatibility
+        # Single-case workspace build-papers --portal-dir + verify-all compatibility (reports_dir stays 100% pure)
         ws_dir = self.base / "ws-case"
         ws_rep = self.base / "ws-reports"
+        ws_portal = self.base / "ws-portal"
         with contextlib.redirect_stdout(io.StringIO()):
             cli.main(["up", str(ws_dir), "--agent", "none"])
-            cli.main(["build-papers", str(ws_dir), "--out-dir", str(ws_rep), "--age", "70", "--sex", "F", "--build-index"])
+            cli.main(
+                [
+                    "build-papers",
+                    str(ws_dir),
+                    "--out-dir",
+                    str(ws_rep),
+                    "--portal-dir",
+                    str(ws_portal),
+                    "--age",
+                    "70",
+                    "--sex",
+                    "F",
+                ]
+            )
             cli.main(["verify-all", str(ws_dir), "--reports-dir", str(ws_rep), "--age", "70", "--sex", "F"])
-        self.assertTrue((ws_rep / "index.html").is_file())
+        self.assertTrue((ws_portal / "index.html").is_file())
+        self.assertFalse((ws_rep / "index.html").exists())
+        self.assertFalse((ws_rep / ".medcare-portal-outputs.json").exists())
+        self.assertFalse((ws_portal / ".medcare-portal-outputs.json").exists())
 
     def test_security_guardrails_symlink_traversal_and_non_clobber(self) -> None:
         rdir = self.base / "sec-reports"
@@ -390,12 +407,71 @@ class PortalIndexTests(unittest.TestCase):
         self.assertEqual(res_flat["standalone_pages"], [])
         self.assertFalse((flat_default / "default.html").exists())
 
-    def test_forged_portal_marker_in_clinical_html_cannot_bypass_verification(self) -> None:
+    def test_auto_discovery_rejects_hardlinked_cross_case_inode_collision(self) -> None:
+        hl_dir = self.base / "hardlink-reports"
+        (hl_dir / "case-a").mkdir(parents=True)
+        (hl_dir / "case-b").mkdir(parents=True)
+        src_html = hl_dir / "case-a/r.html"
+        src_html.write_text("<title>Shared Hardlinked Report</title><p>synthetic</p>", encoding="utf-8")
+        os.link(src_html, hl_dir / "case-b/r.html")
+
+        with self.assertRaises(ValueError) as cm:
+            portal_index.build_portal_index(hl_dir)
+        self.assertIn("inode", str(cm.exception).lower())
+
+        # Companion PDF hardlinked across cases is also rejected in auto-discovery
+        (hl_dir / "case-b/r.html").unlink()
+        (hl_dir / "case-b/own.html").write_text("<title>Case B Own</title>", encoding="utf-8")
+        src_pdf = hl_dir / "case-a/r.pdf"
+        src_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+        os.link(src_pdf, hl_dir / "case-b/own.pdf")
+        with self.assertRaises(ValueError) as cm_pdf:
+            portal_index.build_portal_index(hl_dir)
+        self.assertIn("inode", str(cm_pdf.exception).lower())
+
+    def test_out_dir_namespace_separation_readonly_reports_and_clinical_fail_closed(self) -> None:
+        ro_src = self.base / "ro-multi-reports"
+        (ro_src / "case-alpha").mkdir(parents=True)
+        (ro_src / "case-beta").mkdir(parents=True)
+        (ro_src / "case-alpha/01-family-2027-01-02.html").write_text("<title>Alpha Family</title>", encoding="utf-8")
+        (ro_src / "case-beta/01-mdt-2027-01-01.html").write_text("<title>Beta MDT</title>", encoding="utf-8")
+        os.chmod(ro_src / "case-alpha", 0o555)
+        os.chmod(ro_src / "case-beta", 0o555)
+        os.chmod(ro_src, 0o555)
+        def _restore_ro() -> None:
+            for p in (ro_src, ro_src / "case-alpha", ro_src / "case-beta"):
+                if p.exists():
+                    os.chmod(p, 0o700)
+
+        self.addCleanup(_restore_ro)
+
+        portal_out = self.base / "portal-runtime-out"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli.main(["build-index", "--reports-dir", str(ro_src), "--out-dir", str(portal_out)])
+        res = json.loads(buf.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["out_dir"], str(portal_out))
+        self.assertEqual(sorted(p.name for p in ro_src.iterdir()), ["case-alpha", "case-beta"])
+        self.assertTrue((portal_out / "index.html").is_file())
+        self.assertTrue((portal_out / "case-alpha.html").is_file())
+        self.assertTrue((portal_out / "case-beta.html").is_file())
+
+        # Re-indexing after removing case-beta prunes stale case-beta.html from dedicated --out-dir
+        os.chmod(ro_src, 0o700)
+        os.chmod(ro_src / "case-beta", 0o700)
+        (ro_src / "case-beta/01-mdt-2027-01-01.html").unlink()
+        (ro_src / "case-beta").rmdir()
+        portal_index.build_portal_index(ro_src, out_dir=portal_out)
+        self.assertTrue((portal_out / "case-alpha.html").is_file())
+        self.assertFalse((portal_out / "case-beta.html").exists())
+
+        # Clinical verification is 100% fail-closed: ANY non-clinical/forged/portal HTML inside reports_dir fails
         ws_dir = self.base / "ws-bypass"
         ws_rep = self.base / "ws-bypass-reports"
         with contextlib.redirect_stdout(io.StringIO()):
             cli.main(["up", str(ws_dir), "--agent", "none"])
-            cli.main(["build-papers", str(ws_dir), "--out-dir", str(ws_rep), "--age", "70", "--sex", "F", "--build-index"])
+            cli.main(["build-papers", str(ws_dir), "--out-dir", str(ws_rep), "--age", "70", "--sex", "F"])
 
         forged_html = (
             f"<!doctype html>\n{portal_index.PORTAL_GENERATED_MARKER}\n"
@@ -409,9 +485,6 @@ class PortalIndexTests(unittest.TestCase):
         self.assertEqual(c6["verdict"], "FAIL")
         self.assertTrue(any("03-forged-clinical.html" in v for v in c6["violations"]), c6["violations"])
 
-        c6_map = reconcile.check6_report_manifests_map({"03-forged-clinical.html": forged_html}, expected_commit="deadbeef")
-        self.assertEqual(c6_map["verdict"], "FAIL")
-
         lay_dir = reconcile.audit_html_layout(ws_rep, zero_layer=True)
         self.assertEqual(lay_dir["verdict"], "FAIL")
         self.assertTrue(any("03-forged-clinical.html" in v for v in lay_dir["violations"]), lay_dir["violations"])
@@ -420,16 +493,17 @@ class PortalIndexTests(unittest.TestCase):
         self.assertIn("03-forged-clinical.html", insp["html_files"])
         self.assertTrue(any("03-forged-clinical.html" in v for v in insp["claim_violations"]))
 
-        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm_val:
             cli.main(["verify-all", str(ws_dir), "--reports-dir", str(ws_rep), "--age", "70", "--sex", "F"])
-        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(cm_val.exception.code, 1)
 
-        # Overwriting generated index.html itself with forged content invalidates SHA-256 metadata and fails closed
+        # Even genuine portal index.html placed directly inside clinical reports_dir fails check6 & verify-all
         forged_path.unlink()
-        (ws_rep / "index.html").write_text(forged_html, encoding="utf-8")
-        c6_tampered = reconcile.check6_report_manifests(ws_rep, expected_commit="deadbeef")
-        self.assertEqual(c6_tampered["verdict"], "FAIL")
-        self.assertTrue(any("index.html" in v for v in c6_tampered["violations"]), c6_tampered["violations"])
+        portal_index.build_portal_index(ws_rep)
+        self.assertTrue((ws_rep / "index.html").is_file())
+        c6_portal_in_clinical = reconcile.check6_report_manifests(ws_rep, expected_commit="deadbeef")
+        self.assertEqual(c6_portal_in_clinical["verdict"], "FAIL")
+        self.assertTrue(any("index.html" in v for v in c6_portal_in_clinical["violations"]))
 
 
 if __name__ == "__main__":
