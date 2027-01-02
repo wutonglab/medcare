@@ -16,6 +16,7 @@ CONTAINER_PROFILE_KEYWORDS = frozenset(VALID_RUNTIME_PROFILES)
 MIN_STANDARD_RAM_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 MIN_STANDARD_SHM_BYTES = 512 * 1024 * 1024       # 512 MiB
 DEFAULT_STATUS_PATH = Path("/run/medcare/runtime-status.json")
+DEFAULT_MOUNT_PASS_FILE = Path("/run/medcare-browser/rdp-password")
 DEFAULT_CASES_DIR = "/data/cases"
 DEFAULT_REPORTS_DIR = "/data/reports"
 DEFAULT_RDP_USERNAME = "medcare"
@@ -245,14 +246,46 @@ def detect_remote_gpu(
     return out
 
 
-def _resolve_password_source_hint(env: Mapping[str, str]) -> tuple[str, bool]:
+def _resolve_password_source_hint(
+    env: Mapping[str, str],
+    *,
+    default_mount_pass_file: str | Path | None = None,
+) -> tuple[str, bool]:
     explicit_src = env.get("MEDCARE_RDP_PASSWORD_SOURCE", "").strip()
     if explicit_src:
         return explicit_src, explicit_src == "default"
     pass_file = env.get("RDP_PASS_FILE", "").strip() or env.get("MEDCARE_RDP_PASSWORD_FILE", "").strip()
-    if pass_file and Path(pass_file).is_file() and not Path(pass_file).is_symlink():
-        return "password_file", False
-    if env.get("MEDCARE_RDP_PASSWORD", "").strip():
+    if not pass_file and default_mount_pass_file:
+        try:
+            mst = os.lstat(default_mount_pass_file)
+            if stat.S_ISREG(mst.st_mode) and not stat.S_ISLNK(mst.st_mode) and mst.st_size > 0:
+                pass_file = str(default_mount_pass_file)
+        except OSError:
+            pass
+    if pass_file:
+        try:
+            lst = os.lstat(pass_file)
+        except OSError:
+            lst = None
+        if lst is not None and stat.S_ISREG(lst.st_mode) and not stat.S_ISLNK(lst.st_mode) and lst.st_size > 0:
+            o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(pass_file, os.O_RDONLY | o_nofollow)
+                try:
+                    raw_pw = os.read(fd, 513).decode("ascii", errors="replace").strip("\r\n")
+                finally:
+                    os.close(fd)
+                if raw_pw == DEFAULT_RDP_PASSWORD:
+                    return "default", True
+            except PermissionError:
+                return "password_file", False
+            except OSError:
+                pass
+            return "password_file", False
+    raw_env_pw = env.get("MEDCARE_RDP_PASSWORD", "").strip("\r\n")
+    if raw_env_pw:
+        if raw_env_pw == DEFAULT_RDP_PASSWORD:
+            return "default", True
         return "env:MEDCARE_RDP_PASSWORD", False
     return "default", True
 
@@ -268,6 +301,8 @@ def resolve_runtime_plan(
     gpu_info: dict | None = None,
     probe_gpu: bool = False,
     state: str = "PLANNED",
+    validate_rdp: bool = True,
+    default_mount_pass_file: str | Path | None = None,
 ) -> dict:
     environ = os.environ if env is None else env
     raw_prof = (
@@ -374,29 +409,47 @@ def resolve_runtime_plan(
         else f"{cases_dir.rstrip('/')}/.browser-profile/default"
     )
 
-    pw_source, is_default_pw = _resolve_password_source_hint(environ)
-    raw_rdp_bind = (
-        environ.get("MEDCARE_RDP_BIND", "").strip()
-        or environ.get("RDP_BIND", "").strip()
-        or environ.get("MEDCARE_RDP_HOST_BIND", "").strip()
-    )
-    if raw_rdp_bind:
-        clean_rdp_bind = raw_rdp_bind.strip("[]")
-        try:
-            rdp_bind_ip = ipaddress.ip_address(clean_rdp_bind)
-        except ValueError as exc:
-            raise ValueError(f"invalid MEDCARE_RDP_BIND/RDP_BIND address: {raw_rdp_bind!r}") from exc
-        if rdp_bind_ip.is_multicast:
-            raise ValueError(f"multicast MEDCARE_RDP_BIND/RDP_BIND forbidden: {clean_rdp_bind!r}")
-        if enable_browser and not rdp_bind_ip.is_loopback and is_default_pw:
-            raise PermissionError(
-                f"public default RDP preset {DEFAULT_RDP_PASSWORD!r} is forbidden on non-loopback RDP bind {rdp_bind_ip}; "
-                "mount a 0600 password file with a non-default 6..8 character credential"
+    pw_source: str | None = None
+    is_default_pw: bool | None = None
+    rdp_hint: str | None = None
+    if enable_browser:
+        eff_mount_pass = DEFAULT_MOUNT_PASS_FILE if (env is None and default_mount_pass_file is None) else default_mount_pass_file
+        pw_source, is_default_pw = _resolve_password_source_hint(
+            environ,
+            default_mount_pass_file=eff_mount_pass,
+        )
+        if validate_rdp:
+            raw_rdp_bind = (
+                environ.get("MEDCARE_RDP_BIND", "").strip()
+                or environ.get("RDP_BIND", "").strip()
+                or environ.get("MEDCARE_RDP_HOST_BIND", "").strip()
             )
-    if is_default_pw:
-        rdp_hint = f"RDP port :{rdp_port} ready — default login: {DEFAULT_RDP_USERNAME} / {DEFAULT_RDP_PASSWORD}"
-    else:
-        rdp_hint = f"RDP port :{rdp_port} ready — username: {DEFAULT_RDP_USERNAME}, password source: {pw_source}"
+            rdp_bind_ip = None
+            if raw_rdp_bind:
+                clean_rdp_bind = raw_rdp_bind.strip("[]")
+                try:
+                    rdp_bind_ip = ipaddress.ip_address(clean_rdp_bind)
+                except ValueError as exc:
+                    raise ValueError(f"invalid MEDCARE_RDP_BIND/RDP_BIND address: {raw_rdp_bind!r}") from exc
+                if rdp_bind_ip.is_multicast:
+                    raise ValueError(f"multicast MEDCARE_RDP_BIND/RDP_BIND forbidden: {clean_rdp_bind!r}")
+                if str(rdp_bind_ip) not in ("127.0.0.1", "::1") and is_default_pw:
+                    raise PermissionError(
+                        f"public default RDP preset {DEFAULT_RDP_PASSWORD!r} is forbidden on non-loopback RDP bind {rdp_bind_ip}; "
+                        "mount a 0600 password file with a non-default 6..8 character credential at /run/medcare-browser/rdp-password:ro"
+                    )
+            allow_default_pw = environ.get("MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD", "").strip() == "1"
+            if c_info["in_container"] and is_default_pw and (rdp_bind_ip is None or not allow_default_pw):
+                raise PermissionError(
+                    "unmanaged container RDP startup refuses the public default 'medcare' preset "
+                    "(requires both loopback MEDCARE_RDP_BIND=127.0.0.1|::1 and MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD=1); "
+                    "mount a 0600 custom 6..8 character password file at /run/medcare-browser/rdp-password:ro "
+                    "or use stock docker-compose.yml"
+                )
+        if is_default_pw:
+            rdp_hint = f"RDP port :{rdp_port} ready — default login: {DEFAULT_RDP_USERNAME} / {DEFAULT_RDP_PASSWORD}"
+        else:
+            rdp_hint = f"RDP port :{rdp_port} ready — username: {DEFAULT_RDP_USERNAME}, password source: {pw_source}"
 
     active_services = ["mcp_cli"]
     if enable_reports:
@@ -493,6 +546,56 @@ def write_runtime_status(status_path: str | Path, payload: dict, *, mode: int = 
     finally:
         os.close(dfd)
     return dst
+
+
+def read_runtime_status(status_path: str | Path = DEFAULT_STATUS_PATH) -> dict | None:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(status_path), os.O_RDONLY | o_nofollow)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) or st.st_size == 0 or st.st_size > 262144:
+            return None
+        if st.st_uid not in (0, os.geteuid()):
+            return None
+        raw = os.read(fd, 262145)
+    finally:
+        os.close(fd)
+    if len(raw) > 262144:
+        return None
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
+        return None
+    return obj
+
+
+def inspect_runtime(
+    *,
+    env: Mapping[str, str] | None = None,
+    status_path: str | Path | None = None,
+    probe_gpu: bool = False,
+    probe_live: bool = False,
+    state: str | None = None,
+) -> dict:
+    environ = os.environ if env is None else env
+    explicit_status = str(status_path).strip() if status_path is not None else environ.get("MEDCARE_RUNTIME_STATUS", "").strip()
+    eff_status = Path(explicit_status) if explicit_status else DEFAULT_STATUS_PATH
+    if not probe_live and state is None:
+        if explicit_status or detect_container_mode(env=environ)["in_container"]:
+            persisted = read_runtime_status(eff_status)
+            if persisted is not None:
+                if probe_gpu:
+                    persisted = dict(persisted)
+                    svcs = dict(persisted.get("services") or {})
+                    svcs["remote_gpu"] = detect_remote_gpu(env=environ, probe_live=True)
+                    persisted["services"] = svcs
+                return persisted
+    return resolve_runtime_plan(env=env, probe_gpu=probe_gpu, state=state or "PLANNED")
 
 
 def format_startup_banner(plan: dict) -> str:

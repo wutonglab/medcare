@@ -41,6 +41,8 @@ MEDCARE_CONTAINER_RDP_PORT="${MEDCARE_CONTAINER_RDP_PORT:-3389}"
 MEDCARE_CONTAINER_CDP_PORT="${MEDCARE_CONTAINER_CDP_PORT:-9223}"
 HOST_UID="${HOST_UID:-1000}"
 HOST_GID="${HOST_GID:-1000}"
+RAW_MEDCARE_RDP_PASSWORD="${MEDCARE_RDP_PASSWORD-}"
+unset MEDCARE_RDP_PASSWORD
 
 if ! [[ "${SCREEN_RES}" =~ ^[0-9]{3,4}x[0-9]{3,4}$ ]]; then
     echo "medcare-container: invalid SCREEN_RES=${SCREEN_RES}" >&2
@@ -97,13 +99,24 @@ else
     STATUS_FILE="${MEDCARE_RUNTIME_STATUS:-${RUN_STATE_DIR}/runtime-status.json}"
 fi
 
-XDG_RUNTIME_DIR="${MEDCARE_XDG_RUNTIME_DIR:-/tmp/.medcare-runtime}"
-rm -rf "${XDG_RUNTIME_DIR}"
-mkdir -p "${XDG_RUNTIME_DIR}"
-chmod 0700 "${XDG_RUNTIME_DIR}"
+# Create a fresh owned runtime scratch directory; never delete caller-supplied env paths.
+unset MEDCARE_XDG_RUNTIME_DIR
+umask 077
+OWNED_XDG_RUNTIME_DIR="$(mktemp -d /tmp/medcare-xdg.XXXXXX)"
+chmod 0700 "${OWNED_XDG_RUNTIME_DIR}"
+XDG_RUNTIME_DIR="${OWNED_XDG_RUNTIME_DIR}"
+
+cleanup_owned_xdg() {
+    if [[ -n "${OWNED_XDG_RUNTIME_DIR:-}" && "${OWNED_XDG_RUNTIME_DIR}" == /tmp/medcare-xdg.* && ! -L "${OWNED_XDG_RUNTIME_DIR}" && -d "${OWNED_XDG_RUNTIME_DIR}" ]]; then
+        rm -f "${OWNED_XDG_RUNTIME_DIR}/.medcare-vncpasswd" "${OWNED_XDG_RUNTIME_DIR}/.medcare-rdp-pass" 2>/dev/null || true
+        rm -rf -- "${OWNED_XDG_RUNTIME_DIR}" 2>/dev/null || true
+    fi
+}
+trap 'cleanup_owned_xdg' EXIT
+
 if [[ "${IS_ROOT}" -eq 1 ]]; then
+    chown -h "${HOST_UID}:${HOST_GID}" "${OWNED_XDG_RUNTIME_DIR}"
     install -d -m 0700 -o "${HOST_UID}" -g "${HOST_GID}" \
-        "${XDG_RUNTIME_DIR}" \
         "${USER_HOME}" \
         "${USER_HOME}/.config" \
         "${USER_HOME}/.config/openbox" \
@@ -130,13 +143,36 @@ for vol_dir in "${MEDCARE_CASES_DIR}" "${MEDCARE_REPORTS_DIR}"; do
     fi
 done
 
-# Resolve & validate RDP credential source + bind policy BEFORE writing runtime status or starting services.
-umask 077
+# Compute resource-adaptive profile and effective browser_enabled flag FIRST
+# so lite / browser-disabled startup never trips on RDP bind or credential guards.
+PREPLAN_META="$(PYTHONPATH="${ROOT}/src" "${PY}" - <<'PY'
+import sys
+from medcare_engine import container_runtime
+
+try:
+    plan = container_runtime.resolve_runtime_plan(probe_gpu=False, state="PLANNED", validate_rdp=False)
+except (ValueError, RuntimeError, PermissionError, OSError) as exc:
+    print(f"medcare-container: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+svcs = plan["services"]
+rep = "1" if svcs["lan_reports"]["enabled"] else "0"
+brw = "1" if svcs["rdp_browser"]["enabled"] else "0"
+pdir = svcs["rdp_browser"].get("profile_dir") or ""
+print(f"{rep}\t{brw}\t{pdir}")
+PY
+)"
+IFS=$'\t' read -r ENABLE_REPORTS ENABLE_BROWSER BROWSER_PROFILE_DIR <<< "${PREPLAN_META}"
+
 VNC_PASSWD_RUNTIME="${XDG_RUNTIME_DIR}/.medcare-vncpasswd"
 RUNTIME_PLAIN_PASS="${XDG_RUNTIME_DIR}/.medcare-rdp-pass"
 rm -f "${VNC_PASSWD_RUNTIME}" "${RUNTIME_PLAIN_PASS}"
 
-RESOLVED_CRED_META="$(RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" "${PY}" - <<'PY'
+if [[ "${ENABLE_BROWSER}" == "1" ]]; then
+    RESOLVED_CRED_META="$(
+        RUNTIME_PLAIN_PASS="${RUNTIME_PLAIN_PASS}" \
+        RAW_MEDCARE_RDP_PASSWORD="${RAW_MEDCARE_RDP_PASSWORD}" \
+        "${PY}" - <<'PY'
 import errno, ipaddress, os, re, stat, sys
 
 DEFAULT_MOUNT_PASS_FILE = "/run/medcare-browser/rdp-password"
@@ -199,14 +235,14 @@ if pass_file:
             file=sys.stderr,
         )
         sys.exit(2)
-    if pw == "medcare" and src_hint == "default":
+    if pw == "medcare":
         src = "default"
     elif src_hint in ALLOWED_SOURCES and src_hint != "default":
         src = src_hint
     else:
         src = "password_file"
-elif os.environ.get("MEDCARE_RDP_PASSWORD", "") != "":
-    pw = os.environ["MEDCARE_RDP_PASSWORD"].strip("\r\n")
+elif os.environ.get("RAW_MEDCARE_RDP_PASSWORD", "") != "":
+    pw = os.environ["RAW_MEDCARE_RDP_PASSWORD"].strip("\r\n")
     if not re.fullmatch(r"[!-~]{6,8}", pw):
         print(
             "medcare-container: invalid MEDCARE_RDP_PASSWORD "
@@ -214,7 +250,7 @@ elif os.environ.get("MEDCARE_RDP_PASSWORD", "") != "":
             file=sys.stderr,
         )
         sys.exit(2)
-    src = "env:MEDCARE_RDP_PASSWORD"
+    src = "default" if pw == "medcare" else "env:MEDCARE_RDP_PASSWORD"
 else:
     pw = "medcare"
     src = "default"
@@ -224,6 +260,7 @@ raw_bind = (
     or os.environ.get("RDP_BIND", "").strip()
     or os.environ.get("MEDCARE_RDP_HOST_BIND", "").strip()
 )
+bind_ip = None
 if raw_bind:
     clean_bind = raw_bind.strip("[]")
     try:
@@ -234,10 +271,22 @@ if raw_bind:
     if bind_ip.is_multicast:
         print(f"medcare-container: multicast MEDCARE_RDP_BIND/RDP_BIND forbidden: {clean_bind!r}", file=sys.stderr)
         sys.exit(2)
-    if not bind_ip.is_loopback and pw == "medcare":
+
+allow_default = os.environ.get("MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD", "").strip() == "1"
+if pw == "medcare":
+    if bind_ip is not None and str(bind_ip) not in ("127.0.0.1", "::1"):
         print(
             f"medcare-container: public default RDP preset 'medcare' is forbidden on non-loopback RDP bind ({bind_ip}); "
             "mount a 0600 password file with a non-default 6..8 character credential at /run/medcare-browser/rdp-password:ro",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if bind_ip is None or not allow_default:
+        print(
+            "medcare-container: unmanaged direct Docker startup refuses the public default 'medcare' RDP preset "
+            "(requires both loopback MEDCARE_RDP_BIND=127.0.0.1|::1 and MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD=1); "
+            "mount a 0600 custom 6..8 character password file at /run/medcare-browser/rdp-password:ro "
+            "or use stock docker-compose.yml (loopback-bound)",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -251,32 +300,24 @@ finally:
 
 print(src)
 PY
-)"
-export MEDCARE_RDP_PASSWORD_SOURCE="${RESOLVED_CRED_META}"
-unset MEDCARE_RDP_PASSWORD
+    )"
+    export MEDCARE_RDP_PASSWORD_SOURCE="${RESOLVED_CRED_META}"
+    RAW_MEDCARE_RDP_PASSWORD=""
+    if [[ "${IS_ROOT}" -ne 1 ]]; then
+        echo "medcare-container: standard/full in-container xrdp requires container root startup (drops privileges to HOST_UID=${HOST_UID} for Chrome/Xvnc)" >&2
+        exit 2
+    fi
+else
+    RAW_MEDCARE_RDP_PASSWORD=""
+    unset MEDCARE_RDP_PASSWORD_SOURCE
+fi
 
 PROBE_GPU_FLAG=()
 if [[ "${MEDCARE_GPU_PROBE:-1}" != "0" ]]; then
     PROBE_GPU_FLAG+=("--probe-gpu")
 fi
 
-"${MEDCARE_BIN}" runtime --json --state STARTING --write-status "${STATUS_FILE}" "${PROBE_GPU_FLAG[@]}" >/dev/null
-
-SVC_META="$(STATUS_FILE="${STATUS_FILE}" "${PY}" - <<'PY'
-import json, os
-with open(os.environ["STATUS_FILE"], "r", encoding="utf-8") as fh:
-    st = json.load(fh)
-svcs = st["services"]
-rep = "1" if svcs["lan_reports"]["enabled"] else "0"
-brw = "1" if svcs["rdp_browser"]["enabled"] else "0"
-pdir = svcs["rdp_browser"].get("profile_dir") or ""
-print(f"{rep} {brw} {pdir}")
-PY
-)"
-read -r ENABLE_REPORTS ENABLE_BROWSER BROWSER_PROFILE_DIR <<< "${SVC_META}"
-if [[ "${ENABLE_BROWSER}" != "1" ]]; then
-    rm -f "${RUNTIME_PLAIN_PASS}"
-fi
+"${MEDCARE_BIN}" runtime --json --probe-live --state STARTING --write-status "${STATUS_FILE}" ${PROBE_GPU_FLAG[@]+"${PROBE_GPU_FLAG[@]}"} >/dev/null
 
 REPORTS_PID=""
 XVNC_PID=""
@@ -349,7 +390,8 @@ PY
     done
     wait 2>/dev/null || true
     rm -f "${VNC_PASSWD_RUNTIME}" "${RUNTIME_PLAIN_PASS}"
-    "${MEDCARE_BIN}" runtime --json --state STOPPED --write-status "${STATUS_FILE}" >/dev/null 2>&1 || true
+    "${MEDCARE_BIN}" runtime --json --probe-live --state STOPPED --write-status "${STATUS_FILE}" >/dev/null 2>&1 || true
+    cleanup_owned_xdg
 }
 
 trap 'graceful_shutdown; exit 0' SIGTERM SIGINT
@@ -379,12 +421,6 @@ PY
 fi
 
 if [[ "${ENABLE_BROWSER}" == "1" ]]; then
-    if [[ "${IS_ROOT}" -ne 1 ]]; then
-        echo "medcare-container: standard/full in-container xrdp requires container root startup (drops privileges to HOST_UID=${HOST_UID} for Chrome/Xvnc)" >&2
-        graceful_shutdown
-        exit 2
-    fi
-
     if [[ ! -f "${RUNTIME_PLAIN_PASS}" || -L "${RUNTIME_PLAIN_PASS}" || ! -s "${RUNTIME_PLAIN_PASS}" ]]; then
         echo "medcare-container: missing validated runtime RDP credential file" >&2
         graceful_shutdown
@@ -584,7 +620,7 @@ sys.exit(1)
 PY
 fi
 
-"${MEDCARE_BIN}" runtime --state READY --write-status "${STATUS_FILE}"
+"${MEDCARE_BIN}" runtime --probe-live --state READY --write-status "${STATUS_FILE}"
 
 ACTIVE_PIDS=()
 [[ -n "${REPORTS_PID}" ]] && ACTIVE_PIDS+=("${REPORTS_PID}")
@@ -593,13 +629,15 @@ if [[ "${ENABLE_BROWSER}" == "1" ]]; then
 fi
 
 while true; do
-    for critical_pid in "${ACTIVE_PIDS[@]}"; do
-        if ! kill -0 "${critical_pid}" 2>/dev/null; then
-            echo "medcare-container: critical process ${critical_pid} exited unexpectedly" >&2
-            graceful_shutdown
-            exit 1
-        fi
-    done
+    if [[ ${#ACTIVE_PIDS[@]} -gt 0 ]]; then
+        for critical_pid in "${ACTIVE_PIDS[@]}"; do
+            if ! kill -0 "${critical_pid}" 2>/dev/null; then
+                echo "medcare-container: critical process ${critical_pid} exited unexpectedly" >&2
+                graceful_shutdown
+                exit 1
+            fi
+        done
+    fi
     sleep 1 &
     SLEEP_PID=$!
     wait "${SLEEP_PID}" 2>/dev/null || true

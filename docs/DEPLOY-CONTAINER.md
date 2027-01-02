@@ -4,7 +4,7 @@ MedCare provides a Zero-PHI, multi-stage Ubuntu 24.04 + Python 3.12 container (`
 
 ---
 
-## 1. One-Click Startup (`docker compose` or `docker run`)
+## 1. One-Click Startup (`docker compose` Primary Quickstart)
 
 All patient cases, generated reports, and persistent browser profiles stay on external host volumes (`/data/cases`, `/data/reports`)—never inside the image:
 
@@ -12,18 +12,24 @@ All patient cases, generated reports, and persistent browser profiles stay on ex
 mkdir -p ~/medcare-data/cases ~/medcare-data/reports
 chmod 700 ~/medcare-data/cases ~/medcare-data/reports
 
-# Option A: Docker Compose (4 vCPU / 8 GiB RAM / 2 GiB /dev/shm sweet spot)
+# Primary 1-Command Loopback Quickstart: Docker Compose (4 vCPU / 8 GiB RAM / 2 GiB /dev/shm)
+# Ready out of the box with medcare / medcare RDP login on 127.0.0.1:13389:
 MEDCARE_CASES_HOST_DIR=~/medcare-data/cases \
 MEDCARE_REPORTS_HOST_DIR=~/medcare-data/reports \
 HOST_UID="$(id -u)" HOST_GID="$(id -g)" \
 docker compose up -d --build
+```
 
-# Option B: Direct docker run
+For raw `docker run` (where Docker host port publication is unmanaged inside the container), mount a `0600` custom `6–8` character printable ASCII secret file at `/run/medcare-browser/rdp-password:ro`:
+```bash
 docker build -t medcare/all-in-one:latest .
+install -m 0600 /dev/null ~/medcare-data/rdp-password
+# Write a non-default 6-8 char printable ASCII credential into ~/medcare-data/rdp-password, then:
 docker run -d --name medcare \
   --cpus 4 --memory 8g --shm-size 2g --cap-add SYS_ADMIN \
   -p 127.0.0.1:8088:8088 -p 127.0.0.1:13389:3389 \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+  -v ~/medcare-data/rdp-password:/run/medcare-browser/rdp-password:ro \
   -v ~/medcare-data/cases:/data/cases:rw \
   -v ~/medcare-data/reports:/data/reports:rw \
   medcare/all-in-one:latest
@@ -55,7 +61,7 @@ docker exec medcare medcare runtime
 
 ## 3. Loopback Default RDP Credentials (`medcare` / `medcare`) & Zero-Leak Custom Overrides
 
-- **Loopback-Only Out-of-the-Box Login (`127.0.0.1` / `::1`)**: Connect **Microsoft Windows App** (macOS/iOS) or **`mstsc.exe`** (Windows) to `127.0.0.1:13389` (or over an SSH tunnel `ssh -L 13389:127.0.0.1:13389 operator@medcare-host.example.org`) using default username **`medcare`** and default password **`medcare`** (`7` ASCII chars within TigerVNC `VncAuth`'s `8`-character limit; `browser` username alias remains supported). Publishing RDP on a non-loopback address (`MEDCARE_RDP_BIND` / `RDP_BIND` / `MEDCARE_RDP_HOST_BIND` set to a LAN/Tailnet IP or `0.0.0.0`/`::`) **refuses** the public `'medcare'` preset and fails closed before starting `xrdp`/`Xvnc`.
+- **Loopback Compose Out-of-the-Box Login (`127.0.0.1` / `::1`)**: Stock `docker-compose.yml` binds `127.0.0.1:13389:3389` and sets `MEDCARE_RDP_BIND=127.0.0.1` + `MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD=1`. Connect **Microsoft Windows App** (macOS/iOS) or **`mstsc.exe`** (Windows) to `127.0.0.1:13389` (or over an SSH tunnel `ssh -L 13389:127.0.0.1:13389 operator@medcare-host.example.org`) using default username **`medcare`** and default password **`medcare`** (`7` ASCII chars within TigerVNC `VncAuth`'s `8`-character limit; `browser` username alias remains supported). Unmanaged `docker run` without a custom credential or overriding `RDP_BIND` / `MEDCARE_RDP_BIND` to any non-loopback address **refuses** the public `'medcare'` preset and fails closed (`exit 2`) before starting `xrdp`/`Xvnc` (when browser/RDP is disabled in `lite` / `core` / `MEDCARE_ENABLE_BROWSER=0` mode, RDP credential checks are skipped so MCP and `:8088` reports start cleanly).
 - **Zero-Argv / Zero-Inspect Custom Credential (`0600` Read-Only Secret Mount, `6–8` Chars)**: TigerVNC `vncpasswd` (`VncAuth`) honors at most **8 characters**, so custom passwords must be **6–8 printable ASCII non-whitespace characters** (`< 6` or `> 8` chars, missing/empty/symlink/group-readable files fail closed before desktop startup). Mount a `0600` file read-only at `/run/medcare-browser/rdp-password:ro`:
   ```bash
   install -m 0600 /dev/null ~/medcare-data/rdp-password
@@ -89,7 +95,10 @@ docker exec --user "$(id -u):$(id -g)" medcare medcare check-layout /data/report
 # Optional remote GPU worker attach (zero local GPU needed inside container):
 docker run -d --name medcare-gpu-linked \
   --cpus 4 --memory 8g --shm-size 2g --cap-add SYS_ADMIN \
+  -p 127.0.0.1:8088:8088 -p 127.0.0.1:13389:3389 \
+  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   -e MEDCARE_GPU_HOST=dgx-spark.example.org \
+  -v ~/medcare-data/rdp-password:/run/medcare-browser/rdp-password:ro \
   -v ~/.ssh/medcare_gpu_ed25519:/run/medcare/gpu_id_ed25519:ro \
   -v ~/medcare-data/cases:/data/cases:rw \
   -v ~/medcare-data/reports:/data/reports:rw \

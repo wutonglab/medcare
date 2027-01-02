@@ -198,19 +198,20 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             brw_aio = container_runtime.detect_browser_stack(image_target_path=t / "target_aio", env={}, which_fn=lambda _: "/usr/bin/mock")
             brw_core = container_runtime.detect_browser_stack(image_target_path=t / "target_core", env={}, which_fn=lambda _: "/usr/bin/mock")
 
-            # Low RAM/shm -> lite (reports ON, browser OFF)
+            # Low RAM/shm -> lite (reports ON, browser OFF) even with retained non-loopback MEDCARE_RDP_BIND & no password
             plan_lite = container_runtime.resolve_runtime_plan(
-                env={"MEDCARE_PROFILE": "auto"},
+                env={"MEDCARE_PROFILE": "auto", "MEDCARE_RDP_BIND": "192.0.2.10"},
                 cpu_info=cpu, mem_info=mem_low, shm_info=shm_low, container_info=cm, browser_info=brw_aio,
             )
             self.assertEqual(plan_lite["selected_profile"], "lite")
             self.assertTrue(plan_lite["services"]["lan_reports"]["enabled"])
             self.assertFalse(plan_lite["services"]["rdp_browser"]["enabled"])
+            self.assertIsNone(plan_lite["services"]["rdp_browser"]["rdp_password_source"])
             self.assertIn("< 4.00 GiB", plan_lite["services"]["rdp_browser"]["disabled_reason"])
 
-            # Core image target -> lite even with 6 GiB RAM; forcing MEDCARE_ENABLE_BROWSER=1 fails closed
+            # Core image target -> lite even with 6 GiB RAM & non-loopback RDP bind; forcing MEDCARE_ENABLE_BROWSER=1 fails closed
             plan_core = container_runtime.resolve_runtime_plan(
-                env={"MEDCARE_PROFILE": "auto"},
+                env={"MEDCARE_PROFILE": "auto", "MEDCARE_RDP_BIND": "0.0.0.0"},
                 cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_core,
             )
             self.assertEqual(plan_core["selected_profile"], "lite")
@@ -232,14 +233,50 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             banner_std = container_runtime.format_startup_banner(plan_std)
             self.assertNotIn("Hide#99", banner_std)
             self.assertNotIn("Hide#99", json.dumps(plan_std))
-            with self.assertRaises(PermissionError):
-                container_runtime.resolve_runtime_plan(
-                    env={"MEDCARE_PROFILE": "standard", "MEDCARE_RDP_BIND": "0.0.0.0"},
-                    cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
-                )
 
-            # Entrypoint fail-closed validation on invalid/empty/symlink/0644/>8-char password files & non-loopback preset
+            # Unmanaged default 'medcare' preset refused without BOTH loopback MEDCARE_RDP_BIND AND MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD=1
+            for bad_default_env in (
+                {"MEDCARE_PROFILE": "standard"},
+                {"MEDCARE_PROFILE": "standard", "MEDCARE_RDP_BIND": "127.0.0.1"},
+                {"MEDCARE_PROFILE": "standard", "MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD": "1"},
+                {"MEDCARE_PROFILE": "standard", "MEDCARE_RDP_BIND": "0.0.0.0", "MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD": "1"},
+                {"MEDCARE_PROFILE": "standard", "MEDCARE_RDP_BIND": "192.0.2.10", "MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD": "1"},
+            ):
+                with self.assertRaises(PermissionError):
+                    container_runtime.resolve_runtime_plan(
+                        env=bad_default_env,
+                        cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
+                    )
+            plan_compose = container_runtime.resolve_runtime_plan(
+                env={"MEDCARE_PROFILE": "standard", "MEDCARE_RDP_BIND": "127.0.0.1", "MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD": "1"},
+                cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
+            )
+            self.assertTrue(plan_compose["services"]["rdp_browser"]["rdp_default_credentials"])
+
+            # Canonical /run/medcare-browser/rdp-password mount detected cleanly even on non-loopback bind
+            mount_pw = t / "mounted-rdp-pass"
+            mount_pw.write_text("Cust#88\n", encoding="ascii")
+            os.chmod(mount_pw, 0o600)
+            plan_mounted = container_runtime.resolve_runtime_plan(
+                env={"MEDCARE_PROFILE": "standard", "MEDCARE_RDP_BIND": "192.0.2.10"},
+                cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
+                default_mount_pass_file=mount_pw,
+            )
+            self.assertEqual(plan_mounted["services"]["rdp_browser"]["rdp_password_source"], "password_file")
+            self.assertFalse(plan_mounted["services"]["rdp_browser"]["rdp_default_credentials"])
+
+            # Entrypoint fail-closed validation, sentinel MEDCARE_XDG_RUNTIME_DIR protection, and lite startup
             ep_script = str((ENGINE_ROOT / "scripts/container-entrypoint.sh").resolve())
+            mock_bin = t / "mock-bin"
+            mock_bin.mkdir(mode=0o700)
+            for bname in ("Xvnc", "xrdp", "openbox", "google-chrome-stable"):
+                bp = mock_bin / bname
+                bp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                os.chmod(bp, 0o700)
+            sentinel_xdg = t / "sentinel-xdg"
+            sentinel_xdg.mkdir(mode=0o700)
+            sentinel_file = sentinel_xdg / "keep-case-data.txt"
+            sentinel_file.write_text("must-survive\n", encoding="utf-8")
             empty_pw = t / "empty-pw"
             empty_pw.write_text("", encoding="ascii")
             os.chmod(empty_pw, 0o600)
@@ -254,19 +291,27 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             os.chmod(valid_pw, 0o600)
             sym_ep = t / "sym-pw"
             sym_ep.symlink_to(valid_pw)
+            ep_status_file = t / "ep-run/runtime-status.json"
             base_ep_env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": f"{mock_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "HOME": str(t / "ep-home"),
                 "MEDCARE_PYTHON": sys.executable,
                 "PYTHONPATH": str((ENGINE_ROOT / "src").resolve()),
+                "MEDCARE_IMAGE_TARGET": "all-in-one",
+                "MEDCARE_PROFILE": "standard",
                 "MEDCARE_CASES_DIR": str(t / "ep-cases"),
                 "MEDCARE_REPORTS_DIR": str(t / "ep-reports"),
                 "MEDCARE_RUN_DIR": str(t / "ep-run"),
                 "MEDCARE_LOG_DIR": str(t / "ep-logs"),
-                "MEDCARE_XDG_RUNTIME_DIR": str(t / "ep-xdg"),
+                "MEDCARE_RUNTIME_STATUS": str(ep_status_file),
+                "MEDCARE_XDG_RUNTIME_DIR": str(sentinel_xdg),
                 "MEDCARE_GPU_PROBE": "0",
             }
             for bad_ep_overrides in (
+                {},
+                {"MEDCARE_RDP_BIND": "127.0.0.1"},
+                {"MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD": "1"},
+                {"MEDCARE_RDP_BIND": "192.0.2.10", "MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD": "1"},
                 {"RDP_PASS_FILE": str(t / "does-not-exist")},
                 {"RDP_PASS_FILE": str(empty_pw)},
                 {"RDP_PASS_FILE": str(perm_pw)},
@@ -284,10 +329,63 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertEqual(ep_res.returncode, 2, f"expected exit 2 for {bad_ep_overrides}: {ep_res.stderr}")
+                self.assertFalse(ep_status_file.exists())
+                self.assertEqual(sentinel_file.read_text(encoding="utf-8"), "must-survive\n")
+
+            # Browser-disabled / lite startup with retained non-loopback MEDCARE_RDP_BIND & no password starts cleanly & preserves sentinel dir
+            import signal, socket, time, urllib.request
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_ep:
+                s_ep.bind(("127.0.0.1", 0))
+                rep_port = s_ep.getsockname()[1]
+            lite_proc = subprocess.Popen(
+                ["bash", ep_script, "serve-container"],
+                env={
+                    **base_ep_env,
+                    "MEDCARE_PROFILE": "auto",
+                    "MEDCARE_ENABLE_BROWSER": "0",
+                    "MEDCARE_RDP_BIND": "192.0.2.10",
+                    "MEDCARE_LAN_REPORTS_BIND": "127.0.0.1",
+                    "MEDCARE_LAN_REPORTS_PORT": str(rep_port),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 8.0
+                ready_ok = False
+                while time.monotonic() < deadline:
+                    if ep_status_file.is_file():
+                        st_lite = json.loads(ep_status_file.read_text(encoding="utf-8"))
+                        if st_lite.get("state") == "READY":
+                            ready_ok = True
+                            break
+                    time.sleep(0.1)
+                self.assertTrue(ready_ok, "lite container entrypoint did not reach READY")
+                with urllib.request.urlopen(f"http://127.0.0.1:{rep_port}/", timeout=2.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                lite_proc.send_signal(signal.SIGTERM)
+                rc_lite = lite_proc.wait(timeout=8.0)
+                self.assertEqual(rc_lite, 0)
+            finally:
+                if lite_proc.poll() is None:
+                    lite_proc.kill()
+                    lite_proc.wait(timeout=3.0)
+                if lite_proc.stdout:
+                    lite_proc.stdout.close()
+                if lite_proc.stderr:
+                    lite_proc.stderr.close()
+            self.assertEqual(json.loads(ep_status_file.read_text(encoding="utf-8"))["state"], "STOPPED")
+            self.assertEqual(sentinel_file.read_text(encoding="utf-8"), "must-survive\n")
 
             # Remote GPU configured -> full
             plan_full = container_runtime.resolve_runtime_plan(
-                env={"MEDCARE_PROFILE": "auto", "MEDCARE_GPU_HOST": "dgx-spark.example.org"},
+                env={
+                    "MEDCARE_PROFILE": "auto",
+                    "MEDCARE_GPU_HOST": "dgx-spark.example.org",
+                    "MEDCARE_RDP_BIND": "127.0.0.1",
+                    "MEDCARE_ALLOW_DEFAULT_RDP_PASSWORD": "1",
+                },
                 cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
             )
             self.assertEqual(plan_full["selected_profile"], "full")
@@ -299,17 +397,31 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             with patch.dict(os.environ, {"MEDCARE_CONTAINER": "1", "MEDCARE_PROFILE": "standard", "MEDCARE_PATIENT_PROFILE": "case-beta"}):
                 self.assertEqual(profiles.effective_selector(), "case-beta")
 
-            # In-container bound case verification without docker.sock
+            # In-container bound case verification without docker.sock & persisted runtime-status.json read via `medcare runtime`
             case_a = t / "case-a"
             case_b = t / "case-b"
             cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_a), agent="none", agent_dir="", server_name="medcare"))
             cli.cmd_up(cli.argparse.Namespace(patient_dir=str(case_b), agent="none", agent_dir="", server_name="medcare"))
             status_f = t / "runtime-status.json"
             plan_bound = container_runtime.resolve_runtime_plan(
-                env={"MEDCARE_PROFILE": "standard", "MEDCARE_CASE_DIR": str(case_a)},
-                cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio, state="READY",
+                env={"MEDCARE_PROFILE": "standard", "MEDCARE_CASE_DIR": str(case_a), "MEDCARE_RDP_BIND": "192.0.2.10"},
+                cpu_info=cpu, mem_info=mem_std, shm_info=shm_std, container_info=cm, browser_info=brw_aio,
+                state="READY", default_mount_pass_file=mount_pw,
             )
             container_runtime.write_runtime_status(status_f, plan_bound)
+            with patch.dict(
+                os.environ,
+                {"MEDCARE_CONTAINER": "1", "MEDCARE_RDP_BIND": "192.0.2.10", "MEDCARE_RUNTIME_STATUS": str(status_f)},
+                clear=False,
+            ):
+                os.environ.pop("MEDCARE_RDP_PASSWORD_SOURCE", None)
+                os.environ.pop("MEDCARE_RDP_PASSWORD", None)
+                buf_rt = io.StringIO()
+                with contextlib.redirect_stdout(buf_rt):
+                    cli.main(["runtime", "--json"])
+                loaded_rt = json.loads(buf_rt.getvalue())
+                self.assertEqual(loaded_rt["state"], "READY")
+                self.assertEqual(loaded_rt["services"]["rdp_browser"]["rdp_password_source"], "password_file")
             orig_read = session._read_in_container_browser_status
             with patch("medcare_browser_plugin.session._read_in_container_browser_status", side_effect=lambda: orig_read(status_f)):
                 bound_ok = session.verify_bound_case_session(case_a)

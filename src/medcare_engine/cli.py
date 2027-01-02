@@ -1323,8 +1323,10 @@ def main(argv=None):
 
     s_rt = sub.add_parser("runtime", help="Inspect container/VM cgroup resources, adaptive runtime profile (lite|standard|full), and active endpoints")
     s_rt.add_argument("--probe-gpu", action="store_true", help="Probe configured remote GPU worker over SSH if MEDCARE_GPU_HOST / MEDCARE_GPU_SSH is set")
+    s_rt.add_argument("--probe-live", "--recompute", dest="probe_live", action="store_true", help="Recompute runtime plan live instead of reading persisted /run/medcare/runtime-status.json")
+    s_rt.add_argument("--status-file", default="", help="Optional path to persisted runtime-status.json")
     s_rt.add_argument("--write-status", default="", help="Optional path to atomically write medcare.container_runtime.v1 status JSON")
-    s_rt.add_argument("--state", default="READY", help="Lifecycle state tag when writing status JSON (default: READY)")
+    s_rt.add_argument("--state", default=None, help="Lifecycle state tag when computing/writing status JSON (default: READY)")
     s_rt.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead of startup banner")
 
     s_inc = sub.add_parser("intake-commit", help="Closed-loop intake: merge labs/vitals/events/meds -> check1 conservation -> publish/sync -> stamp reports")
@@ -1925,9 +1927,19 @@ def main(argv=None):
     elif args.cmd == "runtime":
         from . import container_runtime
         try:
-            plan_rt = container_runtime.resolve_runtime_plan(probe_gpu=args.probe_gpu, state=args.state)
             if args.write_status:
+                plan_rt = container_runtime.resolve_runtime_plan(
+                    probe_gpu=args.probe_gpu,
+                    state=args.state or "READY",
+                )
                 container_runtime.write_runtime_status(args.write_status, plan_rt)
+            else:
+                plan_rt = container_runtime.inspect_runtime(
+                    status_path=args.status_file or None,
+                    probe_gpu=args.probe_gpu,
+                    probe_live=args.probe_live,
+                    state=args.state,
+                )
         except (ValueError, RuntimeError, PermissionError, OSError) as exc:
             if args.json:
                 print(json.dumps({"schema": container_runtime.SCHEMA, "ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
