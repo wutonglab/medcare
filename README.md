@@ -4,7 +4,7 @@
 
 **English** | **[简体中文](README.zh-CN.md)** · **[Quickstart](docs/QUICKSTART.md)** · **[Architecture](docs/ARCHITECTURE.md)** · **[DGX Spark Guide](docs/DEPLOY-DGX-SPARK.md)** · **[Third-Party Notices](THIRD_PARTY_NOTICES.md)** · **[Apache-2.0](LICENSE)**
 
-`v2.1.0` · `Zero-PHI Engine Repo` · `0700 Local Vault` · `0 GPU Core (36 MCP Tools)` · `12 Slots / 24 Medical Models` · `16-Bit 3D DICOM` · `Devin | Cursor | Claude Code | Codex | Orca`
+`v2.2.0` · `Zero-PHI Engine Repo` · `0700 Local Vault` · `0 GPU Core (36 MCP Tools)` · `12 Slots / 24 Medical Models` · `16-Bit 3D DICOM` · `Devin | Cursor | Claude Code | Codex | Orca`
 
 MedCare is an open-source engine (`Apache-2.0`, zero patient data in this repository) for building a **personal and family lifelong medical record vault** outside the code repo (`~/medcare-cases/`), organizing **1, 3, 5, and 10–20+ years** of cross-hospital PDFs, lab slips, medications, cloud films, and 16-bit DICOM imaging. Powered by **36 pure-CPU MCP tools** (`0 GPU` required) and an optional stateless GPU plugin (**12 non-overlapping capability slots · 24 surveyed medical models · +6 GPU tools = 42 MCP tools**), it turns raw records—either **one-shot** before an appointment or **asynchronously** whenever new results arrive—into **three stable, template-driven continuous reports**.
 
@@ -69,7 +69,7 @@ Paste into **Devin, Cursor, Claude Code, Codex, or Orca Bot** (set `--agent` to 
 ### Option B: Three Terminal Steps
 
 ```bash
-# 1. Bootstrap .venv + full 87-test suite (setup.sh), then run the ~5–10s synthetic 36-tool showcase (demo, 0 GPU)
+# 1. Bootstrap .venv + full unit-test suite (setup.sh), then run the ~5–10s synthetic 36-tool showcase (demo, 0 GPU)
 git clone https://github.com/wutonglab/medcare.git && cd medcare
 bash scripts/setup.sh && ./bin/medcare demo
 
@@ -94,6 +94,17 @@ bash scripts/setup.sh && ./bin/medcare demo
 ```
 
 `medcare up` extracts `inbox/` drafts offline (`pdftotext` reads embedded PDF text layers only and does not OCR scanned PDF pages; scanned PDFs require Poppler `pdftoppm` + local `RapidOCR`/`Tesseract` for bounded offline page OCR flagged `needs_human_review`, and without `pdftoppm` or an OCR backend they are skipped and surfaced in `inbox_skipped` separately from MCP `READY`), indexes raw 16-bit DICOMs, merges workspace MCP config, installs all **6 built-in Agent Skills** (`medcare-autopilot`, `medcare-onboarding`, `medcare-pack-ops`, `clinical-review`, `medical-report-typesetting`, `hospital-portal-intake`) via per-file `O_NOFOLLOW` under a pinned `root_fd`, and runs `probe` (verifying 36- or 42-tool registration, representative core read/frame calls, and `gpu_status` only when the GPU plugin is enabled—without running `#1–#8` GPU model inference).
+
+### Option C: Unified All-in-One Container & Report Portal (`docker compose` / GHCR)
+Run all **36 pure-CPU MCP tools**, the **Unified Report Portal v2** (`http://<host>:8088/`, bound to `127.0.0.1:8088` by default in stock Compose and isolated in `/run/medcare/portal` so `/data/reports` stays pure for fail-closed verification), headless Chrome CJK layout checks (`check-layout --browser-cjk`), and isolated headed-Chrome + loopback `medcare/medcare` RDP (`127.0.0.1:13389`) + localhost CDP (`127.0.0.1:9223`) inside one resource-adaptive container (`auto | lite | standard | full`; release images published on `v*` tags to `ghcr.io/wutonglab/medcare:<tag>` and `:core-<tag>`, with `:latest` and `:core` tracking stable releases only—see [`docs/DEPLOY-CONTAINER.md`](docs/DEPLOY-CONTAINER.md)):
+
+```bash
+mkdir -p ~/medcare-data/cases ~/medcare-data/reports && chmod 700 ~/medcare-data/cases ~/medcare-data/reports
+MEDCARE_CASES_HOST_DIR=~/medcare-data/cases MEDCARE_REPORTS_HOST_DIR=~/medcare-data/reports \
+  HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose up -d
+# Versioned tags publish to ghcr.io/wutonglab/medcare:<tag> (:latest and :core track stable releases only).
+# Non-loopback RDP or raw `docker run` requires a 0600 6–8 char custom secret mount; see docs/DEPLOY-CONTAINER.md.
+```
 
 ---
 

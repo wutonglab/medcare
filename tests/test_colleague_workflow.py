@@ -226,18 +226,52 @@ class ColleagueWorkflowTests(unittest.TestCase):
                 self.assertEqual(im.format, "PNG")
 
     def test_v2_version_alignment_and_repo_skill_mirror_parity(self):
-        self.assertEqual(medcare_engine.__version__, "2.1.0")
+        self.assertEqual(medcare_engine.__version__, "2.2.0")
         ver_buf = io.StringIO()
         with contextlib.redirect_stdout(ver_buf), self.assertRaises(SystemExit) as cm_ver:
             cli.main(["--version"])
         self.assertEqual(cm_ver.exception.code, 0)
-        self.assertEqual(ver_buf.getvalue().strip(), "medcare 2.1.0")
+        self.assertEqual(ver_buf.getvalue().strip(), "medcare 2.2.0")
 
         pyproj = tomllib.loads((ENGINE_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproj["project"]["version"], "2.1.0")
-        self.assertEqual(json.loads((ENGINE_ROOT / "plugins/gpu/plugin.json").read_text(encoding="utf-8"))["version"], "2.1.0")
-        self.assertIn('version: "2.1.0"', (ENGINE_ROOT / "CITATION.cff").read_text(encoding="utf-8"))
-        self.assertIn("## [2.1.0]", (ENGINE_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertEqual(pyproj["project"]["version"], "2.2.0")
+        self.assertEqual(json.loads((ENGINE_ROOT / "plugins/gpu/plugin.json").read_text(encoding="utf-8"))["version"], "2.2.0")
+        self.assertEqual(json.loads((ENGINE_ROOT / "plugins/browser/plugin.json").read_text(encoding="utf-8"))["version"], "2.2.0")
+        cff_txt = (ENGINE_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        self.assertIn('version: "2.2.0"', cff_txt)
+        self.assertIn('date-released: "2027-01-03"', cff_txt)
+        self.assertIn("## [2.2.0] - 2027-01-03", (ENGINE_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+
+        wf_path = ENGINE_ROOT / ".github/workflows/release-container.yml"
+        self.assertTrue(wf_path.is_file())
+        wf_txt = wf_path.read_text(encoding="utf-8")
+        for req_tok in (
+            "actions/checkout@v4",
+            "docker/setup-buildx-action@v3",
+            "docker/login-action@v3",
+            "docker/build-push-action@v6",
+            "target: core",
+            "target: all-in-one",
+            "org.opencontainers.image.licenses=Apache-2.0",
+        ):
+            self.assertIn(req_tok, wf_txt)
+        in_run_block = False
+        run_indent = 0
+        for ln in wf_txt.splitlines():
+            stripped = ln.lstrip(" ")
+            indent = len(ln) - len(stripped)
+            if in_run_block:
+                if stripped and indent <= run_indent:
+                    in_run_block = False
+                else:
+                    self.assertNotIn("${{", ln, f"unsafe expression interpolation inside run block: {ln}")
+            if not in_run_block and stripped.startswith("run:"):
+                in_run_block = True
+                run_indent = indent
+                after_run = stripped[len("run:"):].strip()
+                if after_run not in ("|", ">", "|-", ">-"):
+                    self.assertNotIn("${{", after_run)
+                    in_run_block = False
 
         tpl_names = sorted(p.parent.name for p in (ENGINE_ROOT / "templates/skills").glob("*/SKILL.md"))
         dev_names = sorted(p.parent.name for p in (ENGINE_ROOT / ".devin/skills").glob("*/SKILL.md"))

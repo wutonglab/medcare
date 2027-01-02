@@ -652,6 +652,289 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
             self.assertTrue((pdf_dir / "sample-paper.pdf").read_bytes().startswith(b"%PDF-1.4"))
             self.assertEqual(list(caller_tmp.iterdir()), [])
 
+    def test_container_key_hygiene_skill_mirror_and_release_workflow_invariants(self):
+        import configparser, textwrap
+
+        df_txt = (ENGINE_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        core_stage, aio_stage = df_txt.split("FROM core AS all-in-one", 1)
+        self.assertIn("COPY .devin/skills /opt/medcare/.devin/skills", core_stage)
+        self.assertIn("/opt/medcare/.devin", core_stage)
+        self.assertNotIn("xrdp-keygen", df_txt)
+        self.assertNotIn("xrdp-keygen", (ENGINE_ROOT / "plugins/browser/image/Dockerfile").read_text(encoding="utf-8"))
+        for scrubbed in (
+            "/etc/xrdp/rsakeys.ini",
+            "/etc/xrdp/key.pem",
+            "/etc/xrdp/cert.pem",
+            "/etc/ssl/private/ssl-cert-snakeoil.key",
+            "/etc/ssl/certs/ssl-cert-snakeoil.pem",
+        ):
+            self.assertIn(scrubbed, aio_stage)
+
+        xrdp_cfg = configparser.ConfigParser()
+        xrdp_cfg.read_string((ENGINE_ROOT / "plugins/browser/image/xrdp.ini").read_text(encoding="utf-8"))
+        self.assertEqual(xrdp_cfg.get("Globals", "certificate"), "/run/medcare/xrdp/cert.pem")
+        self.assertEqual(xrdp_cfg.get("Globals", "key_file"), "/run/medcare/xrdp/key.pem")
+
+        for rel_ep in ("scripts/container-entrypoint.sh", "plugins/browser/image/entrypoint.sh"):
+            ep_p = ENGINE_ROOT / rel_ep
+            ep_txt = ep_p.read_text(encoding="utf-8")
+            self.assertEqual(subprocess.run(["bash", "-n", str(ep_p)], capture_output=True).returncode, 0)
+            self.assertIn('XRDP_RUNTIME_DIR="/run/medcare/xrdp"', ep_txt)
+            self.assertIn("xrdp-keygen", ep_txt)
+            self.assertIn('"key.pem", 0o600', ep_txt)
+            self.assertIn('"rsakeys.ini", 0o600', ep_txt)
+            self.assertNotIn("snakeoil", ep_txt)
+
+        wf_txt = (ENGINE_ROOT / ".github/workflows/release-container.yml").read_text(encoding="utf-8")
+        for req_line in (
+            "group: release-container",
+            "cancel-in-progress: false",
+            "required: true",
+            "ref: ${{ github.sha }}",
+            "ref: refs/tags/${{ steps.preflight.outputs.tag }}",
+            "id: promote-latest",
+            "if: github.event_name == 'push' && steps.meta.outputs.is_stable == 'true'",
+            "BUILT_SHA: ${{ github.sha }}",
+            'docker buildx imagetools create -t "${GHCR_REPO}:core" "${GHCR_REPO}@${CORE_DIGEST}"',
+            'docker buildx imagetools create -t "${GHCR_REPO}:latest" "${GHCR_REPO}@${AIO_DIGEST}"',
+        ):
+            self.assertIn(req_line, wf_txt)
+        self.assertNotIn('default: "main"', wf_txt)
+
+        run_blocks: list[str] = []
+        lines = wf_txt.splitlines()
+        idx = 0
+        while idx < len(lines):
+            stripped = lines[idx].lstrip(" ")
+            indent = len(lines[idx]) - len(stripped)
+            if stripped == "run: |":
+                body: list[str] = []
+                idx += 1
+                while idx < len(lines):
+                    cur = lines[idx]
+                    if cur.strip() and (len(cur) - len(cur.lstrip(" "))) <= indent:
+                        break
+                    body.append(cur)
+                    idx += 1
+                run_blocks.append(textwrap.dedent("\n".join(body)))
+                continue
+            idx += 1
+        self.assertEqual(len(run_blocks), 3)
+        preflight_sh, meta_sh, promote_sh = run_blocks
+        strict_stable_re = r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+        strict_full_re = (
+            r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+            r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+            r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+        )
+        for blk in run_blocks:
+            self.assertIn(strict_stable_re, blk)
+            self.assertIn(strict_full_re, blk)
+            self.assertNotIn("${{", blk)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            import shutil
+
+            t = Path(tmp)
+            real_git = shutil.which("git")
+            self.assertIsNotNone(real_git)
+            bin_d = t / "bin"
+            bin_d.mkdir(mode=0o700)
+            (bin_d / "gh").write_text('#!/usr/bin/env bash\n[[ "$*" != *"tags/v9.9.9" ]] && exit 0 || exit 1\n', encoding="utf-8")
+            docker_log = t / "imagetools.log"
+            (bin_d / "docker").write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{docker_log}"\n', encoding="utf-8")
+            os.chmod(bin_d / "gh", 0o700)
+            os.chmod(bin_d / "docker", 0o700)
+
+            repo = t / "repo"
+            origin = t / "origin.git"
+            subprocess.run([real_git, "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run([real_git, "init", str(repo)], check=True, capture_output=True)
+            (repo / "pyproject.toml").write_text('[project]\nname = "medcare"\nversion = "2.2.0"\n', encoding="utf-8")
+            subprocess.run([real_git, "-C", str(repo), "add", "pyproject.toml"], check=True, capture_output=True)
+            subprocess.run(
+                [real_git, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", "commit", "-m", "init"],
+                check=True, capture_output=True,
+            )
+            head_sha = subprocess.check_output([real_git, "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            max_rc_tag = "v2.2.0-" + ("r" * 113)
+            self.assertEqual(len(max_rc_tag), 120)
+            subprocess.run(
+                [real_git, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org", "tag", "-a", "v2.2.0", "-m", "v2.2.0"],
+                check=True, capture_output=True,
+            )
+            for tg in ("v2.2.0-rc.1", "v2.2.0-alpha.0", "v2.2.0-0a", max_rc_tag, "v2.3.0-rc.1"):
+                subprocess.run([real_git, "-C", str(repo), "tag", tg], check=True, capture_output=True)
+            subprocess.run([real_git, "-C", str(repo), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+            subprocess.run([real_git, "-C", str(repo), "push", "--tags", "origin", "HEAD:main"], check=True, capture_output=True)
+
+            base_env = {"PATH": f"{bin_d}:{os.environ.get('PATH', '/usr/bin:/bin')}", "REPO_SLUG": "wutonglab/medcare", "GH_TOKEN": "tok", "DH_USERNAME": "", "DH_TOKEN": ""}
+            rejected_tags = (
+                "main",
+                "refs/heads/main",
+                "2.2.0",
+                "v2.2",
+                "v02.2.0",
+                "v2.02.0",
+                "v2.2.00",
+                "v2.2.0-rc_1",
+                "v2.2.0-rc.01",
+                "v2.2.0-",
+                "v2.2.0-rc.",
+                "v2.2.0..1",
+                "v2.2.0-rc..1",
+                "v2.2.0.",
+                "v2.2.0+meta",
+                "v2.2.0-rc.1+meta",
+                "v2.2.0-" + ("x" * 114),
+            )
+            for bad_tag in rejected_tags:
+                out_f = t / "bad.out"
+                r_pf_disp = subprocess.run(
+                    ["bash", "-c", preflight_sh], cwd=repo,
+                    env={**base_env, "EVENT_NAME": "workflow_dispatch", "INPUT_TAG": bad_tag, "REF_NAME": "", "FULL_REF": "", "GITHUB_OUTPUT": str(out_f)},
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(r_pf_disp.returncode, 0, f"expected preflight dispatch rejection for {bad_tag}")
+                r_pf_push = subprocess.run(
+                    ["bash", "-c", preflight_sh], cwd=repo,
+                    env={**base_env, "EVENT_NAME": "push", "INPUT_TAG": "", "REF_NAME": bad_tag, "FULL_REF": f"refs/tags/{bad_tag}", "GITHUB_OUTPUT": str(out_f)},
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(r_pf_push.returncode, 0, f"expected preflight push rejection for {bad_tag}")
+                r_meta = subprocess.run(
+                    ["bash", "-c", meta_sh], cwd=repo,
+                    env={**base_env, "EVENT_NAME": "push", "EXPECTED_SHA": head_sha, "TAG": bad_tag, "GHCR_REPO": "ghcr.io/wutonglab/medcare", "DOCKERHUB_ENABLED": "false", "DH_IMAGE_REPO": "", "GITHUB_OUTPUT": str(out_f)},
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(r_meta.returncode, 0, f"expected meta rejection for {bad_tag}")
+
+            r_missing_disp = subprocess.run(
+                ["bash", "-c", preflight_sh], cwd=repo,
+                env={**base_env, "EVENT_NAME": "workflow_dispatch", "INPUT_TAG": "v9.9.9", "REF_NAME": "", "FULL_REF": "", "GITHUB_OUTPUT": str(t / "miss.out")},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_missing_disp.returncode, 0)
+
+            accepted_tags = (
+                ("v2.2.0", "true"),
+                ("v2.2.0-rc.1", "false"),
+                ("v2.2.0-alpha.0", "false"),
+                ("v2.2.0-0a", "false"),
+                (max_rc_tag, "false"),
+            )
+            for idx_acc, (tg, exp_stable) in enumerate(accepted_tags):
+                pf_out, mt_out = t / f"pf-{idx_acc}.out", t / f"mt-{idx_acc}.out"
+                subprocess.run(
+                    ["bash", "-c", preflight_sh], cwd=repo, check=True,
+                    env={**base_env, "EVENT_NAME": "push", "REF_NAME": tg, "FULL_REF": f"refs/tags/{tg}", "INPUT_TAG": "", "GITHUB_OUTPUT": str(pf_out)},
+                    capture_output=True, text=True,
+                )
+                subprocess.run(
+                    ["bash", "-c", meta_sh], cwd=repo, check=True,
+                    env={**base_env, "EVENT_NAME": "push", "EXPECTED_SHA": head_sha, "TAG": tg, "GHCR_REPO": "ghcr.io/wutonglab/medcare", "DOCKERHUB_ENABLED": "false", "DH_IMAGE_REPO": "", "GITHUB_OUTPUT": str(mt_out)},
+                    capture_output=True, text=True,
+                )
+                mt_txt = mt_out.read_text(encoding="utf-8")
+                self.assertIn(f"is_stable={exp_stable}\n", mt_txt)
+                self.assertNotIn(":latest\n", mt_txt)
+                self.assertNotIn(":core\n", mt_txt)
+
+            d_core = "sha256:" + ("a" * 64)
+            d_aio = "sha256:" + ("b" * 64)
+            prom_env = {
+                **base_env,
+                "TAG": "v2.2.0",
+                "BUILT_SHA": head_sha,
+                "GHCR_REPO": "ghcr.io/wutonglab/medcare",
+                "DOCKERHUB_ENABLED": "true",
+                "DH_IMAGE_REPO": "docker.io/wutonglab/medcare",
+                "CORE_DIGEST": d_core,
+                "AIO_DIGEST": d_aio,
+            }
+            # Real origin.git annotated tag v2.2.0 (tag SHA != head_sha, peeled v2.2.0^{} == head_sha) promotes cleanly
+            real_ls = subprocess.check_output([real_git, "-C", str(repo), "ls-remote", "--tags", "origin"], text=True)
+            self.assertIn("refs/tags/v2.2.0^{}", real_ls)
+            subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+            self.assertEqual(len(docker_log.read_text(encoding="utf-8").splitlines()), 4)
+
+            # Controlled git ls-remote --tags origin scenarios via wrapper delegating rev-parse to real git
+            ls_mock_file = t / "ls-remote.txt"
+            (bin_d / "git").write_text(
+                f'#!/usr/bin/env bash\n'
+                f'if [[ "${{1:-}}" == "ls-remote" && "${{2:-}}" == "--tags" ]]; then\n'
+                f'  cat "{ls_mock_file}"\n'
+                f'  exit 0\n'
+                f'fi\n'
+                f'exec "{real_git}" "$@"\n',
+                encoding="utf-8",
+            )
+            os.chmod(bin_d / "git", 0o700)
+            sha_aaa = "a" * 40
+            sha_bbb = "b" * 40
+            sha_ccc = "c" * 40
+            sha_ddd = "d" * 40
+            tag_obj_sha = "1" * 40
+
+            # 1) Non-SemVer v02.999.0 ignored -> v2.2.0 promoted
+            docker_log.write_text("", encoding="utf-8")
+            ls_mock_file.write_text(
+                f"{sha_aaa}\trefs/tags/v02.999.0\n"
+                f"{sha_bbb}\trefs/tags/v2.1.0\n"
+                f"{head_sha}\trefs/tags/v2.2.0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+            self.assertEqual(len(docker_log.read_text(encoding="utf-8").splitlines()), 4)
+
+            # 2) Annotated tag refs/tags/v2.2.0 + refs/tags/v2.2.0^{} resolving to built_sha -> promoted
+            docker_log.write_text("", encoding="utf-8")
+            ls_mock_file.write_text(
+                f"{sha_bbb}\trefs/tags/v2.1.0\n"
+                f"{tag_obj_sha}\trefs/tags/v2.2.0\n"
+                f"{head_sha}\trefs/tags/v2.2.0^{{}}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+            self.assertEqual(len(docker_log.read_text(encoding="utf-8").splitlines()), 4)
+
+            # 3) Missing candidate tag (v2.2.0 absent from remote, NOT seeded) -> does NOT promote
+            for absent_payload in (f"{sha_bbb}\trefs/tags/v2.1.0\n", ""):
+                docker_log.write_text("", encoding="utf-8")
+                ls_mock_file.write_text(absent_payload, encoding="utf-8")
+                r_abs = subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+                self.assertIn("absent from live remote stable tags", r_abs.stdout)
+                self.assertEqual(docker_log.read_text(encoding="utf-8"), "")
+
+            # 4) Retargeted candidate tag (v2.2.0 pointing to different commit SHA than built_sha) -> does NOT promote
+            docker_log.write_text("", encoding="utf-8")
+            ls_mock_file.write_text(f"{sha_ccc}\trefs/tags/v2.2.0\n", encoding="utf-8")
+            r_retarget = subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+            self.assertIn(f"resolves to {sha_ccc}, expected built commit {head_sha}", r_retarget.stdout)
+            self.assertEqual(docker_log.read_text(encoding="utf-8"), "")
+
+            # 5) Newer remote stable tag (v2.3.0 / v2.10.0 present) -> does NOT promote v2.2.0
+            for newer_tag in ("v2.3.0", "v2.10.0"):
+                docker_log.write_text("", encoding="utf-8")
+                ls_mock_file.write_text(
+                    f"{head_sha}\trefs/tags/v2.2.0\n"
+                    f"{sha_ddd}\trefs/tags/{newer_tag}\n",
+                    encoding="utf-8",
+                )
+                r_newer = subprocess.run(["bash", "-c", promote_sh], cwd=repo, check=True, env=prom_env, capture_output=True, text=True)
+                self.assertIn(f"higher stable tag {newer_tag} exists", r_newer.stdout)
+                self.assertEqual(docker_log.read_text(encoding="utf-8"), "")
+
+            # 6) Mismatched BUILT_SHA vs checked-out HEAD fails closed without writing aliases
+            ls_mock_file.write_text(f"{head_sha}\trefs/tags/v2.2.0\n", encoding="utf-8")
+            r_bad_sha = subprocess.run(
+                ["bash", "-c", promote_sh], cwd=repo,
+                env={**prom_env, "BUILT_SHA": sha_ddd},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_bad_sha.returncode, 0)
+            self.assertEqual(docker_log.read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main()
