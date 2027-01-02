@@ -424,6 +424,102 @@ class ContainerRuntimeAndBrowserAuthTests(unittest.TestCase):
                     custom_proc.stderr.close()
             self.assertEqual((t / "ep-reports/index.html").read_text(encoding="utf-8"), custom_landing)
 
+            # Explicit missing MEDCARE_REPORTS_MANIFEST logs configuration warning and does NOT silently generate discovery index.html
+            miss_rep_dir = t / "ep-missing-mf-reports"
+            miss_rep_dir.mkdir(mode=0o700)
+            (miss_rep_dir / "01-discoverable.html").write_text("<title>Should Not Auto-Discover</title>", encoding="utf-8")
+            missing_mf_path = str(miss_rep_dir / "missing-manifest.json")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_ep3:
+                s_ep3.bind(("127.0.0.1", 0))
+                rep_port3 = s_ep3.getsockname()[1]
+            miss_proc = subprocess.Popen(
+                ["bash", ep_script, "serve-container"],
+                env={
+                    **base_ep_env,
+                    "MEDCARE_REPORTS_DIR": str(miss_rep_dir),
+                    "MEDCARE_REPORTS_MANIFEST": missing_mf_path,
+                    "MEDCARE_PROFILE": "lite",
+                    "MEDCARE_ENABLE_BROWSER": "0",
+                    "MEDCARE_LAN_REPORTS_BIND": "127.0.0.1",
+                    "MEDCARE_LAN_REPORTS_PORT": str(rep_port3),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline3 = time.monotonic() + 8.0
+                while time.monotonic() < deadline3:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{rep_port3}/", timeout=1.0) as resp3:
+                            if resp3.status == 200:
+                                fallback_body = resp3.read().decode("utf-8")
+                                self.assertIn("MedCare LAN Reports", fallback_body)
+                                break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    self.fail("missing-manifest container entrypoint did not serve fallback /")
+                self.assertFalse((miss_rep_dir / "index.html").exists())
+                miss_proc.send_signal(signal.SIGTERM)
+                _, miss_err = miss_proc.communicate(timeout=8.0)
+                self.assertEqual(miss_proc.returncode, 0)
+                self.assertIn("MEDCARE_REPORTS_MANIFEST=", miss_err)
+                self.assertIn("missing-manifest.json", miss_err)
+            finally:
+                if miss_proc.poll() is None:
+                    miss_proc.kill()
+                    miss_proc.wait(timeout=3.0)
+                if miss_proc.stdout:
+                    miss_proc.stdout.close()
+                if miss_proc.stderr:
+                    miss_proc.stderr.close()
+
+            # Read-only / non-writable empty reports mount starts cleanly and serves fallback 200 without crashing
+            ro_rep_dir = t / "ep-ro-reports"
+            ro_rep_dir.mkdir(mode=0o555)
+            os.chmod(ro_rep_dir, 0o555)
+            self.addCleanup(lambda: os.chmod(ro_rep_dir, 0o700) if ro_rep_dir.exists() else None)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_ep4:
+                s_ep4.bind(("127.0.0.1", 0))
+                rep_port4 = s_ep4.getsockname()[1]
+            ro_proc = subprocess.Popen(
+                ["bash", ep_script, "serve-container"],
+                env={
+                    **base_ep_env,
+                    "MEDCARE_REPORTS_DIR": str(ro_rep_dir),
+                    "MEDCARE_PROFILE": "lite",
+                    "MEDCARE_ENABLE_BROWSER": "0",
+                    "MEDCARE_LAN_REPORTS_BIND": "127.0.0.1",
+                    "MEDCARE_LAN_REPORTS_PORT": str(rep_port4),
+                },
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline4 = time.monotonic() + 8.0
+                while time.monotonic() < deadline4:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{rep_port4}/", timeout=1.0) as resp4:
+                            if resp4.status == 200:
+                                self.assertIn("No reports available.", resp4.read().decode("utf-8"))
+                                break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    self.fail("read-only empty reports dir container entrypoint did not serve fallback /")
+                ro_proc.send_signal(signal.SIGTERM)
+                self.assertEqual(ro_proc.wait(timeout=8.0), 0)
+            finally:
+                if ro_proc.poll() is None:
+                    ro_proc.kill()
+                    ro_proc.wait(timeout=3.0)
+                if ro_proc.stdout:
+                    ro_proc.stdout.close()
+                if ro_proc.stderr:
+                    ro_proc.stderr.close()
+
             # Remote GPU configured -> full
             plan_full = container_runtime.resolve_runtime_plan(
                 env={

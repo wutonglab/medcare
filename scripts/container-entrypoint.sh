@@ -133,14 +133,17 @@ if [[ "${IS_ROOT}" -eq 1 ]]; then
     chown -hR "${HOST_UID}:${HOST_GID}" "${USER_HOME}"
 fi
 
-# Ensure external volume mount directories exist without recursive chown on patient trees.
+# Ensure external volume mount directories exist without recursive chown on patient trees,
+# leaving externally supplied read-only / non-writable mounts untouched.
 for vol_dir in "${MEDCARE_CASES_DIR}" "${MEDCARE_REPORTS_DIR}"; do
-    mkdir -p "${vol_dir}"
-    if [[ "${IS_ROOT}" -eq 1 ]]; then
+    if [[ ! -d "${vol_dir}" ]]; then
+        mkdir -p "${vol_dir}"
+    fi
+    if [[ "${IS_ROOT}" -eq 1 && -w "${vol_dir}" ]]; then
         vol_uid="$(stat -c '%u' "${vol_dir}")"
         if [[ "${vol_uid}" == "0" ]] && [[ -z "$(ls -A "${vol_dir}" 2>/dev/null)" ]]; then
-            chown "${HOST_UID}:${HOST_GID}" "${vol_dir}"
-            chmod 0700 "${vol_dir}"
+            chown "${HOST_UID}:${HOST_GID}" "${vol_dir}" 2>/dev/null || true
+            chmod 0700 "${vol_dir}" 2>/dev/null || true
         fi
     fi
 done
@@ -402,17 +405,18 @@ if [[ "${ENABLE_REPORTS}" == "1" ]]; then
     if [[ "${MEDCARE_AUTO_INDEX}" != "0" ]]; then
         INDEX_ARGS=("build-index" "--reports-dir" "${MEDCARE_REPORTS_DIR}")
         if [[ -n "${MEDCARE_REPORTS_MANIFEST}" ]]; then
-            if run_as_medcare test -e "${MEDCARE_REPORTS_MANIFEST}" || run_as_medcare test -L "${MEDCARE_REPORTS_MANIFEST}"; then
-                INDEX_ARGS+=("--manifest" "${MEDCARE_REPORTS_MANIFEST}")
-            fi
+            INDEX_ARGS+=("--manifest" "${MEDCARE_REPORTS_MANIFEST}")
         fi
         if [[ -n "${MEDCARE_LAN_REPORTS_ALIASES:-}" ]]; then
-            if run_as_medcare test -e "${MEDCARE_LAN_REPORTS_ALIASES}" || run_as_medcare test -L "${MEDCARE_LAN_REPORTS_ALIASES}"; then
-                INDEX_ARGS+=("--aliases-file" "${MEDCARE_LAN_REPORTS_ALIASES}")
-            fi
+            INDEX_ARGS+=("--aliases-file" "${MEDCARE_LAN_REPORTS_ALIASES}")
         fi
         if ! HOME="${USER_HOME}" MEDCARE_PYTHON="${PY}" run_as_medcare "${MEDCARE_BIN}" "${INDEX_ARGS[@]}" >"${LOG_DIR}/portal-index.log" 2>&1; then
-            echo "medcare-container: non-fatal portal auto-index skipped (see ${LOG_DIR}/portal-index.log)" >&2
+            idx_err="$(head -n 1 "${LOG_DIR}/portal-index.log" 2>/dev/null || true)"
+            if [[ -n "${MEDCARE_REPORTS_MANIFEST}" ]]; then
+                echo "medcare-container: warning: portal auto-index failed for MEDCARE_REPORTS_MANIFEST=${MEDCARE_REPORTS_MANIFEST}${idx_err:+ (${idx_err})}; skipping discovery fallback (see ${LOG_DIR}/portal-index.log)" >&2
+            else
+                echo "medcare-container: non-fatal portal auto-index skipped${idx_err:+ (${idx_err})} (see ${LOG_DIR}/portal-index.log)" >&2
+            fi
         fi
     fi
 

@@ -1,7 +1,7 @@
 """Deterministic pure VM-Core clinical & engineering problem planner (`medcare.planner.v1`)."""
 import contextlib, copy, csv, datetime, errno, hashlib, importlib.util, io, json, logging, os, re, shutil, stat, subprocess, sys, tomllib, tracemalloc, zlib
 from pathlib import Path
-from . import __version__, clinical, intake_local, packs, plugin_loader, probe, profiles, reconcile, site_config, sync
+from . import __version__, clinical, intake_local, packs, plugin_loader, portal_index, probe, profiles, reconcile, site_config, sync
 from .viewer import ENGINE_ROOT
 
 PLANNER_SCHEMA = "medcare.planner.v1"
@@ -1438,15 +1438,22 @@ def inspect_reports_dual_track(
             bad["claim_violations"] = sym_errs
             bad["manifest_violations"] = sym_errs
             return bad
+        portal_excl, portal_errs = portal_index.load_verified_portal_outputs_tree_at_fd(rfd, r_safe, reg)
+        if portal_errs:
+            bad = dict(empty_res, reports_dir=str(r_safe))
+            bad["unanchored_lab_issues"] = list(portal_errs)
+            bad["claim_violations"] = list(portal_errs)
+            bad["manifest_violations"] = list(portal_errs)
+            return bad
         for rel in reg:
             low_rel = rel.lower()
             if low_rel.endswith(".html"):
                 raw_h = read_rel_bytes_at_fd(rfd, r_safe, rel)
                 if raw_h is not None:
-                    dec_h = raw_h.decode("utf-8", errors="replace")
-                    if "<!-- medcare-portal-index:generated -->" not in dec_h:
-                        html_names.append(rel)
-                        html_texts[rel] = dec_h
+                    if portal_index.is_verified_portal_bytes(rel, raw_h, portal_excl):
+                        continue
+                    html_names.append(rel)
+                    html_texts[rel] = raw_h.decode("utf-8", errors="replace")
             elif low_rel.endswith(".pdf"):
                 raw_p = read_rel_bytes_at_fd(rfd, r_safe, rel, max_bytes=32_000_000)
                 if raw_p is not None:

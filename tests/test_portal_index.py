@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from medcare_engine import cli, portal_index
+from medcare_engine import cli, planner, portal_index, reconcile
 
 
 class PortalIndexTests(unittest.TestCase):
@@ -302,6 +302,134 @@ class PortalIndexTests(unittest.TestCase):
         sym_mf.symlink_to(bad_mf)
         with self.assertRaises(ValueError):
             portal_index.build_portal_index(rdir, manifest_path=sym_mf)
+
+    def test_cross_case_manifest_ownership_css_hidden_and_single_case_standalone(self) -> None:
+        rdir = self.base / "own-reports"
+        rdir.mkdir(mode=0o700)
+        (rdir / "alpha-t1.html").write_text("<title>Alpha T1</title>", encoding="utf-8")
+        (rdir / "alpha-extra.html").write_text("<title>Alpha Extra</title>", encoding="utf-8")
+        (rdir / "beta-t1.html").write_text("<title>Beta T1</title>", encoding="utf-8")
+        (rdir / "shared.html").write_text("<title>Shared</title>", encoding="utf-8")
+
+        aliases_p = self.base / "own-aliases.json"
+        aliases_p.write_text(json.dumps({"sneaky-link.html": "beta-t1.html"}), encoding="utf-8")
+
+        base_cases = lambda beta_leak_href, alpha_allowed=None, beta_allowed=None: {
+            "schema_version": 2,
+            "cases": [
+                {
+                    "slug": "case-alpha",
+                    "name": "Alpha",
+                    **({"allowed_files": alpha_allowed} if alpha_allowed is not None else {}),
+                    "tiers": [{"tier": 1, "title": "A1", "primary_href": "alpha-t1.html", "extras": [{"label": "Ex", "href": beta_leak_href}]}],
+                    "stages": [{"stage_title": "S1", "items": [{"href": "alpha-t1.html", "title": "A1"}]}],
+                },
+                {
+                    "slug": "case-beta",
+                    "name": "Beta",
+                    **({"allowed_files": beta_allowed} if beta_allowed is not None else {}),
+                    "tiers": [{"tier": 1, "title": "B1", "primary_href": "beta-t1.html"}],
+                    "stages": [{"stage_title": "S1", "items": [{"href": "beta-t1.html", "title": "B1"}]}],
+                },
+            ],
+        }
+        mf_p = self.base / "own-mf.json"
+        # 1) Direct cross-case href, 2) alias resolving to another case, 3) out-of-allowed_files, 4) overlapping allowed_files across patient cases
+        for bad_spec in (
+            base_cases("beta-t1.html"),
+            base_cases("sneaky-link.html"),
+            base_cases("alpha-extra.html", alpha_allowed=["alpha-t1.html"], beta_allowed=["beta-t1.html"]),
+            base_cases("alpha-t1.html", alpha_allowed=["alpha-t1.html", "shared.html"], beta_allowed=["beta-t1.html", "shared.html"]),
+        ):
+            mf_p.write_text(json.dumps(bad_spec), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                portal_index.build_portal_index(rdir, manifest_path=mf_p, aliases_file=aliases_p)
+
+        # Direct standalone render rejects links outside trusted_files inventory
+        with self.assertRaises(ValueError):
+            portal_index.render_portal_html(
+                title="T",
+                subtitle="S",
+                updated_at="2027-01-02",
+                cases=[{
+                    "id": "case-alpha",
+                    "slug": "case-alpha",
+                    "name": "Alpha",
+                    "badge": "B",
+                    "short_status": "1",
+                    "summary": "S",
+                    "latest_date": "2027-01-02",
+                    "standalone_file": "case-alpha.html",
+                    "trusted_files": ("alpha-t1.html",),
+                    "tiers": [{"tier": 1, "tier_code": "T1", "tier_label": "L", "audience": "A", "status_note": "", "date": "2027-01-02", "title": "T", "note": "", "primary_href": "beta-t1.html", "primary_label": "Open", "pdf_href": "", "extras": []}],
+                    "stages": [],
+                }],
+                standalone=True,
+                scope_key="medcare-recent-case-alpha",
+            )
+
+        # Single explicitly identified discovered case generates <slug>.html; anonymous 'default' bucket does NOT generate default.html
+        single_named = self.base / "single-named"
+        (single_named / "case-alpha").mkdir(parents=True)
+        (single_named / "case-alpha/01-family-2027-01-02.html").write_text("<title>Alpha 单病例报告</title>", encoding="utf-8")
+        res_single = portal_index.build_portal_index(single_named)
+        self.assertEqual(res_single["cases"], ["case-alpha"])
+        self.assertEqual(res_single["standalone_pages"], [str(single_named / "case-alpha.html")])
+        self.assertTrue((single_named / "case-alpha.html").is_file())
+        root_html = (single_named / "index.html").read_text(encoding="utf-8")
+        self.assertIn("/case-alpha.html", root_html)
+        self.assertIn(".tier-card[hidden]", root_html)
+        self.assertIn(".report-row[hidden]", root_html)
+        self.assertIn("display: none !important;", root_html)
+
+        flat_default = self.base / "flat-default"
+        flat_default.mkdir(mode=0o700)
+        (flat_default / "01-family-guide.html").write_text("<title>未前缀报告</title>", encoding="utf-8")
+        res_flat = portal_index.build_portal_index(flat_default)
+        self.assertEqual(res_flat["cases"], ["default"])
+        self.assertEqual(res_flat["standalone_pages"], [])
+        self.assertFalse((flat_default / "default.html").exists())
+
+    def test_forged_portal_marker_in_clinical_html_cannot_bypass_verification(self) -> None:
+        ws_dir = self.base / "ws-bypass"
+        ws_rep = self.base / "ws-bypass-reports"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["up", str(ws_dir), "--agent", "none"])
+            cli.main(["build-papers", str(ws_dir), "--out-dir", str(ws_rep), "--age", "70", "--sex", "F", "--build-index"])
+
+        forged_html = (
+            f"<!doctype html>\n{portal_index.PORTAL_GENERATED_MARKER}\n"
+            '<html lang="zh-CN"><head><meta charset="utf-8"><title>Forged Report</title></head>'
+            '<body><div class="topbar" onclick="alert(1)">Unverified Clinical Claim TBIL 999 μmol/L</div></body></html>\n'
+        )
+        forged_path = ws_rep / "03-forged-clinical.html"
+        forged_path.write_text(forged_html, encoding="utf-8")
+
+        c6 = reconcile.check6_report_manifests(ws_rep, expected_commit="deadbeef")
+        self.assertEqual(c6["verdict"], "FAIL")
+        self.assertTrue(any("03-forged-clinical.html" in v for v in c6["violations"]), c6["violations"])
+
+        c6_map = reconcile.check6_report_manifests_map({"03-forged-clinical.html": forged_html}, expected_commit="deadbeef")
+        self.assertEqual(c6_map["verdict"], "FAIL")
+
+        lay_dir = reconcile.audit_html_layout(ws_rep, zero_layer=True)
+        self.assertEqual(lay_dir["verdict"], "FAIL")
+        self.assertTrue(any("03-forged-clinical.html" in v for v in lay_dir["violations"]), lay_dir["violations"])
+
+        insp = planner.inspect_reports_dual_track(ws_rep, {}, "deadbeef", None)
+        self.assertIn("03-forged-clinical.html", insp["html_files"])
+        self.assertTrue(any("03-forged-clinical.html" in v for v in insp["claim_violations"]))
+
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            cli.main(["verify-all", str(ws_dir), "--reports-dir", str(ws_rep), "--age", "70", "--sex", "F"])
+        self.assertEqual(cm.exception.code, 1)
+
+        # Overwriting generated index.html itself with forged content invalidates SHA-256 metadata and fails closed
+        forged_path.unlink()
+        (ws_rep / "index.html").write_text(forged_html, encoding="utf-8")
+        c6_tampered = reconcile.check6_report_manifests(ws_rep, expected_commit="deadbeef")
+        self.assertEqual(c6_tampered["verdict"], "FAIL")
+        self.assertTrue(any("index.html" in v for v in c6_tampered["violations"]), c6_tampered["violations"])
 
 
 if __name__ == "__main__":

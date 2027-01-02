@@ -1300,14 +1300,14 @@ def main(argv=None):
     s_crd.add_argument("--allow-extra-exams", action="store_true", help="Explicitly allow > 2 exam items on kind='exams' cards")
     s_crd.add_argument("--json", action="store_true", help="Emit machine-readable JSON manifest to stdout")
 
-    s_idx = sub.add_parser("build-index", help="Build Zero-PHI Report Portal v2 (index.html + isolated per-case pages) from manifest or auto-discovery")
+    s_idx = sub.add_parser("build-index", help="Build Zero-PHI Report Portal v2 (index.html + per-case standalone views) from manifest or auto-discovery")
     s_idx.add_argument("reports_dir_pos", nargs="?", default="", metavar="reports_dir", help="Directory containing report deliverables (or pass --reports-dir)")
     s_idx.add_argument("--reports-dir", default="", help="Directory containing report deliverables")
     s_idx.add_argument("--manifest", default="", help="Optional JSON manifest path (schema_version 1 or 2)")
     s_idx.add_argument("--aliases-file", default="", help="Optional JSON alias map (alias -> filename)")
     s_idx.add_argument("--output", "-o", default="", help="Output portal HTML filename or path (default: index.html inside reports_dir)")
     s_idx.add_argument("--mode", choices=["auto", "manifest", "discover"], default="auto", help="Input resolution mode (default: auto)")
-    s_idx.add_argument("--standalone", action=argparse.BooleanOptionalAction, default=True, help="Generate isolated per-case <slug>.html pages (default: enabled)")
+    s_idx.add_argument("--standalone", action=argparse.BooleanOptionalAction, default=True, help="Generate per-case <slug>.html convenience views for manifest cases and non-default discovered case slugs; anonymous unprefixed 'default' discovery bucket uses root index.html only (default: enabled)")
     s_idx.add_argument("--title", default="", help="Optional custom portal title")
     s_idx.add_argument("--subtitle", default="", help="Optional custom portal subtitle")
     s_idx.add_argument("--force", action="store_true", help="Overwrite existing non-MedCare HTML at output path")
@@ -1836,10 +1836,14 @@ def main(argv=None):
                 records_json=args.records_json, imaging_token=args.imaging_token,
                 profile=eff_prof,
             )
+        from . import portal_index
+        portal_excl, portal_errs = portal_index.load_verified_portal_outputs_in_dir(rdir, recursive=False)
+        if portal_errs:
+            raise RuntimeError(f"invalid portal metadata in {rdir}: {portal_errs}")
         e_head = reconcile.engine_git_head()
         stamped = []
         for hp in sorted(rdir.glob("*.html")):
-            if "<!-- medcare-portal-index:generated -->" in hp.read_text(encoding="utf-8", errors="replace"):
+            if portal_index.is_verified_portal_bytes(hp.name, hp.read_bytes(), portal_excl):
                 continue
             mf = reconcile.stamp_html_report_manifest(
                 hp, report_id=hp.stem, records_commit=commit,
@@ -2046,9 +2050,13 @@ def main(argv=None):
             p_st = profiles.default_state_dir(repo_dir, eff_prof, pdir)
             st_dir = str(p_st) if p_st.is_dir() else None
             rdir = Path(args.reports_dir).resolve(strict=True)
+            from . import portal_index
+            portal_excl, portal_errs = portal_index.load_verified_portal_outputs_in_dir(rdir, recursive=False)
+            if portal_errs:
+                raise RuntimeError(f"invalid portal metadata in {rdir}: {portal_errs}")
             e_head = reconcile.engine_git_head()
             for hp in sorted(rdir.glob("*.html")):
-                if "<!-- medcare-portal-index:generated -->" in hp.read_text(encoding="utf-8", errors="replace"):
+                if portal_index.is_verified_portal_bytes(hp.name, hp.read_bytes(), portal_excl):
                     continue
                 reconcile.stamp_html_report_manifest(
                     hp, report_id=hp.stem, records_commit=commit,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import errno
+import hashlib
 import html
 import html.parser
 import json
@@ -17,8 +18,19 @@ from pathlib import Path
 from typing import Any
 
 PORTAL_SCHEMA = "medcare.portal_index.v2"
+PORTAL_OUTPUTS_SCHEMA = "medcare.portal_outputs.v1"
+PORTAL_OUTPUTS_FILENAME = ".medcare-portal-outputs.json"
 PORTAL_GENERATED_MARKER = "<!-- medcare-portal-index:generated -->"
 SUPPORTED_MANIFEST_VERSIONS = (1, 2)
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_CLINICAL_DELIVERABLE_RE = re.compile(
+    r'(?:<meta\b[^>]*\bname\s*=\s*["\']medcare-track["\']'
+    r'|id\s*=\s*["\']medcare-reconcile-manifest["\']'
+    r'|\bdata-mc-(?:claim|src|slice|lab-val|lab-table|evidence-role)\s*='
+    r'|\bclass\s*=\s*["\'][^"\']*\b(?:paper|sheet)\b)',
+    re.IGNORECASE,
+)
 
 DELIVERABLE_EXTENSIONS = frozenset({".html", ".htm", ".pdf", ".ics"})
 ALLOWED_TARGET_EXTENSIONS = frozenset(
@@ -156,6 +168,15 @@ CSS = r"""
 }
 
 *, *::before, *::after { box-sizing: border-box; }
+
+[hidden],
+.tier-card[hidden],
+.report-row[hidden],
+.stage-group[hidden],
+.case-panel[hidden],
+.empty-state[hidden] {
+  display: none !important;
+}
 
 html, body {
   margin: 0;
@@ -1507,17 +1528,270 @@ def load_portal_aliases(aliases_file: str | Path | None, *, root_fd: int) -> dic
     return out
 
 
-def _verify_target_at_fd(root_fd: int, rel_href: str, aliases: Mapping[str, str]) -> os.stat_result:
+def has_clinical_deliverable_markers(raw_bytes: bytes) -> bool:
+    txt = raw_bytes.decode("utf-8", errors="replace")
+    return bool(_CLINICAL_DELIVERABLE_RE.search(txt))
+
+
+def _resolve_target_parts(rel_href: str, aliases: Mapping[str, str]) -> tuple[list[str], str]:
     parts = _split_safe_rel_path(rel_href)
     resolved_parts = [aliases[parts[0]]] if (len(parts) == 1 and parts[0] in aliases) else parts
     ext = Path(resolved_parts[-1]).suffix.lower()
     if ext not in ALLOWED_TARGET_EXTENSIONS:
         raise ValueError(f"disallowed report target extension {ext!r}: {rel_href!r}")
+    return resolved_parts, "/".join(resolved_parts)
+
+
+def _verify_target_at_fd(
+    root_fd: int,
+    rel_href: str,
+    aliases: Mapping[str, str],
+) -> tuple[os.stat_result, str]:
+    resolved_parts, resolved_rel = _resolve_target_parts(rel_href, aliases)
     try:
         st, _ = _read_rel_file_at_fd(root_fd, resolved_parts, max_bytes=0)
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"missing target report file inside reports_dir: {rel_href}") from exc
-    return st
+    return st, resolved_rel
+
+
+def _read_portal_outputs_raw_at_fd(
+    dir_fd: int,
+    *,
+    dir_label: Path,
+) -> tuple[dict[str, str], list[str]]:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    meta_label = dir_label / PORTAL_OUTPUTS_FILENAME
+    ffd = -1
+    try:
+        try:
+            ffd = os.open(PORTAL_OUTPUTS_FILENAME, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return {}, []
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return {}, [f"symlink forbidden for portal metadata: {meta_label}"]
+            return {}, [f"unable to open portal metadata {meta_label}: {exc}"]
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}, [f"non-regular file forbidden for portal metadata: {meta_label}"]
+        if st.st_mode & 0o002:
+            return {}, [f"world-writable portal metadata forbidden: {meta_label}"]
+        if os.geteuid() != 0 and st.st_uid not in (os.geteuid(), 0):
+            return {}, [f"foreign ownership forbidden for portal metadata: {meta_label}"]
+        if st.st_size > 1_048_576:
+            return {}, [f"portal metadata exceeds size cap: {meta_label}"]
+        os.set_blocking(ffd, True)
+        with os.fdopen(ffd, "rb") as f:
+            ffd = -1
+            raw = f.read(1_048_577)
+    finally:
+        if ffd >= 0:
+            os.close(ffd)
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        return {}, [f"malformed portal metadata JSON {meta_label}: {exc}"]
+    if not isinstance(parsed, dict) or parsed.get("schema") != PORTAL_OUTPUTS_SCHEMA:
+        return {}, [f"unsupported portal metadata schema in {meta_label}"]
+    outputs = parsed.get("outputs")
+    if not isinstance(outputs, dict):
+        return {}, [f"invalid 'outputs' map in portal metadata {meta_label}"]
+
+    verified: dict[str, str] = {}
+    for leaf, info in outputs.items():
+        if not isinstance(leaf, str) or not _is_safe_segment(leaf) or Path(leaf).suffix.lower() not in (".html", ".htm"):
+            return {}, [f"invalid portal output filename {leaf!r} in {meta_label}"]
+        if not isinstance(info, dict):
+            return {}, [f"invalid portal output entry for {leaf!r} in {meta_label}"]
+        sha = str(info.get("sha256") or "")
+        if not _SHA256_HEX_RE.fullmatch(sha):
+            return {}, [f"invalid sha256 digest for {leaf!r} in {meta_label}"]
+        try:
+            _, f_bytes = _read_rel_file_at_fd(dir_fd, [leaf], max_bytes=8_388_608)
+        except FileNotFoundError:
+            continue
+        except (ValueError, OSError) as exc:
+            return {}, [f"invalid registered portal file {dir_label / leaf}: {exc}"]
+        if hashlib.sha256(f_bytes).hexdigest() == sha:
+            if has_clinical_deliverable_markers(f_bytes):
+                return {}, [f"clinical deliverable cannot be registered as portal artifact: {dir_label / leaf}"]
+            verified[leaf] = sha
+    return verified, []
+
+
+def is_verified_portal_bytes(rel_path: str, raw_bytes: bytes, verified_map: Mapping[str, str]) -> bool:
+    exp_sha = verified_map.get(rel_path)
+    if not exp_sha:
+        return False
+    if hashlib.sha256(raw_bytes).hexdigest() != exp_sha:
+        return False
+    if has_clinical_deliverable_markers(raw_bytes):
+        return False
+    return True
+
+
+def load_verified_portal_outputs_in_dir(
+    target_dir: str | Path,
+    *,
+    recursive: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    try:
+        canon_dir, root_fd, _ = _open_dir_nofollow(target_dir)
+    except FileNotFoundError:
+        return {}, []
+    except (ValueError, PermissionError, OSError) as exc:
+        return {}, [str(exc)]
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    out_map: dict[str, str] = {}
+    errors: list[str] = []
+
+    def _walk(cur_fd: int, rel_prefix: str, cur_label: Path, depth: int) -> None:
+        sub_map, sub_errs = _read_portal_outputs_raw_at_fd(cur_fd, dir_label=cur_label)
+        if sub_errs:
+            errors.extend(sub_errs)
+            return
+        for leaf, sha in sub_map.items():
+            key = f"{rel_prefix}/{leaf}" if rel_prefix else leaf
+            out_map[key] = sha
+        if not recursive or depth >= 4:
+            return
+        scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+        try:
+            with os.scandir(scan_fd) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        finally:
+            os.close(scan_fd)
+        for ent in entries:
+            if ent.name.startswith(".") or not _is_safe_segment(ent.name):
+                continue
+            try:
+                if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                    continue
+                sfd = os.open(ent.name, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+            except OSError:
+                continue
+            try:
+                if stat.S_ISDIR(os.fstat(sfd).st_mode):
+                    nxt_rel = f"{rel_prefix}/{ent.name}" if rel_prefix else ent.name
+                    _walk(sfd, nxt_rel, cur_label / ent.name, depth + 1)
+            finally:
+                os.close(sfd)
+
+    try:
+        _walk(root_fd, "", canon_dir, 0)
+    finally:
+        os.close(root_fd)
+    if errors:
+        return {}, errors
+    return out_map, []
+
+
+def load_verified_portal_outputs_tree_at_fd(
+    root_fd: int,
+    root_label: Path,
+    reg_rels: list[str],
+) -> tuple[dict[str, str], list[str]]:
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    out_map: dict[str, str] = {}
+    errors: list[str] = []
+    meta_rels = [r for r in reg_rels if Path(r).name == PORTAL_OUTPUTS_FILENAME]
+    for mrel in meta_rels:
+        parts = [pt for pt in Path(mrel).parts if pt not in ("", ".")]
+        parent_parts = parts[:-1]
+        cur_fd = os.dup(root_fd)
+        cur_label = root_label
+        try:
+            for seg in parent_parts:
+                cur_label = cur_label / seg
+                nfd = os.open(seg, os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = nfd
+            sub_map, sub_errs = _read_portal_outputs_raw_at_fd(cur_fd, dir_label=cur_label)
+            if sub_errs:
+                errors.extend(sub_errs)
+                continue
+            rel_prefix = "/".join(parent_parts)
+            for leaf, sha in sub_map.items():
+                key = f"{rel_prefix}/{leaf}" if rel_prefix else leaf
+                out_map[key] = sha
+        except OSError as exc:
+            errors.append(f"unable to inspect portal metadata {root_label / mrel}: {exc}")
+        finally:
+            os.close(cur_fd)
+    if errors:
+        return {}, errors
+    return out_map, []
+
+
+def _record_portal_outputs_at_fd(
+    dir_fd: int,
+    dir_st: os.stat_result,
+    dir_label: Path,
+    new_entries: Mapping[str, Mapping[str, str]],
+) -> None:
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lst = os.lstat(PORTAL_OUTPUTS_FILENAME, dir_fd=dir_fd)
+    except FileNotFoundError:
+        lst = None
+    if lst is not None:
+        if not stat.S_ISREG(lst.st_mode):
+            raise ValueError(f"symlink or non-regular file forbidden at {dir_label / PORTAL_OUTPUTS_FILENAME}")
+        if os.geteuid() != 0 and lst.st_uid not in (os.geteuid(), 0):
+            raise PermissionError(f"foreign ownership forbidden at {dir_label / PORTAL_OUTPUTS_FILENAME}")
+
+    existing_map, _ = _read_portal_outputs_raw_at_fd(dir_fd, dir_label=dir_label)
+    merged_outputs: dict[str, dict[str, str]] = {
+        leaf: {"sha256": sha, "role": "portal_html"} for leaf, sha in existing_map.items()
+    }
+    for leaf, meta in new_entries.items():
+        merged_outputs[leaf] = {str(k): str(v) for k, v in meta.items()}
+
+    if (dir_st.st_mode & 0o077) == 0:
+        file_mode = 0o600
+    elif (dir_st.st_mode & 0o007) == 0:
+        file_mode = 0o640
+    else:
+        file_mode = 0o644
+
+    payload = (
+        json.dumps(
+            {"schema": PORTAL_OUTPUTS_SCHEMA, "outputs": dict(sorted(merged_outputs.items()))},
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    tmp_name = f"{PORTAL_OUTPUTS_FILENAME}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, file_mode, dir_fd=dir_fd)
+    try:
+        os.fchmod(tfd, file_mode)
+        if os.geteuid() == 0 and dir_st.st_uid != 0:
+            os.fchown(tfd, dir_st.st_uid, dir_st.st_gid)
+        mv = memoryview(payload)
+        while mv:
+            n = os.write(tfd, mv)
+            mv = mv[n:]
+        os.fsync(tfd)
+        os.close(tfd)
+        tfd = -1
+        os.replace(tmp_name, PORTAL_OUTPUTS_FILENAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+    except BaseException:
+        if tfd >= 0:
+            os.close(tfd)
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def _preflight_portal_output_at_fd(
@@ -1542,13 +1816,15 @@ def _preflight_portal_output_at_fd(
         raise PermissionError(f"foreign file ownership forbidden at output path: {dst_path}")
     existing_mode = (lst.st_mode & 0o644) or 0o600
     if not force:
+        verified_map, _ = _read_portal_outputs_raw_at_fd(dir_fd, dir_label=dir_path)
         efd = os.open(leaf_name, os.O_RDONLY | o_nofollow | o_nonblock, dir_fd=dir_fd)
         try:
             os.set_blocking(efd, True)
-            head_txt = os.read(efd, 8192).decode("utf-8", errors="replace")
+            raw_existing = os.read(efd, 262_144)
         finally:
             os.close(efd)
-        if PORTAL_GENERATED_MARKER not in head_txt:
+        head_txt = raw_existing[:8192].decode("utf-8", errors="replace")
+        if not is_verified_portal_bytes(leaf_name, raw_existing, verified_map) and PORTAL_GENERATED_MARKER not in head_txt:
             raise FileExistsError(
                 f"refusing to overwrite existing non-MedCare HTML without --force: {dst_path}"
             )
@@ -1563,7 +1839,7 @@ def _atomic_write_portal_html_at_fd(
     html_text: str,
     *,
     force: bool,
-) -> Path:
+) -> tuple[Path, str]:
     if PORTAL_GENERATED_MARKER not in html_text:
         raise RuntimeError("internal error: portal HTML missing generated marker")
     existing_mode = _preflight_portal_output_at_fd(dir_fd, dir_path, leaf_name, force=force)
@@ -1580,6 +1856,7 @@ def _atomic_write_portal_html_at_fd(
         file_mode = 0o644
 
     payload = html_text.encode("utf-8")
+    sha256_hex = hashlib.sha256(payload).hexdigest()
     tmp_name = f".{leaf_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
     tfd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_nofollow, file_mode, dir_fd=dir_fd)
     try:
@@ -1595,7 +1872,7 @@ def _atomic_write_portal_html_at_fd(
         tfd = -1
         os.replace(tmp_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         os.fsync(dir_fd)
-        return dst_path
+        return dst_path, sha256_hex
     except BaseException:
         if tfd >= 0:
             os.close(tfd)
@@ -1688,6 +1965,7 @@ def _scan_discoverable_files(
     def _walk_dir(cur_fd: int, prefix_parts: list[str], depth: int) -> None:
         if depth > 2:
             return
+        cur_portal_map, _ = _read_portal_outputs_raw_at_fd(cur_fd, dir_label=Path("."))
         scan_fd = os.open(".", os.O_RDONLY | o_dir | o_nofollow, dir_fd=cur_fd)
         try:
             with os.scandir(scan_fd) as it:
@@ -1730,18 +2008,21 @@ def _scan_discoverable_files(
             if ext not in DELIVERABLE_EXTENSIONS:
                 continue
             rel_parts = prefix_parts + [name]
+            read_cap = 8_388_608 if (ext in (".html", ".htm") and name in cur_portal_map) else (
+                65536 if ext in (".html", ".htm") else 0
+            )
             try:
-                st, head_bytes = _read_rel_file_at_fd(
-                    root_fd, rel_parts, max_bytes=65536 if ext in (".html", ".htm") else 0
-                )
+                st, head_bytes = _read_rel_file_at_fd(root_fd, rel_parts, max_bytes=read_cap)
             except OSError:
                 continue
 
             title = ""
             track_role = ""
             if ext in (".html", ".htm"):
-                head_txt = head_bytes.decode("utf-8", errors="replace")
-                if PORTAL_GENERATED_MARKER in head_txt:
+                if name in cur_portal_map and is_verified_portal_bytes(name, head_bytes, cur_portal_map):
+                    continue
+                head_txt = head_bytes[:65536].decode("utf-8", errors="replace")
+                if PORTAL_GENERATED_MARKER in head_txt and not has_clinical_deliverable_markers(head_bytes):
                     continue
                 parser = _TitleMetaExtractor()
                 try:
@@ -2035,6 +2316,109 @@ def _format_case_display_name(slug: str) -> str:
     return f"病例 {pretty}"
 
 
+def _derive_case_tokens(slug: str, cid: str) -> tuple[frozenset[str], frozenset[str]]:
+    base = {slug.lower(), cid.lower()}
+    shorts: set[str] = set()
+    for tok in (slug.lower(), cid.lower()):
+        rest = ""
+        if tok.startswith(("case-", "case_")):
+            rest = tok[5:]
+        elif tok.startswith("case") and len(tok) > 4 and tok[4:].isalnum():
+            rest = tok[4:]
+        if rest and len(rest) >= 2 and _SAFE_SLUG_RE.fullmatch(rest) and rest not in _GENERIC_REPORT_PREFIXES:
+            shorts.add(rest)
+    merged = frozenset(base | shorts)
+    return merged, merged
+
+
+def _path_matches_case_tokens(
+    rel_path: str,
+    dir_tokens: frozenset[str],
+    prefix_tokens: frozenset[str],
+) -> bool:
+    parts = rel_path.split("/")
+    if len(parts) >= 2:
+        return parts[0].lower() in dir_tokens
+    stem_low = Path(parts[0]).stem.lower()
+    return any(
+        stem_low == tok or stem_low.startswith(tok + "-") or stem_low.startswith(tok + "_")
+        for tok in prefix_tokens
+    )
+
+
+def _extract_explicit_case_token_from_rel(rel_path: str) -> str:
+    parts = rel_path.split("/")
+    if len(parts) >= 2:
+        top = parts[0].lower()
+        if re.fullmatch(r"case[-_]?[a-z0-9]+", top):
+            return top
+    m = _CASE_EXPLICIT_RE.match(Path(parts[-1]).stem)
+    if m:
+        return m.group(1).lower()
+    return ""
+
+
+def _iter_case_hrefs(case: Mapping[str, Any]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for t_idx, t in enumerate(case.get("tiers") or ()):
+        p_href = str(t.get("primary_href") or "").strip()
+        if p_href:
+            pairs.append((f"tier[{t_idx}].primary_href", p_href))
+        pdf_h = str(t.get("pdf_href") or "").strip()
+        if pdf_h:
+            pairs.append((f"tier[{t_idx}].pdf_href", pdf_h))
+        for ex_idx, ex in enumerate(t.get("extras") or ()):
+            ex_h = str(ex.get("href") or "").strip()
+            if ex_h:
+                pairs.append((f"tier[{t_idx}].extras[{ex_idx}].href", ex_h))
+    for s_idx, st in enumerate(case.get("stages") or ()):
+        for i_idx, it in enumerate(st.get("items") or ()):
+            it_h = str(it.get("href") or "").strip()
+            if it_h:
+                pairs.append((f"stage[{s_idx}].items[{i_idx}].href", it_h))
+            it_pdf = str(it.get("pdf_href") or "").strip()
+            if it_pdf:
+                pairs.append((f"stage[{s_idx}].items[{i_idx}].pdf_href", it_pdf))
+            for ex_idx, ex in enumerate(it.get("extras") or ()):
+                ex_h = str(ex.get("href") or "").strip()
+                if ex_h:
+                    pairs.append((f"stage[{s_idx}].items[{i_idx}].extras[{ex_idx}].href", ex_h))
+    return pairs
+
+
+def _assert_case_links_owned(
+    case: Mapping[str, Any],
+    *,
+    aliases: Mapping[str, str],
+    forbidden_other_files: frozenset[str] = frozenset(),
+    require_trusted_inventory: bool = True,
+) -> None:
+    slug = str(case.get("slug") or case.get("id") or "<unknown>")
+    href_pairs = _iter_case_hrefs(case)
+    raw_trusted = case.get("trusted_files")
+    if raw_trusted is None:
+        if require_trusted_inventory and href_pairs:
+            raise ValueError(f"case {slug!r} missing validated per-case trusted_files inventory")
+        trusted_set: set[str] = set()
+    else:
+        trusted_set = {str(x) for x in raw_trusted}
+        if require_trusted_inventory and href_pairs and not trusted_set:
+            raise ValueError(f"case {slug!r} has empty trusted_files inventory")
+
+    for field_lbl, raw_href in href_pairs:
+        _, resolved_rel = _resolve_target_parts(raw_href, aliases)
+        if require_trusted_inventory and resolved_rel not in trusted_set:
+            raise ValueError(
+                f"case {slug!r} link {field_lbl}={raw_href!r} (resolved {resolved_rel!r}) "
+                "is outside this case's trusted report inventory"
+            )
+        if resolved_rel in forbidden_other_files:
+            raise ValueError(
+                f"case {slug!r} link {field_lbl}={raw_href!r} (resolved {resolved_rel!r}) "
+                "belongs to another case's report inventory"
+            )
+
+
 def _discover_portal_model(
     root_fd: int,
     *,
@@ -2056,12 +2440,15 @@ def _discover_portal_model(
 
     grouped = _assign_case_slugs(discovered)
     ordered_slugs = sorted(grouped.keys(), key=lambda s: (0 if s != "default" else 1, s))
-    multi_case = len(ordered_slugs) > 1
+    discovered_root_rels = {d["rel"] for d in discovered if len(d["parts"]) == 1}
+    seen_standalones: set[str] = set()
 
     cases: list[dict[str, Any]] = []
     all_dates: list[str] = []
     for slug in ordered_slugs:
-        items = _pair_case_companions(grouped[slug], slug)
+        group_files = grouped[slug]
+        trusted_files = tuple(sorted({f["rel"] for f in group_files}))
+        items = _pair_case_companions(group_files, slug)
         if not items:
             continue
         latest_date = max(it["date"] for it in items)
@@ -2070,37 +2457,40 @@ def _discover_portal_model(
         stages = _build_stages_from_items(items)
 
         standalone_file = ""
-        if standalone_enabled and multi_case and slug != "default":
-            cand_sfile = f"{slug}.html"
-            discovered_root_rels = {d["rel"] for d in discovered if len(d["parts"]) == 1}
-            if cand_sfile in discovered_root_rels or cand_sfile == output_leaf:
-                alt_sfile = f"portal-{slug}.html"
-                if alt_sfile not in discovered_root_rels and alt_sfile != output_leaf:
-                    standalone_file = alt_sfile
-            else:
-                standalone_file = cand_sfile
+        if standalone_enabled and slug != "default":
+            for cand_sfile in (f"{slug}.html", f"portal-{slug}.html"):
+                if (
+                    cand_sfile not in discovered_root_rels
+                    and cand_sfile != output_leaf
+                    and cand_sfile not in seen_standalones
+                ):
+                    standalone_file = cand_sfile
+                    seen_standalones.add(cand_sfile)
+                    break
 
         pdf_count = sum(1 for it in items if it.get("pdf_href") or it["href"].lower().endswith(".pdf"))
         badge = f"含 {pdf_count} 份 PDF 伴侣" if pdf_count else "本地离线归档"
-        cases.append(
-            {
-                "id": slug,
-                "slug": slug,
-                "name": _format_case_display_name(slug),
-                "badge": badge,
-                "short_status": f"共 {len(items)} 份报告",
-                "summary": "系统已自动按阅读对象提取三层快捷入口，并合并网页版与配套 PDF 文件。",
-                "latest_date": latest_date,
-                "standalone_file": standalone_file,
-                "tiers": tiers,
-                "stages": stages,
-            }
-        )
+        case_obj = {
+            "id": slug,
+            "slug": slug,
+            "is_patient": True,
+            "name": _format_case_display_name(slug),
+            "badge": badge,
+            "short_status": f"共 {len(items)} 份报告",
+            "summary": "系统已自动按阅读对象提取三层快捷入口，并合并网页版与配套 PDF 文件。",
+            "latest_date": latest_date,
+            "standalone_file": standalone_file,
+            "trusted_files": trusted_files,
+            "tiers": tiers,
+            "stages": stages,
+        }
+        _assert_case_links_owned(case_obj, aliases={}, require_trusted_inventory=True)
+        cases.append(case_obj)
 
     cases.sort(key=lambda c: (c["latest_date"], c["slug"]), reverse=True)
     updated_at = max(all_dates) if all_dates else today
     default_sub = (
-        f"共收录 {len(cases)} 个独立病例归档，支持跨病例检索与单病例隔离分享"
+        f"共收录 {len(cases)} 个独立病例归档，支持跨病例检索与单病例独立页分享"
         if len(cases) > 1
         else "按阅读对象分层直达，完整历史报告时间轴归档"
     )
@@ -2112,22 +2502,44 @@ def _discover_portal_model(
     }
 
 
-def _normalize_extras(raw_extras: Any, *, root_fd: int, aliases: Mapping[str, str]) -> list[dict[str, str]]:
+def _normalize_extras(
+    raw_extras: Any,
+    *,
+    claim_fn: Any,
+    field_prefix: str,
+) -> list[dict[str, str]]:
     if raw_extras is None:
         return []
     if not isinstance(raw_extras, list):
         raise ValueError("manifest 'extras' must be a list")
     out: list[dict[str, str]] = []
-    for ex in raw_extras:
+    for idx, ex in enumerate(raw_extras):
         if not isinstance(ex, dict):
             raise ValueError("manifest extra entry must be an object")
         label = str(ex.get("label") or "").strip()
         href = str(ex.get("href") or "").strip()
         if not label or not href:
             raise ValueError("manifest extra entry requires non-empty 'label' and 'href'")
-        _verify_target_at_fd(root_fd, href, aliases)
+        claim_fn(href, f"{field_prefix}.extras[{idx}].href")
         out.append({"label": label, "href": href, "kind": str(ex.get("kind") or "open").strip()})
     return out
+
+
+def _normalize_prefix_spec(raw_prefix: Any, *, slug: str) -> tuple[str, ...]:
+    if raw_prefix is None:
+        return ()
+    raw_list = [raw_prefix] if isinstance(raw_prefix, str) else raw_prefix
+    if not isinstance(raw_list, list) or not raw_list:
+        raise ValueError(f"manifest case {slug!r} 'prefix'/'file_prefixes' must be a non-empty string or list")
+    cleaned: list[str] = []
+    for item in raw_list:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"manifest case {slug!r} contains empty file prefix")
+        p = item.strip().lower()
+        if p.startswith("/") or "\\" in p or "\x00" in p or ".." in p.split("/"):
+            raise ValueError(f"unsafe file prefix {item!r} in case {slug!r}")
+        cleaned.append(p)
+    return tuple(cleaned)
 
 
 def _load_validated_manifest_model(
@@ -2161,8 +2573,7 @@ def _load_validated_manifest_model(
     seen_ids: set[str] = set()
     seen_slugs: set[str] = set()
     seen_standalones: set[str] = set()
-    norm_cases: list[dict[str, Any]] = []
-    all_dates: list[str] = []
+    case_specs: list[dict[str, Any]] = []
 
     for case_idx, rc in enumerate(raw_cases):
         if not isinstance(rc, dict):
@@ -2179,6 +2590,237 @@ def _load_validated_manifest_model(
         name = str(rc.get("name") or "").strip().replace(" · ", " — ")
         if not name:
             raise ValueError(f"manifest case {slug!r} requires non-empty 'name'")
+
+        is_patient = True
+        if "is_patient" in rc:
+            if not isinstance(rc["is_patient"], bool):
+                raise ValueError(f"manifest case {slug!r} 'is_patient' must be a boolean")
+            is_patient = rc["is_patient"]
+
+        raw_cdir = rc.get("case_dir") if "case_dir" in rc else rc.get("subdir")
+        case_dir = ""
+        if raw_cdir is not None:
+            if not isinstance(raw_cdir, str) or not _is_safe_segment(raw_cdir.strip()):
+                raise ValueError(f"invalid case_dir {raw_cdir!r} in case {slug!r}")
+            case_dir = raw_cdir.strip()
+
+        raw_pref = rc.get("file_prefixes") if "file_prefixes" in rc else rc.get("prefix")
+        file_prefixes = _normalize_prefix_spec(raw_pref, slug=slug)
+
+        explicit_allowed: set[str] | None = None
+        explicit_allowed_raw_pairs: list[tuple[str, os.stat_result, str]] = []
+        if "allowed_files" in rc and rc["allowed_files"] is not None:
+            raw_af = rc["allowed_files"]
+            if not isinstance(raw_af, list) or not raw_af:
+                raise ValueError(f"manifest case {slug!r} 'allowed_files' must be a non-empty list")
+            explicit_allowed = set()
+            for af_idx, af_item in enumerate(raw_af):
+                if not isinstance(af_item, str) or not af_item.strip():
+                    raise ValueError(f"manifest case {slug!r} allowed_files[{af_idx}] must be a non-empty path")
+                af_clean = af_item.strip()
+                af_st, af_res = _verify_target_at_fd(root_fd, af_clean, aliases)
+                explicit_allowed.add(af_res)
+                explicit_allowed_raw_pairs.append((af_clean, af_st, af_res))
+
+        sfile = ""
+        if standalone_enabled:
+            if "standalone_file" in rc and rc["standalone_file"] is None:
+                sfile = ""
+            elif not is_patient and "standalone_file" not in rc:
+                sfile = ""
+            else:
+                raw_sf = str(rc.get("standalone_file") or f"{slug}.html").strip()
+                if raw_sf:
+                    if not _is_safe_segment(raw_sf) or Path(raw_sf).suffix.lower() != ".html":
+                        raise ValueError(f"unsafe standalone_file {raw_sf!r} in case {slug!r}")
+                    if raw_sf == output_leaf:
+                        raise ValueError(f"standalone_file {raw_sf!r} collides with portal output {output_leaf!r}")
+                    if raw_sf in seen_standalones:
+                        raise ValueError(f"duplicate standalone_file {raw_sf!r} across cases")
+                    seen_standalones.add(raw_sf)
+                    sfile = raw_sf
+
+        dir_tokens, prefix_tokens = _derive_case_tokens(slug, cid)
+        if case_dir:
+            dir_tokens = frozenset(set(dir_tokens) | {case_dir.lower()})
+        case_specs.append(
+            {
+                "rc": rc,
+                "cid": cid,
+                "slug": slug,
+                "name": name,
+                "is_patient": is_patient,
+                "case_dir": case_dir,
+                "file_prefixes": file_prefixes,
+                "explicit_allowed": explicit_allowed,
+                "explicit_allowed_raw_pairs": explicit_allowed_raw_pairs,
+                "standalone_file": sfile,
+                "dir_tokens": dir_tokens,
+                "prefix_tokens": prefix_tokens,
+                "all_tokens": frozenset(set(dir_tokens) | set(prefix_tokens)),
+                "trusted_files": set(),
+            }
+        )
+
+    excluded_portal_names = ({output_leaf} if output_leaf else set()) | seen_standalones
+    disk_discovered = _scan_discoverable_files(root_fd, excluded_root_names=excluded_portal_names)
+    disk_grouped = {
+        d_slug: {entry["rel"] for entry in entries}
+        for d_slug, entries in _assign_case_slugs(disk_discovered).items()
+    }
+
+    owner_by_resolved: dict[str, dict[str, Any]] = {}
+    owner_by_inode: dict[tuple[int, int], tuple[dict[str, Any], str]] = {}
+    owner_by_raw_href: dict[str, dict[str, Any]] = {}
+
+    def _conflicts_across_cases(spec_a: Mapping[str, Any], spec_b: Mapping[str, Any]) -> bool:
+        if spec_a["slug"] == spec_b["slug"]:
+            return False
+        return bool(
+            spec_a["is_patient"]
+            or spec_b["is_patient"]
+            or spec_a["standalone_file"]
+            or spec_b["standalone_file"]
+        )
+
+    def _check_not_foreign_case(cur_spec: Mapping[str, Any], raw_href: str, resolved_rel: str, field_label: str) -> None:
+        slug = cur_spec["slug"]
+        for chk in (raw_href, resolved_rel):
+            if chk in excluded_portal_names:
+                raise ValueError(f"portal output HTML cannot be referenced as a case deliverable ({field_label}={raw_href!r})")
+            exp_tok = _extract_explicit_case_token_from_rel(chk)
+            if exp_tok and exp_tok not in cur_spec["all_tokens"]:
+                raise ValueError(
+                    f"cross-case target forbidden in case {slug!r}: {field_label}={raw_href!r} "
+                    f"(resolved {resolved_rel!r}) belongs to {exp_tok!r}"
+                )
+            chk_low = chk.lower()
+            chk_leaf_low = Path(chk).name.lower()
+            for other in case_specs:
+                if other["slug"] == slug:
+                    continue
+                if other["case_dir"] and (
+                    chk_low == other["case_dir"].lower()
+                    or chk_low.startswith(other["case_dir"].lower() + "/")
+                ):
+                    raise ValueError(
+                        f"cross-case target forbidden in case {slug!r}: {field_label}={raw_href!r} "
+                        f"enters case {other['slug']!r} directory {other['case_dir']!r}"
+                    )
+                if other["file_prefixes"] and any(
+                    chk_low.startswith(pref) or chk_leaf_low.startswith(pref)
+                    for pref in other["file_prefixes"]
+                ):
+                    raise ValueError(
+                        f"cross-case target forbidden in case {slug!r}: {field_label}={raw_href!r} "
+                        f"matches case {other['slug']!r} prefix"
+                    )
+                excl_dirs = other["dir_tokens"] - cur_spec["dir_tokens"]
+                excl_prefs = other["prefix_tokens"] - cur_spec["prefix_tokens"]
+                if _path_matches_case_tokens(chk, excl_dirs, excl_prefs):
+                    raise ValueError(
+                        f"cross-case target forbidden in case {slug!r}: {field_label}={raw_href!r} "
+                        f"(resolved {resolved_rel!r}) matches case {other['slug']!r}"
+                    )
+        if cur_spec["explicit_allowed"] is None:
+            for d_slug, d_rels in disk_grouped.items():
+                if d_slug != "default" and d_slug not in cur_spec["all_tokens"] and resolved_rel in d_rels:
+                    raise ValueError(
+                        f"cross-case target forbidden in case {slug!r}: {field_label}={raw_href!r} "
+                        f"(resolved {resolved_rel!r}) belongs to discovered case {d_slug!r}"
+                    )
+
+    def _register_ownership(
+        cur_spec: dict[str, Any],
+        raw_href: str,
+        st: os.stat_result,
+        resolved_rel: str,
+        field_label: str,
+    ) -> None:
+        slug = cur_spec["slug"]
+        prev_res = owner_by_resolved.get(resolved_rel)
+        if prev_res is not None and _conflicts_across_cases(cur_spec, prev_res):
+            raise ValueError(
+                f"cross-case report ownership conflict: {field_label}={raw_href!r} "
+                f"(resolved {resolved_rel!r}) in case {slug!r} is already owned by case {prev_res['slug']!r}"
+            )
+        ino_key = (st.st_dev, st.st_ino)
+        prev_ino = owner_by_inode.get(ino_key)
+        if prev_ino is not None and _conflicts_across_cases(cur_spec, prev_ino[0]):
+            raise ValueError(
+                f"cross-case report inode conflict: {field_label}={raw_href!r} "
+                f"(resolved {resolved_rel!r}) in case {slug!r} aliases/hardlinks {prev_ino[1]!r} owned by case {prev_ino[0]['slug']!r}"
+            )
+        prev_raw = owner_by_raw_href.get(raw_href)
+        if prev_raw is not None and _conflicts_across_cases(cur_spec, prev_raw):
+            raise ValueError(
+                f"cross-case href conflict: {field_label}={raw_href!r} in case {slug!r} "
+                f"is already claimed by case {prev_raw['slug']!r}"
+            )
+        owner_by_resolved[resolved_rel] = cur_spec
+        owner_by_inode[ino_key] = (cur_spec, resolved_rel)
+        owner_by_raw_href[raw_href] = cur_spec
+        cur_spec["trusted_files"].add(resolved_rel)
+
+    for cspec in case_specs:
+        for af_idx, (af_raw, af_st, af_res) in enumerate(cspec["explicit_allowed_raw_pairs"]):
+            _check_not_foreign_case(cspec, af_raw, af_res, f"allowed_files[{af_idx}]")
+            _register_ownership(cspec, af_raw, af_st, af_res, f"allowed_files[{af_idx}]")
+
+    def _claim_case_target(cur_spec: dict[str, Any], raw_href: str, field_label: str) -> os.stat_result:
+        slug = cur_spec["slug"]
+        st, resolved_rel = _verify_target_at_fd(root_fd, raw_href, aliases)
+        _check_not_foreign_case(cur_spec, raw_href, resolved_rel, field_label)
+
+        if cur_spec["explicit_allowed"] is not None and resolved_rel not in cur_spec["explicit_allowed"]:
+            raise ValueError(
+                f"target {field_label}={raw_href!r} (resolved {resolved_rel!r}) "
+                f"is outside case {slug!r} explicit allowed_files inventory"
+            )
+        if cur_spec["case_dir"]:
+            cdir_low = cur_spec["case_dir"].lower()
+            if not resolved_rel.lower().startswith(cdir_low + "/"):
+                raise ValueError(
+                    f"target {field_label}={raw_href!r} (resolved {resolved_rel!r}) "
+                    f"must reside under case_dir {cur_spec['case_dir']!r} for case {slug!r}"
+                )
+        if cur_spec["file_prefixes"]:
+            res_low = resolved_rel.lower()
+            leaf_low = Path(resolved_rel).name.lower()
+            if not any(res_low.startswith(p) or leaf_low.startswith(p) for p in cur_spec["file_prefixes"]):
+                raise ValueError(
+                    f"target {field_label}={raw_href!r} (resolved {resolved_rel!r}) "
+                    f"does not match declared file_prefixes for case {slug!r}"
+                )
+
+        has_foreign_disk_cases = any(
+            d_slug != "default" and d_slug not in cur_spec["all_tokens"]
+            for d_slug in disk_grouped
+        )
+        if (
+            cur_spec["explicit_allowed"] is None
+            and not cur_spec["case_dir"]
+            and not cur_spec["file_prefixes"]
+            and (len(case_specs) > 1 or has_foreign_disk_cases)
+            and (cur_spec["is_patient"] or cur_spec["standalone_file"])
+        ):
+            if not _path_matches_case_tokens(resolved_rel, cur_spec["dir_tokens"], cur_spec["prefix_tokens"]):
+                raise ValueError(
+                    f"target {field_label}={raw_href!r} (resolved {resolved_rel!r}) does not match case {slug!r} "
+                    f"ownership boundary; place under '{slug}/', prefix with '{slug}-', or declare explicit 'allowed_files'"
+                )
+
+        _register_ownership(cur_spec, raw_href, st, resolved_rel, field_label)
+        return st
+
+    norm_cases: list[dict[str, Any]] = []
+    all_dates: list[str] = []
+
+    for cspec in case_specs:
+        rc = cspec["rc"]
+        slug = cspec["slug"]
+        cid = cspec["cid"]
+        name = cspec["name"]
 
         raw_stages = rc.get("stages")
         if not isinstance(raw_stages, list) or not raw_stages:
@@ -2204,12 +2846,12 @@ def _load_validated_manifest_model(
                 it_title = str(rit.get("title") or "").strip().replace(" · ", " — ")
                 if not href or not it_title:
                     raise ValueError(f"manifest item[{it_idx}] in {slug!r} requires 'href' and 'title'")
-                f_st = _verify_target_at_fd(root_fd, href, aliases)
+                f_st = _claim_case_target(cspec, href, f"stage[{st_idx}].items[{it_idx}].href")
                 it_date = str(rit.get("date") or "").strip() or _extract_date(href, f_st.st_mtime)
                 case_dates.append(it_date)
                 pdf_href = str(rit.get("pdf_href") or "").strip()
                 if pdf_href:
-                    _verify_target_at_fd(root_fd, pdf_href, aliases)
+                    _claim_case_target(cspec, pdf_href, f"stage[{st_idx}].items[{it_idx}].pdf_href")
                 cat = str(rit.get("category") or "expert").strip().lower()
                 if cat not in VALID_CATEGORIES:
                     raise ValueError(f"invalid item category {cat!r} in case {slug!r}; expected { sorted(VALID_CATEGORIES) }")
@@ -2223,7 +2865,11 @@ def _load_validated_manifest_model(
                         "desc": str(rit.get("desc") or "").strip().replace(" · ", " — "),
                         "category": cat,
                         "pdf_href": pdf_href,
-                        "extras": _normalize_extras(rit.get("extras"), root_fd=root_fd, aliases=aliases),
+                        "extras": _normalize_extras(
+                            rit.get("extras"),
+                            claim_fn=lambda h, lbl: _claim_case_target(cspec, h, lbl),
+                            field_prefix=f"stage[{st_idx}].items[{it_idx}]",
+                        ),
                     }
                 )
                 total_items += 1
@@ -2260,10 +2906,10 @@ def _load_validated_manifest_model(
             t_title = str(rt.get("title") or "").strip().replace(" · ", " — ")
             if not p_href or not t_title:
                 raise ValueError(f"manifest case {slug!r} tier[{t_idx}] requires 'primary_href' and 'title'")
-            p_st = _verify_target_at_fd(root_fd, p_href, aliases)
+            p_st = _claim_case_target(cspec, p_href, f"tier[{t_idx}].primary_href")
             pdf_href = str(rt.get("pdf_href") or "").strip()
             if pdf_href:
-                _verify_target_at_fd(root_fd, pdf_href, aliases)
+                _claim_case_target(cspec, pdf_href, f"tier[{t_idx}].pdf_href")
             t_date = str(rt.get("date") or "").strip() or _extract_date(p_href, p_st.st_mtime)
             norm_tiers.append(
                 {
@@ -2278,41 +2924,31 @@ def _load_validated_manifest_model(
                     "primary_href": p_href,
                     "primary_label": str(rt.get("primary_label") or "打开报告").strip(),
                     "pdf_href": pdf_href,
-                    "extras": _normalize_extras(rt.get("extras"), root_fd=root_fd, aliases=aliases),
+                    "extras": _normalize_extras(
+                        rt.get("extras"),
+                        claim_fn=lambda h, lbl: _claim_case_target(cspec, h, lbl),
+                        field_prefix=f"tier[{t_idx}]",
+                    ),
                 }
             )
 
-        sfile = ""
-        if standalone_enabled:
-            if "standalone_file" in rc and rc["standalone_file"] is None:
-                sfile = ""
-            else:
-                raw_sf = str(rc.get("standalone_file") or f"{slug}.html").strip()
-                if raw_sf:
-                    if not _is_safe_segment(raw_sf) or Path(raw_sf).suffix.lower() != ".html":
-                        raise ValueError(f"unsafe standalone_file {raw_sf!r} in case {slug!r}")
-                    if raw_sf == output_leaf:
-                        raise ValueError(f"standalone_file {raw_sf!r} collides with portal output {output_leaf!r}")
-                    if raw_sf in seen_standalones:
-                        raise ValueError(f"duplicate standalone_file {raw_sf!r} across cases")
-                    seen_standalones.add(raw_sf)
-                    sfile = raw_sf
-
         badge = str(rc.get("badge") or "临床与照护归档").strip().replace(" · ", " — ")
-        norm_cases.append(
-            {
-                "id": cid,
-                "slug": slug,
-                "name": name,
-                "badge": badge,
-                "short_status": str(rc.get("short_status") or f"共 {total_items} 项归档").strip(),
-                "summary": str(rc.get("summary") or "本病例最新三层置顶报告与分阶段历史归档。").strip().replace(" · ", " — "),
-                "latest_date": latest_date,
-                "standalone_file": sfile,
-                "tiers": norm_tiers,
-                "stages": norm_stages,
-            }
-        )
+        case_obj = {
+            "id": cid,
+            "slug": slug,
+            "is_patient": cspec["is_patient"],
+            "name": name,
+            "badge": badge,
+            "short_status": str(rc.get("short_status") or f"共 {total_items} 项归档").strip(),
+            "summary": str(rc.get("summary") or "本病例最新三层置顶报告与分阶段历史归档。").strip().replace(" · ", " — "),
+            "latest_date": latest_date,
+            "standalone_file": cspec["standalone_file"],
+            "trusted_files": tuple(sorted(cspec["trusted_files"])),
+            "tiers": norm_tiers,
+            "stages": norm_stages,
+        }
+        _assert_case_links_owned(case_obj, aliases=aliases, require_trusted_inventory=True)
+        norm_cases.append(case_obj)
 
     updated_at = str(raw_manifest.get("updated_at") or "").strip() or (
         max(all_dates) if all_dates else datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
@@ -2531,7 +3167,20 @@ def render_portal_html(
     cases: list[dict[str, Any]],
     standalone: bool,
     scope_key: str,
+    aliases: Mapping[str, str] | None = None,
 ) -> str:
+    eff_aliases = aliases or {}
+    if standalone:
+        if len(cases) > 1:
+            raise ValueError("standalone portal page cannot render more than one case")
+        if cases:
+            _assert_case_links_owned(
+                cases[0],
+                aliases=eff_aliases,
+                forbidden_other_files=frozenset(),
+                require_trusted_inventory=True,
+            )
+
     overview_html = ""
     if not standalone and len(cases) > 1:
         cards = []
@@ -2578,10 +3227,10 @@ def render_portal_html(
         )
 
     scope_note = (
-        "本页为单病例隔离视图，不含其他病例任何记录。"
+        "本页为单病例独立视图，仅收录本病例已核验归档链接（静态筛选视图，不替代服务端访问控制）。"
         if standalone
         else (
-            "本地局域网多病例总门户；对外分享给亲属或接诊医师请使用各病例独立页或单篇报告链接。"
+            "本地局域网多病例总门户；对外分享给亲属或接诊医师可使用各病例独立视图页或单篇报告链接。"
             if len(cases) > 1
             else "本地局域网只读报告门户，零外网依赖。"
         )
@@ -2737,6 +3386,20 @@ def build_portal_index(
             )
 
         cases = model["cases"]
+        for idx, case in enumerate(cases):
+            other_trusted: set[str] = set()
+            for o_idx, other_case in enumerate(cases):
+                if o_idx == idx:
+                    continue
+                if case.get("is_patient", True) or other_case.get("is_patient", True) or case.get("standalone_file") or other_case.get("standalone_file"):
+                    other_trusted.update(other_case.get("trusted_files") or ())
+            _assert_case_links_owned(
+                case,
+                aliases=aliases,
+                forbidden_other_files=frozenset(other_trusted),
+                require_trusted_inventory=True,
+            )
+
         _preflight_portal_output_at_fd(out_fd, out_dir, out_leaf, force=force)
         for case in cases:
             sfile_chk = case.get("standalone_file") or ""
@@ -2750,12 +3413,17 @@ def build_portal_index(
             cases=cases,
             standalone=False,
             scope_key="medcare-recent-portal",
+            aliases=aliases,
         )
-        written_main = _atomic_write_portal_html_at_fd(
+        written_main, main_sha = _atomic_write_portal_html_at_fd(
             out_fd, out_dir, out_st, out_leaf, portal_html, force=force
         )
 
         standalone_written: list[str] = []
+        rdir_portal_records: dict[str, dict[str, str]] = {}
+        if not owns_out_fd:
+            rdir_portal_records[out_leaf] = {"sha256": main_sha, "role": "root_portal"}
+
         for case in cases:
             sfile = case.get("standalone_file") or ""
             if not sfile:
@@ -2767,11 +3435,24 @@ def build_portal_index(
                 cases=[case],
                 standalone=True,
                 scope_key=f"medcare-recent-{case['slug']}",
+                aliases=aliases,
             )
-            sp = _atomic_write_portal_html_at_fd(
+            sp, s_sha = _atomic_write_portal_html_at_fd(
                 root_fd, canon_rdir, root_st, sfile, single_html, force=force
             )
             standalone_written.append(str(sp))
+            rdir_portal_records[sfile] = {
+                "sha256": s_sha,
+                "role": "standalone_portal",
+                "case_slug": str(case["slug"]),
+            }
+
+        if owns_out_fd:
+            _record_portal_outputs_at_fd(
+                out_fd, out_st, out_dir, {out_leaf: {"sha256": main_sha, "role": "root_portal"}}
+            )
+        if rdir_portal_records:
+            _record_portal_outputs_at_fd(root_fd, root_st, canon_rdir, rdir_portal_records)
 
         total_reports = sum(len(st["items"]) for c in cases for st in c["stages"])
         return {

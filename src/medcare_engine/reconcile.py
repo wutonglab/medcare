@@ -9,7 +9,7 @@
 import datetime, errno, hashlib, json, os, re, shutil, sqlite3, stat, subprocess
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from . import clinical, evidence, plugin_loader, probe, sync, viewer
+from . import clinical, evidence, plugin_loader, portal_index, probe, sync, viewer
 from .viewer import ENGINE_ROOT
 
 MANIFEST_SCHEMA = "medcare-reconcile-chain.v1"
@@ -4917,12 +4917,20 @@ def audit_html_layout(
     from html.parser import HTMLParser
 
     tp = Path(target_path).resolve()
-    html_files = [tp] if tp.is_file() else sorted(p for p in tp.glob("*.html") if p.is_file())
-    if not tp.is_file() and zero_layer:
-        html_files = [
-            p for p in html_files
-            if "<!-- medcare-portal-index:generated -->" not in p.read_text(encoding="utf-8", errors="replace")
-        ]
+    if tp.is_file():
+        html_files = [tp]
+    else:
+        portal_excl, portal_errs = portal_index.load_verified_portal_outputs_in_dir(tp, recursive=False)
+        if portal_errs:
+            return dict(verdict="FAIL", files_checked=0, reports=[], violations=list(portal_errs))
+        raw_html_files = sorted(p for p in tp.glob("*.html") if p.is_file() and not p.is_symlink())
+        if zero_layer:
+            html_files = [
+                p for p in raw_html_files
+                if not portal_index.is_verified_portal_bytes(p.name, p.read_bytes(), portal_excl)
+            ]
+        else:
+            html_files = raw_html_files
     if not html_files:
         return dict(verdict="FAIL", files_checked=0, reports=[], violations=[f"no .html files found at {tp}"])
 
@@ -5242,7 +5250,6 @@ def check6_report_manifests_map(
     from . import profiles as prof_mod
     norm_exp_prof = prof_mod.validate_slug(expected_profile) if expected_profile else None
     violations: list[str] = []
-    html_texts = {k: v for k, v in html_texts.items() if "<!-- medcare-portal-index:generated -->" not in v}
     if not html_texts:
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=["no .html deliverables provided"])
 
@@ -5354,14 +5361,18 @@ def check6_report_manifests(
     rdir = Path(reports_dir).resolve()
     if not rdir.is_dir():
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=[f"reports_dir not found: {rdir}"])
-    html_files = [
-        p for p in sorted(rdir.rglob("*.html"))
-        if p.is_file() and not p.is_symlink() and "<!-- medcare-portal-index:generated -->" not in p.read_text(encoding="utf-8", errors="replace")
-    ]
-    pdf_files = sorted(p for p in rdir.rglob("*.pdf") if p.is_file() and not p.is_symlink())
     for sym_p in sorted(rdir.rglob("*")):
         if sym_p.is_symlink():
             violations.append(f"symlink forbidden in reports_dir: {sym_p.relative_to(rdir)}")
+    portal_excl, portal_errs = portal_index.load_verified_portal_outputs_in_dir(rdir, recursive=True)
+    violations.extend(portal_errs)
+    html_files = [
+        p for p in sorted(rdir.rglob("*.html"))
+        if p.is_file()
+        and not p.is_symlink()
+        and not portal_index.is_verified_portal_bytes(p.relative_to(rdir).as_posix(), p.read_bytes(), portal_excl)
+    ]
+    pdf_files = sorted(p for p in rdir.rglob("*.pdf") if p.is_file() and not p.is_symlink())
     if not html_files and not pdf_files:
         return dict(principle="check6_report_manifests (账表相符)", verdict="FAIL", verified_reports=[], violations=[f"no .html deliverables in {rdir}"])
     if not html_files:
