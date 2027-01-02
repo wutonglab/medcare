@@ -8,7 +8,7 @@ allowed-tools:
   - exec
 ---
 
-# MedCare v2.1 Autopilot — Closed-Loop Clinical Pipeline
+# MedCare v2.2 Autopilot — Closed-Loop Clinical Pipeline
 
 Use this master orchestrator whenever an end user, clinician, or engineer asks to onboard a patient case, evaluate cross-specialty records/DICOMs, or deliver verified clinical papers and mobile visit cards.
 

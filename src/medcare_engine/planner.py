@@ -2244,6 +2244,7 @@ def inspect_cleanroom_readiness(
     with open_dir_nofollow_ctx(ENGINE_ROOT) as eng_fd:
         pyproj_b = read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, "pyproject.toml")
         plug_b = read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, "plugins/gpu/plugin.json")
+        bplug_b = read_rel_bytes_at_fd(eng_fd, ENGINE_ROOT, "plugins/browser/plugin.json")
         tpl_reg, tpl_syms, _ = scan_tree_at_fd(eng_fd, "templates/skills")
         dev_reg, dev_syms, _ = scan_tree_at_fd(eng_fd, ".devin/skills")
         if tpl_syms or dev_syms:
@@ -2268,12 +2269,13 @@ def inspect_cleanroom_readiness(
         py_ver = tomllib.loads(pyproj_b.decode("utf-8")).get("project", {}).get("version")
         if py_ver != __version__:
             issues.append(f"version drift: __version__={__version__!r} != pyproject.toml={py_ver!r}")
-    if plug_b is None:
-        issues.append("missing plugins/gpu/plugin.json")
-    else:
-        pl_ver = json.loads(plug_b.decode("utf-8")).get("version")
-        if pl_ver != __version__:
-            issues.append(f"version drift: __version__={__version__!r} != plugin.json={pl_ver!r}")
+    for rel_plug, raw_plug in (("plugins/gpu/plugin.json", plug_b), ("plugins/browser/plugin.json", bplug_b)):
+        if raw_plug is None:
+            issues.append(f"missing {rel_plug}")
+        else:
+            pl_ver = json.loads(raw_plug.decode("utf-8")).get("version")
+            if pl_ver != __version__:
+                issues.append(f"version drift: __version__={__version__!r} != {rel_plug}={pl_ver!r}")
 
     if len(probe.CORE_TOOLS) != 36:
         issues.append(f"unexpected CORE_TOOLS count: {len(probe.CORE_TOOLS)} != 36")

@@ -4,7 +4,7 @@
 
 **[English](README.md)** | **简体中文** · **[5 分钟上手](docs/QUICKSTART.md)** · **[系统总体架构](docs/ARCHITECTURE.md)** · **[DGX Spark 部署](docs/DEPLOY-DGX-SPARK.md)** · **[第三方开源与致谢](THIRD_PARTY_NOTICES.md)** · **[Apache-2.0](LICENSE)**
 
-`v2.1.0` · `Zero-PHI 开源引擎仓` · `0700 本地私密病历库` · `0 GPU 核心（36 项 MCP 工具）` · `12 槽位 / 24 款医学模型` · `16-Bit 三维 DICOM` · `Devin | Cursor | Claude Code | Codex | Orca`
+`v2.2.0` · `Zero-PHI 开源引擎仓` · `0700 本地私密病历库` · `0 GPU 核心（36 项 MCP 工具）` · `12 槽位 / 24 款医学模型` · `16-Bit 三维 DICOM` · `Devin | Cursor | Claude Code | Codex | Orca`
 
 MedCare 是一套开源引擎（`Apache-2.0`，代码仓零患者隐私数据），用于在代码仓外部构建**个人与家庭终身医疗资料库**（`~/medcare-cases/`），统一纳管跨医院、跨 **1 年、3 年、5 年乃至 10–20 年以上**的 PDF 报告、化验单、慢病用药、云胶片与 16-bit DICOM 光盘。依托 **36 项纯 CPU 核心 MCP 工具**（`0 GPU` 开箱即用）与可选无状态 GPU 插件（**12 个互不重叠能力槽位 · 24 款纳管医学模型 · +6 项 GPU 工具 = 42 项 MCP 工具**），无论是看诊前**一次性生成**，还是随新化验、新影像入库**异步持续刷新**，系统始终沉淀并更新**三份版式稳定的模板化常备报告**。
 
@@ -69,7 +69,7 @@ flowchart LR
 ### 方式 B：终端三步执行
 
 ```bash
-# 1. 创建 .venv 并跑通全量 87 项单测（setup.sh），随后运行约 5–10 秒的零隐私合成 36 工具演示（demo，0 GPU）
+# 1. 创建 .venv 并跑通全量单测套件（setup.sh），随后运行约 5–10 秒的零隐私合成 36 工具演示（demo，0 GPU）
 git clone https://github.com/wutonglab/medcare.git && cd medcare
 bash scripts/setup.sh && ./bin/medcare demo
 
@@ -94,6 +94,17 @@ bash scripts/setup.sh && ./bin/medcare demo
 ```
 
 `medcare up` 离线提取 `inbox/` 草稿（`pdftotext` 仅读取 PDF 内嵌文本层、不对扫描件执行 OCR；扫描版 PDF 须具备 Poppler `pdftoppm` 配合本地 `RapidOCR`/`Tesseract` 执行有界分页光栅化 OCR 并标 `needs_human_review`，缺少 `pdftoppm` 或 OCR 后端时将被跳过并单独列于 `inbox_skipped`、与 MCP `READY` 解耦），索引原始 16-bit DICOM，合并写入工作区 MCP 配置，在锁定 `root_fd` 下以单文件 `O_NOFOLLOW` 安装全部 **6 个内置 Agent Skill**（`medcare-autopilot`、`medcare-onboarding`、`medcare-pack-ops`、`clinical-review`、`medical-report-typesetting`、`hospital-portal-intake`），并执行 `probe`（校验 36 或 42 项工具注册、核心读取/首帧调用，以及在启用 GPU 插件时仅探测 `gpu_status`、不触发 `#1–#8` 模型推理）。
+
+### 方式 C：统一 All-in-One 容器与报告门户（`docker compose` / GHCR）
+单容器自适应运行（`auto | lite | standard | full`）全部 **36 项纯 CPU MCP 工具**、**统一报告门户 v2**（`http://<host>:8088/`，默认 Compose 绑定本机回环 `127.0.0.1:8088`，门户索引独立落于 `/run/medcare/portal` 以保持 `/data/reports` 临床验签纯净）、无头 Chrome 中文字体排版质检（`check-layout --browser-cjk`）以及隔离有头 Chrome + 本机回环默认 `medcare/medcare` RDP（`127.0.0.1:13389`）+ 本机 CDP（`127.0.0.1:9223`）；`v*` 发版标签自动推送预构建镜像至 `ghcr.io/wutonglab/medcare:latest` 与 `:core`（详见 [`docs/DEPLOY-CONTAINER.md`](docs/DEPLOY-CONTAINER.md)）：
+
+```bash
+mkdir -p ~/medcare-data/cases ~/medcare-data/reports && chmod 700 ~/medcare-data/cases ~/medcare-data/reports
+MEDCARE_CASES_HOST_DIR=~/medcare-data/cases MEDCARE_REPORTS_HOST_DIR=~/medcare-data/reports \
+  HOST_UID="$(id -u)" HOST_GID="$(id -g)" docker compose up -d
+# 发版镜像亦同步发布至 ghcr.io/wutonglab/medcare:latest（及纯核 :core）；
+# 非回环 RDP 暴露或裸 `docker run` 须挂载 0600 权限的 6–8 位自定义口令文件，详见 docs/DEPLOY-CONTAINER.md。
+```
 
 ---
 
